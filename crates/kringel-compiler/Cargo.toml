@@ -1,0 +1,24 @@
+[package]
+name = "kringel-compiler"
+description = "Compiles Python source to Kringel programs"
+version.workspace = true
+edition.workspace = true
+# Ruff needs a newer version than the other crates.
+rust-version = "1.98"
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+kringel-bytecode = { path = "../kringel-bytecode" }
+num-bigint = { version = "0.5", default-features = false }
+# Ruff's parser has no stable interface, so all its crates have exact versions.
+# Keep the `stacker` feature off. It builds C code.
+ruff_python_ast = "=0.0.23"
+ruff_python_parser = "=0.0.23"
+ruff_text_size = "=0.0.23"
+
+[dev-dependencies]
+kringel-vm = { path = "../kringel-vm" }
+
+[lints]
+workspace = true

@@ -1,0 +1,711 @@
+//! Compares compiled programs with `CPython` 3.12 and checks their instructions.
+
+#![allow(
+    clippy::panic,
+    clippy::unwrap_used,
+    clippy::expect_used,
+    reason = "clippy.toml allows these in test functions, but not in their helpers"
+)]
+
+use std::fmt::Write as _;
+use std::io::{self, Write};
+use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex};
+
+use kringel_bytecode::{Constant, Function, Op, Program};
+use kringel_compiler::{CompileError, CompileErrorKind, compile};
+use kringel_vm::{Engine, RunError};
+
+const FIB: &str = include_str!("../../../evidence/benchmarks/fib.py");
+const LOOP: &str = include_str!("../../../evidence/benchmarks/loop.py");
+
+fn program(source: &str) -> Program {
+    compile(source, "app.py").unwrap().program().clone()
+}
+
+fn error(source: &str) -> CompileError {
+    match compile(source, "app.py") {
+        Err(error) => error,
+        Ok(_) => panic!("this must not compile: {source:?}"),
+    }
+}
+
+/// Shows the instructions of a function, one per line.
+fn listing(function: &Function) -> String {
+    let mut text = String::new();
+    for instruction in &function.instructions {
+        let (op, a, b, c) = (instruction.op, instruction.a, instruction.b, instruction.c);
+        let value = instruction.value();
+        match op {
+            Op::Jump => writeln!(text, "{op:?} {value}"),
+            Op::LoadConst
+            | Op::LoadInt
+            | Op::LoadSpecial
+            | Op::LoadGlobal
+            | Op::StoreGlobal
+            | Op::MakeFunction
+            | Op::JumpIfFalse
+            | Op::JumpIfTrue => writeln!(text, "{op:?} {a} {value}"),
+            Op::CheckLocal | Op::Return => writeln!(text, "{op:?} {a}"),
+            Op::Move | Op::Neg | Op::Not => writeln!(text, "{op:?} {a} {b}"),
+            _ => writeln!(text, "{op:?} {a} {b} {c}"),
+        }
+        .unwrap();
+    }
+    text
+}
+
+/// Checks the instructions of the first function in the source.
+fn assert_instructions(source: &str, expected: &[&str]) {
+    let program = program(source);
+    let actual = listing(program.functions.get(1).unwrap());
+    let actual: Vec<_> = actual.lines().collect();
+    assert_eq!(actual, expected, "{source}");
+}
+
+/// Runs each source in one `python3.12` process.
+///
+/// A result is the output and then the error: a line `LINE FUNCTION` for each
+/// call, and the last line of the traceback.
+fn cpython(sources: &[&str]) -> Vec<String> {
+    const SCRIPT: &str = r#"
+import contextlib, io, sys, traceback, warnings
+warnings.simplefilter("ignore")
+results = []
+for source in sys.stdin.buffer.read().decode().split("\0"):
+    output = io.StringIO()
+    try:
+        code = compile(source, "app.py", "exec")
+        with contextlib.redirect_stdout(output):
+            exec(code, {"__name__": "__main__"})
+    except SyntaxError as error:
+        output.write(f"line {error.lineno}: {error.msg}")
+    except Exception as error:
+        for frame in traceback.extract_tb(error.__traceback__)[1:]:
+            output.write(f"{frame.lineno} {frame.name}\n")
+        output.write(f"{type(error).__name__}: {error}")
+    results.append(output.getvalue())
+sys.stdout.buffer.write("\0".join(results).encode())
+"#;
+    let mut python = Command::new("python3.12")
+        .args(["-I", "-c", SCRIPT])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("this test needs python3.12");
+    let mut input = python.stdin.take().unwrap();
+    input.write_all(sources.join("\0").as_bytes()).unwrap();
+    drop(input);
+    let output = python.wait_with_output().unwrap();
+    assert!(output.status.success());
+    let results = String::from_utf8(output.stdout).unwrap();
+    let results: Vec<String> = results.split('\0').map(str::to_owned).collect();
+    assert_eq!(results.len(), sources.len());
+    results
+}
+
+#[derive(Clone, Default)]
+struct Output(Arc<Mutex<Vec<u8>>>);
+
+impl Write for Output {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.0.lock().unwrap().write(bytes)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Runs a source in Kringel. The result looks like one from [`cpython`].
+fn kringel(source: &str) -> String {
+    let program = match compile(source, "app.py") {
+        Ok(program) => program,
+        Err(CompileError { line, message, .. }) => return format!("line {line}: {message}"),
+    };
+    let output = Output::default();
+    let result = Engine::builder()
+        .output(output.clone())
+        .build()
+        .run(&program);
+    let mut text = String::from_utf8(output.0.lock().unwrap().clone()).unwrap();
+    if let Err(error) = result {
+        let RunError::Python(error) = error else {
+            panic!("{error}")
+        };
+        for entry in &error.traceback {
+            writeln!(text, "{} {}", entry.line, entry.function).unwrap();
+        }
+        write!(text, "{}: {}", error.kind.class_name(), error.message).unwrap();
+    }
+    text
+}
+
+fn assert_same_as_cpython(sources: &[&str]) {
+    for (source, expected) in sources.iter().zip(cpython(sources)) {
+        assert_eq!(kringel(source), expected, "\n{source}");
+    }
+}
+
+#[test]
+fn fib_needs_no_more_instructions_than_by_hand() {
+    assert_instructions(
+        FIB,
+        &[
+            "LoadInt 1 2",
+            "Lt 1 0 1",
+            "JumpIfFalse 1 1",
+            "Return 0",
+            "LoadGlobal 1 0",
+            "LoadInt 2 1",
+            "Sub 2 0 2",
+            "Call 1 1 1",
+            "LoadGlobal 2 0",
+            "LoadInt 3 2",
+            "Sub 3 0 3",
+            "Call 2 2 1",
+            "Add 1 1 2",
+            "Return 1",
+        ],
+    );
+}
+
+#[test]
+fn a_loop_takes_one_jump_in_each_round() {
+    assert_instructions(
+        LOOP,
+        &[
+            "LoadInt 0 0",
+            "LoadInt 1 0",
+            "LoadInt 2 1000000",
+            "Lt 2 1 2",
+            "JumpIfFalse 2 11",
+            "LoadInt 2 3",
+            "Mod 2 1 2",
+            "LoadInt 3 0",
+            "Eq 2 2 3",
+            "JumpIfFalse 2 1",
+            "Add 0 0 1",
+            "LoadInt 2 1",
+            "Add 1 1 2",
+            "LoadInt 2 1000000",
+            "Lt 2 1 2",
+            "JumpIfTrue 2 -11",
+            "Return 0",
+        ],
+    );
+}
+
+#[test]
+fn conditions_jump_without_a_bool() {
+    assert_instructions(
+        "def f(a, b, c):\n if not a or b and not c:\n  return 1\n",
+        &[
+            "JumpIfFalse 0 2",
+            "JumpIfFalse 1 3",
+            "JumpIfTrue 2 2",
+            "LoadInt 3 1",
+            "Return 3",
+            "LoadSpecial 3 0",
+            "Return 3",
+        ],
+    );
+}
+
+#[test]
+fn values_go_straight_to_their_register() {
+    assert_instructions(
+        "def f(a):\n b = a + 1\n b = f(a, b)\n b = -b\n return b\n",
+        &[
+            "LoadInt 2 1",
+            "Add 1 0 2",
+            "LoadGlobal 2 0",
+            "Move 3 0",
+            "Move 4 1",
+            "Call 1 2 2",
+            "Neg 1 1",
+            "Return 1",
+        ],
+    );
+}
+
+#[test]
+fn constants_need_no_code_as_statements() {
+    assert_instructions(
+        "def f():\n 'text'\n 1\n -1\n None\n True\n pass\n",
+        &["LoadSpecial 0 0", "Return 0"],
+    );
+}
+
+/// Counts the checks in the first function.
+fn checks(source: &str) -> usize {
+    let program = program(source);
+    let instructions = &program.functions.get(1).unwrap().instructions;
+    instructions
+        .iter()
+        .filter(|instruction| instruction.op == Op::CheckLocal)
+        .count()
+}
+
+#[test]
+fn locals_are_checked_only_if_they_can_be_unset() {
+    for (body, expected) in [
+        (" x = 1\n return x", 0),
+        (" return a", 0),
+        (" print(x)\n x = 1", 1),
+        // A local that passed one check has a value.
+        (" print(x, x)\n x = x\n return x", 1),
+        (" if a:\n  x = 1\n return x", 1),
+        (" if a:\n  x = 1\n else:\n  x = 2\n return x", 0),
+        (" if a:\n  x = 1\n else:\n  return 2\n return x", 0),
+        (" if a:\n  x = 1\n elif a:\n  x = 2\n return x", 1),
+        (" while a:\n  x = 1\n return x", 1),
+        (" while a:\n  x = 1\n else:\n  x = 2\n return x", 0),
+        (
+            " while a:\n  x = 1\n  if a: break\n else:\n  x = 2\n return x",
+            0,
+        ),
+        (
+            " while a:\n  if a: break\n  x = 1\n else:\n  x = 2\n return x",
+            1,
+        ),
+        (
+            " while a:\n  if a: continue\n  x = 1\n else:\n  return x",
+            1,
+        ),
+        (
+            " x = 1\n while x:\n  x = x - 1\n  if x: continue\n  print(x)\n return x",
+            0,
+        ),
+        (" return a and x\n x = 1", 1),
+        (" a and print(x)\n print(x)\n x = 1", 2),
+        (" print(x) if a else x\n print(x)\n x = 1", 2),
+        (" return 1\n print(x)\n x = 1", 0),
+    ] {
+        assert_eq!(checks(&format!("def f(a):\n{body}\n")), expected, "{body}");
+    }
+}
+
+#[test]
+fn integers_are_stored_as_decimal_digits() {
+    for (literal, digits) in [
+        ("0xFFFFFFFFFFFFFFFFFFFF", "1208925819614629174706175"),
+        ("0Xffff_ffff_ffff_ffff_ffff", "1208925819614629174706175"),
+        (
+            "0o7_777_777_777_777_777_777_777_777",
+            "37778931862957161709567",
+        ),
+        (
+            "0B1_0000000000000000000000000000000000000000000000000000000000000000",
+            "18446744073709551616",
+        ),
+        ("2147483648", "2147483648"),
+        ("-2147483649", "-2147483649"),
+        ("-18_446_744_073_709_551_616", "-18446744073709551616"),
+    ] {
+        let constants = program(&format!("x = {literal}")).constants;
+        assert_eq!(constants, [Constant::Int(digits.to_owned())], "{literal}");
+    }
+    for literal in ["2147483647", "-2147483648", "-5", "0x7fffffff", "00"] {
+        assert_eq!(program(&format!("x = {literal}")).constants, []);
+    }
+}
+
+#[test]
+fn equal_constants_are_stored_once() {
+    let source = "print('a', 'a', 5000000000, 5000000000, '5000000000')";
+    assert_eq!(program(source).constants.len(), 3);
+}
+
+#[test]
+fn programs_run_like_in_cpython() {
+    assert_same_as_cpython(PROGRAMS);
+    assert_same_as_cpython(&[FIB, LOOP]);
+}
+
+/// The engine cannot tell `x += y` from `x = x + y`, so it names another operator.
+#[test]
+fn an_augmented_assignment_fails_in_the_line_where_it_starts() {
+    let sources = ["x = 1\nx += (\n '')", "x = 1\nx += \\\n ''"];
+    for (source, expected) in sources.iter().zip(cpython(&sources)) {
+        assert_eq!(kringel(source), expected.replace("for +=:", "for +:"));
+    }
+}
+
+const PROGRAMS: &[&str] = &[
+    "",
+    "\n\n# comment",
+    "'docstring'\nprint('hi')",
+    "print()\nprint(1, 'a', None, True, -5, --5, - 0)",
+    "print(__name__)\nif __name__ == '__main__':\n print('main')",
+    // Operators.
+    "print(7 + 2, 7 - 2, 7 * 2, 7 // 2, -7 % 3, 2 ** 100, -2 ** 2, not 1, not 0)",
+    "print(1 == 1, 1 != 1, 1 < 2, 1 <= 1, 1 > 2, 1 >= 2, (1 < 2) == True)",
+    "print('a' 'b', 'a\\n\\x41\\u00e9\\N{BULLET}\\101', r'\\ud800', 'a\\\nb', '''x\ny''')",
+    "print(0xff, 0b11, 0o17, 1_000, 0xFFFFFFFFFFFFFFFFFFFF, -9223372036854775809, 2147483648, -2147483648)",
+    // The value of `and`, `or` and a conditional expression.
+    "print(0 and 1, 2 and 3, 0 or 5, 7 or 8, '' or None, 1 and 0 or 2, 1 and (0 or 3) and 4)",
+    "print(1 if 0 else 2, (1 if 1 else 2) + 1, 1 if 0 else 2 if 0 else 3)",
+    "print(not (1 and 0), not 1 or 5, not (0 or 0) and 'x')",
+    "def f(a, b, c):\n if a and b or not c:\n  return 'yes'\n return 'no'\nprint(f(1, 1, 1), f(1, 0, 1), f(0, 1, 0), f(0, 0, 1))",
+    "def f(a, b):\n if not (a or b):\n  print('none')\n while not (a and b):\n  a = 1 if 0 else 2\n  b = a\n print(a, b)\nf(0, 0)",
+    // The target is also an operand.
+    "def f(x, y):\n x = y and x\n print(x)\n y = 0 or y\n x = x if y else y\n x = (y or x) + x\n return x\nprint(f(3, 4), f(3, 0))",
+    "def f(x):\n x = x - (x + x)\n x = f2(x, x + 1) - x\n x += x\n return x\ndef f2(a, b):\n return a * b\nprint(f(5))",
+    "def f(x):\n x = 0 or x or x\n x = 1 and x and x + 1\n return x\nprint(f(5))",
+    // Conditions and loops.
+    "x = 3\nif x == 1:\n print(1)\nelif x == 2:\n print(2)\nelif x == 3:\n print(3)\nelse:\n print(4)",
+    "i = 0\nwhile i < 5:\n i += 1\n if i == 2: continue\n if i == 4: break\n print(i)\nelse:\n print('else')\nprint('end', i)",
+    "i = 0\nwhile i < 3:\n i += 1\nelse:\n print('else')\nprint(i)",
+    "i = 0\nwhile 1:\n i = i + 1\n j = 0\n while j < 3:\n  j += 1\n  if j == i: break\n else:\n  break\n print(i, j)\nprint(i, j)",
+    "i = 0\nwhile i < 2:\n i += 1\n while 0: pass\n else:\n  print('inner')\n  continue\n print('never')\nprint(i)",
+    "i = 0\nwhile i < 3 and i != 2 or i == 0:\n i += 1\nprint(i)",
+    "def f():\n while True:\n  return 1\nprint(f())",
+    "def f(n):\n while n:\n  while n:\n   n -= 1\n   if n % 2: break\n   print('odd', n)\n  else:\n   return 'done'\n  print('even', n)\nprint(f(5), f(0))",
+    // Functions and global names.
+    "def f(): pass\nprint(f())\ndef f(): return\nprint(f())\ndef f():\n return 1\n return 2\nprint(f())",
+    "x = 1\ndef f():\n global x\n x += 1\n x = x * 3\n return x\nprint(f(), x)",
+    "def f():\n global g, h\n g = 1\n def_ = g\n h = def_\nf()\nprint(g, h)",
+    "def f():\n x = 5\n return g()\ndef g():\n return x\nx = 6\nprint(f())",
+    "if 1:\n def f(a):\n  return a\nelse:\n def f(a):\n  return -a\nprint(f(1))",
+    "def f(n):\n return n * f(n - 1) if n else 1\nprint(f(30))",
+    "def even(n):\n if n == 0: return True\n return odd(n - 1)\ndef odd(n):\n if n == 0: return False\n return even(n - 1)\nprint(even(100), odd(7))",
+    "def f(a, b, c): print(a, b, c)\nf(1, f(2, 3, 4), 5)",
+    "print = print\nprint(1)",
+    "len = 5\nprint(len)",
+    "\u{fb01} = 1\nprint(fi)",
+    "def f(\u{e9}): return \u{e9}\nprint(f(2))",
+    "x = 1; y = 2; print(x, y);",
+    "x = '\u{fffd}'\nprint(x)",
+    // Unset names.
+    "print(x)",
+    "def f():\n print(x)\n x = 1\nf()",
+    "def f():\n x += 1\nf()",
+    "def f(a):\n if a:\n  x = 1\n return x\nprint(f(1))\nprint(f(0))",
+    "def f(a):\n while a:\n  x = 1\n  a = 0\n print(x)\nf(1)\nf(0)",
+    "def f(a):\n while a:\n  if a == 1: break\n  x = 1\n  a -= 1\n else:\n  x = 2\n print(x)\nf(0)\nf(2)\nf(1)",
+    "def g(): print('g')\ndef f():\n x + g()\n x = 1\nf()",
+    "def f():\n x\n x = 1\nf()",
+    "def f():\n (x)(1)\n x = 1\nf()",
+    "def f():\n x = x\nf()",
+    "x\nprint(1)",
+    "x += 1",
+    "def f():\n global zz\n return zz\nf()",
+    "f()\ndef f(): pass",
+    // Lines in tracebacks.
+    "\nx = (\n 1\n +\n '')",
+    "\nx = (\n 1) + ''",
+    "\nx = (1 +\n 2 +\n '' +\n 3)",
+    "\nx = (1 *\n (2\n  + ''))",
+    "x = (1\n < '')",
+    "x = (-\n '')",
+    "def f(a, b):\n return a + b\n\nprint(\n 1,\n f(\n  1,\n  ''\n ),\n)",
+    "def f():\n return (\n  1 + ''\n )\nf(\n)",
+    "(\nprint)(1)\n(\nprint)(y)",
+    "\n(\n1)(\n 2)",
+    "print(\n 1)(\n 2)",
+    "print(1,\n zz)",
+    "x = (\n zz\n if 1 else\n 2)",
+    "x = (\n 1 if\n zz else 2)",
+    "x = (1 and\n zz)",
+    "if 0: pass\nelif (\n zz):\n pass",
+    "i = 2\nwhile (\n 1 //\n i):\n i -= 1",
+    "i = 1\nwhile 1 // i:\n i -= 1",
+    "def f():\n if 0:\n  pass\n '' + 1\nf()",
+    "def f(a): pass\nf(\n1,\n2)",
+    "'a'()",
+    "x = 1\r\ny = 2\r\nz",
+    "x = 1\ry = 2\rz",
+    "print('''a\r\nb\rc''')",
+    "print('''a\n\nb'''\n 'c', y)",
+];
+
+/// The checks that Ruff does not do, and those before the parser.
+#[test]
+fn syntax_errors_are_the_same_as_in_cpython() {
+    let digits = format!("x = 1\n\nx = {}", "1".repeat(4301));
+    let digits_with_underscores = format!("x = -{}_1", "1".repeat(4300));
+    let nested_loops = |depth: usize| {
+        let mut source = "def f():\n".to_owned();
+        for indent in 1..=depth {
+            writeln!(source, "{}while 1:", " ".repeat(indent)).unwrap();
+        }
+        source.push_str(&" ".repeat(depth.saturating_add(1)));
+        source.push_str("pass");
+        source
+    };
+    let too_many_loops = nested_loops(22);
+    let sources = vec![
+        digits.as_str(),
+        &digits_with_underscores,
+        &too_many_loops,
+        "return 1",
+        "if 1:\n return",
+        "break",
+        "continue",
+        "if 1:\n break",
+        "while 1:\n def f():\n  break",
+        "while 1:\n pass\nelse:\n break",
+        "def f():\n continue",
+        "def f():\n return\n break",
+        "def f(a, a): pass",
+        "def f(a,\n b,\n a): pass",
+        "def f(a, *, a): pass",
+        "def f(*a, a): pass",
+        "def f():\n x = 1\n global x",
+        "def f():\n print(x)\n global x",
+        "def f(x):\n global x",
+        "def f(x):\n x = 1\n global x",
+        "def f():\n x = 1\n print(x)\n global x",
+        "def f():\n x += 1\n global x",
+        "def f():\n global x\n x = 1\n global x",
+        "x = 1\nglobal x",
+        "print(x)\nglobal x",
+        "def x():\n pass\nglobal x",
+        "if x:\n global x",
+        "def f():\n while x:\n  global x",
+        "def f(a):\n if a:\n  global a",
+        "__debug__ = 1",
+        "__debug__ += 1",
+        "def __debug__(): pass",
+        "def f(__debug__): pass",
+        "\nx = (1",
+        "x = )",
+        "x = (1]",
+        "x = (\n1]",
+        "\nx = lambda",
+        "(lambda)",
+        "lambda ;",
+        "\nx = 'abc",
+        "x = 'abc\\'",
+        "x = r'abc\\'",
+        "x = '''abc",
+        "x = '''abc\n",
+        "x = '''abc\n\n",
+        "x = '''abc\n\nd",
+        "x = '",
+    ];
+    for (source, expected) in sources.iter().zip(cpython(&sources)) {
+        assert_eq!(error(source).kind, CompileErrorKind::Syntax, "{source}");
+        assert_eq!(kringel(source), expected, "\n{source}");
+    }
+    for accepted in [
+        nested_loops(21).as_str(),
+        &format!("x = {}", "1".repeat(4300)),
+        &format!("x = {}", "0".repeat(5000)),
+        &format!("x = 0x{}", "f".repeat(9000)),
+    ] {
+        assert!(!cpython(&[accepted])[0].starts_with("line"));
+        assert!(compile(accepted, "app.py").is_ok());
+    }
+}
+
+/// Ruff finds these with its own messages.
+#[test]
+fn cpython_rejects_these_too() {
+    let sources = [
+        "None = 1",
+        "True += 1",
+        "f() = 1",
+        "f() += 1",
+        "1 = x",
+        "x + 1 = 2",
+        "def None(): pass",
+        "def f(None): pass",
+        "1 +",
+        "1 + = 2",
+        "x = 5 5",
+        "x = $",
+        "print 1",
+        "x = 1 if 1",
+        "if 1:\npass",
+        "def f():\npass",
+        "  x = 1",
+        "if 1:\n  x = 1\n y = 1",
+        "if 1:\n\tx = 1\n        y = 1",
+        "if 1:",
+        "01",
+        "1_",
+        "1__0",
+        "0x",
+        "1a",
+        "x = 1;; y = 1",
+        ";",
+        "not",
+        "\\\n",
+        "x = 1 \\",
+        "x\u{feff} = 1",
+        "'\\N{foo}'",
+        "'\\x4'",
+        "'\\U00110000'",
+        "else: pass",
+        "while 1",
+        "def f(a b): pass",
+        "global",
+        "x = = 1",
+        "(x) += = 1",
+        "a b",
+        "def f(a, b=1, c): pass",
+        "f(a=1, 2)",
+        "if x = 1: pass",
+        "\u{20ac} = 1",
+        "x ** = 2",
+    ];
+    for (source, expected) in sources.iter().zip(cpython(&sources)) {
+        assert!(expected.starts_with("line"), "{source}");
+        assert_eq!(error(source).kind, CompileErrorKind::Syntax, "{source}");
+    }
+}
+
+#[test]
+fn unsupported_features_are_named() {
+    for (source, line, feature) in [
+        ("import os", 1, "import"),
+        ("\nfrom os import path", 2, "import"),
+        (
+            "def f():\n def g(): pass",
+            2,
+            "a function inside a function",
+        ),
+        ("class A: pass", 1, "class"),
+        ("for x in y: pass", 1, "for"),
+        ("try: pass\nexcept: pass", 1, "try"),
+        ("with x: pass", 1, "with"),
+        ("match x:\n case 1: pass", 1, "match"),
+        ("raise x", 1, "raise"),
+        ("assert 1", 1, "assert"),
+        ("del x", 1, "del"),
+        ("type X = 1", 1, "a type alias"),
+        ("def f():\n nonlocal x", 2, "nonlocal"),
+        ("x: int = 1", 1, "a type annotation"),
+        ("async def f(): pass", 1, "async def"),
+        ("@x\ndef f(): pass", 1, "a decorator"),
+        ("def f[T](): pass", 1, "a type parameter"),
+        ("def f(a=1): pass", 1, "a default value of a parameter"),
+        ("def f(a: 1): pass", 1, "a type annotation"),
+        ("def f() -> 1: pass", 1, "a type annotation"),
+        ("def f(a, /): pass", 1, "'/' in parameters"),
+        ("def f(*a): pass", 1, "'*' in parameters"),
+        ("def f(*, a): pass", 1, "'*' in parameters"),
+        ("def f(**a): pass", 1, "'**' in parameters"),
+        ("x = y = 1", 1, "an assignment with several targets"),
+        ("x, y = 1, 2", 1, "an assignment to anything but a name"),
+        ("x.y = 1", 1, "an assignment to anything but a name"),
+        ("x[0] += 1", 1, "an assignment to anything but a name"),
+        ("print(\n1.5)", 2, "a floating-point number"),
+        ("1j", 1, "a complex number"),
+        ("-1.5", 1, "a floating-point number"),
+        ("1 / 2", 1, "the operator '/'"),
+        ("1 @ 2", 1, "the operator '@'"),
+        ("1 << 2", 1, "the operator '<<'"),
+        ("1 | 2", 1, "the operator '|'"),
+        ("x = 1\nx /= 2", 2, "the operator '/='"),
+        ("+x", 1, "the operator '+' before a value"),
+        ("~x", 1, "the operator '~' before a value"),
+        ("1 < 2 < 3", 1, "a comparison with several operators"),
+        ("1 is 2", 1, "the operator 'is'"),
+        ("1 not in 2", 1, "the operator 'not in'"),
+        ("f(\na=1)", 2, "a keyword argument"),
+        ("f(**a)", 1, "'**' before an argument"),
+        ("f(*a)", 1, "'*' before an expression"),
+        ("(x := 1)", 1, "the operator ':='"),
+        ("lambda: 1", 1, "lambda"),
+        ("{}", 1, "a dictionary"),
+        ("{1}", 1, "a set"),
+        ("[1]", 1, "a list"),
+        ("(1, 2)", 1, "a tuple"),
+        ("()", 1, "a tuple"),
+        ("[x for x in y]", 1, "a list comprehension"),
+        ("{x for x in y}", 1, "a set comprehension"),
+        ("{x: x for x in y}", 1, "a dictionary comprehension"),
+        ("(x for x in y)", 1, "a generator expression"),
+        ("await x", 1, "await"),
+        ("yield", 1, "yield"),
+        ("yield from x", 1, "yield from"),
+        ("f'{x}'", 1, "an f-string"),
+        ("f'x' 'y'", 1, "an f-string"),
+        ("b'x'", 1, "a bytes literal"),
+        ("...", 1, "'...'"),
+        ("x.y", 1, "an attribute"),
+        ("x[0]", 1, "an index in square brackets"),
+        ("x[0:1]", 1, "an index in square brackets"),
+        ("'\\ud800'", 1, "a string with a surrogate"),
+        ("'a' '\\U0000dfff'", 1, "a string with a surrogate"),
+        ("\nx = len('a')", 2, "the built-in name 'len'"),
+        ("print(__file__)", 1, "the built-in name '__file__'"),
+        ("print(__debug__)", 1, "the built-in name '__debug__'"),
+        // Code that never runs is checked too.
+        ("def f():\n return\n 1 / 2", 3, "the operator '/'"),
+        ("def f():\n while 0: import os", 2, "import"),
+        // Names in a comprehension are not names of the function.
+        (
+            "def f():\n [x for x in 'a']\n global x",
+            2,
+            "a list comprehension",
+        ),
+    ] {
+        let error = error(source);
+        assert_eq!(
+            (error.line, error.kind, error.message),
+            (
+                line,
+                CompileErrorKind::Unsupported,
+                format!("{feature} is not supported yet")
+            ),
+            "{source}"
+        );
+    }
+}
+
+#[test]
+fn syntax_after_python_3_12_is_unsupported() {
+    let error = error("x = 1\nt'x'");
+    assert_eq!((error.kind, error.line), (CompileErrorKind::Unsupported, 2));
+}
+
+#[test]
+fn errors_look_like_in_cpython() {
+    assert_eq!(
+        error("x = 1\r\n\r\nimport os\r\n").to_string(),
+        "  File \"app.py\", line 3\nUnsupported: import is not supported yet"
+    );
+    assert_eq!(
+        error("\n\nreturn").to_string(),
+        "  File \"app.py\", line 3\nSyntaxError: 'return' outside function"
+    );
+    assert_eq!(
+        error("# a\0b").to_string(),
+        "  File \"app.py\", line 1\nSyntaxError: source code cannot contain null bytes"
+    );
+}
+
+#[test]
+fn a_byte_order_mark_is_ignored() {
+    assert_eq!(kringel("\u{feff}print(1)"), "1\n");
+}
+
+#[test]
+fn a_function_has_a_limited_number_of_registers() {
+    // One register holds the function and one more would not fit.
+    let call = |arguments| format!("print({})", "1,".repeat(arguments));
+    assert_eq!(program(&call(65_534)).functions[0].registers, u16::MAX);
+    for source in [
+        call(65_535),
+        format!("def f():\n{}", {
+            let mut body = String::new();
+            for index in 0..65_536 {
+                writeln!(body, " x{index} = 1").unwrap();
+            }
+            body
+        }),
+    ] {
+        let error = error(&source);
+        assert_eq!(
+            (error.kind, error.message.as_str()),
+            (
+                CompileErrorKind::Unsupported,
+                "a function that needs more than 65,535 registers is not supported yet"
+            )
+        );
+    }
+}
