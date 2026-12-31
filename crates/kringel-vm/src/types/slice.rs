@@ -117,9 +117,6 @@ pub fn item_position(
 /// The error for a key that is no index.
 #[cold]
 pub fn wrong_key(vm: &Vm, key: Value, kind: &str) -> Raised {
-    if is_slice(vm, key) {
-        return Raised::not_supported("a slice of a sequence");
-    }
     let name = vm.type_name(key);
     Raised::type_error(if kind == "string" {
         format!("string indices must be integers, not '{name}'")

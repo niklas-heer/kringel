@@ -11,7 +11,9 @@
 
 use crate::error::Raised;
 use crate::heap::{Dict, NativeKind, Type, TypeId};
+use crate::protocol::is_sequence;
 use crate::table::Table;
+use crate::types::function::is_slot_wrapper;
 use crate::value::Value;
 use crate::vm::Vm;
 
@@ -392,6 +394,13 @@ impl Vm {
             count,
             keywords: keywords.len(self),
         };
+        if let NativeKind::StaticMethod(id) = kind
+            && call.is_new()
+            && count > 0
+        {
+            // `CPython` looks at the class before the other arguments.
+            Args::new(start, 1, 1, 0, false).class(self, id)?;
+        }
         call.check_counts(self)?;
         let parameters = &function.parameters;
         let named = parameters.positional.len();
@@ -417,17 +426,25 @@ impl Vm {
                 vm.interpreter.set_register(new + dict_position, dict);
             }
             let mut unknown = None;
+            let mut twice: Option<usize> = None;
             let mut index = 0;
             while let Some((name, value, next)) = keywords.next(vm, index) {
                 index = next;
-                if !call.bind_keyword(vm, args, name, value)? {
-                    unknown = unknown.or(Some(name));
+                match call.bind_keyword(vm, args, name, value)? {
+                    Bound::Done => {}
+                    Bound::Twice(index) => {
+                        twice = Some(twice.map_or(index, |other| other.min(index)));
+                    }
+                    Bound::Unknown => unknown = unknown.or(Some(name)),
                 }
             }
-            // `CPython` looks for missing arguments first.
+            // `CPython` looks for missing arguments first, and then for those given twice.
             let required = to_usize(parameters.required);
             if let Some(missing) = (count..required).find(|&index| args.get(vm, index).is_none()) {
                 return Err(call.missing_argument(vm, missing));
+            }
+            if let Some(index) = twice {
+                return Err(call.given_twice(vm, index));
             }
             if let Some(name) = unknown {
                 return Err(call.unknown_keyword(vm, name));
@@ -462,7 +479,7 @@ impl Vm {
         let name = function.name;
         let class = &self.type_object(id).name;
         let given = given.map(|value| self.type_name(value));
-        Raised::type_error(match (given, is_special(name)) {
+        Raised::type_error(match (given, is_slot_wrapper(id, name)) {
             (Some(given), true) => {
                 format!("descriptor '{name}' requires a '{class}' object but received a '{given}'")
             }
@@ -475,6 +492,15 @@ impl Vm {
             (None, false) => format!("unbound method {class}.{name}() needs an argument"),
         })
     }
+}
+
+/// What has become of a keyword argument.
+enum Bound {
+    Done,
+    /// The parameter with this index has a positional argument already.
+    Twice(usize),
+    /// The function has no place for it.
+    Unknown,
 }
 
 /// Everything about a call that an error message needs.
@@ -537,8 +563,13 @@ impl NativeCall {
         let name = self.name(vm);
         match self.kind {
             NativeKind::Method(id) | NativeKind::ClassMethod(id) if name == self.function.name => {
-                // A class method has the name of the class that it is called on.
-                let class = (matches!(self.kind, NativeKind::ClassMethod(_)) && self.count > 0)
+                // A class method has the name of the class that it is called on, and so has a
+                // method of `type`.
+                let is_of_class = matches!(
+                    self.kind,
+                    NativeKind::ClassMethod(_) | NativeKind::Method(TypeId::TYPE)
+                );
+                let class = (is_of_class && self.count > 0)
                     .then(|| vm.heap.get::<Type>(vm.interpreter.register(self.start)))
                     .flatten();
                 let id = class.map_or(id, |class| class.id);
@@ -551,16 +582,22 @@ impl NativeCall {
     /// Whether this is a method such as `__add__`, but not a constructor. `CPython` defines
     /// a few special methods like ordinary ones, and their messages differ.
     fn is_operator(&self) -> bool {
-        let NativeKind::Method(id) = self.kind else {
-            return false;
-        };
-        let is_ordinary = match self.function.name {
-            "__init__" | "__reversed__" => true,
-            "__contains__" => matches!(id, TypeId::DICT | TypeId::SET | TypeId::FROZEN_SET),
-            "__getitem__" => matches!(id, TypeId::DICT | TypeId::LIST),
-            _ => false,
-        };
-        is_special(self.function.name) && !is_ordinary
+        let name = self.function.name;
+        matches!(self.kind, NativeKind::Method(id) if is_slot_wrapper(id, name))
+            && name != "__init__"
+    }
+
+    /// Whether this is `*` of a sequence, which has a function type of its own in `CPython`.
+    fn is_repetition(&self) -> bool {
+        let is_sequence = matches!(self.kind, NativeKind::Method(id) if is_sequence(id));
+        is_sequence && matches!(self.function.name, "__mul__" | "__rmul__" | "__imul__")
+    }
+
+    /// Whether this method searches in a part of a text, like `find(sub, start, end)`. In
+    /// `CPython`, these read their arguments in a way that has messages of its own.
+    fn is_search(&self) -> bool {
+        let parameters = &self.function.parameters;
+        parameters.positional.last() == Some(&"end") && !parameters.has_names()
     }
 
     fn check_counts(&self, vm: &Vm) -> Result<(), Raised> {
@@ -603,10 +640,21 @@ impl NativeCall {
                 "{name} expected {maximum} argument{plural}, got {given}"
             )));
         }
+        // `max(iterable, *others, key=None)` looks for the first argument before the keywords.
+        if parameters.rest && to_usize(parameters.positional_only) == named && given < minimum {
+            return Err(self.wrong_count(vm, minimum, maximum, given));
+        }
         let all = maximum + parameters.keyword_only.len();
-        let total = given + self.keywords;
-        if total > all && !parameters.rest && !parameters.extra_keywords {
-            let keyword = if given == 0 { "keyword " } else { "" };
+        // `*args` take any number, so only the keywords count. `print` names a wrong keyword
+        // first.
+        let (all, total) = if parameters.rest {
+            (parameters.keyword_only.len(), self.keywords)
+        } else {
+            (all, given + self.keywords)
+        };
+        if total > all && !parameters.extra_keywords && self.function.name != "print" {
+            let has_only_keywords = given == 0 || parameters.rest;
+            let keyword = if has_only_keywords { "keyword " } else { "" };
             let plural = plural(all);
             return Err(Raised::type_error(format!(
                 "{name}() takes at most {all} {keyword}argument{plural} ({total} given)"
@@ -642,7 +690,8 @@ impl NativeCall {
         if self.is_operator() {
             // `CPython` leaves out the name here, also when a space follows it.
             let (bound, expected) = match given < minimum {
-                _ if minimum == maximum => ("", maximum),
+                _ if minimum == maximum && maximum < 2 && !self.is_repetition() => ("", maximum),
+                _ if minimum == maximum => (" ", maximum),
                 true => (" at least ", minimum),
                 false => (" at most ", maximum),
             };
@@ -670,19 +719,20 @@ impl NativeCall {
         };
         let name = self.name(vm);
         let plural = plural(expected);
-        Raised::type_error(format!(
-            "{name} expected {bound}{expected} argument{plural}, got {given}"
-        ))
+        Raised::type_error(if self.is_search() {
+            format!("{name}() takes {bound}{expected} argument{plural} ({given} given)")
+        } else {
+            format!("{name} expected {bound}{expected} argument{plural}, got {given}")
+        })
     }
 
-    /// Returns `false` if the function has no place for the keyword.
     fn bind_keyword(
         &self,
         vm: &mut Vm,
         args: Args,
         name: Value,
         value: Value,
-    ) -> Result<bool, Raised> {
+    ) -> Result<Bound, Raised> {
         let Some(text) = vm.heap.str(name) else {
             return Err(Raised::type_error("keywords must be strings"));
         };
@@ -692,26 +742,33 @@ impl NativeCall {
         let mut positional = parameters.positional.iter().enumerate().skip(only);
         if let Some((index, _)) = positional.find(|&(_, &parameter)| parameter == text) {
             if index < self.count {
-                let function = self.name(vm);
-                let position = index + 1 - self.hidden();
-                return Err(Raised::type_error(format!(
-                    "argument for {function}() given by name ('{text}') and position ({position})"
-                )));
+                return Ok(Bound::Twice(index));
             }
             vm.interpreter.set_register(args.start + index, value);
-            return Ok(true);
+            return Ok(Bound::Done);
         }
         let mut keyword_only = parameters.keyword_only.iter();
         if let Some(index) = keyword_only.position(|&parameter| parameter == text) {
             let position = args.start + args.keyword_start() + index;
             vm.interpreter.set_register(position, value);
-            return Ok(true);
+            return Ok(Bound::Done);
         }
         let Some(dict) = args.extra_keywords(vm) else {
-            return Ok(false);
+            return Ok(Bound::Unknown);
         };
         vm.add_keyword(dict, name, value)?;
-        Ok(true)
+        Ok(Bound::Done)
+    }
+
+    #[cold]
+    fn given_twice(&self, vm: &Vm, index: usize) -> Raised {
+        let function = self.name(vm);
+        let names = self.function.parameters.positional;
+        let name = names.get(index).copied().unwrap_or_default();
+        let position = (index + 1).saturating_sub(self.hidden());
+        Raised::type_error(format!(
+            "argument for {function}() given by name ('{name}') and position ({position})"
+        ))
     }
 
     #[cold]
@@ -758,11 +815,6 @@ impl Vm {
     pub fn add_keyword(&mut self, dict: Value, name: Value, value: Value) -> Result<(), Raised> {
         crate::types::dict::insert(self, dict, name, value).map(drop)
     }
-}
-
-/// Whether this is a name such as `__add__`.
-fn is_special(name: &str) -> bool {
-    name.starts_with("__") && name.ends_with("__")
 }
 
 const fn plural(count: usize) -> &'static str {
