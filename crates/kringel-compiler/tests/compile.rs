@@ -79,7 +79,7 @@ for source in sys.stdin.buffer.read().decode().split("\0"):
         with contextlib.redirect_stdout(output):
             exec(code, {"__name__": "__main__"})
     except SyntaxError as error:
-        output.write(f"line {error.lineno}: {error.msg}")
+        output.write(f"line {error.lineno}: {type(error).__name__}: {error.msg}")
     except Exception as error:
         for frame in traceback.extract_tb(error.__traceback__)[1:]:
             output.write(f"{frame.lineno} {frame.name}\n")
@@ -117,11 +117,23 @@ impl Write for Output {
     }
 }
 
+/// Describes an error like [`cpython`].
+fn describe(error: &CompileError) -> String {
+    let text = error.to_string();
+    format!("line {}: {}", error.line, text.lines().last().unwrap())
+}
+
+/// Cuts off the message, so that the line and the class remain.
+fn without_message(description: &str) -> &str {
+    let (end, _) = description.match_indices(':').nth(1).unwrap();
+    description.get(..end).unwrap()
+}
+
 /// Runs a source in Kringel. The result looks like one from [`cpython`].
 fn kringel(source: &str) -> String {
     let program = match compile(source, "app.py") {
         Ok(program) => program,
-        Err(CompileError { line, message, .. }) => return format!("line {line}: {message}"),
+        Err(error) => return describe(&error),
     };
     let output = Output::default();
     let result = Engine::builder()
@@ -601,7 +613,95 @@ fn cpython_rejects_these_too() {
     ];
     for (source, expected) in sources.iter().zip(cpython(&sources)) {
         assert!(expected.starts_with("line"), "{source}");
-        assert_eq!(error(source).kind, CompileErrorKind::Syntax, "{source}");
+        let class = |text: &str| without_message(text).split(": ").nth(1).map(str::to_owned);
+        assert_eq!(
+            class(&describe(&error(source))),
+            class(&expected),
+            "{source}"
+        );
+    }
+}
+
+#[test]
+fn indentation_errors_have_the_class_and_line_of_cpython() {
+    let sources = [
+        "  x = 1",
+        "x = 1\n  y = 2",
+        "x = (\n  1)\n  y",
+        "\\\n  x = 1",
+        "  \\\nx = 1",
+        "  x = = 1",
+        "if 1: pass\n  x",
+        "if 1:",
+        "if 1:\nx = = 1",
+        "if 1:\n pass\nelif 1:\npass",
+        "if 1:\n pass\nelse:\npass",
+        "while 1:\npass",
+        "def f():\npass",
+        "class A:\npass",
+        "if 1:\n  x = 1\n y = 1",
+        "if 1:\n  a\n b\nx = = 2",
+        // These mix tabs and spaces. Ruff finds only some of them.
+        "if 1:\n\tx = 1\n        y = 1",
+        "if 1:\n        x = 1\n\ty = 1",
+        "if 1:\n x = 1\n\ty = 2",
+        "if 1:\n \tx = 1\n\t y = 1",
+        "if 1:\n\tif 1:\n        x = 1",
+        "if 1:\n        if 1:\n\t\tx = 1",
+        "if 1:\n if 1:\n  if 1:\n   x = 1\n\ty = 1",
+        "if 1:\n if 1:\n \tx = 1\n  y = 1",
+        "if 1:\n\tx = (1,\n  2)\n\n  # comment\n        y = 1",
+        "if 1:\n\tx = \"\"\"\n  \"\"\"\n        y = 1",
+        "if 1:\n\tx = 1\n\t\\\n y = 1",
+        // The first error counts.
+        "x = = 1\nif 1:\n\tx = 1\n        y = 1",
+        "x\n\ty\n        z",
+        "if 1:\n\tx = 1\n        y = 1\nx = )",
+        "if 1:\n\tx = 1\n        y = 1\nreturn",
+    ];
+    for (source, expected) in sources.iter().zip(cpython(&sources)) {
+        let actual = describe(&error(source));
+        assert_eq!(
+            without_message(&actual),
+            without_message(&expected),
+            "{source}"
+        );
+    }
+}
+
+#[test]
+fn tabs_are_allowed_as_in_cpython() {
+    assert_same_as_cpython(&[
+        "if 1:\n\tif 1:\n\t\tprint(1)\n\tprint(2)\nprint(3)",
+        "if 1:\n  if 1:\n  \tprint(1)\n  print(2)",
+        "if 1:\n\tprint(1,\n  2)\n        # comment\n  \n\tprint(3)",
+        "if 1:\n \t\x0c  print(1)\n  print(2)",
+        "print(1)\n\t",
+    ]);
+}
+
+#[test]
+fn wrong_numbers_have_the_messages_of_cpython() {
+    let sources = [
+        "0x", "0X_g", "0xg", "0o", "x = 0o8", "0O_9", "0o_a", "0b", "\n0b2", "0B__1", "1._5",
+        "1.__a",
+    ];
+    for (source, expected) in sources.iter().zip(cpython(&sources)) {
+        assert_eq!(describe(&error(source)), expected, "{source}");
+    }
+}
+
+/// Some messages of Ruff contain names from its own source code.
+#[test]
+fn messages_have_no_internal_names() {
+    for (source, message) in [
+        ("if x f'a': pass", "Expected `:`, found f-string"),
+        ("(1 f'')", "Expected `)`, found f-string"),
+        ("(1 t'')", "Expected `)`, found t-string"),
+        ("'\\x4'", "invalid escape sequence in a string"),
+        ("'\\N{foo}'", "invalid escape sequence in a string"),
+    ] {
+        assert_eq!(error(source).message, message, "{source}");
     }
 }
 
@@ -751,6 +851,7 @@ fn errors_look_like_in_cpython() {
 #[test]
 fn a_byte_order_mark_is_ignored() {
     assert_eq!(kringel("\u{feff}print(1)"), "1\n");
+    assert_eq!(kringel("\u{feff}if 1:\n\tprint(1)"), "1\n");
 }
 
 #[test]

@@ -105,7 +105,11 @@ pub fn check(source: &Source<'_>) -> Result<(), CompileError> {
             TokenKind::Indent => {
                 indentation = indentation.saturating_add(1);
                 if indentation > MAX_INDENTATION {
-                    return Err(source.syntax(range.end(), "too many levels of indentation"));
+                    return Err(source.error(
+                        range.end(),
+                        CompileErrorKind::Indentation,
+                        "too many levels of indentation",
+                    ));
                 }
             }
             TokenKind::Dedent => indentation = indentation.saturating_sub(1),

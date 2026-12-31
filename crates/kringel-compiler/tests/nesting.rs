@@ -80,7 +80,7 @@ fn indentation_has_the_limit_of_cpython() {
         let error = error(&nested_ifs(depth)).unwrap();
         assert_eq!(
             error.to_string(),
-            "  File \"app.py\", line 101\nSyntaxError: too many levels of indentation"
+            "  File \"app.py\", line 101\nIndentationError: too many levels of indentation"
         );
     }
 }

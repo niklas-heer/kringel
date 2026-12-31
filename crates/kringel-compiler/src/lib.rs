@@ -3,8 +3,10 @@
 //! This is the only crate that uses Ruff's parser. It accepts a part of Python
 //! 3.12 and reports everything else as [`CompileErrorKind::Unsupported`].
 
+mod indentation;
 mod literals;
 mod lower;
+mod messages;
 mod nesting;
 mod scope;
 
@@ -14,8 +16,8 @@ use std::fmt;
 use std::thread;
 
 use kringel_bytecode::VerifiedProgram;
-use ruff_python_ast::PythonVersion;
-use ruff_python_parser::{Mode, ParseOptions, parse};
+use ruff_python_ast::{ModModule, PythonVersion};
+use ruff_python_parser::{Mode, ParseOptions, Parsed, parse};
 use ruff_text_size::{Ranged, TextSize};
 
 /// Parsing, compiling and dropping the syntax tree use recursion. The nesting
@@ -64,21 +66,11 @@ fn compile_here(source: &str, file_name: &str) -> Result<VerifiedProgram, Compil
         let position = TextSize::try_from(position).unwrap_or_default();
         return Err(source.syntax(position, "source code cannot contain null bytes"));
     }
-    nesting::check(source)?;
-
-    let options = ParseOptions::from(Mode::Module).with_target_version(PythonVersion::PY312);
-    let parsed = parse(&source.text, options)
-        .map_err(|error| source.syntax(error.location.start(), error.error.to_string()))?;
-    // Ruff parses newer syntax without an error.
-    if let Some(error) = parsed.unsupported_syntax_errors().first() {
-        return Err(source.error(
-            error.start(),
-            CompileErrorKind::Unsupported,
-            error.to_string(),
-        ));
-    }
-    let Some(module) = parsed.try_into_module() else {
-        return Err(source.unsupported(TextSize::new(0), "a file that is not a module"));
+    let module = match (indentation::check(source), parse_module(source)) {
+        // The first error in the file counts.
+        (Err(error), Err(earlier)) if earlier.line < error.line => return Err(earlier),
+        (Err(error), _) | (Ok(()), Err(error)) => return Err(error),
+        (Ok(()), Ok(module)) => module,
     };
     lower::lower(source, module.suite())?
         .verify()
@@ -91,6 +83,24 @@ fn compile_here(source: &str, file_name: &str) -> Result<VerifiedProgram, Compil
                 ),
             )
         })
+}
+
+fn parse_module(source: &Source<'_>) -> Result<Parsed<ModModule>, CompileError> {
+    nesting::check(source)?;
+    let options = ParseOptions::from(Mode::Module).with_target_version(PythonVersion::PY312);
+    let parsed =
+        parse(&source.text, options).map_err(|error| messages::from_ruff(source, &error))?;
+    // Ruff parses newer syntax without an error.
+    if let Some(error) = parsed.unsupported_syntax_errors().first() {
+        return Err(source.error(
+            error.start(),
+            CompileErrorKind::Unsupported,
+            error.to_string(),
+        ));
+    }
+    parsed
+        .try_into_module()
+        .ok_or_else(|| source.unsupported(TextSize::new(0), "a file that is not a module"))
 }
 
 /// Why a file cannot be compiled.
@@ -108,6 +118,11 @@ pub struct CompileError {
 pub enum CompileErrorKind {
     /// The source is not valid Python 3.12.
     Syntax,
+    /// A line has the wrong indentation. In Python, this is an `IndentationError`.
+    Indentation,
+    /// Tabs and spaces are mixed in a way that has no clear meaning. In Python,
+    /// this is a `TabError`.
+    Tab,
     /// Kringel cannot compile this yet.
     Unsupported,
 }
@@ -122,6 +137,8 @@ impl fmt::Display for CompileError {
         } = self;
         let kind = match kind {
             CompileErrorKind::Syntax => "SyntaxError",
+            CompileErrorKind::Indentation => "IndentationError",
+            CompileErrorKind::Tab => "TabError",
             CompileErrorKind::Unsupported => "Unsupported",
         };
         write!(
