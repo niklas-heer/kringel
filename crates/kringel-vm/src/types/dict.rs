@@ -298,21 +298,37 @@ fn merge_entries<const UNIQUE: bool>(
     if is_plain(vm, mapping) {
         return merge_dict::<UNIQUE>(vm, dict, mapping);
     }
-    let keys = vm.intern("keys");
-    let keys = vm.get_attr(mapping, keys)?;
-    let keys = vm.call(keys, &[])?;
+    let keys = keys_of(vm, mapping)?;
     let both = vm.heap.alloc_tuple(&[dict, mapping])?;
     let result = vm.fold(keys, both, |vm, both, key| {
         if let Some(&[dict, mapping]) = vm.tuple(both) {
-            let value = vm.get_item(mapping, key)?;
-            let hash = vm.hash(key)?;
-            if !merge_entry::<UNIQUE>(vm, dict, hash, key, value)? {
+            if UNIQUE && contains(vm, dict, key)? {
                 return Ok(ControlFlow::Break(key));
             }
+            let value = vm.get_item(mapping, key)?;
+            set_item(vm, dict, key, value)?;
         }
         Ok(ControlFlow::Continue(both))
     })?;
     Ok((result != both).then_some(result))
+}
+
+/// A list with everything that `mapping.keys()` gives. A collection can happen inside, and
+/// the mapping must be a root.
+fn keys_of(vm: &mut Vm, mapping: Value) -> Result<Value, Raised> {
+    let name = vm.intern("keys");
+    let method = vm.get_attr(mapping, name)?;
+    let keys = vm.call(method, &[])?;
+    let iterator = vm.iter(keys).map_err(|raised| {
+        if !raised.is(ErrorKind::TypeError) {
+            return raised;
+        }
+        let (class, given) = (vm.type_name(mapping), vm.type_name(keys));
+        Raised::type_error(format!(
+            "{class}.keys() returned a non-iterable (type {given})"
+        ))
+    })?;
+    vm.with_roots(&[iterator], |vm| vm.list_from(iterator))
 }
 
 /// Returns `false` if the key must be new and is not.

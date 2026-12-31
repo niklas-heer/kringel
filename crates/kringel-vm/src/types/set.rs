@@ -255,12 +255,28 @@ fn write_set_items(vm: &mut Vm, text: &mut TextBuilder, set: Value) -> Result<()
 }
 
 pub fn contains(vm: &mut Vm, set: Value, item: Value) -> Result<bool, Raised> {
-    if vm.type_of(item) == TypeId::SET {
-        // `CPython` searches for the frozenset with the same items.
-        return Err(Raised::not_supported("searching for a 'set' in a 'set'"));
-    }
-    let hash = vm.hash(item)?;
-    Ok(find::<Set>(vm, set, hash, item)?.is_some())
+    find_item(vm, set, item).map(|index| index.is_some())
+}
+
+/// The position of an item, for `in`, `remove` and `discard`.
+///
+/// An item that is a `set` has no hash. It stands for the frozenset with the same items.
+pub fn find_item(vm: &mut Vm, set: Value, item: Value) -> Result<Option<usize>, Raised> {
+    let hash = match vm.hash(item) {
+        Ok(hash) => hash,
+        Err(raised) => {
+            let is_set = vm.layout_of(item) == TypeId::SET;
+            if !is_set || !raised.is(ErrorKind::TypeError) {
+                return Err(raised);
+            }
+            let table = vm.object::<Set>(item)?.table.try_clone();
+            let table = table.map_err(|_| Raised::memory_error())?;
+            let item = vm.heap.alloc_with_type(Set { table }, TypeId::FROZEN_SET);
+            let hash = vm.hash(item)?;
+            return find::<Set>(vm, set, hash, item);
+        }
+    };
+    find::<Set>(vm, set, hash, item)
 }
 
 /// The next item of an iterator over a set, or `None` at the end.

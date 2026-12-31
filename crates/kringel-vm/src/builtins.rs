@@ -37,12 +37,13 @@ pub static BUILT_INS: [NativeSpec; 9] = [
         "sorted",
         Parameters::positional(&["iterable"]).keyword_only(&["key", "reverse"]),
         |vm, args| {
+            let items = vm.list_from(args.required(vm, 0))?;
             let key = args.get(vm, 1).filter(|&key| key != Value::NONE);
+            // `CPython` reads the iterable first.
             let reverse = match args.get(vm, 2) {
                 Some(reverse) => vm.truth(reverse)?,
                 None => false,
             };
-            let items = vm.list_from(args.required(vm, 0))?;
             let items = mem::take(list::items_mut(vm, items)?);
             let items = vm.sort(items, key, reverse)?;
             Ok(list::new(vm, items))

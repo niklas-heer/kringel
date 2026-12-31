@@ -45,10 +45,8 @@ const MISSING: &[(TypeId, &str)] = &[
     ),
     (
         TypeId::FLOAT,
-        "__abs__ __add__ __ceil__ __divmod__ __floor__ __floordiv__ __getformat__ \
-         __getnewargs__ __mod__ __mul__ __neg__ __pos__ __pow__ __radd__ __rdivmod__ \
-         __rfloordiv__ __rmod__ __rmul__ __round__ __rpow__ __rsub__ __rtruediv__ __sub__ \
-         __truediv__ __trunc__ as_integer_ratio conjugate fromhex hex imag is_integer real",
+        "__abs__ __ceil__ __divmod__ __floor__ __getformat__ __getnewargs__ __rdivmod__ \
+         __round__ __trunc__ as_integer_ratio conjugate fromhex hex imag is_integer real",
     ),
     (
         TypeId::BYTES,

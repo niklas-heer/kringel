@@ -222,14 +222,18 @@ pub fn compare_items(
     right: Value,
     items: ReadItems,
 ) -> Result<bool, Raised> {
+    let pair = |vm: &Vm, index: usize| {
+        let left = items(vm, left).get(index)?;
+        Some((*left, *items(vm, right).get(index)?))
+    };
     let mut index = 0_usize;
-    loop {
-        let pair = items(vm, left).get(index).zip(items(vm, right).get(index));
-        let Some((&left_item, &right_item)) = pair else {
-            break;
-        };
+    while let Some((left_item, right_item)) = pair(vm, index) {
         vm.check_stop()?;
         if !vm.equal(left_item, right_item)? {
+            // The comparison can have removed or replaced the items.
+            let Some((left_item, right_item)) = pair(vm, index) else {
+                break;
+            };
             return match op {
                 Comparison::Eq => Ok(false),
                 Comparison::Ne => Ok(true),

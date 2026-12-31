@@ -213,3 +213,126 @@ print(x.append(1), x)
 # ---
 # raises: TypeError
 [].append()
+# ---
+# A comparison can empty the list. The lengths decide then.
+class Emptying:
+    def __init__(self, target):
+        self.target = target
+
+    def __eq__(self, other):
+        while self.target:
+            del self.target[0]
+        return False
+
+
+a, b = [], [5, 1]
+a.append(Emptying(a))
+a.append(1)
+print(a == b, a)
+a.append(Emptying(a))
+print(a < b, a)
+a.append(Emptying(a))
+print(a != b, len(a))
+b = []
+b.append(Emptying(b))
+print([1] > b, [1] == b, b)
+# ---
+# A comparison that replaces an item changes the order.
+class Replacing:
+    def __init__(self, target):
+        self.target = target
+
+    def __eq__(self, other):
+        self.target[0] = 3
+        return False
+
+
+a = [0]
+a[0] = Replacing(a)
+print(a < [5], a)
+# ---
+# `keys()` must return something iterable. The message names the class.
+# raises: TypeError
+class Wrong:
+    def keys(self):
+        return 5
+
+
+dict(Wrong())
+# ---
+# raises: TypeError
+class Wrong:
+    def keys(self):
+        return 5
+
+
+print({**Wrong()})
+# ---
+# All keys are read before the first item.
+class Mapping:
+    def keys(self):
+        return Keys()
+
+    def __getitem__(self, key):
+        print("get", key)
+        return key
+
+
+class Keys:
+    def __getitem__(self, index):
+        print("key", index)
+        return "ab"[index]
+
+
+def function(**keywords):
+    return keywords
+
+
+print(dict(Mapping()))
+print({**Mapping()})
+print(function(**Mapping()))
+# ---
+# A repeated keyword is found before its item is read.
+# raises: TypeError
+class Mapping:
+    def keys(self):
+        return ["b", "a", "c"]
+
+    def __getitem__(self, key):
+        print("get", key)
+        return key
+
+
+def function(**keywords):
+    return keywords
+
+
+function(a=1, **Mapping())
+# ---
+# The text of a set shows what its iterator gives.
+class Other(set):
+    def __iter__(self):
+        return iter([9, 8])
+
+
+class Nothing(set):
+    def __iter__(self):
+        return iter([])
+
+
+print(Other([1]), Nothing([1]), Other(), [Other([1])])
+# ---
+# `sorted` reads the iterable before `reverse`.
+class Numbers:
+    def __iter__(self):
+        print("items")
+        return iter([1, 2])
+
+
+class Yes:
+    def __bool__(self):
+        print("reverse")
+        return True
+
+
+print(sorted(Numbers(), reverse=Yes()))

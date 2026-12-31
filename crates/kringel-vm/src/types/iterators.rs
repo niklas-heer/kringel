@@ -2,9 +2,10 @@
 
 use crate::error::{ErrorKind, Raised};
 use crate::heap::{IteratorObject, IteratorState, TypeId};
-use crate::native::NativeSpec;
+use crate::native::{Args, NativeSpec, Parameters};
+use crate::types::attribute::missing;
 use crate::types::class::NEW_LATER;
-use crate::types::{TypeSpec, bytes, dict, list, methods, range, set, str, tuple};
+use crate::types::{Special, TypeSpec, bytes, dict, list, methods, range, set, str, tuple};
 use crate::value::Value;
 use crate::vm::Vm;
 
@@ -42,7 +43,15 @@ pub static SET_ITERATOR: TypeSpec = iterator(TypeId::SET_ITERATOR);
 pub static SEQUENCE_ITERATOR: TypeSpec = iterator(TypeId::SEQUENCE_ITERATOR);
 pub static CALLABLE_ITERATOR: TypeSpec = iterator(TypeId::CALLABLE_ITERATOR);
 
-pub static REVERSED: TypeSpec = named_iterator(TypeId::REVERSED);
+pub static REVERSED: TypeSpec = TypeSpec {
+    new: Some(NativeSpec::new(
+        "__new__",
+        Parameters::positional(&["cls", "sequence"]).positional_only(2),
+        new_reversed,
+    )),
+    can_be_base: true,
+    ..iterator(TypeId::REVERSED)
+};
 pub static ENUMERATE: TypeSpec = named_iterator(TypeId::ENUMERATE);
 pub static ZIP: TypeSpec = named_iterator(TypeId::ZIP);
 pub static MAP: TypeSpec = named_iterator(TypeId::MAP);
@@ -76,6 +85,9 @@ pub fn next(vm: &mut Vm, iterator: Value) -> Result<Option<Value>, Raised> {
         IteratorState::Dict { .. } | IteratorState::DictReversed { .. } => dict::step(vm, iterator),
         IteratorState::Set { .. } => set::step(vm, iterator),
         IteratorState::Sequence { object, index } => next_in_sequence(vm, iterator, object, index),
+        IteratorState::SequenceReversed { object, index } => {
+            next_in_reverse(vm, iterator, object, index)
+        }
         _ => Err(Raised::not_supported("this iterator")),
     }
 }
@@ -108,6 +120,70 @@ pub fn to_u32(number: usize) -> Result<u32, Raised> {
 
 pub fn to_usize(number: u32) -> usize {
     usize::try_from(number).unwrap_or(usize::MAX)
+}
+
+/// `reversed(sequence)`, which returns what `__reversed__` gives. A type without that method
+/// needs `__len__` and `__getitem__`.
+fn new_reversed(vm: &mut Vm, args: Args) -> Result<Value, Raised> {
+    let class = args.class(vm, TypeId::REVERSED)?;
+    let sequence = args.required(vm, 1);
+    let not_reversible = |vm: &Vm| {
+        let name = vm.type_name(sequence);
+        Raised::type_error(format!("'{name}' object is not reversible"))
+    };
+    // With `None`, a class says that it has no order.
+    if vm.special(sequence, Special::Reversed) == Value::NONE {
+        return Err(not_reversible(vm));
+    }
+    if let Some(iterator) = vm.call_special(sequence, Special::Reversed, &[])? {
+        return Ok(iterator);
+    }
+    let layout = vm.layout_of(sequence);
+    if missing::is_missing(layout, "__reversed__") {
+        // `CPython` calls it here, and the result has a type of its own.
+        let name = &vm.type_object(layout).name;
+        return Err(Raised::not_supported(&format!("reversing a '{name}'")));
+    }
+    if vm.special(sequence, Special::GetItem) == Value::UNSET {
+        return Err(not_reversible(vm));
+    }
+    let length = i64::try_from(vm.len(sequence)?).unwrap_or(i64::MAX);
+    let state = IteratorState::SequenceReversed {
+        object: sequence,
+        index: length.saturating_sub(1),
+    };
+    Ok(vm.alloc_as(IteratorObject { state }, class))
+}
+
+/// Calls `__getitem__` with the last position, the one before it and so on.
+fn next_in_reverse(
+    vm: &mut Vm,
+    iterator: Value,
+    object: Value,
+    index: i64,
+) -> Result<Option<Value>, Raised> {
+    if index < 0 {
+        return end(vm, iterator);
+    }
+    let key = vm.int(index);
+    match vm.get_item_in_registers(object, key) {
+        Ok(item) => {
+            // The code in between can have moved or ended the iterator.
+            let state = &mut vm.object_mut::<IteratorObject>(iterator)?.state;
+            if let IteratorState::SequenceReversed { index, .. } = state {
+                *index = index.saturating_sub(1);
+            }
+            Ok(Some(item))
+        }
+        Err(raised) => {
+            // Unlike for a `for` loop over `__getitem__`, every error ends this iterator.
+            end(vm, iterator)?;
+            if raised.is(ErrorKind::IndexError) || raised.is(ErrorKind::StopIteration) {
+                return Ok(None);
+            }
+            Err(raised)
+        }
+    }
 }
 
 /// Calls `__getitem__` with 0, 1 and so on.

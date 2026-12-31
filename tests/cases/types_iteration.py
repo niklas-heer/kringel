@@ -86,6 +86,14 @@ for key in d:
     print(key)
     del d[key]
 # ---
+# A key that goes and comes back is one more than expected.
+# raises: RuntimeError
+d = {1: 1, 2: 2}
+for key in d:
+    print(key)
+    del d[key]
+    d[key] = 1
+# ---
 # A new value for an old key is allowed.
 d = {1: 1, 2: 2}
 for key in d:
@@ -105,3 +113,100 @@ x = [1, 2]
 for a in x:
     for b in x:
         print(a, b)
+# ---
+# `reversed` of a sequence.
+print(list(reversed((1, 2, 3))), list(reversed("aé😀")), list(reversed(b"ab")), list(reversed("")))
+i = reversed((1, 2))
+print(iter(i) is i, next(i), next(i), next(i, "end"), next(i, "end"), type(i))
+# ---
+# `reversed` asks for `__len__` once, and then for the items from the end.
+class Numbers:
+    def __len__(self):
+        print("len")
+        return 3
+
+    def __getitem__(self, index):
+        print("get", index)
+        return index * 10
+
+
+for value in reversed(Numbers()):
+    print(value)
+# ---
+# `__reversed__` goes first, and its result can be anything.
+class Own:
+    def __reversed__(self):
+        return 5
+
+
+class Table(dict):
+    def __reversed__(self):
+        return "table"
+
+
+print(reversed(Own()), reversed(Table()))
+# ---
+# An `IndexError` ends the iteration.
+class Short:
+    def __len__(self):
+        return 3
+
+    def __getitem__(self, index):
+        return ["a", "b"][index]
+
+
+print(list(reversed(Short())))
+# ---
+# Another error goes through.
+# raises: ZeroDivisionError
+class Bad:
+    def __len__(self):
+        return 3
+
+    def __getitem__(self, index):
+        return 1 // (index - 1)
+
+
+for value in reversed(Bad()):
+    print(value)
+# ---
+# `reversed` can have subclasses.
+class Backwards(reversed):
+    pass
+
+
+i = Backwards("ab")
+print(type(i) is Backwards, next(i), list(i))
+# ---
+# raises: TypeError
+class No:
+    __reversed__ = None
+
+    def __len__(self):
+        return 1
+
+    def __getitem__(self, index):
+        return 1
+
+
+reversed(No())
+# ---
+# raises: TypeError
+class NoLength:
+    def __getitem__(self, index):
+        return 1
+
+
+reversed(NoLength())
+# ---
+# raises: TypeError
+reversed(5)
+# ---
+# raises: TypeError
+reversed({1})
+# ---
+# raises: TypeError
+reversed()
+# ---
+# raises: TypeError
+reversed(sequence="ab")
