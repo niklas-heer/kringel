@@ -93,9 +93,14 @@ impl Value {
     }
 
     /// Returns `None` if the address cannot be told apart from other values.
-    /// The heap must only pass pointers to its own objects.
+    ///
+    /// # Safety
+    ///
+    /// The pointer must be allowed to access a whole object of the heap that the
+    /// value is used with, and point to its start. The object must be in the
+    /// heap's list before the value is used.
     #[inline]
-    pub fn from_heap_pointer(pointer: *mut ()) -> Option<Self> {
+    pub unsafe fn from_heap_pointer(pointer: *mut ()) -> Option<Self> {
         let value = Self(pointer);
         value.is_heap().then_some(value)
     }

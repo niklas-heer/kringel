@@ -267,7 +267,9 @@ impl Heap {
             },
             data: object,
         }));
-        let Some(value) = Value::from_heap_pointer(object.cast()) else {
+        // SAFETY: The object is complete, and the pointer may access all of it. It
+        // joins the list below, before anything can use the value.
+        let Some(value) = (unsafe { Value::from_heap_pointer(object.cast()) }) else {
             // The address needs more than 48 bits. Current systems return one
             // only on request, so treat it like memory that cannot be used.
             handle_alloc_error(Layout::new::<Object<T>>());
@@ -325,8 +327,10 @@ impl Heap {
     ///
     /// # Safety
     ///
-    /// Every heap value that is used after this call must be reachable from
-    /// `roots`: it is a root itself, or an object that is reachable holds it.
+    /// - Every heap value in `roots` must come from this heap, and no earlier
+    ///   collection may have freed its object.
+    /// - Every heap value that is used after this call must be reachable from
+    ///   `roots`: it is a root itself, or an object that is reachable holds it.
     pub unsafe fn collect(&mut self, roots: impl Iterator<Item = Value>) {
         self.interrupt.clear_collection();
         self.collection = self.collection.wrapping_add(1);
@@ -706,6 +710,41 @@ mod tests {
         collect(&mut heap, iter::once(outer));
         assert_eq!(heap.live_objects(), 2);
         assert_eq!(heap.get::<Node>(inner).unwrap().next.get(), Value::NONE);
+    }
+
+    #[test]
+    fn a_panic_in_trace_does_not_break_the_next_collection() {
+        struct PanicsOnce {
+            inner: Value,
+            has_panicked: Cell<bool>,
+        }
+
+        // SAFETY: `inner` is the only value in this type.
+        unsafe impl HeapType for PanicsOnce {
+            const TYPE: TypeId = TypeId(103);
+
+            fn trace(&self, visit: &mut dyn FnMut(Value)) {
+                assert!(self.has_panicked.replace(true), "expected by this test");
+                visit(self.inner);
+            }
+        }
+
+        let (mut heap, _) = new_heap();
+        let inner = heap.alloc("inner".to_owned());
+        let outer = heap.alloc(PanicsOnce {
+            inner,
+            has_panicked: Cell::new(false),
+        });
+        heap.alloc("garbage".to_owned());
+        let result =
+            panic::catch_unwind(AssertUnwindSafe(|| collect(&mut heap, iter::once(outer))));
+        assert!(result.is_err());
+        assert_eq!(heap.live_objects(), 3);
+
+        // `outer` was already marked when it panicked. It must be traced again.
+        collect(&mut heap, iter::once(outer));
+        assert_eq!(heap.live_objects(), 2);
+        assert_eq!(heap.get::<String>(inner).unwrap(), "inner");
     }
 
     #[test]
