@@ -7,6 +7,14 @@ python3.12 evidence/features.py ./engine
 python3.12 evidence/benchmark.py one=./engine two=./other
 ```
 
+`benchmark.py` has three options:
+
+- `--programs hello,fib` measures only the named programs.
+- `--json` prints one JSON object with unrounded numbers instead of the table.
+- `--require-idle` refuses to run if the load average is above half the number of cores.
+
+`step1.py` uses all three to compare Kringel with PocketPy. The [step 1 result](step-1-results.md) has its numbers and the decision.
+
 ## Results
 
 Each cell shows median time in milliseconds, including process startup, then peak memory in MB. The Mac was busy (load average 43 on 12 cores), so compare the columns with each other. The times are higher than on an idle machine.

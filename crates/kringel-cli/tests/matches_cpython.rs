@@ -1,4 +1,5 @@
-//! Runs Python files in `CPython` 3.12 and with `kringel run`, and compares them.
+//! Runs Python files in `CPython` 3.12, with `kringel run`, and with `kringel compile`
+//! and `kringel-run`, and compares them.
 
 #![allow(
     clippy::panic,

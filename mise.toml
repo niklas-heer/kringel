@@ -9,6 +9,7 @@ run = [
   "cargo fmt --all --check",
   "cargo clippy --locked --workspace --all-targets -- -D warnings",
   "cargo test --locked --workspace",
+  "python3.12 -m unittest discover -s evidence",
 ]
 
 [tasks.miri]
@@ -21,6 +22,19 @@ description = "Compare random programs with CPython, optionally with --seed NUMB
 run = [
   "cargo build --locked --release -p kringel-cli",
   "python3.12 scripts/compare_random.py",
+]
+
+[tasks.build-pocketpy]
+description = "Build PocketPy for the comparison; needs a C compiler"
+run = "evidence/build_pocketpy.sh evidence/build/pocketpy"
+
+[tasks.step1]
+description = "Compare Kringel with PocketPy on a quiet machine and decide"
+run = [
+  # Two commands, so that the runner does not get the compiler feature.
+  "cargo build --locked --release -p kringel-runner",
+  "cargo build --locked --release -p kringel-cli",
+  "python3.12 evidence/step1.py",
 ]
 
 [tasks.clean-debug]
