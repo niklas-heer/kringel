@@ -634,7 +634,7 @@ pub enum Raised { Error { kind: ErrorKind, message: String }, Stopped }   // ste
 - Produces: float arithmetic, exact comparison of floats with large integers, all integer operators, `int()`, `float()` and `bool()` with every kind of argument, the methods from the design, `__abs__`, `__divmod__`, `__round__`, `__pow__` with three arguments, hashing as in CPython, and `bytes` with its methods and operators.
 
 **Rules:**
-- `**`, `<<` and `*` check the size of the result first. Above 2^33 bits they raise `MemoryError` without computing. Powers of large integers call `check_stop` between steps.
+- `**`, `<<` and `*` check the size of the result first. Above 2^30 bits, and for powers above 2^29, they raise `MemoryError` without computing. A request to stop must work within about 250 ms, so products and divisions of very large integers run in pieces with `check_stop` between them.
 - `10**400 / 10**400` is `1.0`. A quotient that does not fit into a float raises `OverflowError`.
 - `2 ** -1` and other missing results say "a float result is not supported yet" until they work, and `bytes % x` says that it is not supported yet.
 - `format(True, '')` is `'True'`, but `format(True, '>6')` is `'     1'`.
@@ -707,6 +707,9 @@ pub enum Raised { Error { kind: ErrorKind, message: String }, Stopped }   // ste
   - A sort of 64 items or more asks for other comparisons. With `nan`, the result can differ.
   - The hash of a very deep tuple raises a `RecursionError`.
   - There can be several empty tuples, and the iterator of a very long range is a `range_iterator`.
+  - Integers above 2^30 bits, and powers above 2^29 bits, raise a `MemoryError`. So does `1 << 2**70`, where CPython raises an `OverflowError`.
+  - The hash of NaN.
+  - Nine letters whose case differs, because the Unicode tables of Rust are newer.
 - [ ] **Step 3b: Remove outdated `# waits for:` lines** with `KRINGEL_STRICT_WAITS=1`, and make the strict rule the default again. During row 5, such a program may also succeed, so that parallel tasks do not have to edit each other's case files.
 - [ ] **Step 4: Run** `python3.12 evidence/features.py`. Expected: every feature passes that needs no exceptions, generators or imports.
 - [ ] **Step 5: Commit.**
