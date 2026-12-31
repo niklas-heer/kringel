@@ -26,6 +26,19 @@ pub static TYPE: TypeSpec = TypeSpec {
         &methods::ADD,
         &methods::MUL,
         &methods::RMUL,
+        &NativeSpec::new(
+            "count",
+            Parameters::positional(&["self", "value"]),
+            |vm, args| list::count_item(vm, args, items),
+        ),
+        &NativeSpec::new("index", list::INDEX, |vm, args| {
+            let position = list::index_of(vm, args, items)?;
+            position.ok_or_else(|| Raised::value_error("tuple.index(x): x not in tuple"))
+        }),
+        &NativeSpec::new("__getnewargs__", Parameters::SELF, |vm, args| {
+            let copy = exact(vm, args.receiver(vm))?;
+            vm.heap.alloc_tuple(&[copy])
+        }),
     ],
     new: Some(NativeSpec::new(
         "__new__",
@@ -39,7 +52,7 @@ pub static TYPE: TypeSpec = TypeSpec {
         },
     )),
     can_be_base: true,
-    missing: "__class_getitem__ __getnewargs__ count index",
+    missing: "__class_getitem__",
     ..TypeSpec::built_in(TypeId::TUPLE)
 };
 
@@ -64,6 +77,14 @@ pub fn from_iterable(vm: &mut Vm, iterable: Value, class: TypeId) -> Result<Valu
     }
     let list = vm.list_from(iterable)?;
     new(vm, list::exact_items(vm, list).unwrap_or_default(), class)
+}
+
+/// The tuple itself, or a copy if it has a subclass as its type.
+fn exact(vm: &Vm, tuple: Value) -> Result<Value, Raised> {
+    if vm.heap.tuple_exact(tuple).is_some() {
+        return Ok(tuple);
+    }
+    vm.heap.alloc_tuple(items(vm, tuple))
 }
 
 fn items(vm: &Vm, tuple: Value) -> &[Value] {
@@ -94,44 +115,91 @@ pub fn compare(
 /// Returns [`MaybeValue::NONE`] where `CPython` does not support the operands either.
 pub fn binary(vm: &mut Vm, op: Operator, left: Value, right: Value) -> Result<MaybeValue, Raised> {
     let is_own = |vm: &Vm, value| vm.tuple(value).is_some();
-    let is_known = match op {
-        Operator::Add => is_own(vm, left) && is_own(vm, right),
-        Operator::Mul if is_own(vm, left) => vm.repeat_count(right)?.is_some(),
-        Operator::Mul if is_own(vm, right) => vm.repeat_count(left)?.is_some(),
-        _ => false,
+    let result = match op {
+        Operator::Add if is_own(vm, left) && is_own(vm, right) => add(vm, left, right)?,
+        Operator::Mul => {
+            let (tuple, number) = if is_own(vm, left) {
+                (left, right)
+            } else {
+                (right, left)
+            };
+            if !is_own(vm, tuple) {
+                return Ok(MaybeValue::NONE);
+            }
+            let Some(count) = vm.repeat_count(number)? else {
+                return Ok(MaybeValue::NONE);
+            };
+            if count == 1 || items(vm, tuple).is_empty() {
+                exact(vm, tuple)?
+            } else {
+                vm.heap
+                    .alloc_tuple(&list::repeated(vm, items(vm, tuple), count)?)?
+            }
+        }
+        _ => return Ok(MaybeValue::NONE),
     };
-    if !is_known {
-        return Ok(MaybeValue::NONE);
-    }
-    Err(Raised::not_supported("calculating with a 'tuple'"))
+    Ok(MaybeValue::some(result))
 }
 
-/// The hash of `CPython`, which mixes the hashes of the items as `xxHash` does.
-pub fn hash(vm: &mut Vm, tuple: Value) -> Result<i64, Raised> {
+/// `left + right`. As in `CPython`, an empty tuple gives the other one back.
+fn add(vm: &Vm, left: Value, right: Value) -> Result<Value, Raised> {
+    if items(vm, left).is_empty() {
+        return exact(vm, right);
+    }
+    if items(vm, right).is_empty() {
+        return exact(vm, left);
+    }
+    let all = list::joined(vm, items(vm, left), items(vm, right))?;
+    vm.heap.alloc_tuple(&all)
+}
+
+/// Mixes the hashes of several values like `CPython`, which does it as `xxHash` does.
+pub struct Mixer(u64);
+
+impl Mixer {
     const PRIME_1: u64 = 0x9E37_79B1_85EB_CA87;
     const PRIME_2: u64 = 0xC2B2_AE3D_27D4_EB4F;
     const PRIME_5: u64 = 0x27D4_EB2F_1656_67C5;
 
-    let mut state = PRIME_5;
+    pub const fn new() -> Self {
+        Self(Self::PRIME_5)
+    }
+
+    pub const fn add(&mut self, hash: i64) {
+        self.0 = self
+            .0
+            .wrapping_add(hash.cast_unsigned().wrapping_mul(Self::PRIME_2))
+            .rotate_left(31)
+            .wrapping_mul(Self::PRIME_1);
+    }
+
+    /// Only a tuple mixes its length in.
+    const fn add_length(&mut self, length: u64) {
+        self.0 = self.0.wrapping_add(length ^ Self::PRIME_5 ^ 0x0035_D373);
+    }
+
+    pub const fn finish(self) -> i64 {
+        // `CPython` uses -1 for errors.
+        if self.0 == u64::MAX {
+            1_546_275_796
+        } else {
+            self.0.cast_signed()
+        }
+    }
+}
+
+pub fn hash(vm: &mut Vm, tuple: Value) -> Result<i64, Raised> {
+    let mut mixer = Mixer::new();
     let mut length = 0_u64;
     let mut index = 0_usize;
     while let Some(&item) = items(vm, tuple).get(index) {
         vm.check_stop()?;
-        let hash = vm.hash(item)?.cast_unsigned();
-        state = state
-            .wrapping_add(hash.wrapping_mul(PRIME_2))
-            .rotate_left(31)
-            .wrapping_mul(PRIME_1);
+        mixer.add(vm.hash(item)?);
         length = length.wrapping_add(1);
         index = index.saturating_add(1);
     }
-    state = state.wrapping_add(length ^ PRIME_5 ^ 0x0035_D373);
-    // `CPython` uses -1 for errors.
-    Ok(if state == u64::MAX {
-        1_546_275_796
-    } else {
-        state.cast_signed()
-    })
+    mixer.add_length(length);
+    Ok(mixer.finish())
 }
 
 pub fn repr(vm: &mut Vm, value: Value) -> Result<Value, Raised> {
@@ -156,6 +224,9 @@ pub fn write_repr(vm: &mut Vm, text: &mut TextBuilder, tuple: Value) -> Result<(
 }
 
 pub fn contains(vm: &mut Vm, tuple: Value, item: Value) -> Result<bool, Raised> {
+    if let Some(is_there) = list::contains_simple(vm, items(vm, tuple), item) {
+        return Ok(is_there);
+    }
     list::contains_item(vm, tuple, item, items)
 }
 
@@ -166,6 +237,15 @@ const READ: Sequence = Sequence {
 };
 
 pub fn get_item(vm: &mut Vm, tuple: Value, key: Value) -> Result<Value, Raised> {
+    if slice::is_slice(vm, key) {
+        let length = items(vm, tuple).len();
+        let indices = slice::indices(vm, key, length)?;
+        // `CPython` has only one empty tuple. Here at least `x[a:b:c] is x` holds for it.
+        if indices.count == length && (indices.step == 1 || length == 0) {
+            return exact(vm, tuple);
+        }
+        return vm.heap.alloc_tuple(&indices.copy(vm, items(vm, tuple))?);
+    }
     let position = slice::item_position(vm, tuple, key, &READ)?;
     let item = items(vm, tuple).get(position).copied();
     Ok(item.unwrap_or(Value::NONE))

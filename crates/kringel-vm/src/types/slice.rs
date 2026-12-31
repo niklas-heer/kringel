@@ -1,12 +1,14 @@
 //! `slice`, and the positions in all sequences.
 
+use std::cmp::Ordering;
 use std::ops::Range;
 
 use crate::error::{ErrorKind, Raised};
 use crate::heap::{Slice, TypeId};
-use crate::native::{NativeSpec, Parameters};
+use crate::native::{Args, NativeSpec, Parameters};
+use crate::types::int::{self, IntRef};
 use crate::types::str::{TextBuilder, repr_with};
-use crate::types::{Comparison, Special, TypeSpec, methods};
+use crate::types::{Comparison, Operator, PropertySpec, Special, TypeSpec, list, methods, tuple};
 use crate::value::{MaybeBool, Value};
 use crate::vm::Vm;
 
@@ -20,6 +22,28 @@ pub static TYPE: TypeSpec = TypeSpec {
         &methods::GT,
         &methods::GE,
         &methods::HASH,
+        &NativeSpec::new(
+            "indices",
+            Parameters::positional(&["self", "length"]),
+            indices_method,
+        ),
+    ],
+    properties: &[
+        PropertySpec::new(
+            "start",
+            |vm, args| part(vm, args, |slice| slice.start),
+            Some(read_only),
+        ),
+        PropertySpec::new(
+            "stop",
+            |vm, args| part(vm, args, |slice| slice.stop),
+            Some(read_only),
+        ),
+        PropertySpec::new(
+            "step",
+            |vm, args| part(vm, args, |slice| slice.step),
+            Some(read_only),
+        ),
     ],
     new: Some(NativeSpec::new(
         "__new__",
@@ -35,7 +59,6 @@ pub static TYPE: TypeSpec = TypeSpec {
             Ok(new(vm, first, stop, step))
         },
     )),
-    missing: "indices start step stop",
     ..TypeSpec::built_in(TypeId::SLICE)
 };
 
@@ -43,6 +66,30 @@ pub static TYPE: TypeSpec = TypeSpec {
 #[allow(clippy::similar_names, reason = "these are the names in Python")]
 pub fn new(vm: &Vm, start: Value, stop: Value, step: Value) -> Value {
     vm.heap.alloc(Slice { start, stop, step })
+}
+
+/// Without a setter, the message would be another one than in `CPython`.
+pub fn read_only(_: &mut Vm, _: Args) -> Result<Value, Raised> {
+    Err(Raised::attribute_error("readonly attribute"))
+}
+
+fn part(vm: &Vm, args: Args, read: fn(&Slice) -> Value) -> Result<Value, Raised> {
+    vm.object::<Slice>(args.receiver(vm)).map(read)
+}
+
+/// `slice.indices(length)`
+fn indices_method(vm: &mut Vm, args: Args) -> Result<Value, Raised> {
+    let length = vm.index(args.required(vm, 1))?;
+    if is_negative(vm, length) {
+        return Err(Raised::value_error("length should not be negative"));
+    }
+    let parts = long_indices(vm, args.receiver(vm), length)?;
+    vm.heap.alloc_tuple(&parts)
+}
+
+#[inline]
+pub fn is_slice(vm: &Vm, key: Value) -> bool {
+    vm.heap.get::<Slice>(key).is_some()
 }
 
 /// Whether a value can be an index: an integer or an object with `__index__`.
@@ -87,7 +134,7 @@ pub fn item_position(
 /// The error for a key that is no index.
 #[cold]
 pub fn wrong_key(vm: &Vm, key: Value, kind: &str) -> Raised {
-    if vm.heap.get::<Slice>(key).is_some() {
+    if is_slice(vm, key) {
         return Raised::not_supported("a slice of a sequence");
     }
     let name = vm.type_name(key);
@@ -126,6 +173,25 @@ impl Indices {
             Some(position)
         })
     }
+
+    /// The items at these positions, in the order of the slice.
+    pub fn copy(self, vm: &Vm, items: &[Value]) -> Result<Vec<Value>, Raised> {
+        let mut copy = list::vec_for(vm, self.count)?;
+        if self.step == 1 {
+            let part = self.range().and_then(|range| items.get(range));
+            copy.extend_from_slice(part.unwrap_or_default());
+        } else {
+            let part = self.positions().map_while(|index| items.get(index));
+            copy.extend(part.copied());
+        }
+        Ok(copy)
+    }
+
+    /// The positions of a slice with the step 1.
+    pub fn range(self) -> Option<Range<usize>> {
+        let start = usize::try_from(self.start).ok()?;
+        Some(start..start.checked_add(self.count)?)
+    }
 }
 
 /// Reads a slice for a sequence whose length no Python code can change.
@@ -142,7 +208,7 @@ pub fn bounds(vm: &mut Vm, slice: Value) -> Result<Bounds, Raised> {
     let &Slice { start, stop, step } = vm.object(slice)?;
     let step = bound(vm, Some(step), 1)?;
     if step == 0 {
-        return Err(Raised::value_error("slice step cannot be zero"));
+        return Err(zero_step());
     }
     let (first, last) = if step < 0 {
         (i64::MAX, i64::MIN)
@@ -197,6 +263,74 @@ impl Bounds {
     }
 }
 
+/// The start, the stop and the step of a slice for a sequence that can have any number of
+/// items. All of these are exact integers, and so is `length`.
+#[allow(clippy::similar_names, reason = "these are the names in Python")]
+pub fn long_indices(vm: &mut Vm, slice: Value, length: Value) -> Result<[Value; 3], Raised> {
+    const MINUS_ONE: Value = Value::from_i32(-1);
+
+    let &Slice { start, stop, step } = vm.object(slice)?;
+    let step = long_bound(vm, step)?.unwrap_or(Value::from_i32(1));
+    if !int::is_nonzero(vm, step) {
+        return Err(zero_step());
+    }
+    // From here on, only `long_bound` runs other code.
+    let is_descending = is_negative(vm, step);
+    let (lowest, highest) = if is_descending {
+        (MINUS_ONE, vm.binary(Operator::Add, length, MINUS_ONE)?)
+    } else {
+        (Value::from_i32(0), length)
+    };
+    let inside = |vm: &mut Vm, bound: Value, missing: Value| {
+        let Some(mut bound) = long_bound(vm, bound)? else {
+            return Ok(missing);
+        };
+        if is_negative(vm, bound) {
+            bound = vm.binary(Operator::Add, bound, length)?;
+            return Ok(if vm.less(bound, lowest)? {
+                lowest
+            } else {
+                bound
+            });
+        }
+        Ok(if vm.less(highest, bound)? {
+            highest
+        } else {
+            bound
+        })
+    };
+    let (first, last) = if is_descending {
+        (highest, lowest)
+    } else {
+        (lowest, highest)
+    };
+    let start = inside(vm, start, first)?;
+    let stop = inside(vm, stop, last)?;
+    Ok([start, stop, step])
+}
+
+/// Reads one part of a slice. `None` stays `None`.
+fn long_bound(vm: &mut Vm, value: Value) -> Result<Option<Value>, Raised> {
+    if value == Value::NONE {
+        return Ok(None);
+    }
+    if !is_index(vm, value) {
+        return Err(Raised::type_error(
+            "slice indices must be integers or None or have an __index__ method",
+        ));
+    }
+    vm.index(value).map(Some)
+}
+
+fn is_negative(vm: &Vm, number: Value) -> bool {
+    vm.as_int(number).is_some_and(IntRef::is_negative)
+}
+
+#[cold]
+fn zero_step() -> Raised {
+    Raised::value_error("slice step cannot be zero")
+}
+
 /// Reads one end of a range of positions, as in `a[start:stop]` and `text.find(part, start,
 /// stop)`. `None` and a missing argument give `missing`. A number that is too large becomes
 /// the largest or the smallest one.
@@ -218,16 +352,20 @@ pub fn search_range(
 ) -> Result<Option<Range<usize>>, Raised> {
     let start = bound(vm, start, 0)?;
     let end = bound(vm, end, i64::MAX)?;
-    let from_front = |bound: i64| {
-        let distance = usize::try_from(bound.unsigned_abs()).unwrap_or(usize::MAX);
-        if bound < 0 {
-            length.saturating_sub(distance)
-        } else {
-            distance
-        }
-    };
-    let (start, end) = (from_front(start), from_front(end).min(length));
+    let start = from_front(start, length);
+    let end = from_front(end, length).min(length);
     Ok((start <= end).then_some(start..end))
+}
+
+/// Turns a bound that can count from the end into one that counts from the front. It can be
+/// after the end.
+pub fn from_front(bound: i64, length: usize) -> usize {
+    let distance = usize::try_from(bound.unsigned_abs()).unwrap_or(usize::MAX);
+    if bound < 0 {
+        length.saturating_sub(distance)
+    } else {
+        distance
+    }
 }
 
 /// How often `sequence * count` copies the sequence. A negative count gives 0, and so does an
@@ -258,18 +396,33 @@ pub fn repetitions(
 
 pub fn compare(
     vm: &mut Vm,
-    _op: Comparison,
+    op: Comparison,
     left: Value,
     right: Value,
 ) -> Result<MaybeBool, Raised> {
-    if !(vm.heap.get::<Slice>(left).is_some() && vm.heap.get::<Slice>(right).is_some()) {
+    if !(is_slice(vm, left) && is_slice(vm, right)) {
         return Ok(MaybeBool::NONE);
     }
-    Err(Raised::not_supported("comparing a 'slice'"))
+    if left == right {
+        return Ok(MaybeBool::some(op.accepts(Ordering::Equal)));
+    }
+    // `CPython` compares two tuples as well.
+    let (left, right) = (parts(vm, left)?, parts(vm, right)?);
+    let (left, right) = (vm.heap.alloc_tuple(&left)?, vm.heap.alloc_tuple(&right)?);
+    tuple::compare(vm, op, left, right)
 }
 
-pub fn hash(_vm: &mut Vm, _slice: Value) -> Result<i64, Raised> {
-    Err(Raised::not_supported("the hash of a 'slice'"))
+fn parts(vm: &Vm, slice: Value) -> Result<[Value; 3], Raised> {
+    let slice = vm.object::<Slice>(slice)?;
+    Ok([slice.start, slice.stop, slice.step])
+}
+
+pub fn hash(vm: &mut Vm, slice: Value) -> Result<i64, Raised> {
+    let mut mixer = tuple::Mixer::new();
+    for part in parts(vm, slice)? {
+        mixer.add(vm.hash(part)?);
+    }
+    Ok(mixer.finish())
 }
 
 pub fn repr(vm: &mut Vm, value: Value) -> Result<Value, Raised> {
