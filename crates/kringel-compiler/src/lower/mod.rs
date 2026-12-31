@@ -6,6 +6,7 @@
 mod classes;
 mod comprehensions;
 mod expressions;
+mod f_strings;
 mod functions;
 mod statements;
 #[cfg(test)]
