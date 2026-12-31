@@ -1,1 +1,894 @@
 //! The ordered hash table behind dictionaries and sets.
+//!
+//! The entries sit in one list, in the order in which they were added. A second
+//! list, the positions, is the hash table: each slot holds the index of an entry.
+//! A table with few entries has no positions, because reading all entries is
+//! faster there and saves memory.
+//!
+//! A removed entry stays in the list as a gap, so the other entries keep their
+//! indexes. Gaps go away when the table needs room. The last entry is never a gap.
+
+#![allow(
+    dead_code,
+    reason = "dictionaries and sets do not exist yet, so nothing uses the table"
+)]
+#![allow(
+    clippy::arithmetic_side_effects,
+    clippy::as_conversions,
+    clippy::cast_possible_truncation,
+    reason = "a table has at most MAX_BYTES, so all counts and indexes fit into 32 bits"
+)]
+
+use std::collections::TryReserveError;
+
+use crate::value::Value;
+
+/// A table with at most this many entries, counting gaps, has no positions.
+const SMALL: usize = 8;
+
+/// Marks a slot that was never used. A search ends here.
+const EMPTY: u32 = u32::MAX;
+/// Marks a slot whose entry was removed. A search goes on.
+const REMOVED: u32 = u32::MAX - 1;
+
+/// One object is at most 4 GiB. An entry has at least 16 bytes, so an index is
+/// always far below [`REMOVED`].
+const MAX_BYTES: usize = u32::MAX as usize;
+
+/// A hash table that keeps the order in which entries were added.
+///
+/// It never compares keys, because that can run Python code. The caller asks for
+/// each [`candidate`](Self::candidate) and compares the keys itself.
+///
+/// An index stays valid until the entry is removed or [`version`](Self::version)
+/// changes. [`remove`](Self::remove) never moves other entries.
+#[derive(Debug, Clone)]
+pub struct Table<V> {
+    entries: Vec<Entry<V>>,
+    /// Empty for a small table. Otherwise the length is a power of two.
+    positions: Vec<u32>,
+    /// The number of entries without the gaps.
+    live: u32,
+    /// The number of slots in `positions` that are not [`EMPTY`].
+    used_slots: u32,
+    version: u32,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Entry<V> {
+    hash: i64,
+    /// [`Value::UNSET`] marks a gap.
+    key: Value,
+    value: V,
+}
+
+impl<V> Entry<V> {
+    fn is_live(&self) -> bool {
+        self.key != Value::UNSET
+    }
+}
+
+/// Remembers how far a search for one hash has come.
+///
+/// It is only valid while [`Table::version`] stays the same.
+#[derive(Debug)]
+pub struct Search {
+    /// The next entry to look at in a small table.
+    index: usize,
+    /// The next slot to look at in a larger table. `None` before the first one.
+    probe: Option<Probe>,
+}
+
+impl Search {
+    pub const fn new() -> Self {
+        Self {
+            index: 0,
+            probe: None,
+        }
+    }
+}
+
+/// Walks through the slots in which an entry with one hash can be.
+///
+/// This is the order of `CPython`. It starts with the low bits of the hash and
+/// mixes in the higher bits step by step. After that it visits every slot, so a
+/// walk always finds an empty one.
+#[derive(Debug, Clone, Copy)]
+struct Probe {
+    slot: usize,
+    rest: u64,
+}
+
+impl Probe {
+    /// `mask` is the number of slots minus one.
+    const fn new(hash: i64, mask: usize) -> Self {
+        let rest = hash.cast_unsigned();
+        Self {
+            slot: rest as usize & mask,
+            rest,
+        }
+    }
+
+    const fn advance(&mut self, mask: usize) {
+        self.rest >>= 5;
+        self.slot = self
+            .slot
+            .wrapping_mul(5)
+            .wrapping_add(self.rest as usize)
+            .wrapping_add(1)
+            & mask;
+    }
+}
+
+/// How many slots may be in use. The others keep searches short.
+const fn usable(slots: usize) -> usize {
+    slots * 2 / 3
+}
+
+impl<V> Default for Table<V> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<V> Table<V> {
+    /// Creates an empty table without allocating.
+    pub const fn new() -> Self {
+        Self {
+            entries: Vec::new(),
+            positions: Vec::new(),
+            live: 0,
+            used_slots: 0,
+            version: 0,
+        }
+    }
+}
+
+impl<V: Copy> Table<V> {
+    pub const fn len(&self) -> usize {
+        self.live as usize
+    }
+
+    /// Makes room for `more` new entries. This is only faster than letting
+    /// [`insert_new`](Self::insert_new) do it. Call it just before adding entries,
+    /// because it can move the present ones.
+    ///
+    /// # Errors
+    ///
+    /// Fails if there is not enough memory or if the table would be too large. The
+    /// table then stays as it was.
+    #[inline]
+    pub fn try_reserve(&mut self, more: usize) -> Result<(), TryReserveError> {
+        if more <= self.room() && more <= self.entries.capacity() - self.entries.len() {
+            return Ok(());
+        }
+        self.grow(more)
+    }
+
+    /// Returns the next entry with this hash, or `None` after the last one.
+    ///
+    /// The caller compares the keys. If that changed the [`version`](Self::version),
+    /// the caller must start again with a new [`Search`].
+    #[inline]
+    pub fn candidate(&self, hash: i64, search: &mut Search) -> Option<(usize, Value)> {
+        if self.positions.is_empty() {
+            while let Some(entry) = self.entries.get(search.index) {
+                let index = search.index;
+                search.index += 1;
+                if entry.hash == hash && entry.is_live() {
+                    return Some((index, entry.key));
+                }
+            }
+            return None;
+        }
+        let mask = self.positions.len() - 1;
+        let probe = search.probe.get_or_insert_with(|| Probe::new(hash, mask));
+        loop {
+            let position = *self.positions.get(probe.slot)?;
+            if position == EMPTY {
+                return None;
+            }
+            probe.advance(mask);
+            // A removed slot has no entry, because no index is that large.
+            let index = position as usize;
+            if let Some(entry) = self.entries.get(index)
+                && entry.hash == hash
+            {
+                return Some((index, entry.key));
+            }
+        }
+    }
+
+    /// Adds an entry at the end. The caller knows that no equal key is there.
+    ///
+    /// # Errors
+    ///
+    /// Fails like [`try_reserve`](Self::try_reserve). The table then stays as it was.
+    #[inline]
+    pub fn insert_new(&mut self, hash: i64, key: Value, value: V) -> Result<(), TryReserveError> {
+        debug_assert!(key != Value::UNSET, "this key marks a gap");
+        self.try_reserve(1)?;
+        if !self.positions.is_empty() {
+            let index = self.entries.len() as u32;
+            self.used_slots += u32::from(occupy(&mut self.positions, hash, index));
+        }
+        // There is room, so this does not allocate.
+        self.entries.push(Entry { hash, key, value });
+        self.live += 1;
+        self.changed();
+        Ok(())
+    }
+
+    /// Returns the hash, the key and the value, or `None` for a removed entry.
+    #[inline]
+    pub fn entry(&self, index: usize) -> Option<(i64, Value, V)> {
+        let entry = self.entries.get(index).filter(|entry| entry.is_live())?;
+        Some((entry.hash, entry.key, entry.value))
+    }
+
+    /// Replaces the value of an entry. Does nothing if the entry was removed.
+    #[inline]
+    pub fn set(&mut self, index: usize, value: V) {
+        if let Some(entry) = self.entries.get_mut(index)
+            && entry.is_live()
+        {
+            entry.value = value;
+        }
+    }
+
+    /// Removes an entry and returns its key and value. Other entries do not move.
+    pub fn remove(&mut self, index: usize) -> Option<(Value, V)> {
+        let entry = self
+            .entries
+            .get_mut(index)
+            .filter(|entry| entry.is_live())?;
+        let removed = (entry.key, entry.value);
+        entry.key = Value::UNSET;
+        let hash = entry.hash;
+        release(&mut self.positions, hash, index as u32);
+        // Gaps at the end go away at once. Otherwise removing the last entry again
+        // and again would search through more and more gaps.
+        while self.entries.pop_if(|entry| !entry.is_live()).is_some() {}
+        self.live -= 1;
+        self.changed();
+        Some(removed)
+    }
+
+    /// Returns the first entry at `from` or after it.
+    #[inline]
+    pub fn next_index(&self, from: usize) -> Option<usize> {
+        let gaps = self.entries.get(from..)?.iter().position(Entry::is_live)?;
+        Some(from + gaps)
+    }
+
+    /// Returns the last entry.
+    pub fn last_index(&self) -> Option<usize> {
+        self.previous_index(self.entries.len())
+    }
+
+    /// Returns the last entry before `from`, without `from` itself.
+    pub fn previous_index(&self, from: usize) -> Option<usize> {
+        let before = self.entries.get(..from).unwrap_or(&self.entries);
+        before.iter().rposition(Entry::is_live)
+    }
+
+    /// Returns a number that changes when an entry is added, removed or moved.
+    ///
+    /// It also changes when [`try_reserve`](Self::try_reserve) rebuilds the table,
+    /// because a [`Search`] cannot go on then. Replacing a value does not change it.
+    pub const fn version(&self) -> u32 {
+        self.version
+    }
+
+    /// Removes all entries and frees their memory.
+    pub fn clear(&mut self) {
+        if self.live > 0 {
+            self.changed();
+        }
+        self.entries = Vec::new();
+        self.positions = Vec::new();
+        self.live = 0;
+        self.used_slots = 0;
+    }
+
+    /// Returns how many bytes the table has allocated.
+    pub const fn owned_bytes(&self) -> usize {
+        self.entries.capacity() * size_of::<Entry<V>>()
+            + self.positions.capacity() * size_of::<u32>()
+    }
+
+    const fn changed(&mut self) {
+        self.version = self.version.wrapping_add(1);
+    }
+
+    /// Returns how many entries fit before the table must be rebuilt.
+    ///
+    /// Removed slots count as used, and so do gaps in the entries. Each of them can
+    /// be the larger number, because a new entry can take over a removed slot.
+    fn room(&self) -> usize {
+        let used = self.entries.len().max(self.used_slots as usize);
+        self.limit().saturating_sub(used)
+    }
+
+    /// Returns how many entries, with gaps, the table can hold at its present size.
+    const fn limit(&self) -> usize {
+        if self.positions.is_empty() {
+            SMALL
+        } else {
+            usable(self.positions.len())
+        }
+    }
+
+    #[cold]
+    fn grow(&mut self, more: usize) -> Result<(), TryReserveError> {
+        if more > self.room() {
+            return self.rebuild(more);
+        }
+        // Only the list of entries is too short. That is so for a new small table
+        // and for a clone, which has no spare memory.
+        let len = self.entries.len();
+        let capacity = if self.positions.is_empty() {
+            (len + more).next_power_of_two().max(SMALL / 2)
+        } else {
+            self.limit()
+        };
+        self.entries.try_reserve_exact(capacity - len)
+    }
+
+    /// Drops the gaps and the removed slots, and chooses a new size.
+    fn rebuild(&mut self, more: usize) -> Result<(), TryReserveError> {
+        let live = self.len();
+        let wanted = live.saturating_add(more);
+        if wanted > MAX_BYTES / size_of::<Entry<V>>() {
+            return self.too_large();
+        }
+        let (slots, capacity) = if wanted <= SMALL {
+            (0, SMALL)
+        } else {
+            // At least half of the room is free afterwards. So the next rebuild is
+            // far away, even if the program adds and removes entries in turn.
+            let slots = (live * 3).max((wanted * 3).div_ceil(2)).next_power_of_two();
+            (slots, usable(slots))
+        };
+        if slots * size_of::<u32>() + capacity * size_of::<Entry<V>>() > MAX_BYTES {
+            return self.too_large();
+        }
+
+        // Get all memory first, so that a failure changes nothing.
+        let mut positions = Vec::new();
+        positions.try_reserve_exact(slots)?;
+        if capacity < self.entries.capacity() {
+            let mut entries = Vec::new();
+            entries.try_reserve_exact(capacity)?;
+            entries.extend(self.entries.iter().filter(|entry| entry.is_live()));
+            self.entries = entries;
+        } else {
+            let missing = capacity - self.entries.len();
+            self.entries.try_reserve_exact(missing)?;
+            self.entries.retain(Entry::is_live);
+        }
+
+        positions.resize(slots, EMPTY);
+        if slots > 0 {
+            for (index, entry) in self.entries.iter().enumerate() {
+                occupy(&mut positions, entry.hash, index as u32);
+            }
+        }
+        self.used_slots = if slots > 0 { self.live } else { 0 };
+        self.positions = positions;
+        self.changed();
+        Ok(())
+    }
+
+    /// Returns the error for a request that no machine can fulfil. Rust offers no
+    /// other way to create it.
+    fn too_large(&mut self) -> Result<(), TryReserveError> {
+        self.entries.try_reserve(usize::MAX)
+    }
+}
+
+/// Writes `index` into the first free slot for this hash. Returns whether that slot
+/// was [`EMPTY`] and not [`REMOVED`]. There must be an empty slot.
+#[inline]
+fn occupy(positions: &mut [u32], hash: i64, index: u32) -> bool {
+    let mask = positions.len() - 1;
+    let mut probe = Probe::new(hash, mask);
+    while let Some(position) = positions.get_mut(probe.slot) {
+        if *position >= REMOVED {
+            let was_empty = *position == EMPTY;
+            *position = index;
+            return was_empty;
+        }
+        probe.advance(mask);
+    }
+    false
+}
+
+/// Marks the slot that holds `index` as removed. A small table has no slots.
+fn release(positions: &mut [u32], hash: i64, index: u32) {
+    let mask = positions.len().saturating_sub(1);
+    let mut probe = Probe::new(hash, mask);
+    while let Some(position) = positions.get_mut(probe.slot) {
+        if *position == index {
+            *position = REMOVED;
+            return;
+        }
+        probe.advance(mask);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::{Duration, Instant};
+
+    use super::*;
+
+    /// Miri is about a thousand times slower.
+    const fn size(normal: i64, miri: i64) -> i64 {
+        if cfg!(miri) { miri } else { normal }
+    }
+
+    fn int(value: i64) -> Value {
+        Value::small_int(value).unwrap()
+    }
+
+    /// Adds an integer that is its own hash, as in Python.
+    fn add(table: &mut Table<i64>, key: i64) {
+        table.insert_new(key, int(key), -key).unwrap();
+    }
+
+    fn find_with_hash<V: Copy>(table: &Table<V>, hash: i64, key: i64) -> Option<usize> {
+        let mut search = Search::new();
+        while let Some((index, candidate)) = table.candidate(hash, &mut search) {
+            if candidate == int(key) {
+                return Some(index);
+            }
+        }
+        // A finished search stays finished.
+        assert_eq!(table.candidate(hash, &mut search), None);
+        None
+    }
+
+    fn find<V: Copy>(table: &Table<V>, key: i64) -> Option<usize> {
+        find_with_hash(table, key, key)
+    }
+
+    fn keys<V: Copy>(table: &Table<V>) -> Vec<i64> {
+        let mut keys = Vec::new();
+        let mut from = 0;
+        while let Some(index) = table.next_index(from) {
+            keys.push(table.entry(index).unwrap().1.as_small_int().unwrap());
+            from = index + 1;
+        }
+        keys
+    }
+
+    fn keys_backwards<V: Copy>(table: &Table<V>) -> Vec<i64> {
+        let mut keys = Vec::new();
+        let mut next = table.last_index();
+        while let Some(index) = next {
+            keys.push(table.entry(index).unwrap().1.as_small_int().unwrap());
+            next = table.previous_index(index);
+        }
+        keys
+    }
+
+    #[test]
+    fn an_empty_table_owns_nothing() {
+        let mut table = Table::<i64>::new();
+        assert_eq!((table.len(), table.owned_bytes()), (0, 0));
+        assert_eq!(find(&table, 1), None);
+        assert_eq!(table.entry(0), None);
+        assert_eq!(table.remove(0), None);
+        assert_eq!(table.next_index(0), None);
+        assert_eq!(table.last_index(), None);
+        assert_eq!(table.previous_index(0), None);
+        table.set(0, 1);
+        table.clear();
+        assert_eq!(table.version(), 0);
+    }
+
+    #[test]
+    fn order_survives_inserts_and_removals() {
+        // Both a table without positions and one with them.
+        for count in [6, 100] {
+            let mut table = Table::new();
+            let mut expected: Vec<i64> = (0..count).rev().collect();
+            for &key in &expected {
+                add(&mut table, key);
+            }
+            assert_eq!(keys(&table), expected);
+
+            for key in [0, 3, count - 1] {
+                let index = find(&table, key).unwrap();
+                assert_eq!(table.remove(index), Some((int(key), -key)));
+                assert_eq!(table.remove(index), None);
+                assert_eq!(table.entry(index), None);
+                assert_eq!(find(&table, key), None);
+            }
+            expected.retain(|key| ![0, 3, count - 1].contains(key));
+            // A key that comes back goes to the end.
+            add(&mut table, 3);
+            expected.push(3);
+            assert_eq!(keys(&table), expected);
+            assert_eq!(table.len(), expected.len());
+            expected.reverse();
+            assert_eq!(keys_backwards(&table), expected);
+        }
+    }
+
+    #[test]
+    fn set_replaces_only_the_value() {
+        let mut table = Table::new();
+        add(&mut table, 1);
+        add(&mut table, 2);
+        let version = table.version();
+        table.set(0, 10);
+        assert_eq!(table.entry(0), Some((1, int(1), 10)));
+        assert_eq!(table.version(), version);
+
+        table.remove(0);
+        table.set(0, 11);
+        table.set(5, 11);
+        assert_eq!(table.entry(0), None);
+        assert_eq!(keys(&table), [2]);
+    }
+
+    #[test]
+    fn version_changes_with_the_entries() {
+        let mut table = Table::new();
+        let mut seen = vec![table.version()];
+        for key in 0..30 {
+            add(&mut table, key);
+            seen.push(table.version());
+        }
+        table.remove(4);
+        seen.push(table.version());
+        // This rebuilds the table, so indexes and searches end.
+        table.try_reserve(1000).unwrap();
+        seen.push(table.version());
+        table.clear();
+        seen.push(table.version());
+        assert!(seen.is_sorted_by(|left, right| left < right), "{seen:?}");
+    }
+
+    #[test]
+    fn many_entries() {
+        let count = size(100_000, 500);
+        let mut table = Table::new();
+        for key in 0..count {
+            add(&mut table, key * 7);
+        }
+        assert_eq!(table.len(), usize::try_from(count).unwrap());
+        for key in 0..count {
+            let index = find(&table, key * 7).unwrap();
+            assert_eq!(table.entry(index), Some((key * 7, int(key * 7), key * -7)));
+            assert_eq!(find(&table, key * 7 + 1), None);
+        }
+    }
+
+    #[test]
+    fn keys_with_equal_low_bits_are_fast() {
+        let count = size(20_000, 200);
+        // The machine can be busy, so one fast attempt is enough.
+        let fastest = (0..5)
+            .map(|_| {
+                let start = Instant::now();
+                let mut table = Table::new();
+                for key in 0..count {
+                    add(&mut table, key * 1024);
+                }
+                for key in 0..count {
+                    assert!(find(&table, key * 1024).is_some());
+                }
+                start.elapsed()
+            })
+            .min()
+            .unwrap();
+        assert!(
+            cfg!(miri) || fastest < Duration::from_millis(50),
+            "{fastest:?}"
+        );
+    }
+
+    #[test]
+    fn extreme_hashes() {
+        let mut table = Table::new();
+        let hashes = [0, -1, 1, i64::MIN, i64::MAX, i64::MIN + 1];
+        for (key, hash) in (0..).zip(hashes.into_iter().cycle().take(60)) {
+            table.insert_new(hash, int(key), ()).unwrap();
+        }
+        for (key, hash) in (0..).zip(hashes.into_iter().cycle().take(60)) {
+            assert!(find_with_hash(&table, hash, key).is_some());
+        }
+        assert_eq!(find_with_hash(&table, 2, 2), None);
+    }
+
+    #[test]
+    fn all_keys_with_one_hash() {
+        for count in [8, size(1000, 60)] {
+            let mut table = Table::new();
+            for key in 0..count {
+                table.insert_new(42, int(key), key).unwrap();
+            }
+            for key in (0..count).step_by(2) {
+                let index = find_with_hash(&table, 42, key).unwrap();
+                table.remove(index).unwrap();
+            }
+            // One search finds every key that is left, each once.
+            let mut search = Search::new();
+            let mut found = Vec::new();
+            while let Some((index, key)) = table.candidate(42, &mut search) {
+                assert_eq!(table.entry(index).unwrap().1, key);
+                found.push(key.as_small_int().unwrap());
+            }
+            found.sort_unstable();
+            assert_eq!(found, (1..count).step_by(2).collect::<Vec<_>>());
+            assert_eq!(find_with_hash(&table, 43, 1), None);
+        }
+    }
+
+    #[test]
+    fn removal_during_iteration() {
+        for count in [8, 200] {
+            let mut table = Table::new();
+            for key in 0..count {
+                add(&mut table, key);
+            }
+            // Each step removes the current entry and one that is still to come.
+            let mut seen = Vec::new();
+            let mut from = 0;
+            while let Some(index) = table.next_index(from) {
+                let (key, _) = table.remove(index).unwrap();
+                seen.push(key.as_small_int().unwrap());
+                if let Some(other) = table.next_index(index + 2) {
+                    table.remove(other).unwrap();
+                }
+                from = index + 1;
+            }
+            assert_eq!(table.len(), 0);
+            // 0 removes 2, and 1 removes 3.
+            assert_eq!(seen[..3], [0, 1, 4]);
+            assert!(seen.is_sorted());
+        }
+    }
+
+    #[test]
+    fn space_is_reused_after_removals() {
+        for live in [1, 5, 40] {
+            let mut table = Table::new();
+            for key in 0..live {
+                add(&mut table, key);
+            }
+            // One entry comes and the oldest one goes.
+            let mut largest = 0;
+            for key in live..size(20_000, 500) {
+                add(&mut table, key);
+                table.remove(table.next_index(0).unwrap()).unwrap();
+                largest = largest.max(table.owned_bytes());
+            }
+            assert_eq!(table.len(), usize::try_from(live).unwrap());
+            assert!(largest <= 8 * 24 + table.len() * 150, "{live}: {largest}");
+        }
+    }
+
+    #[test]
+    fn a_table_shrinks_when_it_is_rebuilt() {
+        let count = size(10_000, 300);
+        let mut table = Table::new();
+        for key in 0..count {
+            add(&mut table, key);
+        }
+        let full = table.owned_bytes();
+        for index in 1..table.len() {
+            table.remove(index).unwrap();
+        }
+        for key in 1..count * 2 {
+            add(&mut table, key);
+            table.remove(find(&table, key).unwrap()).unwrap();
+        }
+        assert_eq!(keys(&table), [0]);
+        assert!(table.owned_bytes() < full / 10, "{}", table.owned_bytes());
+    }
+
+    #[test]
+    fn a_full_position_array_is_rebuilt() {
+        // Removing the last entry leaves no gap, but its slot stays in use. So the
+        // slots run out although the list of entries has room.
+        let mut table = Table::new();
+        for key in 0..20 {
+            add(&mut table, key);
+        }
+        let mut was_full = false;
+        for key in 20..size(5000, 500) {
+            was_full |= table.room() == 0 && table.entries.len() < table.limit();
+            add(&mut table, key);
+            assert!(table.positions.contains(&EMPTY), "a search would not end");
+            table.remove(table.last_index().unwrap()).unwrap();
+        }
+        assert!(was_full, "the test does not reach the rebuild");
+        assert_eq!(keys(&table), (0..20).collect::<Vec<_>>());
+        for key in 0..20 {
+            assert!(find(&table, key).is_some());
+        }
+    }
+
+    #[test]
+    fn a_failed_insert_changes_nothing() {
+        for count in [8, 21] {
+            let mut table = Table::new();
+            for key in 0..count {
+                add(&mut table, key);
+            }
+            assert_eq!(table.room(), 0);
+            let version = table.version();
+            let bytes = table.owned_bytes();
+            // Pretend that the table is huge, because a real one needs gigabytes.
+            let live = std::mem::replace(&mut table.live, u32::MAX / 24);
+            assert!(table.insert_new(99, int(99), 0).is_err());
+            table.live = live;
+
+            assert_eq!(table.version(), version);
+            assert_eq!(table.owned_bytes(), bytes);
+            assert_eq!(keys(&table), (0..count).collect::<Vec<_>>());
+            assert_eq!(find(&table, 99), None);
+            for key in 0..count {
+                assert!(find(&table, key).is_some());
+            }
+            add(&mut table, 99);
+            assert!(find(&table, 99).is_some());
+        }
+    }
+
+    #[test]
+    fn too_large_requests_fail() {
+        let mut table = Table::new();
+        for key in 0..20 {
+            add(&mut table, key);
+        }
+        let version = table.version();
+        for more in [usize::MAX, usize::MAX / 24, 1 << 40, MAX_BYTES / 24] {
+            assert!(table.try_reserve(more).is_err(), "{more}");
+        }
+        assert_eq!(table.version(), version);
+        assert_eq!(keys(&table), (0..20).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn reserved_room_is_enough() {
+        for count in [0, 1, 3, 8, 9, 21, 22, 300] {
+            for before in [0, 5, 30] {
+                let mut table = Table::new();
+                for key in 0..before {
+                    add(&mut table, key);
+                }
+                // A clone has no spare memory of its own.
+                let mut table = table.clone();
+                table.try_reserve(usize::try_from(count).unwrap()).unwrap();
+                let bytes = table.owned_bytes();
+                for key in before..before + count {
+                    add(&mut table, key);
+                }
+                assert_eq!(table.owned_bytes(), bytes, "{before} and {count}");
+            }
+        }
+    }
+
+    #[test]
+    fn removing_the_last_entry_takes_linear_time() {
+        // With a scan over the gaps this would need 5 billion steps.
+        let count = size(100_000, 300);
+        let mut table = Table::new();
+        for key in 0..count {
+            add(&mut table, key);
+        }
+        // Gaps before the last entry must not be searched again and again either.
+        for index in (0..table.len()).step_by(3) {
+            table.remove(index).unwrap();
+        }
+        let start = Instant::now();
+        let mut previous = count;
+        while let Some(index) = table.last_index() {
+            let key = table.remove(index).unwrap().0.as_small_int().unwrap();
+            assert!(key < previous && key % 3 != 0);
+            previous = key;
+        }
+        assert!(cfg!(miri) || start.elapsed() < Duration::from_secs(2));
+        assert_eq!((table.len(), previous), (0, 1));
+        add(&mut table, 5);
+        assert_eq!(keys(&table), [5]);
+    }
+
+    #[test]
+    fn clear_frees_the_memory() {
+        let mut table = Table::new();
+        for key in 0..100 {
+            add(&mut table, key);
+        }
+        assert!(table.owned_bytes() >= 100 * (24 + 4));
+        table.clear();
+        assert_eq!((table.len(), table.owned_bytes()), (0, 0));
+        assert_eq!(find(&table, 1), None);
+        add(&mut table, 1);
+        assert_eq!(keys(&table), [1]);
+    }
+
+    #[test]
+    fn a_clone_is_independent() {
+        let mut table = Table::new();
+        for key in 0..50 {
+            add(&mut table, key);
+        }
+        table.remove(10).unwrap();
+        let mut clone = table.clone();
+        table.remove(20).unwrap();
+        add(&mut clone, 100);
+        assert_eq!(find(&clone, 20), Some(20));
+        assert_eq!(find(&table, 100), None);
+        assert_eq!((table.len(), clone.len()), (48, 50));
+    }
+
+    /// Runs random operations on a table and on a plain list, which must agree.
+    fn compare_with_model(operations: i64, key_count: u64, hash: fn(i64) -> i64, mut random: u64) {
+        let mut table = Table::new();
+        let mut model: Vec<(i64, i64)> = Vec::new();
+        for step in 0..operations {
+            // Xorshift, a simple generator that gives the same numbers in every run.
+            random ^= random << 13;
+            random ^= random >> 7;
+            random ^= random << 17;
+            let key = i64::try_from((random >> 8) % key_count).unwrap();
+            let found = find_with_hash(&table, hash(key), key);
+            let expected = model.iter().position(|&(other, _)| other == key);
+            assert_eq!(found.is_some(), expected.is_some(), "step {step}");
+            match (random % 16, found, expected) {
+                (0..8, None, _) => {
+                    table.insert_new(hash(key), int(key), step).unwrap();
+                    model.push((key, step));
+                }
+                (0..4, Some(index), Some(expected)) => {
+                    table.set(index, step);
+                    model[expected].1 = step;
+                }
+                (4..12, Some(index), Some(expected)) => {
+                    let (_, value) = model.remove(expected);
+                    assert_eq!(table.remove(index), Some((int(key), value)));
+                }
+                (12..14, ..) => {
+                    let removed = table.last_index().and_then(|index| table.remove(index));
+                    let expected = model.pop().map(|(key, value)| (int(key), value));
+                    assert_eq!(removed, expected);
+                }
+                (14, ..) => table
+                    .try_reserve(usize::try_from(key % 64).unwrap())
+                    .unwrap(),
+                (15, ..) if key == 0 => {
+                    table.clear();
+                    model.clear();
+                }
+                (15, ..) if key < 3 => table = table.clone(),
+                _ => {}
+            }
+            assert_eq!(table.len(), model.len());
+            if step % 16 == 0 {
+                let mut from = 0;
+                for &(key, value) in &model {
+                    let index = table.next_index(from).unwrap();
+                    assert_eq!(table.entry(index), Some((hash(key), int(key), value)));
+                    from = index + 1;
+                }
+                assert_eq!(table.next_index(from), None);
+                let backwards: Vec<i64> = model.iter().rev().map(|&(key, _)| key).collect();
+                assert_eq!(keys_backwards(&table), backwards);
+            }
+        }
+    }
+
+    #[test]
+    fn random_operations_match_a_list() {
+        let operations = size(20_000, 300);
+        compare_with_model(operations, 12, |key| key, 1);
+        compare_with_model(operations, 300, |key| key << 20, 2);
+        compare_with_model(operations, 300, |key| key % 7 - 3, 3);
+    }
+}
