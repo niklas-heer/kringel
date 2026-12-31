@@ -1,11 +1,24 @@
 //! Shapes: which attribute of an instance is at which position.
+//!
+//! A shape is a list of attribute names. Instances of one class that got the same
+//! attributes in the same order share a shape, so an instruction can remember the
+//! position for a shape instead of searching for the name.
+//!
+//! Every class has an empty root shape of its own. Each other shape adds one name to
+//! its parent, so the shapes of a class form a tree. A shape therefore belongs to one
+//! class only, and it lives as long as the engine.
+//!
+//! Programs can use an object like a dictionary, with ever new names. They would fill
+//! the memory with shapes, so such an object gets a table of its own instead.
 
 #![cfg_attr(
     not(test),
     allow(dead_code, reason = "instances of classes come later")
 )]
 
-use crate::heap::TypeId;
+use crate::error::Raised;
+use crate::heap::{Attributes, TypeId};
+use crate::value::Value;
 
 /// A name that the engine has numbered. Equal names have equal numbers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -23,6 +36,9 @@ impl ShapeId {
     /// Smaller numbers stand for types.
     const FIRST: u32 = 256;
 
+    /// No shape has this number, because no value is unset.
+    const NONE: Self = Self(TypeId::UNSET.0);
+
     /// Returns the shape of all objects that have exactly this type and no attributes.
     pub const fn of_type(id: TypeId) -> Self {
         if id.0 < Self::FIRST {
@@ -34,3 +50,463 @@ impl ShapeId {
 }
 
 const _: () = assert!(TypeId::BUILT_IN_COUNT <= 256, "see `ShapeId::of_type`");
+
+/// An instance with more attributes gets a table.
+const MAX_ATTRIBUTES: u32 = 128;
+
+/// A class with more shapes gives new kinds of instances a table.
+///
+/// The tests reach this limit, which takes ten minutes under Miri with the real number.
+const MAX_SHAPES_PER_CLASS: u32 = if cfg!(miri) { 200 } else { 1024 };
+
+struct Shape {
+    /// [`ShapeId::NONE`] for a root.
+    parent: ShapeId,
+    /// The attribute that this shape adds. Meaningless for a root.
+    name: Symbol,
+    /// The number of attributes, including this one.
+    len: u32,
+    /// The shapes that add one name to this one are a list. This is its start.
+    first_child: ShapeId,
+    next_sibling: ShapeId,
+    /// For a root, the number of all shapes below it.
+    descendants: u32,
+}
+
+/// All shapes of one engine.
+pub struct Shapes(Vec<Shape>);
+
+impl Shapes {
+    pub const fn new() -> Self {
+        Self(Vec::new())
+    }
+
+    /// Creates the shape of new instances of one class.
+    pub fn add_root(&mut self) -> ShapeId {
+        self.push(Shape {
+            parent: ShapeId::NONE,
+            name: Symbol(0),
+            len: 0,
+            first_child: ShapeId::NONE,
+            next_sibling: ShapeId::NONE,
+            descendants: 0,
+        })
+        // The instances still work then, only slower.
+        .unwrap_or(ShapeId::IN_TABLE)
+    }
+
+    fn push(&mut self, shape: Shape) -> Option<ShapeId> {
+        let number = u32::try_from(self.0.len())
+            .ok()?
+            .checked_add(ShapeId::FIRST)?;
+        let id = ShapeId(number);
+        if id == ShapeId::IN_TABLE {
+            return None;
+        }
+        self.0.push(shape);
+        Some(id)
+    }
+
+    fn index(id: ShapeId) -> Option<usize> {
+        usize::try_from(id.0.checked_sub(ShapeId::FIRST)?).ok()
+    }
+
+    fn get(&self, id: ShapeId) -> Option<&Shape> {
+        self.0.get(Self::index(id)?)
+    }
+
+    fn get_mut(&mut self, id: ShapeId) -> Option<&mut Shape> {
+        self.0.get_mut(Self::index(id)?)
+    }
+
+    /// The shape itself, then its parent, and so on up to the root.
+    fn ancestors(&self, id: ShapeId) -> impl Iterator<Item = (ShapeId, &Shape)> {
+        let with_id = |id| self.get(id).map(|shape| (id, shape));
+        std::iter::successors(with_id(id), move |(_, shape)| with_id(shape.parent))
+    }
+
+    /// Returns the position of a name. This takes one step for each attribute.
+    pub fn position(&self, id: ShapeId, name: Symbol) -> Option<usize> {
+        self.ancestors(id)
+            .find(|(_, shape)| shape.name == name && shape.len > 0)
+            .and_then(|(_, shape)| usize::try_from(shape.len.checked_sub(1)?).ok())
+    }
+
+    /// Returns the shape that has one more name at the end. The shape must not have
+    /// this name yet.
+    ///
+    /// Returns `None` if the instance should get a table instead.
+    pub fn with_name(&mut self, id: ShapeId, name: Symbol) -> Option<ShapeId> {
+        let parent = self.get(id)?;
+        let (len, first_child) = (parent.len, parent.first_child);
+        let mut child = first_child;
+        while let Some(shape) = self.get(child) {
+            if shape.name == name {
+                return Some(child);
+            }
+            child = shape.next_sibling;
+        }
+        if len >= MAX_ATTRIBUTES {
+            return None;
+        }
+        let (root, _) = self.ancestors(id).last()?;
+        let root = self.get_mut(root)?;
+        if root.descendants >= MAX_SHAPES_PER_CLASS {
+            return None;
+        }
+        root.descendants = root.descendants.saturating_add(1);
+        let child = self.push(Shape {
+            parent: id,
+            name,
+            len: len.saturating_add(1),
+            first_child: ShapeId::NONE,
+            next_sibling: first_child,
+            descendants: 0,
+        })?;
+        self.get_mut(id)?.first_child = child;
+        Some(child)
+    }
+
+    /// Returns the shape without the name at one position. The later names move down.
+    ///
+    /// Returns `None` if the instance should get a table instead.
+    fn without_position(&mut self, id: ShapeId, position: usize) -> Option<ShapeId> {
+        let (root, _) = self.ancestors(id).last()?;
+        let mut names = self.names(id);
+        if position >= names.len() {
+            return None;
+        }
+        names.remove(position);
+        names
+            .into_iter()
+            .try_fold(root, |shape, name| self.with_name(shape, name))
+    }
+
+    /// Returns all names in the order of their positions.
+    pub fn names(&self, id: ShapeId) -> Vec<Symbol> {
+        let mut names: Vec<Symbol> = self
+            .ancestors(id)
+            .filter(|(_, shape)| shape.len > 0)
+            .map(|(_, shape)| shape.name)
+            .collect();
+        names.reverse();
+        names
+    }
+}
+
+/// Access by name. An instruction with a cache uses positions instead.
+impl Attributes {
+    pub fn get(&self, shapes: &Shapes, name: Symbol) -> Option<Value> {
+        if self.shape == ShapeId::IN_TABLE {
+            return self.get_in_table(name);
+        }
+        let position = shapes.position(self.shape, name)?;
+        Some(self.slot(position))
+    }
+
+    /// Changes an attribute or adds it at the end.
+    ///
+    /// The caller must pass the growth of [`owned_bytes`](crate::heap::Trace::owned_bytes)
+    /// to [`Heap::grew`](crate::heap::Heap::grew).
+    ///
+    /// # Errors
+    ///
+    /// Raises `MemoryError` and changes nothing if there is not enough memory.
+    pub fn set(&mut self, shapes: &mut Shapes, name: Symbol, value: Value) -> Result<(), Raised> {
+        if self.shape != ShapeId::IN_TABLE {
+            if let Some(position) = shapes.position(self.shape, name) {
+                self.set_slot(position, value);
+                return Ok(());
+            }
+            if let Some(shape) = shapes.with_name(self.shape, name) {
+                return self.push(shape, value);
+            }
+        }
+        self.use_table(shapes)?;
+        self.set_in_table(name, value)
+    }
+
+    /// Removes an attribute and returns its value, or `None` if it does not exist.
+    ///
+    /// # Errors
+    ///
+    /// Raises `MemoryError` and changes nothing if there is not enough memory.
+    pub fn remove(&mut self, shapes: &mut Shapes, name: Symbol) -> Result<Option<Value>, Raised> {
+        if self.shape != ShapeId::IN_TABLE {
+            let Some(position) = shapes.position(self.shape, name) else {
+                return Ok(None);
+            };
+            if let Some(shape) = shapes.without_position(self.shape, position) {
+                let value = self.slot(position);
+                self.remove_slot(position, shape);
+                return Ok(Some(value));
+            }
+        }
+        self.use_table(shapes)?;
+        Ok(self.remove_in_table(name))
+    }
+
+    /// Returns all names in the order in which they were added.
+    pub fn names(&self, shapes: &Shapes) -> Vec<Symbol> {
+        if self.shape == ShapeId::IN_TABLE {
+            self.names_in_table()
+        } else {
+            shapes.names(self.shape)
+        }
+    }
+
+    fn use_table(&mut self, shapes: &Shapes) -> Result<(), Raised> {
+        if self.has_table() {
+            return Ok(());
+        }
+        self.move_to_table(shapes.names(self.shape).into_iter())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::heap::Trace;
+
+    const A: Symbol = Symbol(0);
+    const B: Symbol = Symbol(1);
+    const C: Symbol = Symbol(2);
+
+    fn int(number: u32) -> Value {
+        Value::small_int(number.into()).unwrap()
+    }
+
+    /// Sets each name to its own number.
+    fn set_all(
+        attributes: &mut Attributes,
+        shapes: &mut Shapes,
+        names: impl IntoIterator<Item = Symbol>,
+    ) {
+        for name in names {
+            attributes.set(shapes, name, int(name.0)).unwrap();
+        }
+    }
+
+    fn assert_has(attributes: &Attributes, shapes: &Shapes, names: &[Symbol]) {
+        assert_eq!(attributes.names(shapes), names);
+        for &name in names {
+            assert_eq!(attributes.get(shapes, name), Some(int(name.0)));
+        }
+        let mut traced = Vec::new();
+        attributes.trace(&mut |value| {
+            if value != Value::UNSET {
+                traced.push(value);
+            }
+        });
+        for &name in names {
+            assert!(traced.contains(&int(name.0)), "{name:?} is not traced");
+        }
+    }
+
+    #[test]
+    fn instances_share_shapes_until_they_differ() {
+        let mut shapes = Shapes::new();
+        let root = shapes.add_root();
+        let mut first = Attributes::new(root);
+        let mut second = Attributes::new(root);
+        for name in [A, B] {
+            set_all(&mut first, &mut shapes, [name]);
+            assert_ne!(first.shape, second.shape);
+            set_all(&mut second, &mut shapes, [name]);
+            assert_eq!(first.shape, second.shape);
+        }
+        let shared = first.shape;
+        first.set(&mut shapes, A, Value::NONE).unwrap();
+        assert_eq!(first.shape, shared);
+        assert_eq!(first.get(&shapes, A), Some(Value::NONE));
+        assert_eq!(second.get(&shapes, A), Some(int(0)));
+
+        set_all(&mut first, &mut shapes, [C]);
+        set_all(&mut second, &mut shapes, [Symbol(3)]);
+        assert_ne!(first.shape, second.shape);
+        assert_eq!(first.names(&shapes), [A, B, C]);
+        assert_eq!(first.get(&shapes, Symbol(3)), None);
+        assert_has(&second, &shapes, &[A, B, Symbol(3)]);
+
+        // The order matters, because `vars(x)` shows it.
+        let mut other_order = Attributes::new(root);
+        set_all(&mut other_order, &mut shapes, [B, A]);
+        assert_ne!(other_order.shape, shared);
+        assert_eq!(shapes.position(other_order.shape, A), Some(1));
+        assert_eq!(shapes.position(shared, A), Some(0));
+    }
+
+    #[test]
+    fn classes_share_no_shapes() {
+        let mut shapes = Shapes::new();
+        let roots = [shapes.add_root(), shapes.add_root()];
+        assert_ne!(roots[0], roots[1]);
+        assert!(roots.iter().all(|root| root.0 >= 256));
+        let [first, second] = roots.map(|root| shapes.with_name(root, A).unwrap());
+        assert_ne!(first, second);
+        assert_eq!(shapes.with_name(roots[0], A), Some(first));
+        // A root has no names, although it needs some number there.
+        assert_eq!(shapes.position(roots[0], A), None);
+    }
+
+    #[test]
+    fn a_fifth_attribute_needs_more_memory() {
+        let mut shapes = Shapes::new();
+        let mut attributes = Attributes::new(shapes.add_root());
+        let names: Vec<Symbol> = (0..9).map(Symbol).collect();
+        for count in 1..=names.len() {
+            set_all(&mut attributes, &mut shapes, [names[count - 1]]);
+            assert_has(&attributes, &shapes, &names[..count]);
+            assert_eq!(attributes.owned_bytes() > 0, count > 4);
+            for (index, name) in names.iter().enumerate() {
+                let expected = if index < count {
+                    int(name.0)
+                } else {
+                    Value::UNSET
+                };
+                assert_eq!(attributes.slot(index), expected);
+            }
+        }
+        for position in [0, 3, 4, 8] {
+            attributes.set_slot(position, Value::TRUE);
+            assert_eq!(attributes.slot(position), Value::TRUE);
+        }
+        // These positions are not in use.
+        for position in [9, 100, usize::MAX] {
+            attributes.set_slot(position, Value::TRUE);
+            assert_eq!(attributes.slot(position), Value::UNSET);
+        }
+    }
+
+    #[test]
+    fn deleted_attributes_come_back_at_the_end() {
+        for count in [1, 3, 4, 5, 7] {
+            for deleted in 0..count {
+                let mut shapes = Shapes::new();
+                let root = shapes.add_root();
+                let mut attributes = Attributes::new(root);
+                let mut names: Vec<Symbol> = (0..count).map(Symbol).collect();
+                set_all(&mut attributes, &mut shapes, names.clone());
+
+                let name = Symbol(deleted);
+                let removed = attributes.remove(&mut shapes, name);
+                assert_eq!(removed, Ok(Some(int(deleted))));
+                assert_eq!(attributes.remove(&mut shapes, name), Ok(None));
+                assert_eq!(attributes.get(&shapes, name), None);
+                names.retain(|&other| other != name);
+                assert_has(&attributes, &shapes, &names);
+                // Nothing stays behind that would keep an object alive.
+                assert_eq!(attributes.slot(names.len()), Value::UNSET);
+
+                // Another instance that never had the attribute has the same shape.
+                let mut other = Attributes::new(root);
+                set_all(&mut other, &mut shapes, names.clone());
+                assert_eq!(other.shape, attributes.shape);
+
+                set_all(&mut attributes, &mut shapes, [name]);
+                names.push(name);
+                assert_has(&attributes, &shapes, &names);
+            }
+        }
+    }
+
+    #[test]
+    fn the_129th_attribute_moves_all_to_a_table() {
+        let mut shapes = Shapes::new();
+        let mut attributes = Attributes::new(shapes.add_root());
+        let mut names: Vec<Symbol> = (0..128).map(Symbol).collect();
+        set_all(&mut attributes, &mut shapes, names.clone());
+        assert_ne!(attributes.shape, ShapeId::IN_TABLE);
+        assert_has(&attributes, &shapes, &names);
+
+        names.push(Symbol(128));
+        set_all(&mut attributes, &mut shapes, [Symbol(128)]);
+        assert_eq!(attributes.shape, ShapeId::IN_TABLE);
+        assert_has(&attributes, &shapes, &names);
+        for position in [0, 5, 128] {
+            assert_eq!(attributes.slot(position), Value::UNSET);
+        }
+
+        attributes.set(&mut shapes, A, Value::NONE).unwrap();
+        assert_eq!(attributes.get(&shapes, A), Some(Value::NONE));
+        for name in [A, Symbol(77), Symbol(128)] {
+            assert!(attributes.remove(&mut shapes, name).unwrap().is_some());
+            assert_eq!(attributes.remove(&mut shapes, name), Ok(None));
+            assert_eq!(attributes.get(&shapes, name), None);
+            names.retain(|&other| other != name);
+        }
+        set_all(&mut attributes, &mut shapes, [A]);
+        names.push(A);
+        assert_has(&attributes, &shapes, &names);
+    }
+
+    /// Without a limit, objects with many different names would fill the memory.
+    #[test]
+    fn a_class_has_a_limited_number_of_shapes() {
+        let mut shapes = Shapes::new();
+        let root = shapes.add_root();
+        let mut last = Attributes::new(root);
+        for number in 0..MAX_SHAPES_PER_CLASS + 100 {
+            last = Attributes::new(root);
+            set_all(&mut last, &mut shapes, [Symbol(number)]);
+            assert_has(&last, &shapes, &[Symbol(number)]);
+        }
+        assert_eq!(last.shape, ShapeId::IN_TABLE);
+        let limit = usize::try_from(MAX_SHAPES_PER_CLASS).unwrap();
+        assert_eq!(shapes.0.len(), limit + 1);
+
+        // Known shapes still work, and so do other classes.
+        let mut known = Attributes::new(root);
+        set_all(&mut known, &mut shapes, [A]);
+        assert_ne!(known.shape, ShapeId::IN_TABLE);
+        let mut other = Attributes::new(shapes.add_root());
+        set_all(&mut other, &mut shapes, [A, B]);
+        assert_ne!(other.shape, ShapeId::IN_TABLE);
+
+        assert_eq!(shapes.with_name(known.shape, B), None);
+    }
+
+    #[test]
+    fn deleting_works_when_there_are_no_more_shapes() {
+        let mut shapes = Shapes::new();
+        let root = shapes.add_root();
+        let mut attributes = Attributes::new(root);
+        set_all(&mut attributes, &mut shapes, [A, B, C]);
+        for number in 100..100 + MAX_SHAPES_PER_CLASS {
+            set_all(&mut Attributes::new(root), &mut shapes, [Symbol(number)]);
+        }
+        let removed = attributes.remove(&mut shapes, A);
+        assert_eq!(removed, Ok(Some(int(0))));
+        assert_eq!(attributes.shape, ShapeId::IN_TABLE);
+        assert_has(&attributes, &shapes, &[B, C]);
+    }
+
+    #[test]
+    fn unknown_shapes_are_harmless() {
+        let mut shapes = Shapes::new();
+        let root = shapes.add_root();
+        for id in [
+            ShapeId(0),
+            ShapeId(255),
+            ShapeId(root.0 + 1),
+            ShapeId::IN_TABLE,
+        ] {
+            assert_eq!(shapes.position(id, A), None);
+            assert_eq!(shapes.with_name(id, A), None);
+            assert_eq!(shapes.names(id), []);
+        }
+        // An instance can start with a table if there are no ids for shapes left.
+        let mut attributes = Attributes::new(ShapeId::IN_TABLE);
+        assert_eq!(attributes.get(&shapes, A), None);
+        assert_eq!(attributes.remove(&mut shapes, A), Ok(None));
+        set_all(&mut attributes, &mut shapes, [B, A]);
+        assert_has(&attributes, &shapes, &[B, A]);
+    }
+
+    #[test]
+    fn only_built_in_types_are_shapes() {
+        assert_eq!(ShapeId::of_type(TypeId::LIST), ShapeId(TypeId::LIST.0));
+        assert_eq!(ShapeId::of_type(TypeId(255)), ShapeId(255));
+        assert_eq!(ShapeId::of_type(TypeId(256)), ShapeId::IN_TABLE);
+    }
+}
