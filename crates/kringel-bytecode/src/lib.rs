@@ -3,6 +3,7 @@
 //! The compiler writes a [`Program`] with [`Program::to_bytes`]. The engine
 //! reads it with [`load`], which also checks it, and runs only a [`VerifiedProgram`].
 
+mod built_ins;
 mod decode;
 mod encode;
 mod verify;
@@ -10,6 +11,7 @@ mod verify;
 use std::error::Error;
 use std::fmt;
 
+pub use built_ins::is_missing_built_in;
 pub use verify::{VerifiedProgram, load};
 
 const MAGIC: &[u8; 4] = b"KRNG";

@@ -41,7 +41,9 @@ use std::iter;
 use std::slice;
 use std::sync::Arc;
 
-use kringel_bytecode::{Constant, Instruction, LineEntry, Op, VerifiedProgram};
+use kringel_bytecode::{
+    Constant, Instruction, LineEntry, Op, VerifiedProgram, is_missing_built_in,
+};
 
 use crate::builtins::{BUILT_INS, BuiltInCode};
 use crate::error::{ErrorKind, PythonError, Raised, RunError, TraceEntry};
@@ -837,6 +839,13 @@ impl Interpreter {
             return Ok(global.built_in);
         }
         let name = global.map_or("", |global| &global.name);
+        if is_missing_built_in(name) {
+            // CPython would find it, so a `NameError` would be wrong.
+            return Err(Raised::new(
+                ErrorKind::NotImplementedError,
+                format!("the built-in name '{name}' is not supported yet"),
+            ));
+        }
         Err(Raised::new(
             ErrorKind::NameError,
             format!("name '{name}' is not defined"),

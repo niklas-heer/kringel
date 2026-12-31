@@ -3,6 +3,7 @@
 //! This is the only crate that uses Ruff's parser. It accepts a part of Python
 //! 3.12 and reports everything else as [`CompileErrorKind::Unsupported`].
 
+mod literals;
 mod lower;
 mod nesting;
 mod scope;
@@ -41,6 +42,8 @@ pub fn compile(source: &str, file_name: &str) -> Result<VerifiedProgram, Compile
             .spawn_scoped(scope, || compile_here(source, file_name))
             .map_err(|error| failure(format!("the compiler thread cannot start: {error}")))?
             .join()
+            // This only helps in debug builds. In the release profile, a panic
+            // ends the process at once, because of `panic = "abort"`.
             .unwrap_or_else(|_| {
                 Err(failure(
                     "the compiler failed; this is a bug in Kringel".to_owned(),

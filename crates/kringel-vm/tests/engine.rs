@@ -303,6 +303,16 @@ fn missing_name() {
 }
 
 #[test]
+fn missing_built_in() {
+    let body = vec![wide(Op::LoadGlobal, 0, 0), abc(Op::Return, 0, 0, 0)];
+    assert_raises(
+        &program(&["max"], vec![], vec![module(1, body)]),
+        ErrorKind::NotImplementedError,
+        "the built-in name 'max' is not supported yet",
+    );
+}
+
+#[test]
 fn unset_local() {
     let body = vec![abc(Op::CheckLocal, 0, 0, 0), abc(Op::Return, 0, 0, 0)];
     assert_raises(

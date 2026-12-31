@@ -705,6 +705,27 @@ fn unsupported_features_are_named() {
     }
 }
 
+/// The compiler cannot know if an assignment runs before the name is read.
+#[test]
+fn a_missing_built_in_that_the_file_assigns_fails_when_it_is_read() {
+    for (source, name) in [
+        ("print(max(1, 2))\nmax = 3", "max"),
+        ("if 0: abs = 1\nprint(abs(-1))", "abs"),
+        ("print(len)\nlen = 1", "len"),
+        ("print(__file__)\n__file__ = 1", "__file__"),
+    ] {
+        let line = if name == "abs" { 2 } else { 1 };
+        assert_eq!(
+            kringel(source),
+            format!(
+                "{line} <module>\nNotImplementedError: \
+                 the built-in name '{name}' is not supported yet"
+            )
+        );
+    }
+    assert_same_as_cpython(&["print(maxi)\nmaxi = 3", "max = 3\nprint(max)"]);
+}
+
 #[test]
 fn syntax_after_python_3_12_is_unsupported() {
     let error = error("x = 1\nt'x'");

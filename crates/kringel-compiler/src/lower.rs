@@ -5,27 +5,22 @@
 
 use std::collections::{HashMap, HashSet};
 
-use kringel_bytecode::{Constant, Function, Instruction, LineEntry, Op, Program};
-use num_bigint::BigUint;
+use kringel_bytecode::{
+    Constant, Function, Instruction, LineEntry, Op, Program, is_missing_built_in,
+};
 use ruff_python_ast::{
-    BoolOp, CmpOp, Expr, ExprBinOp, ExprBoolOp, ExprCall, ExprCompare, ExprIf, ExprNumberLiteral,
-    ExprStringLiteral, ExprUnaryOp, Int, Number, Operator, Parameters, Stmt, StmtAssign,
-    StmtAugAssign, StmtFunctionDef, StmtIf, StmtWhile, UnaryOp,
+    BoolOp, CmpOp, Expr, ExprBinOp, ExprBoolOp, ExprCall, ExprCompare, ExprIf, ExprUnaryOp,
+    Operator, Parameters, Stmt, StmtAssign, StmtAugAssign, StmtFunctionDef, StmtIf, StmtWhile,
+    UnaryOp,
 };
 use ruff_text_size::{Ranged, TextSize};
 
-use crate::scope::{check_assignable, check_module, is_missing_built_in, local_names};
+use crate::literals::{Literal, NONE, is_always_true, literal};
+use crate::scope::{check_assignable, check_module, local_names};
 use crate::{CompileError, Source};
 
-/// The limit of `CPython` for decimal numbers.
-const MAX_DECIMAL_DIGITS: usize = 4300;
 /// The limit of `CPython`.
 const MAX_NESTED_LOOPS: usize = 21;
-
-// The operands of `Op::LoadSpecial`.
-const NONE: i32 = 0;
-const FALSE: i32 = 1;
-const TRUE: i32 = 2;
 
 pub fn lower(source: &Source<'_>, body: &[Stmt]) -> Result<Program, CompileError> {
     check_module(source, body)?;
@@ -147,13 +142,6 @@ fn join(left: State, right: State) -> State {
 struct Loop {
     end: Label,
     next_round: Label,
-}
-
-/// A value that is known when compiling.
-enum Literal {
-    Special(i32),
-    Small(i32),
-    Large(Constant),
 }
 
 /// Creates the instructions of one function.
@@ -384,7 +372,7 @@ impl Lowering<'_, '_> {
 
     /// Runs an expression without using its value.
     fn discard(&mut self, expression: &Expr) -> Lowered {
-        if self.literal(expression)?.is_some() {
+        if literal(self.module.source, expression)?.is_some() {
             return Ok(());
         }
         let mark = self.next_register;
@@ -691,7 +679,7 @@ impl Lowering<'_, '_> {
     /// before that.
     fn evaluate(&mut self, expression: &Expr, target: u16) -> Lowered {
         let position = expression.start();
-        if let Some(literal) = self.literal(expression)? {
+        if let Some(literal) = literal(self.module.source, expression)? {
             return self.load_literal(position, literal, target);
         }
         // Do not add a `_` arm. A new kind of expression must not be ignored.
@@ -915,124 +903,6 @@ impl Lowering<'_, '_> {
         }
         self.bind(operation.start(), &mut end)
     }
-}
-
-/// Literals.
-impl Lowering<'_, '_> {
-    /// Returns the value of a literal, or of `-` before a number.
-    fn literal(&self, expression: &Expr) -> Result<Option<Literal>, CompileError> {
-        let literal = match expression {
-            Expr::NoneLiteral(_) => Literal::Special(NONE),
-            Expr::BooleanLiteral(literal) => {
-                Literal::Special(if literal.value { TRUE } else { FALSE })
-            }
-            Expr::NumberLiteral(number) => self.number(number, false)?,
-            Expr::StringLiteral(string) => self.string(string)?,
-            Expr::UnaryOp(operation) if operation.op == UnaryOp::USub => {
-                let Expr::NumberLiteral(number) = &*operation.operand else {
-                    return Ok(None);
-                };
-                self.number(number, true)?
-            }
-            _ => return Ok(None),
-        };
-        Ok(Some(literal))
-    }
-
-    fn string(&self, string: &ExprStringLiteral) -> Result<Literal, CompileError> {
-        for part in &string.value {
-            let range = part.start().to_usize()..part.end().to_usize();
-            let text = self.module.source.text.get(range).unwrap_or_default();
-            // Ruff replaces these with another character.
-            if !part.flags.prefix().is_raw() && has_surrogate(text) {
-                return Err(self.unsupported(part, "a string with a surrogate"));
-            }
-        }
-        Ok(Literal::Large(Constant::Str(
-            string.value.to_str().to_owned(),
-        )))
-    }
-
-    fn number(
-        &self,
-        number: &ExprNumberLiteral,
-        is_negative: bool,
-    ) -> Result<Literal, CompileError> {
-        let digits = match &number.value {
-            Number::Int(int) => self.digits(number, int)?,
-            Number::Float(_) => return Err(self.unsupported(number, "a floating-point number")),
-            Number::Complex { .. } => return Err(self.unsupported(number, "a complex number")),
-        };
-        let digits = if is_negative {
-            format!("-{digits}")
-        } else {
-            digits
-        };
-        Ok(digits
-            .parse()
-            .map_or_else(|_| Literal::Large(Constant::Int(digits)), Literal::Small))
-    }
-
-    /// Returns the decimal digits of an integer.
-    fn digits(&self, node: &impl Ranged, int: &Int) -> Result<String, CompileError> {
-        // For numbers above 64 bits, this is the text from the source.
-        let text = int.to_string().replace('_', "").to_ascii_lowercase();
-        let radix = match text.get(..2) {
-            Some("0x") => 16,
-            Some("0o") => 8,
-            Some("0b") => 2,
-            _ => {
-                if text.len() > MAX_DECIMAL_DIGITS {
-                    let message = format!(
-                        "Exceeds the limit ({MAX_DECIMAL_DIGITS} digits) for integer string \
-                         conversion: value has {} digits; use sys.set_int_max_str_digits() to \
-                         increase the limit - Consider hexadecimal for huge integer literals to \
-                         avoid decimal conversion limits.",
-                        text.len()
-                    );
-                    return Err(self.syntax(node, &message));
-                }
-                return Ok(text);
-            }
-        };
-        text.get(2..)
-            .and_then(|digits| BigUint::parse_bytes(digits.as_bytes(), radix))
-            .map(|number| number.to_string())
-            .ok_or_else(|| self.syntax(node, "invalid number"))
-    }
-}
-
-/// Recognizes the test of an endless loop, which needs no instructions.
-///
-/// This is the only constant condition that the compiler evaluates.
-fn is_always_true(test: &Expr) -> bool {
-    match test {
-        Expr::BooleanLiteral(literal) => literal.value,
-        Expr::NumberLiteral(number) => {
-            matches!(&number.value, Number::Int(int) if int.as_u64() == Some(1))
-        }
-        _ => false,
-    }
-}
-
-/// Looks for an escape sequence between U+D800 and U+DFFF.
-fn has_surrogate(text: &str) -> bool {
-    let mut characters = text.chars();
-    while let Some(character) = characters.next() {
-        if character != '\\' {
-            continue;
-        }
-        let length = match characters.next() {
-            Some('u') => 4,
-            Some('U') => 8,
-            _ => continue,
-        };
-        let digits: String = characters.clone().take(length).collect();
-        if u32::from_str_radix(&digits, 16).is_ok_and(|code| (0xD800..=0xDFFF).contains(&code)) {
-            return true;
-        }
-    }
-    false
 }
 
 /// Returns nothing for operators that Kringel does not have yet.
