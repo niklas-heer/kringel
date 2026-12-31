@@ -23,7 +23,13 @@ use crate::{Constant, Function, Instruction, LineEntry, LoadError, Op, Program};
 ///   function, which is only known at run time. The same is true for the cells of
 ///   [`Op::SetClosure`] and the free names of the function.
 /// - The names in [`Op::KeywordNames`] can repeat.
-/// - Constant tuples can be nested deeply.
+/// - The names in `locals` can repeat too, even those of parameters. So binding
+///   arguments by name does not fill every parameter.
+/// - A float constant can have any bits. Turn every NaN into one bit pattern before
+///   it becomes a value.
+/// - Constant tuples can be nested deeply and share entries, so 40 small constants
+///   can describe 2^40 leaves. Build one object per constant, in order, and never
+///   expand a tuple recursively.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VerifiedProgram(Program);
 
@@ -78,8 +84,13 @@ fn check_program(program: &Program) -> Check {
     for (index, constant) in program.constants.iter().enumerate() {
         check_constant(index, constant).map_err(|reason| format!("constant {index} {reason}"))?;
     }
+    let are_names: Vec<bool> = program
+        .constants
+        .iter()
+        .map(|constant| is_tuple_of_strings(&program.constants, constant))
+        .collect();
     for (index, function) in program.functions.iter().enumerate() {
-        check_function(program, function)
+        check_function(program, &are_names, function)
             .map_err(|reason| format!("function {index} {:?}{reason}", function.name))?;
     }
     Ok(())
@@ -112,10 +123,21 @@ fn check_constant(index: usize, constant: &Constant) -> Check {
     }
 }
 
-fn check_function(program: &Program, function: &Function) -> Check {
+fn is_tuple_of_strings(constants: &[Constant], constant: &Constant) -> bool {
+    let is_string = |entry: &u32| {
+        let entry = usize::try_from(*entry)
+            .ok()
+            .and_then(|at| constants.get(at));
+        matches!(entry, Some(Constant::Str(_)))
+    };
+    matches!(constant, Constant::Tuple(entries) if entries.iter().all(is_string))
+}
+
+fn check_function(program: &Program, are_names: &[bool], function: &Function) -> Check {
     check_layout(program, function).map_err(|reason| format!(": {reason}"))?;
     let mut checker = InstructionChecker {
         program,
+        are_names,
         function,
         used_sites: vec![false; function.sites.len()],
     };
@@ -189,6 +211,9 @@ fn check_lines(lines: &[LineEntry], instructions: usize) -> Check {
 /// Checks the instructions of one function.
 struct InstructionChecker<'program> {
     program: &'program Program,
+    /// For each constant, if it is a tuple of strings. Many calls can share one long
+    /// tuple, so they must not walk it again.
+    are_names: &'program [bool],
     function: &'program Function,
     /// For each site, if an earlier instruction uses it.
     used_sites: Vec<bool>,
@@ -475,24 +500,16 @@ impl InstructionChecker<'_> {
         let constants = &self.program.constants;
         let value = instruction.value();
         ensure_index("constant", value, constants.len())?;
-        let not_names = || format!("constant {value} is not a tuple of strings");
-        let constant = usize::try_from(value).ok().and_then(|at| constants.get(at));
-        let Some(Constant::Tuple(names)) = constant else {
-            return Err(not_names());
+        let index = usize::try_from(value).ok();
+        let are_names = index.and_then(|index| self.are_names.get(index));
+        let names = match index.and_then(|index| constants.get(index)) {
+            Some(Constant::Tuple(names)) if are_names == Some(&true) => names,
+            _ => return Err(format!("constant {value} is not a tuple of strings")),
         };
         ensure(
             names.len() <= usize::from(call.c),
             "there are more keyword names than arguments",
-        )?;
-        let is_text = |name: &u32| {
-            let name = usize::try_from(*name).ok().and_then(|at| constants.get(at));
-            matches!(name, Some(Constant::Str(_)))
-        };
-        if names.iter().all(is_text) {
-            Ok(())
-        } else {
-            Err(not_names())
-        }
+        )
     }
 }
 

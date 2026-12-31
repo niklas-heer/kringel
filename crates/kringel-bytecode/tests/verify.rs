@@ -7,6 +7,8 @@
     reason = "clippy.toml allows these in test functions, but not in their helpers"
 )]
 
+mod promises;
+
 use std::panic::catch_unwind;
 
 use kringel_bytecode::{Constant, Function, Instruction, LineEntry, LoadError, Op, Program, load};
@@ -546,6 +548,8 @@ fn registers_are_in_range() {
     let b = two_registers
         .chain(THREE_REGISTERS)
         .chain([Op::Unpack, Op::LoadMethod]);
+    // Creating a program for each of the many cases takes long under Miri.
+    let mut program = with_instruction(Instruction::abc(Op::Return, 0, 0, 0));
     for (operand, ops) in [
         (0, a.collect::<Vec<_>>()),
         (1, b.collect()),
@@ -558,10 +562,12 @@ fn registers_are_in_range() {
             Instruction::abc(op, a, b, c)
         };
         for op in ops {
-            assert_accepted(&with_instruction(instruction(op, last)));
+            program.functions[1].instructions[0] = instruction(op, last);
+            assert_accepted(&program);
             for register in [REGISTERS, u16::MAX] {
+                program.functions[1].instructions[0] = instruction(op, register);
                 assert_rejected(
-                    &with_instruction(instruction(op, register)),
+                    &program,
                     &format!("{op:?}: register {register} is out of range"),
                 );
             }
@@ -851,6 +857,52 @@ fn keyword_names_are_not_more_than_the_arguments() {
             "more keyword names than arguments",
         );
     }
+}
+
+/// Walking the tuple again for each call would take minutes here.
+#[test]
+fn many_calls_can_share_long_keyword_names() {
+    // Miri is far slower than a normal test run.
+    const CALLS: usize = if cfg!(miri) { 50 } else { 75_000 };
+    const NAMES: u16 = if cfg!(miri) { 50 } else { 65_000 };
+
+    let with_last_call = |count| {
+        let mut instructions = [
+            Instruction::abc(Op::CallKeywords, 0, 0, NAMES),
+            keyword_names(1),
+        ]
+        .repeat(CALLS);
+        instructions.extend([
+            Instruction::abc(Op::CallKeywords, 0, 0, count),
+            keyword_names(1),
+            Instruction::abc(Op::Return, 0, 0, 0),
+        ]);
+        let mut program = valid();
+        program.constants = vec![
+            Constant::Str("a".to_owned()),
+            Constant::Tuple(vec![0; NAMES.into()]),
+        ];
+        program.functions = vec![function("<module>", u16::MAX, instructions)];
+        program
+    };
+    assert_accepted(&with_last_call(NAMES));
+    // The checks of the last call still happen.
+    assert_rejected(
+        &with_last_call(NAMES - 1),
+        "more keyword names than arguments",
+    );
+}
+
+/// One entry of a long tuple decides, also if it is the last one.
+#[test]
+fn every_keyword_name_is_a_string() {
+    let mut names = vec![0; 1000];
+    names.push(1);
+    let mut program = keyword_call(0, keyword_names(8));
+    program.constants.push(Constant::Tuple(names));
+    program.functions[1].registers = 2000;
+    program.functions[1].instructions[0] = Instruction::abc(Op::CallKeywords, 0, 0, 1001);
+    assert_rejected(&program, "constant 8 is not a tuple of strings");
 }
 
 #[test]
@@ -1162,10 +1214,11 @@ impl Random {
 }
 
 #[test]
-fn damaged_files_never_panic() {
+fn damaged_files_never_panic_or_break_a_promise() {
     const SEED: u64 = 0x4b52_4e47_2026_1231;
-    // Miri is far slower than a normal test run.
-    const CHANGES: usize = if cfg!(miri) { 200 } else { 20_000 };
+    // Miri is far slower than a normal test run, which makes the same changes and
+    // more.
+    const CHANGES: usize = if cfg!(miri) { 50 } else { 20_000 };
 
     let original = valid().to_bytes();
     let mut random = Random(SEED);
@@ -1176,19 +1229,26 @@ fn damaged_files_never_panic() {
         // breaks and the later checks never run.
         let mut bytes = original.clone();
         let position = random.below(bytes.len());
-        let byte = random.byte();
+        // Small numbers are more often close to a limit.
+        let mask = [0x0f, 0xff][random.below(2)];
+        let byte = random.byte() & mask;
         bytes[position] = byte;
         // These are the two steps of `load`, kept apart to see which one fails.
-        let result = catch_unwind(|| Program::from_bytes(&bytes).map(Program::verify))
-            .unwrap_or_else(|_| {
+        let result = catch_unwind(|| {
+            let program = Program::from_bytes(&bytes).ok()?;
+            Some((promises::check(&program), program.verify()))
+        });
+        let place = || format!("seed {SEED:#x}, change {change}, byte {position} = {byte}");
+        match result.unwrap_or_else(|_| panic!("loading panicked: {}", place())) {
+            Some((Ok(()), Ok(_))) => accepted += 1,
+            Some((Err(_), Err(_))) => rejected_by_verify += 1,
+            Some((promises, verified)) => {
                 panic!(
-                    "loading panicked: seed {SEED:#x}, change {change}, byte {position} = {byte}"
+                    "the checkers disagree: {promises:?}, {verified:?}, {}",
+                    place()
                 )
-            });
-        match result {
-            Ok(Ok(_)) => accepted += 1,
-            Ok(Err(_)) => rejected_by_verify += 1,
-            Err(_) => {}
+            }
+            None => {}
         }
     }
     // Both must occur, or the test does not reach the checks in `verify`.
