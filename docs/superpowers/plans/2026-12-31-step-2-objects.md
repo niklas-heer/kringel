@@ -34,7 +34,7 @@ Everything that is not supported yet still fails with a clear error before or wh
 - Unsupported Python fails with a clear error. It never returns a wrong result.
 - Output and exception type match CPython 3.12. Message wording matches CPython too, unless a task says otherwise.
 - A damaged file produces a Rust error. It never causes a panic or invalid memory access.
-- Built-in code never uses `unwrap`, unchecked indexing or unchecked arithmetic. The lint table in `Cargo.toml` stays as it is.
+- Built-in code never uses `unwrap`, unchecked indexing or unchecked arithmetic. The lint table in `Cargo.toml` stays as it is. `table.rs` may use unchecked arithmetic and `as`, because `MAX_BYTES` bounds all its counts to 32 bits.
 - Python code that calls Rust code that calls Python code must raise `RecursionError` before the Rust stack overflows.
 - After row 6, `kringel-run` should be at most 1,150,000 bytes, so that steps 3 and 4 still fit. If it is larger, build the engine with `opt-level="s"` or move rarely used code to a crate that is built for size.
 - If the Rust code passes 30,000 lines without tests, stop and ask Niklas.
@@ -576,7 +576,10 @@ pub enum Raised { Error { kind: ErrorKind, message: String }, Stopped }   // ste
 
 **Rules:**
 - A lookup asks `Table::candidate`, then compares `stored_key == wanted_key`. Identical values, two strings and two small integers need no call. After a comparison that ran Python code, it checks `version` for both answers. If the table changed, it calls `check_stop` and starts again.
-- During iteration, another size raises `RuntimeError: dictionary changed size during iteration`. The same size with another version raises `RuntimeError: dictionary keys changed during iteration`. Sets only have the first.
+- During iteration, another size raises `RuntimeError: dictionary changed size during iteration`. The iterator also counts down the entries that it still expects, starting with the size at its creation. If it finds an entry after the last expected one, it raises `RuntimeError: dictionary keys changed during iteration`. It never looks at `version`: CPython allows `del d[3]; d[4] = 4` inside a loop, and `try_reserve` may change the version. Sets only have the first error.
+- An operation that replaces the whole table, such as `s &= other`, uses `Table::replace`, which goes on from the old version. A plain assignment could repeat a version, and a running lookup would then trust a stale result.
+- `set.pop()` takes the last entry (`last_index`). Taking the first one again and again needs quadratic time.
+- `try_reserve` counts only new keys.
 - `copy()` calls neither `__hash__` nor `__eq__`.
 
 - [ ] **Step 1: Write failing cases** for a normal, an edge and an error use of every method and operator, for keys with their own `__eq__` and `__hash__`, for equal keys of type `int`, `float` and `bool`, for keyword arguments named `self`, and for Review Focus 2 and 3. Print sets through `sorted`.
