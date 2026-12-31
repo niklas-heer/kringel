@@ -5,7 +5,7 @@ use std::io;
 use crate::error::{ErrorKind, Raised};
 use crate::heap::{IteratorState, Type, TypeId};
 use crate::native::{Args, NativeSpec, Parameters};
-use crate::types::Special;
+use crate::types::{Special, list};
 use crate::value::Value;
 use crate::vm::Vm;
 
@@ -36,7 +36,14 @@ pub static BUILT_INS: [NativeSpec; 9] = [
     NativeSpec::new(
         "sorted",
         Parameters::positional(&["iterable"]).keyword_only(&["key", "reverse"]),
-        |_, _| Err(Raised::not_supported("'sorted'")),
+        |vm, args| {
+            let key = args.get(vm, 1).filter(|&key| key != Value::NONE);
+            let reverse = match args.get(vm, 2) {
+                Some(reverse) => vm.truth(reverse)?,
+                None => false,
+            };
+            list::sorted(vm, args.required(vm, 0), key, reverse)
+        },
     ),
     NativeSpec::new(
         "isinstance",

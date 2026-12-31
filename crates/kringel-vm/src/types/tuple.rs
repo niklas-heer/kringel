@@ -1,9 +1,10 @@
 //! `tuple`.
 
-use crate::error::Raised;
+use crate::error::{ErrorKind, Raised};
 use crate::heap::{IteratorState, TypeId};
-use crate::types::class::NEW_LATER;
-use crate::types::{Comparison, Operator, TypeSpec, methods};
+use crate::native::{NativeSpec, Parameters};
+use crate::types::str::TextBuilder;
+use crate::types::{Comparison, Operator, TypeSpec, list, methods, slice};
 use crate::value::Value;
 use crate::vm::Vm;
 
@@ -25,10 +26,46 @@ pub static TYPE: TypeSpec = TypeSpec {
         methods::MUL,
         methods::RMUL,
     ],
-    new: Some(NEW_LATER),
+    new: Some(NativeSpec::new(
+        "__new__",
+        Parameters::positional(&["cls", "iterable"]).optional(1),
+        |vm, args| {
+            let class = args.class(vm, TypeId::TUPLE)?;
+            match args.get(vm, 1) {
+                Some(iterable) => from_iterable(vm, iterable, class),
+                None => new(vm, &[], class),
+            }
+        },
+    )),
     can_be_base: true,
     ..TypeSpec::built_in(TypeId::TUPLE)
 };
+
+/// Creates a tuple with the type `tuple` or with a subclass of it.
+pub fn new(vm: &Vm, items: &[Value], class: TypeId) -> Result<Value, Raised> {
+    if let Some(root_shape) = vm.type_object(class).root_shape {
+        return vm.heap.alloc_tuple_subclass(items, class, root_shape);
+    }
+    vm.heap.alloc_tuple(items)
+}
+
+/// `tuple(iterable)`. The class is `tuple` or a subclass of it.
+///
+/// **A collection can happen inside.** The iterable must be a root.
+pub fn from_iterable(vm: &mut Vm, iterable: Value, class: TypeId) -> Result<Value, Raised> {
+    if class == TypeId::TUPLE && vm.heap.tuple_exact(iterable).is_some() {
+        return Ok(iterable);
+    }
+    if let Some(items) = list::exact_items(vm, iterable) {
+        return new(vm, items, class);
+    }
+    let list = list::from_iterable(vm, iterable)?;
+    new(vm, list::exact_items(vm, list).unwrap_or_default(), class)
+}
+
+fn items(vm: &Vm, tuple: Value) -> &[Value] {
+    vm.tuple(tuple).unwrap_or_default()
+}
 
 pub fn len(vm: &Vm, value: Value) -> Result<usize, Raised> {
     Ok(vm.tuple(value).map_or(0, <[Value]>::len))
@@ -41,14 +78,14 @@ pub fn iter(vm: &Vm, tuple: Value) -> Result<Value, Raised> {
 
 pub fn compare(
     vm: &mut Vm,
-    _op: Comparison,
+    op: Comparison,
     left: Value,
     right: Value,
 ) -> Result<Option<bool>, Raised> {
     if !(vm.tuple(left).is_some() && vm.tuple(right).is_some()) {
         return Ok(None);
     }
-    Err(Raised::not_supported("comparing a 'tuple'"))
+    list::compare_items(vm, op, left, right, items).map(Some)
 }
 
 /// Returns `None` where `CPython` does not support the operands either.
@@ -71,18 +108,61 @@ pub fn binary(
     Err(Raised::not_supported("calculating with a 'tuple'"))
 }
 
-pub fn hash(_vm: &mut Vm, _tuple: Value) -> Result<i64, Raised> {
-    Err(Raised::not_supported("the hash of a 'tuple'"))
+/// The hash of `CPython`, which mixes the hashes of the items as `xxHash` does.
+pub fn hash(vm: &mut Vm, tuple: Value) -> Result<i64, Raised> {
+    const PRIME_1: u64 = 0x9E37_79B1_85EB_CA87;
+    const PRIME_2: u64 = 0xC2B2_AE3D_27D4_EB4F;
+    const PRIME_5: u64 = 0x27D4_EB2F_1656_67C5;
+
+    let mut state = PRIME_5;
+    let mut length = 0_u64;
+    let mut index = 0_usize;
+    while let Some(&item) = items(vm, tuple).get(index) {
+        vm.check_stop()?;
+        let hash = vm.hash(item)?.cast_unsigned();
+        state = state
+            .wrapping_add(hash.wrapping_mul(PRIME_2))
+            .rotate_left(31)
+            .wrapping_mul(PRIME_1);
+        length = length.wrapping_add(1);
+        index = index.saturating_add(1);
+    }
+    state = state.wrapping_add(length ^ PRIME_5 ^ 0x0035_D373);
+    // `CPython` uses -1 for errors.
+    Ok(if state == u64::MAX {
+        1_546_275_796
+    } else {
+        state.cast_signed()
+    })
 }
 
-pub fn repr(_vm: &mut Vm, _tuple: Value) -> Result<Value, Raised> {
-    Err(Raised::not_supported("the repr of a 'tuple'"))
+pub fn repr(vm: &mut Vm, tuple: Value) -> Result<Value, Raised> {
+    if !vm.enter_repr(tuple) {
+        return vm.heap.alloc_str_ascii("(...)");
+    }
+    let end = if items(vm, tuple).len() == 1 {
+        ",)"
+    } else {
+        ")"
+    };
+    let mut text = TextBuilder::new();
+    let result = text
+        .push(vm, "(")
+        .and_then(|()| list::write_items(vm, &mut text, tuple, items))
+        .and_then(|()| text.push(vm, end));
+    vm.leave_repr(tuple);
+    result?;
+    text.finish(vm)
 }
 
-pub fn contains(_vm: &mut Vm, _tuple: Value, _item: Value) -> Result<bool, Raised> {
-    Err(Raised::not_supported("searching in a 'tuple'"))
+pub fn contains(vm: &mut Vm, tuple: Value, item: Value) -> Result<bool, Raised> {
+    list::contains_item(vm, tuple, item, items)
 }
 
-pub fn get_item(_vm: &mut Vm, _tuple: Value, _key: Value) -> Result<Value, Raised> {
-    Err(Raised::not_supported("reading from a 'tuple'"))
+pub fn get_item(vm: &mut Vm, tuple: Value, key: Value) -> Result<Value, Raised> {
+    let index = slice::item_index(vm, key, "tuple")?;
+    let items = items(vm, tuple);
+    let item = slice::position(index, items.len()).and_then(|index| items.get(index));
+    item.copied()
+        .ok_or_else(|| Raised::new(ErrorKind::IndexError, "tuple index out of range"))
 }

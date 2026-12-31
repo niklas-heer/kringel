@@ -1,8 +1,13 @@
 //! `set` and `frozenset`.
 
+use std::ops::ControlFlow;
+
 use crate::error::Raised;
-use crate::heap::{Set, TypeId};
-use crate::types::class::NEW_LATER;
+use crate::heap::{IteratorState, Set, TypeId};
+use crate::native::{Args, NativeSpec, Parameters};
+use crate::table::Table;
+use crate::types::dict::{find, insert, next_entry};
+use crate::types::str::TextBuilder;
 use crate::types::{Comparison, Operator, TypeSpec, methods};
 use crate::value::Value;
 use crate::vm::Vm;
@@ -31,8 +36,22 @@ pub static TYPE: TypeSpec = TypeSpec {
         methods::IOR,
         methods::ISUB,
         methods::IXOR,
+        NativeSpec::new(
+            "__init__",
+            Parameters::positional(&["self", "iterable"]).optional(1),
+            init,
+        ),
     ],
-    new: Some(NEW_LATER),
+    // `__init__` reads the arguments.
+    new: Some(NativeSpec::new(
+        "__new__",
+        Parameters::positional(&["cls"]).rest().extra_keywords(),
+        |vm, args| {
+            let class = args.class(vm, TypeId::SET)?;
+            let table = Table::new();
+            Ok(vm.alloc_as(Set { table }, class))
+        },
+    )),
     can_be_base: true,
     hashable: false,
     ..TypeSpec::built_in(TypeId::SET)
@@ -60,10 +79,66 @@ pub static FROZEN_SET: TypeSpec = TypeSpec {
         methods::XOR,
         methods::RXOR,
     ],
-    new: Some(NEW_LATER),
+    new: Some(NativeSpec::new(
+        "__new__",
+        Parameters::positional(&["cls", "iterable"]).optional(1),
+        new_frozen,
+    )),
     can_be_base: true,
     ..TypeSpec::built_in(TypeId::FROZEN_SET)
 };
+
+/// Creates an empty `set`.
+pub fn new(vm: &Vm) -> Value {
+    let table = Table::new();
+    vm.heap.alloc(Set { table })
+}
+
+/// `set.add(item)`. An equal item stays in the set, and the new one is dropped.
+pub fn add(vm: &mut Vm, set: Value, item: Value) -> Result<(), Raised> {
+    let hash = vm.hash(item)?;
+    insert::<Set>(vm, set, hash, item, ())
+}
+
+/// `set.update(iterable)`
+///
+/// **A collection can happen inside.** Both values must be roots.
+pub fn update(vm: &mut Vm, set: Value, iterable: Value) -> Result<(), Raised> {
+    fill(vm, set, iterable).map(drop)
+}
+
+/// Adds all items and returns the set, which does not have to be a root here.
+fn fill(vm: &mut Vm, set: Value, iterable: Value) -> Result<Value, Raised> {
+    vm.fold(iterable, set, |vm, set, item| {
+        add(vm, set, item)?;
+        Ok(ControlFlow::Continue(set))
+    })
+}
+
+/// `set.__init__`, which drops the old items.
+fn init(vm: &mut Vm, args: Args) -> Result<Value, Raised> {
+    let set = args.receiver(vm);
+    vm.object_mut::<Set>(set)?.table.clear();
+    if let Some(iterable) = args.get(vm, 1) {
+        update(vm, set, iterable)?;
+    }
+    Ok(Value::NONE)
+}
+
+/// `frozenset.__new__`
+fn new_frozen(vm: &mut Vm, args: Args) -> Result<Value, Raised> {
+    let class = args.class(vm, TypeId::FROZEN_SET)?;
+    let iterable = args.get(vm, 1);
+    if let Some(iterable) = iterable
+        && class == TypeId::FROZEN_SET
+        && vm.type_of(iterable) == TypeId::FROZEN_SET
+    {
+        return Ok(iterable);
+    }
+    let table = Table::new();
+    let set = vm.alloc_as(Set { table }, class);
+    iterable.map_or(Ok(set), |iterable| fill(vm, set, iterable))
+}
 
 pub fn len(vm: &Vm, value: Value) -> Result<usize, Raised> {
     Ok(vm.object::<Set>(value)?.table.len())
@@ -71,14 +146,32 @@ pub fn len(vm: &Vm, value: Value) -> Result<usize, Raised> {
 
 pub fn compare(
     vm: &mut Vm,
-    _op: Comparison,
+    op: Comparison,
     left: Value,
     right: Value,
 ) -> Result<Option<bool>, Raised> {
     if !(vm.heap.get::<Set>(left).is_some() && vm.heap.get::<Set>(right).is_some()) {
         return Ok(None);
     }
-    Err(Raised::not_supported("comparing a 'set'"))
+    if !matches!(op, Comparison::Eq | Comparison::Ne) {
+        return Err(Raised::not_supported("the order of two sets"));
+    }
+    is_equal(vm, left, right).map(|is_equal| Some(is_equal == (op == Comparison::Eq)))
+}
+
+fn is_equal(vm: &mut Vm, left: Value, right: Value) -> Result<bool, Raised> {
+    if len(vm, left)? != len(vm, right)? {
+        return Ok(false);
+    }
+    let mut index = 0;
+    while let Some(entry) = next_entry::<Set>(vm, left, index)? {
+        index = entry.next;
+        vm.check_stop()?;
+        if find::<Set>(vm, right, entry.hash, entry.key)?.is_none() {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 const fn is_set_operator(op: Operator) -> bool {
@@ -115,18 +208,60 @@ pub fn in_place(
     Err(Raised::not_supported("changing a 'set' with an operator"))
 }
 
-pub fn iter(_vm: &mut Vm, _set: Value) -> Result<Value, Raised> {
-    Err(Raised::not_supported("iterating over a 'set'"))
+pub fn iter(vm: &mut Vm, set: Value) -> Result<Value, Raised> {
+    // A table never has more entries than fit.
+    let size = u32::try_from(len(vm, set)?).map_err(|_| Raised::memory_error())?;
+    let index = 0;
+    Ok(vm
+        .heap
+        .alloc_iterator(IteratorState::Set { set, index, size }))
 }
 
 pub fn hash(_vm: &mut Vm, _set: Value) -> Result<i64, Raised> {
     Err(Raised::not_supported("the hash of a 'frozenset'"))
 }
 
-pub fn repr(_vm: &mut Vm, _set: Value) -> Result<Value, Raised> {
-    Err(Raised::not_supported("the repr of a 'set'"))
+pub fn repr(vm: &mut Vm, set: Value) -> Result<Value, Raised> {
+    let is_active = !vm.enter_repr(set);
+    if is_active || len(vm, set)? == 0 {
+        if !is_active {
+            vm.leave_repr(set);
+        }
+        let content = if is_active { "..." } else { "" };
+        let name = vm.type_name(set);
+        return vm.heap.alloc_str(&format!("{name}({content})"));
+    }
+    let text = repr_items(vm, set);
+    vm.leave_repr(set);
+    text?.finish(vm)
 }
 
-pub fn contains(_vm: &mut Vm, _set: Value, _item: Value) -> Result<bool, Raised> {
-    Err(Raised::not_supported("searching in a 'set'"))
+fn repr_items(vm: &mut Vm, set: Value) -> Result<TextBuilder, Raised> {
+    let is_plain = vm.type_of(set) == TypeId::SET;
+    let mut text = TextBuilder::new();
+    if !is_plain {
+        text.push(vm, vm.type_name(set))?;
+        text.push(vm, "(")?;
+    }
+    text.push(vm, "{")?;
+    let mut index = 0;
+    while let Some(entry) = next_entry::<Set>(vm, set, index)? {
+        if index > 0 {
+            text.push(vm, ", ")?;
+        }
+        index = entry.next;
+        vm.check_stop()?;
+        text.push_repr(vm, entry.key)?;
+    }
+    text.push(vm, if is_plain { "}" } else { "})" })?;
+    Ok(text)
+}
+
+pub fn contains(vm: &mut Vm, set: Value, item: Value) -> Result<bool, Raised> {
+    if vm.type_of(item) == TypeId::SET {
+        // `CPython` searches for the frozenset with the same items.
+        return Err(Raised::not_supported("searching for a 'set' in a 'set'"));
+    }
+    let hash = vm.hash(item)?;
+    Ok(find::<Set>(vm, set, hash, item)?.is_some())
 }

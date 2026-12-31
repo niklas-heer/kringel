@@ -1,9 +1,13 @@
 //! `dict` and its views.
 
-use crate::error::Raised;
-use crate::heap::{Dict, DictView, TypeId};
-use crate::types::class::NEW_LATER;
-use crate::types::{Comparison, Operator, TypeSpec, methods};
+use std::ops::ControlFlow;
+
+use crate::error::{ErrorKind, Raised};
+use crate::heap::{Dict, DictPart, DictView, HeapType, IteratorState, Set, TypeId};
+use crate::native::{Args, NativeSpec, Parameters};
+use crate::table::{Search, Table};
+use crate::types::str::TextBuilder;
+use crate::types::{Comparison, Operator, Special, TypeSpec, list, methods, tuple};
 use crate::value::Value;
 use crate::vm::Vm;
 
@@ -21,8 +25,33 @@ pub static TYPE: TypeSpec = TypeSpec {
         methods::OR,
         methods::ROR,
         methods::IOR,
+        NativeSpec::new(
+            "__init__",
+            Parameters::positional(&["self", "iterable"])
+                .optional(1)
+                .extra_keywords(),
+            init,
+        ),
+        NativeSpec::new("keys", Parameters::SELF, |vm, args| {
+            Ok(view(vm, args.receiver(vm), DictPart::Keys))
+        }),
+        NativeSpec::new("values", Parameters::SELF, |vm, args| {
+            Ok(view(vm, args.receiver(vm), DictPart::Values))
+        }),
+        NativeSpec::new("items", Parameters::SELF, |vm, args| {
+            Ok(view(vm, args.receiver(vm), DictPart::Items))
+        }),
     ],
-    new: Some(NEW_LATER),
+    // `__init__` reads the arguments.
+    new: Some(NativeSpec::new(
+        "__new__",
+        Parameters::positional(&["cls"]).rest().extra_keywords(),
+        |vm, args| {
+            let class = args.class(vm, TypeId::DICT)?;
+            let table = Table::new();
+            Ok(vm.alloc_as(Dict { table }, class))
+        },
+    )),
     can_be_base: true,
     hashable: false,
     ..TypeSpec::built_in(TypeId::DICT)
@@ -83,6 +112,308 @@ pub static ITEMS: TypeSpec = TypeSpec {
     ..TypeSpec::built_in(TypeId::DICT_ITEMS)
 };
 
+/// An object that is a hash table: a dictionary or a set.
+pub trait Hashed: HeapType {
+    /// What the table stores for each key.
+    type Item: Copy;
+
+    fn table(&self) -> &Table<Self::Item>;
+    fn table_mut(&mut self) -> &mut Table<Self::Item>;
+}
+
+impl Hashed for Dict {
+    type Item = Value;
+
+    fn table(&self) -> &Table<Value> {
+        &self.table
+    }
+
+    fn table_mut(&mut self) -> &mut Table<Value> {
+        &mut self.table
+    }
+}
+
+impl Hashed for Set {
+    type Item = ();
+
+    fn table(&self) -> &Table<()> {
+        &self.table
+    }
+
+    fn table_mut(&mut self) -> &mut Table<()> {
+        &mut self.table
+    }
+}
+
+/// Returns the position of a key. `hash` is the hash of `key`.
+///
+/// The comparison of two keys can run Python code that changes the table. The search then
+/// starts again, as in `CPython`.
+pub fn find<T: Hashed>(
+    vm: &mut Vm,
+    owner: Value,
+    hash: i64,
+    key: Value,
+) -> Result<Option<usize>, Raised> {
+    let mut search = Search::new();
+    loop {
+        let table = vm.object::<T>(owner)?.table();
+        let Some((index, candidate)) = table.candidate(hash, &mut search) else {
+            return Ok(None);
+        };
+        if candidate == key {
+            return Ok(Some(index));
+        }
+        if let (Some(candidate), Some(key)) = (vm.heap.str_exact(candidate), vm.heap.str_exact(key))
+        {
+            if candidate.as_str() == key.as_str() {
+                return Ok(Some(index));
+            }
+            continue;
+        }
+        let version = table.version();
+        let is_equal = vm.equal(candidate, key)?;
+        if vm.object::<T>(owner)?.table().version() != version {
+            vm.check_stop()?;
+            search = Search::new();
+        } else if is_equal {
+            return Ok(Some(index));
+        }
+    }
+}
+
+/// Adds a key, or replaces what the table stores for an equal one. The old key stays.
+pub fn insert<T: Hashed>(
+    vm: &mut Vm,
+    owner: Value,
+    hash: i64,
+    key: Value,
+    item: T::Item,
+) -> Result<(), Raised> {
+    if key == Value::UNSET {
+        // Only a damaged file leads to this. The table uses this value for gaps.
+        return Err(Raised::unset());
+    }
+    let index = find::<T>(vm, owner, hash, key)?;
+    let table = vm.object_mut::<T>(owner)?.table_mut();
+    if let Some(index) = index {
+        table.set(index, item);
+        return Ok(());
+    }
+    let before = table.owned_bytes();
+    let added = table.insert_new(hash, key, item);
+    let grown = table.owned_bytes().saturating_sub(before);
+    vm.heap.grew(grown);
+    added.map_err(|_| Raised::memory_error())
+}
+
+/// Returns the entry at `index`, or the next one after a gap.
+///
+/// Read each entry with this, because the code between two entries can change the table.
+pub fn next_entry<T: Hashed>(
+    vm: &Vm,
+    owner: Value,
+    index: usize,
+) -> Result<Option<Entry<T::Item>>, Raised> {
+    let table = vm.object::<T>(owner)?.table();
+    let found = table.next_index(index).and_then(|index| {
+        let (hash, key, item) = table.entry(index)?;
+        let next = index.saturating_add(1);
+        Some(Entry {
+            hash,
+            key,
+            item,
+            next,
+        })
+    });
+    Ok(found)
+}
+
+/// One entry of a table.
+pub struct Entry<V> {
+    pub hash: i64,
+    pub key: Value,
+    pub item: V,
+    /// Where the search for the entry after this one starts.
+    pub next: usize,
+}
+
+/// Creates an empty dictionary.
+pub fn new(vm: &Vm) -> Value {
+    let table = Table::new();
+    vm.heap.alloc(Dict { table })
+}
+
+/// `dict.get(key)`, but `None` means that the key is missing. No subclass can change this.
+pub fn get(vm: &mut Vm, dict: Value, key: Value) -> Result<Option<Value>, Raised> {
+    let hash = vm.hash(key)?;
+    let index = find::<Dict>(vm, dict, hash, key)?;
+    let table = &vm.object::<Dict>(dict)?.table;
+    let entry = index.and_then(|index| table.entry(index));
+    Ok(entry.map(|(_, _, value)| value))
+}
+
+/// Adds all entries of a mapping, which is an object with `keys()` and `__getitem__`. An
+/// object without `keys` raises `AttributeError`.
+///
+/// **A collection can happen inside.** Both values must be roots.
+pub fn merge(vm: &mut Vm, dict: Value, mapping: Value) -> Result<(), Raised> {
+    merge_entries::<false>(vm, dict, mapping).map(drop)
+}
+
+/// Like [`merge`], but stops at a key that the dictionary has already, and returns it.
+/// This is for the keywords of a call.
+pub fn merge_unique(vm: &mut Vm, dict: Value, mapping: Value) -> Result<Option<Value>, Raised> {
+    merge_entries::<true>(vm, dict, mapping)
+}
+
+fn merge_entries<const UNIQUE: bool>(
+    vm: &mut Vm,
+    dict: Value,
+    mapping: Value,
+) -> Result<Option<Value>, Raised> {
+    if is_plain(vm, mapping) {
+        return merge_dict::<UNIQUE>(vm, dict, mapping);
+    }
+    let keys = vm.intern("keys");
+    let keys = vm.get_attr(mapping, keys)?;
+    let keys = vm.call(keys, &[])?;
+    let both = vm.heap.alloc_tuple(&[dict, mapping])?;
+    let result = vm.fold(keys, both, |vm, both, key| {
+        if let Some(&[dict, mapping]) = vm.tuple(both) {
+            let value = vm.get_item(mapping, key)?;
+            let hash = vm.hash(key)?;
+            if !merge_entry::<UNIQUE>(vm, dict, hash, key, value)? {
+                return Ok(ControlFlow::Break(key));
+            }
+        }
+        Ok(ControlFlow::Continue(both))
+    })?;
+    Ok((result != both).then_some(result))
+}
+
+/// Returns `false` if the key must be new and is not.
+fn merge_entry<const UNIQUE: bool>(
+    vm: &mut Vm,
+    dict: Value,
+    hash: i64,
+    key: Value,
+    value: Value,
+) -> Result<bool, Raised> {
+    if UNIQUE && find::<Dict>(vm, dict, hash, key)?.is_some() {
+        return Ok(false);
+    }
+    insert::<Dict>(vm, dict, hash, key, value)?;
+    Ok(true)
+}
+
+/// Adds the entries for `{**mapping}`. Like [`merge`], but with the error of a display.
+pub fn merge_display(vm: &mut Vm, dict: Value, mapping: Value) -> Result<(), Raised> {
+    merge(vm, dict, mapping).map_err(|raised| {
+        if !raised.is(ErrorKind::AttributeError) {
+            return raised;
+        }
+        let name = vm.type_name(mapping);
+        Raised::type_error(format!("'{name}' object is not a mapping"))
+    })
+}
+
+/// Whether this is a dictionary whose entries can be read directly. A subclass with its
+/// own `__iter__` is none, as in `CPython`.
+fn is_plain(vm: &Vm, value: Value) -> bool {
+    let iter = vm.type_object(TypeId::DICT).special(Special::Iter);
+    vm.heap.get::<Dict>(value).is_some() && vm.special(value, Special::Iter) == iter
+}
+
+fn merge_dict<const UNIQUE: bool>(
+    vm: &mut Vm,
+    dict: Value,
+    other: Value,
+) -> Result<Option<Value>, Raised> {
+    if dict == other && !UNIQUE {
+        return Ok(None);
+    }
+    let mut size = len(vm, other)?;
+    let mut index = 0;
+    while let Some(entry) = next_entry::<Dict>(vm, other, index)? {
+        index = entry.next;
+        vm.check_stop()?;
+        if !merge_entry::<UNIQUE>(vm, dict, entry.hash, entry.key, entry.item)? {
+            return Ok(Some(entry.key));
+        }
+        // The comparison of two keys can change the other dictionary.
+        let new_size = len(vm, other)?;
+        if new_size > size {
+            return Err(Raised::new(
+                ErrorKind::RuntimeError,
+                "dict mutated during update",
+            ));
+        }
+        size = new_size;
+    }
+    Ok(None)
+}
+
+/// Adds the entries of a mapping, or those of an iterable of pairs, for `dict(other)`.
+///
+/// **A collection can happen inside.** Both values must be roots.
+pub fn update(vm: &mut Vm, dict: Value, other: Value) -> Result<(), Raised> {
+    let keys = vm.intern("keys");
+    if is_plain(vm, other) || vm.find_attr(other, keys)?.is_some() {
+        return merge(vm, dict, other);
+    }
+    let iterator = vm.iter(other)?;
+    vm.with_roots(&[iterator], |vm| {
+        let mut number = 0_usize;
+        while let Some(pair) = vm.next(iterator)? {
+            vm.check_stop()?;
+            add_pair(vm, dict, pair, number)?;
+            vm.maybe_collect();
+            number = number.saturating_add(1);
+        }
+        Ok(())
+    })
+}
+
+/// Adds the key and the value of a pair, which can be any iterable.
+fn add_pair(vm: &mut Vm, dict: Value, pair: Value, number: usize) -> Result<(), Raised> {
+    let items = vm.without_collection(|vm| tuple::from_iterable(vm, pair, TypeId::TUPLE));
+    let items = items.map_err(|raised| {
+        if !raised.is(ErrorKind::TypeError) {
+            return raised;
+        }
+        Raised::type_error(format!(
+            "cannot convert dictionary update sequence element #{number} to a sequence"
+        ))
+    })?;
+    match vm.tuple(items) {
+        Some(&[key, value]) => set_item(vm, dict, key, value),
+        other => {
+            let length = other.map_or(0, <[Value]>::len);
+            Err(Raised::value_error(format!(
+                "dictionary update sequence element #{number} has length {length}; 2 is required"
+            )))
+        }
+    }
+}
+
+/// `dict.__init__`
+fn init(vm: &mut Vm, args: Args) -> Result<Value, Raised> {
+    let dict = args.receiver(vm);
+    if let Some(other) = args.get(vm, 1) {
+        update(vm, dict, other)?;
+    }
+    if let Some(keywords) = args.extra_keywords(vm) {
+        merge(vm, dict, keywords)?;
+    }
+    Ok(Value::NONE)
+}
+
+fn view(vm: &Vm, dict: Value, part: DictPart) -> Value {
+    vm.heap
+        .alloc_with_type(DictView { dict, part }, part.view_type())
+}
+
 pub fn len(vm: &Vm, value: Value) -> Result<usize, Raised> {
     Ok(vm.object::<Dict>(value)?.table.len())
 }
@@ -102,7 +433,29 @@ pub fn compare(
     if !is_dict(left) || !is_dict(right) || !matches!(op, Comparison::Eq | Comparison::Ne) {
         return Ok(None);
     }
-    Err(Raised::not_supported("comparing a 'dict'"))
+    is_equal(vm, left, right).map(|is_equal| Some(is_equal == (op == Comparison::Eq)))
+}
+
+fn is_equal(vm: &mut Vm, left: Value, right: Value) -> Result<bool, Raised> {
+    if len(vm, left)? != len(vm, right)? {
+        return Ok(false);
+    }
+    let mut index = 0;
+    while let Some(entry) = next_entry::<Dict>(vm, left, index)? {
+        index = entry.next;
+        vm.check_stop()?;
+        let Some(other) = find::<Dict>(vm, right, entry.hash, entry.key)? else {
+            return Ok(false);
+        };
+        let other = vm.object::<Dict>(right)?.table.entry(other);
+        let Some((_, _, other)) = other else {
+            return Ok(false);
+        };
+        if !vm.equal(entry.item, other)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// `|` for two dictionaries.
@@ -157,38 +510,130 @@ pub fn compare_views(
     Err(Raised::not_supported("comparing a view of a 'dict'"))
 }
 
-pub fn iter(_vm: &mut Vm, _dict: Value) -> Result<Value, Raised> {
-    Err(Raised::not_supported("iterating over a 'dict'"))
+pub fn iter(vm: &mut Vm, dict: Value) -> Result<Value, Raised> {
+    iterator(vm, dict, DictPart::Keys)
 }
 
-pub fn repr(_vm: &mut Vm, _dict: Value) -> Result<Value, Raised> {
-    Err(Raised::not_supported("the repr of a 'dict'"))
+fn iterator(vm: &Vm, dict: Value, part: DictPart) -> Result<Value, Raised> {
+    // A table never has more entries than fit.
+    let size = u32::try_from(len(vm, dict)?).map_err(|_| Raised::memory_error())?;
+    Ok(vm.heap.alloc_iterator(IteratorState::Dict {
+        dict,
+        index: 0,
+        size,
+        remaining: size,
+        part,
+    }))
 }
 
-pub fn contains(_vm: &mut Vm, _dict: Value, _key: Value) -> Result<bool, Raised> {
-    Err(Raised::not_supported("searching in a 'dict'"))
+pub fn repr(vm: &mut Vm, dict: Value) -> Result<Value, Raised> {
+    if !vm.enter_repr(dict) {
+        return vm.heap.alloc_str_ascii("{...}");
+    }
+    let text = repr_entries(vm, dict);
+    vm.leave_repr(dict);
+    text?.finish(vm)
 }
 
-pub fn get_item(_vm: &mut Vm, _dict: Value, _key: Value) -> Result<Value, Raised> {
-    Err(Raised::not_supported("reading from a 'dict'"))
+fn repr_entries(vm: &mut Vm, dict: Value) -> Result<TextBuilder, Raised> {
+    let mut text = TextBuilder::new();
+    text.push(vm, "{")?;
+    let mut index = 0;
+    while let Some(entry) = next_entry::<Dict>(vm, dict, index)? {
+        if index > 0 {
+            text.push(vm, ", ")?;
+        }
+        index = entry.next;
+        vm.check_stop()?;
+        text.push_repr(vm, entry.key)?;
+        text.push(vm, ": ")?;
+        text.push_repr(vm, entry.item)?;
+    }
+    text.push(vm, "}")?;
+    Ok(text)
 }
 
-pub fn set_item(_vm: &mut Vm, _dict: Value, _key: Value, _item: Value) -> Result<(), Raised> {
-    Err(Raised::not_supported("changing a 'dict'"))
+pub fn contains(vm: &mut Vm, dict: Value, key: Value) -> Result<bool, Raised> {
+    let hash = vm.hash(key)?;
+    Ok(find::<Dict>(vm, dict, hash, key)?.is_some())
 }
 
-pub fn delete_item(_vm: &mut Vm, _dict: Value, _key: Value) -> Result<(), Raised> {
-    Err(Raised::not_supported("changing a 'dict'"))
+pub fn get_item(vm: &mut Vm, dict: Value, key: Value) -> Result<Value, Raised> {
+    if let Some(value) = get(vm, dict, key)? {
+        return Ok(value);
+    }
+    let is_exact = vm.type_of(dict) == TypeId::DICT;
+    if !is_exact
+        && let Some(name) = vm.find_symbol("__missing__")
+        && vm.types.lookup(vm.type_of(dict), name).is_some()
+    {
+        return Err(Raised::not_supported("'__missing__'"));
+    }
+    Err(key_error(vm, key))
 }
 
-pub fn view_iter(_vm: &mut Vm, _view: Value) -> Result<Value, Raised> {
-    Err(Raised::not_supported("iterating over a view of a 'dict'"))
+/// The message of a `KeyError` is the `repr` of the key.
+#[cold]
+pub fn key_error(vm: &mut Vm, key: Value) -> Raised {
+    match vm.repr(key) {
+        Ok(text) => {
+            let text = vm.heap.str(text).map_or("", |text| text.as_str());
+            Raised::new(ErrorKind::KeyError, text)
+        }
+        Err(raised) => raised,
+    }
 }
 
-pub fn view_contains(_vm: &mut Vm, _view: Value, _item: Value) -> Result<bool, Raised> {
-    Err(Raised::not_supported("searching in a view of a 'dict'"))
+pub fn set_item(vm: &mut Vm, dict: Value, key: Value, item: Value) -> Result<(), Raised> {
+    let hash = vm.hash(key)?;
+    insert::<Dict>(vm, dict, hash, key, item)
 }
 
-pub fn repr_view(_vm: &mut Vm, _view: Value) -> Result<Value, Raised> {
-    Err(Raised::not_supported("the repr of a view of a 'dict'"))
+pub fn delete_item(vm: &mut Vm, dict: Value, key: Value) -> Result<(), Raised> {
+    let hash = vm.hash(key)?;
+    let Some(index) = find::<Dict>(vm, dict, hash, key)? else {
+        return Err(key_error(vm, key));
+    };
+    vm.object_mut::<Dict>(dict)?.table.remove(index);
+    Ok(())
+}
+
+pub fn view_iter(vm: &mut Vm, view: Value) -> Result<Value, Raised> {
+    let &DictView { dict, part } = vm.object(view)?;
+    iterator(vm, dict, part)
+}
+
+/// `in` for the keys and the items. For the values, `protocol.rs` looks at each of them.
+pub fn view_contains(vm: &mut Vm, view: Value, item: Value) -> Result<bool, Raised> {
+    let &DictView { dict, part } = vm.object(view)?;
+    if part == DictPart::Keys {
+        return contains(vm, dict, item);
+    }
+    let Some(&[key, value]) = vm.tuple(item) else {
+        return Ok(false);
+    };
+    let Some(found) = get(vm, dict, key)? else {
+        return Ok(false);
+    };
+    vm.equal(found, value)
+}
+
+pub fn repr_view(vm: &mut Vm, view: Value) -> Result<Value, Raised> {
+    if !vm.enter_repr(view) {
+        return vm.heap.alloc_str_ascii("...");
+    }
+    let text = repr_view_items(vm, view);
+    vm.leave_repr(view);
+    text?.finish(vm)
+}
+
+fn repr_view_items(vm: &mut Vm, view: Value) -> Result<TextBuilder, Raised> {
+    // Like in `CPython`, the list keeps what the view has now.
+    let items = list::from_iterable(vm, view)?;
+    let mut text = TextBuilder::new();
+    text.push(vm, vm.type_name(view))?;
+    text.push(vm, "(")?;
+    text.push_repr(vm, items)?;
+    text.push(vm, ")")?;
+    Ok(text)
 }

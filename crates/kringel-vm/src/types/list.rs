@@ -1,9 +1,14 @@
 //! `list`.
 
-use crate::error::Raised;
-use crate::heap::{IteratorState, List, TypeId};
-use crate::types::class::NEW_LATER;
-use crate::types::{Comparison, Operator, TypeSpec, methods};
+use std::mem;
+use std::ops::ControlFlow;
+
+use crate::error::{ErrorKind, Raised};
+use crate::heap::{IteratorState, List, Str, TypeId};
+use crate::native::{Args, NativeSpec, Parameters};
+use crate::types::int::IntRef;
+use crate::types::str::TextBuilder;
+use crate::types::{Comparison, Operator, Special, TypeSpec, methods, slice};
 use crate::value::Value;
 use crate::vm::Vm;
 
@@ -27,12 +32,268 @@ pub static TYPE: TypeSpec = TypeSpec {
         methods::RMUL,
         methods::IADD,
         methods::IMUL,
+        NativeSpec::new(
+            "__init__",
+            Parameters::positional(&["self", "iterable"]).optional(1),
+            init,
+        ),
+        NativeSpec::new(
+            "append",
+            Parameters::positional(&["self", "object"]),
+            |vm, args| {
+                append(vm, args.receiver(vm), args.required(vm, 1))?;
+                Ok(Value::NONE)
+            },
+        ),
     ],
-    new: Some(NEW_LATER),
+    // `__init__` reads the arguments.
+    new: Some(NativeSpec::new(
+        "__new__",
+        Parameters::positional(&["cls"]).rest().extra_keywords(),
+        |vm, args| {
+            let class = args.class(vm, TypeId::LIST)?;
+            let (items, is_sorting) = (Vec::new(), false);
+            Ok(vm.alloc_as(List { items, is_sorting }, class))
+        },
+    )),
     can_be_base: true,
     hashable: false,
     ..TypeSpec::built_in(TypeId::LIST)
 };
+
+/// Creates a list. Get large vectors with `Vm::reserve` and `try_reserve`.
+pub fn new(vm: &Vm, items: Vec<Value>) -> Value {
+    let is_sorting = false;
+    vm.heap.alloc(List { items, is_sorting })
+}
+
+/// `list.append(item)`
+pub fn append(vm: &mut Vm, list: Value, item: Value) -> Result<(), Raised> {
+    let object = vm.object_mut::<List>(list)?;
+    if object.items.len() == object.items.capacity() {
+        make_room(vm, list, 1)?;
+    }
+    items_mut(vm, list)?.push(item);
+    Ok(())
+}
+
+/// Gets memory for `more` items, and tells the heap about it.
+fn make_room(vm: &mut Vm, list: Value, more: usize) -> Result<(), Raised> {
+    let count = len(vm, list)?.saturating_add(more);
+    vm.reserve(count.saturating_mul(size_of::<Value>()))?;
+    let items = items_mut(vm, list)?;
+    let before = items.capacity();
+    let result = items.try_reserve(more);
+    let added = items.capacity().saturating_sub(before);
+    vm.heap.grew(added.saturating_mul(size_of::<Value>()));
+    result.map_err(|_| Raised::memory_error())
+}
+
+/// The items, to change them. Always use this, because a running `sort` must notice every
+/// change.
+pub fn items_mut(vm: &mut Vm, list: Value) -> Result<&mut Vec<Value>, Raised> {
+    let list = vm.object_mut::<List>(list)?;
+    list.is_sorting = false;
+    Ok(&mut list.items)
+}
+
+/// `list.extend(iterable)`
+///
+/// **A collection can happen inside.** Both values must be roots.
+pub fn extend(vm: &mut Vm, list: Value, iterable: Value) -> Result<(), Raised> {
+    fill(vm, list, iterable).map(drop)
+}
+
+/// Adds the items for `[*iterable]`. Like [`extend`], but with the error of a display.
+pub fn extend_display(vm: &mut Vm, list: Value, iterable: Value) -> Result<(), Raised> {
+    extend(vm, list, iterable).map_err(|raised| {
+        let has = |method| vm.special(iterable, method) != Value::UNSET;
+        if !raised.is(ErrorKind::TypeError) || has(Special::Iter) || has(Special::GetItem) {
+            return raised;
+        }
+        let name = vm.type_name(iterable);
+        Raised::type_error(format!("Value after * must be an iterable, not {name}"))
+    })
+}
+
+/// Adds all items and returns the list, which does not have to be a root here.
+fn fill(vm: &mut Vm, list: Value, iterable: Value) -> Result<Value, Raised> {
+    if let Some(items) = exact_items(vm, iterable) {
+        let count = items.len();
+        make_room(vm, list, count)?;
+        let old = len(vm, list)?;
+        // The list can be its own source, so the items cannot be copied at once.
+        for index in 0..count {
+            let item = exact_items(vm, iterable).and_then(|items| items.get(index).copied());
+            if let Some(item) = item {
+                items_mut(vm, list)?.push(item);
+            }
+        }
+        debug_assert_eq!(len(vm, list)?, old.saturating_add(count));
+        return Ok(list);
+    }
+    vm.fold(iterable, list, |vm, list, item| {
+        append(vm, list, item)?;
+        Ok(ControlFlow::Continue(list))
+    })
+}
+
+/// The items of an exact `list` or `tuple`. No program can change how it is iterated.
+pub fn exact_items(vm: &Vm, value: Value) -> Option<&[Value]> {
+    let list = vm.heap.get_exact::<List>(value);
+    list.map(|list| list.items.as_slice())
+        .or_else(|| vm.heap.tuple_exact(value))
+}
+
+/// `list(iterable)`
+///
+/// **A collection can happen inside.** The iterable must be a root.
+pub fn from_iterable(vm: &mut Vm, iterable: Value) -> Result<Value, Raised> {
+    let list = new(vm, Vec::new());
+    fill(vm, list, iterable)
+}
+
+/// `list.__init__`, which drops the old items.
+fn init(vm: &mut Vm, args: Args) -> Result<Value, Raised> {
+    let list = args.receiver(vm);
+    *items_mut(vm, list)? = Vec::new();
+    if let Some(iterable) = args.get(vm, 1) {
+        extend(vm, list, iterable)?;
+    }
+    Ok(Value::NONE)
+}
+
+impl Vm {
+    /// Sorts items like `sorted`. Equal items keep their order, also with `reverse`.
+    ///
+    /// So far it knows integers and strings, and no `key`.
+    pub fn sort(
+        &mut self,
+        mut items: Vec<Value>,
+        key: Option<Value>,
+        reverse: bool,
+    ) -> Result<Vec<Value>, Raised> {
+        if key.is_some() {
+            return Err(Raised::not_supported("sorting with a 'key'"));
+        }
+        // Equal items must keep their order after the second change of direction.
+        if reverse {
+            items.reverse();
+        }
+        let is_exact = |item: &Value| matches!(self.type_of(*item), TypeId::INT | TypeId::BOOL);
+        let small = |item: &Value| match self.as_int(*item) {
+            Some(IntRef::Small(number)) if is_exact(item) => Some(number),
+            _ => None,
+        };
+        let text = |item: &Value| self.heap.str_exact(*item).map(Str::as_str);
+        if items.iter().all(|item| small(item).is_some()) {
+            items.sort_by_key(small);
+        } else if items.iter().all(|item| text(item).is_some()) {
+            items.sort_by(|left, right| text(left).cmp(&text(right)));
+        } else if items.len() > 1 {
+            return Err(Raised::not_supported("sorting these values"));
+        }
+        if reverse {
+            items.reverse();
+        }
+        Ok(items)
+    }
+}
+
+/// `sorted(iterable)`
+///
+/// **A collection can happen inside.** The iterable must be a root.
+pub fn sorted(
+    vm: &mut Vm,
+    iterable: Value,
+    key: Option<Value>,
+    reverse: bool,
+) -> Result<Value, Raised> {
+    let list = from_iterable(vm, iterable)?;
+    let items = mem::take(items_mut(vm, list)?);
+    let items = vm.sort(items, key, reverse)?;
+    *items_mut(vm, list)? = items;
+    Ok(list)
+}
+
+/// Reads the items of a value whose type the caller has checked.
+pub type ReadItems = fn(&Vm, Value) -> &[Value];
+
+fn items(vm: &Vm, list: Value) -> &[Value] {
+    vm.heap
+        .get::<List>(list)
+        .map_or(&[], |list| list.items.as_slice())
+}
+
+/// Compares two lists or two tuples: the first items that differ decide.
+///
+/// The comparison of two items can change a list, so this reads each item again.
+pub fn compare_items(
+    vm: &mut Vm,
+    op: Comparison,
+    left: Value,
+    right: Value,
+    items: ReadItems,
+) -> Result<bool, Raised> {
+    let mut index = 0_usize;
+    loop {
+        let pair = items(vm, left).get(index).zip(items(vm, right).get(index));
+        let Some((&left_item, &right_item)) = pair else {
+            break;
+        };
+        vm.check_stop()?;
+        if !vm.equal(left_item, right_item)? {
+            return match op {
+                Comparison::Eq => Ok(false),
+                Comparison::Ne => Ok(true),
+                _ => {
+                    let answer = vm.compare(op, left_item, right_item)?;
+                    vm.truth(answer)
+                }
+            };
+        }
+        index = index.saturating_add(1);
+    }
+    let order = items(vm, left).len().cmp(&items(vm, right).len());
+    Ok(op.accepts(order))
+}
+
+/// `item in container` for a list or a tuple.
+pub fn contains_item(
+    vm: &mut Vm,
+    container: Value,
+    item: Value,
+    items: ReadItems,
+) -> Result<bool, Raised> {
+    let mut index = 0_usize;
+    while let Some(&candidate) = items(vm, container).get(index) {
+        vm.check_stop()?;
+        if vm.equal(candidate, item)? {
+            return Ok(true);
+        }
+        index = index.saturating_add(1);
+    }
+    Ok(false)
+}
+
+/// Writes the items of a list or a tuple with commas in between.
+pub fn write_items(
+    vm: &mut Vm,
+    text: &mut TextBuilder,
+    container: Value,
+    items: ReadItems,
+) -> Result<(), Raised> {
+    let mut index = 0_usize;
+    while let Some(&item) = items(vm, container).get(index) {
+        vm.check_stop()?;
+        if index > 0 {
+            text.push(vm, ", ")?;
+        }
+        text.push_repr(vm, item)?;
+        index = index.saturating_add(1);
+    }
+    Ok(())
+}
 
 pub fn len(vm: &Vm, value: Value) -> Result<usize, Raised> {
     Ok(vm.object::<List>(value)?.items.len())
@@ -45,14 +306,19 @@ pub fn iter(vm: &Vm, list: Value) -> Result<Value, Raised> {
 
 pub fn compare(
     vm: &mut Vm,
-    _op: Comparison,
+    op: Comparison,
     left: Value,
     right: Value,
 ) -> Result<Option<bool>, Raised> {
     if !(vm.heap.get::<List>(left).is_some() && vm.heap.get::<List>(right).is_some()) {
         return Ok(None);
     }
-    Err(Raised::not_supported("comparing a 'list'"))
+    let has_other_length = len(vm, left)? != len(vm, right)?;
+    match op {
+        Comparison::Eq if has_other_length => Ok(Some(false)),
+        Comparison::Ne if has_other_length => Ok(Some(true)),
+        _ => compare_items(vm, op, left, right, items).map(Some),
+    }
 }
 
 /// Returns `None` where `CPython` does not support the operands either.
@@ -88,22 +354,50 @@ pub fn in_place(
     Err(Raised::not_supported("changing a 'list' with an operator"))
 }
 
-pub fn repr(_vm: &mut Vm, _list: Value) -> Result<Value, Raised> {
-    Err(Raised::not_supported("the repr of a 'list'"))
+pub fn repr(vm: &mut Vm, list: Value) -> Result<Value, Raised> {
+    if !vm.enter_repr(list) {
+        return vm.heap.alloc_str_ascii("[...]");
+    }
+    let mut text = TextBuilder::new();
+    let result = text
+        .push(vm, "[")
+        .and_then(|()| write_items(vm, &mut text, list, items))
+        .and_then(|()| text.push(vm, "]"));
+    vm.leave_repr(list);
+    result?;
+    text.finish(vm)
 }
 
-pub fn contains(_vm: &mut Vm, _list: Value, _item: Value) -> Result<bool, Raised> {
-    Err(Raised::not_supported("searching in a 'list'"))
+pub fn contains(vm: &mut Vm, list: Value, item: Value) -> Result<bool, Raised> {
+    contains_item(vm, list, item, items)
 }
 
-pub fn get_item(_vm: &mut Vm, _list: Value, _key: Value) -> Result<Value, Raised> {
-    Err(Raised::not_supported("reading from a 'list'"))
+pub fn get_item(vm: &mut Vm, list: Value, key: Value) -> Result<Value, Raised> {
+    let index = slice::item_index(vm, key, "list")?;
+    let items = items(vm, list);
+    let item = slice::position(index, items.len()).and_then(|index| items.get(index));
+    item.copied()
+        .ok_or_else(|| Raised::new(ErrorKind::IndexError, "list index out of range"))
 }
 
-pub fn set_item(_vm: &mut Vm, _list: Value, _key: Value, _item: Value) -> Result<(), Raised> {
-    Err(Raised::not_supported("changing a 'list'"))
+/// Finds the item that an assignment or `del` changes.
+fn target(vm: &mut Vm, list: Value, key: Value) -> Result<usize, Raised> {
+    let index = slice::item_index(vm, key, "list")?;
+    slice::position(index, len(vm, list)?)
+        .ok_or_else(|| Raised::new(ErrorKind::IndexError, "list assignment index out of range"))
 }
 
-pub fn delete_item(_vm: &mut Vm, _list: Value, _key: Value) -> Result<(), Raised> {
-    Err(Raised::not_supported("changing a 'list'"))
+pub fn set_item(vm: &mut Vm, list: Value, key: Value, item: Value) -> Result<(), Raised> {
+    let index = target(vm, list, key)?;
+    if let Some(place) = items_mut(vm, list)?.get_mut(index) {
+        *place = item;
+    }
+    Ok(())
+}
+
+pub fn delete_item(vm: &mut Vm, list: Value, key: Value) -> Result<(), Raised> {
+    // The position is inside the list, so this does not panic.
+    let index = target(vm, list, key)?;
+    items_mut(vm, list)?.remove(index);
+    Ok(())
 }
