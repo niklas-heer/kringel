@@ -29,7 +29,6 @@ const MISSING_BUILT_INS: &[&str] = &[
     "ConnectionResetError",
     "DeprecationWarning",
     "EOFError",
-    "Ellipsis",
     "EncodingWarning",
     "EnvironmentError",
     "Exception",
@@ -53,7 +52,6 @@ const MISSING_BUILT_INS: &[&str] = &[
     "ModuleNotFoundError",
     "NameError",
     "NotADirectoryError",
-    "NotImplemented",
     "NotImplementedError",
     "OSError",
     "OverflowError",
@@ -89,7 +87,6 @@ const MISSING_BUILT_INS: &[&str] = &[
     "__builtins__",
     "__cached__",
     "__debug__",
-    "__doc__",
     "__file__",
     "__import__",
     "__loader__",
@@ -102,73 +99,42 @@ const MISSING_BUILT_INS: &[&str] = &[
     "any",
     "ascii",
     "bin",
-    "bool",
     "breakpoint",
     "bytearray",
-    "bytes",
-    "callable",
     "chr",
-    "classmethod",
     "compile",
     "complex",
     "copyright",
     "credits",
     "delattr",
-    "dict",
     "dir",
     "divmod",
-    "enumerate",
     "eval",
     "exec",
     "exit",
-    "filter",
-    "float",
     "format",
-    "frozenset",
     "getattr",
     "globals",
     "hasattr",
-    "hash",
     "help",
     "hex",
     "id",
     "input",
-    "int",
-    "isinstance",
     "issubclass",
-    "iter",
-    "len",
     "license",
-    "list",
     "locals",
-    "map",
     "max",
     "memoryview",
     "min",
-    "next",
-    "object",
     "oct",
     "open",
     "ord",
     "pow",
-    "property",
     "quit",
-    "range",
-    "repr",
-    "reversed",
     "round",
-    "set",
     "setattr",
-    "slice",
-    "sorted",
-    "staticmethod",
-    "str",
     "sum",
-    "super",
-    "tuple",
-    "type",
     "vars",
-    "zip",
 ];
 
 #[cfg(test)]
@@ -188,7 +154,13 @@ mod tests {
         const SCRIPT: &str = "
 import builtins
 names = set(dir(builtins)) | set(globals()) | {'__file__', '__cached__'}
-print(*sorted(names - {'builtins', 'print', '__name__', 'None', 'True', 'False'}))
+here = '''
+    None True False __doc__ __name__ builtins
+    Ellipsis NotImplemented bool bytes callable classmethod dict enumerate filter float
+    frozenset hash int isinstance iter len list map next object print property range repr
+    reversed set slice sorted staticmethod str super tuple type zip
+'''
+print(*sorted(names - set(here.split())))
 ";
         let output = Command::new("python3.12")
             .args(["-I", "-c", SCRIPT])

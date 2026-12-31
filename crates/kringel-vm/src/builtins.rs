@@ -1,90 +1,120 @@
 //! The built-in functions.
 
-use std::borrow::Cow;
-use std::fmt::Write as _;
-use std::io::{self, Write};
+use std::io;
 
 use crate::error::{ErrorKind, Raised};
-use crate::heap::{Function, Heap, NativeFunction};
-use crate::int::int_to_string;
-use crate::interpreter::{Codes, unset_error};
+use crate::heap::{IteratorState, Type, TypeId};
+use crate::native::{Args, NativeSpec, Parameters};
+use crate::types::Special;
 use crate::value::Value;
+use crate::vm::Vm;
 
-/// A function that is written in Rust.
-pub struct BuiltInFunction {
-    pub name: &'static str,
-    pub code: BuiltInCode,
+/// `heap/objects.rs` knows a [`NativeSpec`] by this name.
+pub use crate::native::NativeSpec as BuiltInFunction;
+
+pub static BUILT_INS: [NativeSpec; 9] = [
+    NativeSpec::new("print", Parameters::NONE.rest(), print),
+    NativeSpec::new("len", OBJECT, |vm, args| {
+        let length = vm.len(args.required(vm, 0))?;
+        Ok(vm.int(length))
+    }),
+    NativeSpec::new(
+        "iter",
+        Parameters::positional(&["object", "sentinel"]).optional(1),
+        iter,
+    ),
+    NativeSpec::new(
+        "next",
+        Parameters::positional(&["iterator", "default"]).optional(1),
+        next,
+    ),
+    NativeSpec::new("repr", OBJECT, |vm, args| vm.repr(args.required(vm, 0))),
+    NativeSpec::new("hash", OBJECT, |vm, args| {
+        let hash = vm.hash(args.required(vm, 0))?;
+        Ok(vm.int(hash))
+    }),
+    NativeSpec::new(
+        "sorted",
+        Parameters::positional(&["iterable"]).keyword_only(&["key", "reverse"]),
+        |_, _| Err(Raised::not_supported("'sorted'")),
+    ),
+    NativeSpec::new(
+        "isinstance",
+        Parameters::positional(&["object", "class_or_tuple"]),
+        |vm, args| {
+            let (object, class) = (args.required(vm, 0), args.required(vm, 1));
+            is_instance(vm, object, class).map(Value::bool)
+        },
+    ),
+    NativeSpec::new("callable", OBJECT, |vm, args| {
+        Ok(Value::bool(is_callable(vm, args.required(vm, 0))))
+    }),
+];
+
+const OBJECT: Parameters = Parameters::positional(&["object"]);
+
+impl Vm {
+    /// Gives programs the built-in functions and constants. `types/mod.rs` does the same
+    /// for the types.
+    pub fn set_up_built_ins(&mut self) -> Result<(), Raised> {
+        for spec in &BUILT_INS {
+            self.add_function(spec)?;
+        }
+        for (name, value) in [
+            ("NotImplemented", Value::NOT_IMPLEMENTED),
+            ("Ellipsis", Value::ELLIPSIS),
+        ] {
+            let name = self.intern(name);
+            self.interpreter.set_built_in(name, value)?;
+        }
+        Ok(())
+    }
 }
 
-/// The code of a built-in function. It gets the arguments of the call.
-pub type BuiltInCode = fn(&mut Context<'_>, &[Value]) -> Result<Value, Raised>;
-
-/// The parts of the engine that a built-in function can use.
-pub struct Context<'engine> {
-    pub heap: &'engine Heap,
-    pub codes: &'engine Codes,
-    pub output: &'engine mut dyn Write,
-}
-
-pub static BUILT_INS: [BuiltInFunction; 1] = [BuiltInFunction {
-    name: "print",
-    code: print,
-}];
-
-fn print(context: &mut Context<'_>, arguments: &[Value]) -> Result<Value, Raised> {
+fn print(vm: &mut Vm, args: Args) -> Result<Value, Raised> {
     let mut line = String::new();
-    let mut result = Ok(Value::NONE);
-    for (index, &argument) in arguments.iter().enumerate() {
+    for index in 0..args.rest_len() {
         if index > 0 {
             line.push(' ');
         }
-        match to_text(context, argument) {
-            Ok(text) => line.push_str(&text),
-            Err(error) => {
+        let value = args.rest(vm, index).unwrap_or(Value::NONE);
+        if !is_simple(vm.type_of(value)) {
+            // Its `__str__` can print too.
+            write(vm, &line)?;
+            line.clear();
+        }
+        match vm.str(value) {
+            Ok(text) => line.push_str(vm.heap.str(text).map_or("", |text| text.as_str())),
+            Err(raised) => {
                 // CPython has already written the arguments before this one.
-                result = Err(error);
-                break;
+                write(vm, &line)?;
+                return Err(raised);
             }
         }
     }
-    if result.is_ok() {
-        line.push('\n');
-    }
-    context
-        .output
-        .write_all(line.as_bytes())
-        .map_err(|error| write_error(&error))?;
-    result
+    line.push('\n');
+    write(vm, &line)?;
+    Ok(Value::NONE)
 }
 
-/// Converts a value like `str()` in Python.
-fn to_text<'text>(context: &'text Context<'_>, value: Value) -> Result<Cow<'text, str>, Raised> {
-    let heap = context.heap;
-    if let Some(text) = heap.str(value) {
-        return Ok(text.as_str().into());
+/// Whether `str` runs no other code for an object with exactly this type.
+const fn is_simple(id: TypeId) -> bool {
+    matches!(
+        id,
+        TypeId::NONE | TypeId::BOOL | TypeId::INT | TypeId::FLOAT | TypeId::STR
+    )
+}
+
+fn write(vm: &mut Vm, text: &str) -> Result<(), Raised> {
+    if text.is_empty() {
+        return Ok(());
     }
-    if let Some(function) = heap.get::<Function>(value) {
-        let mut text = format!("<function {}", context.codes.name(function.code));
-        if let Some(object) = value.as_heap_pointer() {
-            // Writing to a string cannot fail.
-            let _ = write!(text, " at {:#x}", object.addr());
-        }
-        text.push('>');
-        return Ok(text.into());
-    }
-    if let Some(function) = heap.get::<NativeFunction>(value) {
-        return Ok(format!("<built-in function {}>", function.function.name).into());
-    }
-    match value {
-        Value::UNSET => Err(unset_error()),
-        Value::NONE => Ok("None".into()),
-        Value::FALSE => Ok("False".into()),
-        Value::TRUE => Ok("True".into()),
-        _ => int_to_string(heap, value).map(Cow::Owned),
-    }
+    let result = vm.output().write_all(text.as_bytes());
+    result.map_err(|error| write_error(&error))
 }
 
 /// Describes a failed write like `CPython`.
+#[cold]
 fn write_error(error: &io::Error) -> Raised {
     let kind = if error.kind() == io::ErrorKind::BrokenPipe {
         ErrorKind::BrokenPipeError
@@ -101,17 +131,57 @@ fn write_error(error: &io::Error) -> Raised {
     Raised::new(kind, message)
 }
 
-#[cfg(test)]
-mod tests {
-    use kringel_bytecode::is_missing_built_in;
+/// `iter(object)`, or `iter(function, sentinel)`, which calls the function until it
+/// returns the sentinel.
+fn iter(vm: &mut Vm, args: Args) -> Result<Value, Raised> {
+    let object = args.required(vm, 0);
+    let Some(sentinel) = args.get(vm, 1) else {
+        return vm.iter(object);
+    };
+    if !is_callable(vm, object) {
+        return Err(Raised::type_error("iter(v, w): v must be callable"));
+    }
+    let function = object;
+    let state = IteratorState::Callable { function, sentinel };
+    Ok(vm.heap.alloc_iterator(state))
+}
 
-    use super::BUILT_INS;
+fn next(vm: &mut Vm, args: Args) -> Result<Value, Raised> {
+    let item = vm.next(args.required(vm, 0))?;
+    let item = item.or_else(|| args.get(vm, 1));
+    item.ok_or_else(|| Raised::new(ErrorKind::StopIteration, ""))
+}
 
-    /// The compiler would reject such a name, although the engine has it.
-    #[test]
-    fn no_built_in_is_also_listed_as_missing() {
-        for function in &BUILT_INS {
-            assert!(!is_missing_built_in(function.name), "{}", function.name);
+/// Searches nested tuples from left to right, so a wrong entry after a match does not
+/// matter.
+fn is_instance(vm: &mut Vm, object: Value, class: Value) -> Result<bool, Raised> {
+    if let Some(class) = vm.heap.get::<Type>(class) {
+        return Ok(vm.is_instance(object, class.id));
+    }
+    if vm.tuple(class).is_none() {
+        return Err(Raised::type_error(
+            "isinstance() arg 2 must be a type, a tuple of types, or a union",
+        ));
+    }
+    vm.with_stack(|vm| {
+        let mut index = 0_usize;
+        while let Some(&entry) = vm.tuple(class).and_then(|classes| classes.get(index)) {
+            if is_instance(vm, object, entry)? {
+                return Ok(true);
+            }
+            index = index.saturating_add(1);
         }
+        Ok(false)
+    })
+}
+
+fn is_callable(vm: &Vm, value: Value) -> bool {
+    match vm.type_of(value) {
+        TypeId::FUNCTION
+        | TypeId::BUILT_IN_FUNCTION
+        | TypeId::METHOD_DESCRIPTOR
+        | TypeId::BOUND_METHOD
+        | TypeId::STATIC_METHOD => true,
+        _ => vm.special(value, Special::Call) != Value::UNSET,
     }
 }
