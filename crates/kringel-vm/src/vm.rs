@@ -392,11 +392,33 @@ impl Vm {
         self.heap.get(value).ok_or_else(wrong_object)
     }
 
-    /// Like [`Vm::object`], to change it. If the object owns memory, the caller compares
-    /// its `owned_bytes` before and after, and passes the growth to `Heap::grew`.
+    /// Like [`Vm::object`], to change it. If the object can gain memory by that, use
+    /// [`Vm::change`].
     #[inline]
     pub fn object_mut<T: HeapType>(&mut self, value: Value) -> Result<&mut T, Raised> {
         self.heap.get_mut(value).ok_or_else(wrong_object)
+    }
+
+    /// Changes an object with a Rust type. If it gains memory, this tells the heap.
+    ///
+    /// ```ignore
+    /// vm.change(list, |list: &mut List| list.items.push(item))?;
+    /// ```
+    ///
+    /// `body` cannot use the engine. Prepare everything that it needs before.
+    pub fn change<T: HeapType, R>(
+        &mut self,
+        value: Value,
+        body: impl FnOnce(&mut T) -> R,
+    ) -> Result<R, Raised> {
+        let object = self.object_mut::<T>(value)?;
+        let before = object.owned_bytes();
+        let result = body(object);
+        let grown = object.owned_bytes().saturating_sub(before);
+        if grown > 0 {
+            self.heap.grew(grown);
+        }
+        Ok(result)
     }
 
     /// Creates an exact `int`.
@@ -404,6 +426,12 @@ impl Vm {
     pub fn int(&self, number: impl TryInto<i64> + Into<BigInt> + Copy) -> Value {
         let small = number.try_into().ok().and_then(Value::small_int);
         small.unwrap_or_else(|| self.heap.alloc::<BigInt>(number.into()))
+    }
+
+    /// Creates an exact `int` from the result of a calculation.
+    pub fn big_int(&self, number: BigInt) -> Value {
+        let small = i64::try_from(&number).ok().and_then(Value::small_int);
+        small.unwrap_or_else(|| self.heap.alloc(number))
     }
 }
 

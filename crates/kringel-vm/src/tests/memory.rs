@@ -319,3 +319,23 @@ fn a_special_method_can_disappear_while_it_runs() {
     assert!(result.is_err());
     assert_at_rest(&vm);
 }
+
+#[test]
+fn a_change_counts_the_new_memory() {
+    let (mut vm, _) = new_vm(false);
+    let items = list(&vm, vec![]);
+    let before = vm.heap.bytes();
+    let length = vm.change(items, |list: &mut List| {
+        list.items.resize(100, int(0));
+        list.items.len()
+    });
+    assert_eq!(length, Ok(100));
+    let capacity = vm.object::<List>(items).unwrap().items.capacity();
+    let grown = capacity.strict_mul(size_of::<Value>());
+    assert_eq!(vm.heap.bytes(), before.strict_add(grown));
+    // Less memory counts only at the next collection.
+    let shrink = |list: &mut List| list.items = Vec::new();
+    vm.change(items, shrink).unwrap();
+    assert_eq!(vm.heap.bytes(), before.strict_add(grown));
+    assert!(vm.change(int(1), shrink).is_err());
+}

@@ -1,8 +1,10 @@
 //! Operations on all values, such as `len` and `==`. The messages come from `CPython` 3.12.
 
+use num_bigint::BigInt;
+
 use super::*;
 use crate::error::ErrorKind;
-use crate::types::{Comparison, Operator, Special, UnaryOperator};
+use crate::types::{Comparison, Operator, Special, UnaryOperator, methods};
 
 /// Returns the entry of the class that is stored as `result`.
 fn give_result(vm: &mut Vm, args: Args) -> Result<Value, Raised> {
@@ -232,7 +234,7 @@ fn containment() {
 #[test]
 fn hashes() {
     let (mut vm, _) = new_vm(true);
-    let big = |vm: &Vm, power: u32| vm.int(num_bigint::BigInt::from(2).pow(power).clone_small());
+    let big = |vm: &Vm, power: u32| vm.int(BigInt::from(2).pow(power).clone_small());
     for (value, expected) in [
         (int(5), 5),
         (int(-1), -2),
@@ -278,7 +280,7 @@ trait CloneSmall {
     fn clone_small(self) -> u64;
 }
 
-impl CloneSmall for num_bigint::BigInt {
+impl CloneSmall for BigInt {
     fn clone_small(self) -> u64 {
         self.try_into().unwrap()
     }
@@ -729,7 +731,7 @@ fn integers() {
 fn numbers_of_subclasses() {
     let (mut vm, _) = new_vm(true);
     let class = class(&mut vm, "I", TypeId::INT, &[]);
-    let five = vm.alloc_as(num_bigint::BigInt::from(5), class);
+    let five = vm.alloc_as(BigInt::from(5), class);
     assert_eq!(vm.index(five), Ok(int(5)));
     assert_eq!(vm.hash(five), Ok(5));
     assert_eq!(vm.truth(five), Ok(true));
@@ -807,4 +809,219 @@ fn an_object_has_a_largest_size() {
     assert_eq!(vm.reserve(0xFFFF_FFFF), Ok(()));
     let error = vm.reserve(usize::MAX).unwrap_err();
     assert!(error.is(ErrorKind::MemoryError));
+}
+
+/// Returns an object of a new class with this base, whose special methods return these.
+fn number(vm: &mut Vm, base: TypeId, methods: &[(&str, Value)]) -> TypeId {
+    let mut attributes = Vec::new();
+    for &(name, result) in methods {
+        let give = match name {
+            "__int__" => native!("__int__", ANY, |vm, args| stored(vm, args, "int")),
+            "__float__" => native!("__float__", ANY, |vm, args| stored(vm, args, "float")),
+            _ => native!("__index__", ANY, |vm, args| stored(vm, args, "index")),
+        };
+        attributes.push((name, method(vm, give)));
+        attributes.push((name.trim_matches('_'), result));
+    }
+    class(vm, "C", base, &attributes)
+}
+
+fn stored(vm: &mut Vm, args: Args, name: &str) -> Result<Value, Raised> {
+    let name = vm.intern(name);
+    vm.get_attr(args.rest(vm, 0).unwrap(), name)
+}
+
+#[test]
+fn conversions_to_int() {
+    let (mut vm, _) = new_vm(true);
+    let a = text(&vm, "a");
+    let plain = object(&mut vm, &[]);
+    let huge = vm.big_int(BigInt::from(1) << 70_u32);
+    let subclass = class(&mut vm, "I", TypeId::INT, &[]);
+    let nine = vm.alloc_as(BigInt::from(9), subclass);
+    let own_int = number(&mut vm, TypeId::INT, &[("__int__", int(8))]);
+    let own_int = vm.alloc_as(BigInt::from(3), own_int);
+    let subclass = class(&mut vm, "F", TypeId::FLOAT, &[]);
+    let float = vm.alloc_as(crate::heap::Float { value: -3.5 }, subclass);
+    let with = |vm: &mut Vm, methods: &[(&str, Value)]| {
+        let class = number(vm, TypeId::OBJECT, methods);
+        instance(vm, class)
+    };
+    let argument = "TypeError: int() argument must be a string, a bytes-like object or a real \
+                    number, not";
+    for (value, expected) in [
+        (Value::float(1.9), "1".to_owned()),
+        (Value::float(-1.9), "-1".to_owned()),
+        (Value::float(1e20), "100000000000000000000".to_owned()),
+        (
+            Value::float(-9_007_199_254_740_994.0),
+            "-9007199254740994".to_owned(),
+        ),
+        (
+            Value::float(f64::NAN),
+            "ValueError: cannot convert float NaN to integer".to_owned(),
+        ),
+        (
+            Value::float(f64::INFINITY),
+            "OverflowError: cannot convert float infinity to integer".to_owned(),
+        ),
+        (Value::TRUE, "1".to_owned()),
+        (Value::NONE, format!("{argument} 'NoneType'")),
+        (a, format!("{argument} 'str'")),
+        (plain, format!("{argument} 'C'")),
+        (nine, "9".to_owned()),
+        (own_int, "8".to_owned()),
+        (float, "-3".to_owned()),
+        (
+            with(&mut vm, &[("__int__", huge)]),
+            "1180591620717411303424".to_owned(),
+        ),
+        (with(&mut vm, &[("__int__", Value::TRUE)]), "1".to_owned()),
+        (with(&mut vm, &[("__int__", nine)]), "9".to_owned()),
+        (
+            with(&mut vm, &[("__int__", a), ("__index__", int(3))]),
+            "TypeError: __int__ returned non-int (type str)".to_owned(),
+        ),
+        (with(&mut vm, &[("__index__", int(7))]), "7".to_owned()),
+        (
+            with(&mut vm, &[("__index__", a)]),
+            "TypeError: __index__ returned non-int (type str)".to_owned(),
+        ),
+        (
+            with(&mut vm, &[("__float__", Value::float(1.5))]),
+            format!("{argument} 'C'"),
+        ),
+    ] {
+        let result = vm.to_int(value);
+        if let Ok(result) = result {
+            assert_eq!(vm.type_of(result), TypeId::INT);
+        }
+        assert_eq!(show(&mut vm, result), expected);
+    }
+}
+
+#[test]
+fn conversions_to_float() {
+    let (mut vm, _) = new_vm(true);
+    let power =
+        |vm: &Vm, exponent: u32, more: i64| vm.big_int((BigInt::from(1) << exponent) + more);
+    let largest: BigInt = (BigInt::from(1) << 1024_u32) - (BigInt::from(1) << 970_u32);
+    let too_large = vm.big_int(largest.clone());
+    let largest = vm.big_int(largest - 1);
+    let class_of_f = class(&mut vm, "F", TypeId::FLOAT, &[]);
+    let subclass = vm.alloc_as(crate::heap::Float { value: 1.5 }, class_of_f);
+    let own_float = number(&mut vm, TypeId::INT, &[("__float__", Value::float(9.5))]);
+    let own_float = vm.alloc_as(BigInt::from(3), own_float);
+    let with = |vm: &mut Vm, name, value| {
+        let class = number(vm, TypeId::OBJECT, &[(name, value)]);
+        instance(vm, class)
+    };
+    for (value, expected) in [
+        (int(1), 1.0),
+        (int(-5), -5.0),
+        (Value::TRUE, 1.0),
+        (Value::float(2.5), 2.5),
+        (subclass, 1.5),
+        (own_float, 9.5),
+        (largest, f64::MAX),
+        (power(&vm, 1023, 0), 8.988_465_674_311_58e307),
+        // The middle between two numbers goes to the even one, but only the exact middle.
+        (power(&vm, 53, 1), 9_007_199_254_740_992.0),
+        (power(&vm, 53, 3), 9_007_199_254_740_996.0),
+        (
+            power(&vm, 100, 1 << 47),
+            1_267_650_600_228_229_401_496_703_205_376.0,
+        ),
+        (
+            vm.big_int((BigInt::from(1) << 100_u32) + (1_i64 << 47) + 1),
+            1_267_650_600_228_229_682_971_679_916_032.0,
+        ),
+        (with(&mut vm, "__float__", Value::float(2.5)), 2.5),
+        (with(&mut vm, "__float__", subclass), 1.5),
+        (with(&mut vm, "__index__", int(7)), 7.0),
+    ] {
+        assert_eq!(vm.to_float(value).map(f64::to_bits), Ok(expected.to_bits()));
+    }
+    let a = text(&vm, "a");
+    let overflow = "OverflowError: int too large to convert to float";
+    let argument = "TypeError: float() argument must be a string or a real number, not";
+    for (value, expected) in [
+        (too_large, overflow.to_owned()),
+        (power(&vm, 5000, 0), overflow.to_owned()),
+        (with(&mut vm, "__index__", too_large), overflow.to_owned()),
+        (Value::NONE, format!("{argument} 'NoneType'")),
+        (with(&mut vm, "__int__", int(3)), format!("{argument} 'C'")),
+        (
+            with(&mut vm, "__float__", int(1)),
+            "TypeError: C.__float__ returned non-float (type int)".to_owned(),
+        ),
+        (
+            with(&mut vm, "__index__", a),
+            "TypeError: __index__ returned non-int (type str)".to_owned(),
+        ),
+    ] {
+        let result = vm.to_float(value).map(Value::float);
+        assert_eq!(show(&mut vm, result), expected);
+    }
+}
+
+#[test]
+fn a_key_error_shows_the_key() {
+    let (mut vm, _) = new_vm(true);
+    let error = Raised::key_error(&mut vm, int(5));
+    assert_eq!(show(&mut vm, Err(error)), "KeyError: 5");
+    let broken = returns(&mut vm, "__repr__", int(1));
+    let error = Raised::key_error(&mut vm, broken);
+    let expected = type_error("__repr__ returned non-string (type int)");
+    assert_eq!(show(&mut vm, Err(error)), expected);
+}
+
+#[test]
+fn errors_belong_to_groups() {
+    use ErrorKind::{
+        ArithmeticError, BaseException, Exception, IndexError, KeyError, KeyboardInterrupt,
+        LookupError, OverflowError, RecursionError, RuntimeError, UnicodeDecodeError, ValueError,
+    };
+    for (error, class, expected) in [
+        (KeyError, LookupError, true),
+        (IndexError, LookupError, true),
+        (LookupError, IndexError, false),
+        (IndexError, KeyError, false),
+        (OverflowError, ArithmeticError, true),
+        (RecursionError, RuntimeError, true),
+        (UnicodeDecodeError, ValueError, true),
+        (UnicodeDecodeError, Exception, true),
+        (KeyboardInterrupt, Exception, false),
+        (KeyboardInterrupt, BaseException, true),
+        (BaseException, BaseException, true),
+    ] {
+        assert_eq!(
+            Raised::new(error, "").is(class),
+            expected,
+            "{error:?} {class:?}"
+        );
+    }
+    assert!(!Raised::Stopped.is(BaseException));
+}
+
+/// The types of numbers will list these. `vm.to_int` asks them for a subclass, so they must
+/// not ask back.
+#[test]
+fn the_shared_conversions_work_on_every_number() {
+    static METHODS: [NativeSpec; 3] = [methods::INT, methods::FLOAT, methods::INDEX];
+    let (mut vm, _) = new_vm(true);
+    let subclass = class(&mut vm, "F", TypeId::FLOAT, &[]);
+    let float = vm.alloc_as(crate::heap::Float { value: 2.5 }, subclass);
+    let [to_int, to_float, index] = METHODS.each_ref().map(|code| function(&vm, code));
+    for (method, value, expected) in [
+        (to_int, int(5), int(5)),
+        (to_int, Value::TRUE, int(1)),
+        (to_int, float, int(2)),
+        (to_float, float, Value::float(2.5)),
+        (to_float, int(5), Value::float(5.0)),
+        (index, Value::TRUE, int(1)),
+    ] {
+        assert_eq!(vm.call(method, &[value]), Ok(expected));
+    }
+    assert!(vm.call(index, &[float]).is_err());
 }

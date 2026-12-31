@@ -15,6 +15,8 @@
 
 use std::fmt::Write;
 
+use num_bigint::{BigInt, Sign};
+
 use crate::error::{ErrorKind, Raised};
 use crate::heap::{Float, IteratorState, Type, TypeId};
 use crate::types::int::IntRef;
@@ -969,6 +971,10 @@ impl Vm {
 }
 
 /// Numbers.
+#[allow(
+    clippy::wrong_self_convention,
+    reason = "`to_int` and `to_float` can run Python code"
+)]
 impl Vm {
     /// Reads an integer. This includes `bool` and subclasses of `int`.
     #[inline]
@@ -981,6 +987,102 @@ impl Vm {
     pub fn as_float(&self, value: Value) -> Option<f64> {
         let float = value.as_float();
         float.or_else(|| self.heap.get::<Float>(value).map(|float| float.value))
+    }
+
+    /// `int(value)` for everything except text. A constructor must handle strings and
+    /// `bytes` before. The result is an exact `int`.
+    pub fn to_int(&mut self, value: Value) -> Result<Value, Raised> {
+        let id = self.type_of(value);
+        if is_built_in(id) {
+            if let Some(number) = self.exact_int(value) {
+                return Ok(number);
+            }
+            if let Some(number) = self.as_float(value) {
+                return self.float_to_int(number);
+            }
+        }
+        if let Some(result) = self.call_special(value, Special::Int, &[])? {
+            return self.exact_int(result).ok_or_else(|| {
+                let name = self.type_name(result);
+                Raised::type_error(format!("__int__ returned non-int (type {name})"))
+            });
+        }
+        if self.special(value, Special::Index) != Value::UNSET {
+            return self.index(value);
+        }
+        // A subclass of `float` or `int` without a method of its own.
+        if let Some(number) = self.exact_int(value) {
+            return Ok(number);
+        }
+        if let Some(number) = self.as_float(value) {
+            return self.float_to_int(number);
+        }
+        let name = self.type_name(value);
+        Err(Raised::type_error(format!(
+            "int() argument must be a string, a bytes-like object or a real number, not '{name}'"
+        )))
+    }
+
+    /// `float(value)` for everything except text. A constructor must handle strings and
+    /// `bytes` before.
+    pub fn to_float(&mut self, value: Value) -> Result<f64, Raised> {
+        let id = self.type_of(value);
+        if is_built_in(id) {
+            if let Some(number) = self.as_float(value) {
+                return Ok(number);
+            }
+            if self.as_int(value).is_some() {
+                return self.int_to_float(value);
+            }
+        }
+        if let Some(result) = self.call_special(value, Special::Float, &[])? {
+            return self.as_float(result).ok_or_else(|| {
+                let (class, name) = (self.type_name(value), self.type_name(result));
+                Raised::type_error(format!(
+                    "{class}.__float__ returned non-float (type {name})"
+                ))
+            });
+        }
+        if self.special(value, Special::Index) != Value::UNSET {
+            let number = self.index(value)?;
+            return self.int_to_float(number);
+        }
+        // A subclass of `float` or `int` without a method of its own.
+        if let Some(number) = self.as_float(value) {
+            return Ok(number);
+        }
+        if self.as_int(value).is_some() {
+            return self.int_to_float(value);
+        }
+        let name = self.type_name(value);
+        Err(Raised::type_error(format!(
+            "float() argument must be a string or a real number, not '{name}'"
+        )))
+    }
+
+    /// Cuts off the part after the point.
+    pub fn float_to_int(&self, number: f64) -> Result<Value, Raised> {
+        if number.is_nan() {
+            return Err(Raised::value_error("cannot convert float NaN to integer"));
+        }
+        if number.is_infinite() {
+            let message = "cannot convert float infinity to integer";
+            return Err(Raised::new(ErrorKind::OverflowError, message));
+        }
+        Ok(self.big_int(float_to_big_int(number)))
+    }
+
+    /// Returns the nearest `float` of any integer.
+    pub fn int_to_float(&self, value: Value) -> Result<f64, Raised> {
+        let number = match self.as_int(value) {
+            Some(IntRef::Small(number)) => Some(small_int_to_float(number)),
+            Some(IntRef::Big(number)) => big_int_to_float(number),
+            None => return Err(Raised::type_error("this is no integer")),
+        };
+        number.ok_or_else(|| {
+            let message = "int too large to convert to float";
+            Raised::new(ErrorKind::OverflowError, message)
+        })
     }
 
     fn index_in_registers(&mut self, value: Value) -> Result<Value, Raised> {
@@ -1051,4 +1153,63 @@ impl Vm {
             format!("cannot fit '{name}' into an index-sized integer"),
         )
     }
+}
+
+/// Rounds to the nearest number, and to an even one in the middle.
+#[allow(
+    clippy::as_conversions,
+    clippy::cast_precision_loss,
+    reason = "this rounds as Python does"
+)]
+const fn small_int_to_float(number: i64) -> f64 {
+    number as f64
+}
+
+/// Returns `None` if the number is too large.
+#[allow(
+    clippy::arithmetic_side_effects,
+    clippy::as_conversions,
+    clippy::cast_precision_loss,
+    reason = "this rounds as Python does, and `shift` is smaller than the number of bits"
+)]
+fn big_int_to_float(number: &BigInt) -> Option<f64> {
+    let magnitude = number.magnitude();
+    // The first 64 bits decide the result. The last of them also stands for all others, so
+    // a number just above the middle is not rounded to an even one.
+    let shift = magnitude.bits().saturating_sub(64);
+    let has_more = magnitude
+        .trailing_zeros()
+        .is_some_and(|zeros| zeros < shift);
+    let first = u64::try_from(magnitude >> shift).ok()? | u64::from(has_more);
+    // Two steps, because 2^1024 is no `f64`, but a smaller number can have 1024 bits.
+    let exponent = i32::try_from(shift).ok()?;
+    let half = exponent / 2;
+    let rest = exponent.saturating_sub(half);
+    let float = first as f64 * 2_f64.powi(half) * 2_f64.powi(rest);
+    let float = if number.sign() == Sign::Minus {
+        -float
+    } else {
+        float
+    };
+    float.is_finite().then_some(float)
+}
+
+/// Cuts off the part after the point. The number must be finite.
+#[allow(
+    clippy::arithmetic_side_effects,
+    clippy::as_conversions,
+    clippy::cast_possible_truncation,
+    reason = "the number is small enough for `i64`, or it has at most 1024 bits"
+)]
+fn float_to_big_int(number: f64) -> BigInt {
+    const LIMIT: f64 = 9_007_199_254_740_992.0;
+    if number.abs() < LIMIT {
+        return BigInt::from(number as i64);
+    }
+    // From 2^53 on, there is nothing after the point.
+    let bits = number.to_bits();
+    let mantissa = (bits & ((1 << 52) - 1)) | (1 << 52);
+    let shift = ((bits >> 52) & 0x7FF).saturating_sub(1075);
+    let magnitude = BigInt::from(mantissa) << shift;
+    if number < 0.0 { -magnitude } else { magnitude }
 }

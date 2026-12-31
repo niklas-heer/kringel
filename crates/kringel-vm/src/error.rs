@@ -3,6 +3,9 @@
 use std::error::Error;
 use std::fmt;
 
+use crate::value::Value;
+use crate::vm::Vm;
+
 /// The built-in exception types of Python that Kringel knows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[allow(
@@ -84,6 +87,42 @@ impl ErrorKind {
             Self::ValueError => "ValueError",
             Self::ZeroDivisionError => "ZeroDivisionError",
         }
+    }
+
+    /// The class that this one inherits from. `object` is not an exception.
+    const fn base(self) -> Option<Self> {
+        Some(match self {
+            Self::BaseException => return None,
+            Self::Exception | Self::GeneratorExit | Self::KeyboardInterrupt | Self::SystemExit => {
+                Self::BaseException
+            }
+            Self::FloatingPointError | Self::OverflowError | Self::ZeroDivisionError => {
+                Self::ArithmeticError
+            }
+            Self::IndexError | Self::KeyError => Self::LookupError,
+            Self::ModuleNotFoundError => Self::ImportError,
+            Self::UnboundLocalError => Self::NameError,
+            // In Python, `ConnectionError` is between these two.
+            Self::BrokenPipeError => Self::OSError,
+            Self::NotImplementedError | Self::RecursionError => Self::RuntimeError,
+            Self::UnicodeError => Self::ValueError,
+            Self::UnicodeDecodeError | Self::UnicodeEncodeError => Self::UnicodeError,
+            Self::ArithmeticError
+            | Self::AssertionError
+            | Self::AttributeError
+            | Self::BufferError
+            | Self::EOFError
+            | Self::ImportError
+            | Self::LookupError
+            | Self::MemoryError
+            | Self::NameError
+            | Self::OSError
+            | Self::RuntimeError
+            | Self::StopAsyncIteration
+            | Self::StopIteration
+            | Self::TypeError
+            | Self::ValueError => Self::Exception,
+        })
     }
 }
 
@@ -210,6 +249,23 @@ impl Raised {
         Self::new(ErrorKind::AttributeError, message)
     }
 
+    /// The error for a key that does not exist. The message is the `repr` of the key. If
+    /// that fails, the result is its error.
+    //
+    // `RunError` has a public conversion from this type. With `pub`, the compiler would
+    // take the whole `Vm` for a part of the public interface, and not find unused code.
+    #[allow(clippy::redundant_pub_crate, reason = "see above")]
+    #[cfg_attr(not(test), allow(dead_code, reason = "dictionaries will use this"))]
+    #[cold]
+    pub(crate) fn key_error(vm: &mut Vm, key: Value) -> Self {
+        let text = match vm.repr(key) {
+            Ok(text) => text,
+            Err(raised) => return raised,
+        };
+        let text = vm.heap.str(text).map_or("", |text| text.as_str());
+        Self::new(ErrorKind::KeyError, text)
+    }
+
     /// `CPython` gives this error no message either.
     #[cold]
     pub fn memory_error() -> Self {
@@ -240,10 +296,21 @@ impl Raised {
         Self::type_error("a value of type 'unset' cannot be used")
     }
 
-    /// Whether this is an exception of exactly this kind. A request to stop is none, so
-    /// code that handles only what it asked for never swallows one.
+    /// Whether `except` with this class handles the exception. So `is(LookupError)` is
+    /// also true for a `KeyError`. A request to stop is no exception, so code that handles
+    /// only what it asked for never swallows one.
     pub fn is(&self, kind: ErrorKind) -> bool {
-        matches!(self, Self::Error(error) if error.kind == kind)
+        let Self::Error(error) = self else {
+            return false;
+        };
+        let mut class = Some(error.kind);
+        while let Some(current) = class {
+            if current == kind {
+                return true;
+            }
+            class = current.base();
+        }
+        false
     }
 }
 

@@ -44,6 +44,29 @@ pub const BOOL: NativeSpec = special(Special::Bool, Parameters::SELF, |vm, args|
     vm.built_in_truth(id, object).map(Value::bool)
 });
 
+/// For numbers. `Vm::to_int` asks this method for a subclass, so this does not ask back.
+pub const INT: NativeSpec = special(Special::Int, Parameters::SELF, |vm, args| {
+    let value = args.receiver(vm);
+    if let Some(number) = vm.exact_int(value) {
+        return Ok(number);
+    }
+    let number = vm.as_float(value).ok_or_else(missing)?;
+    vm.float_to_int(number)
+});
+
+/// Like [`INT`], for `Vm::to_float`.
+pub const FLOAT: NativeSpec = special(Special::Float, Parameters::SELF, |vm, args| {
+    let value = args.receiver(vm);
+    if let Some(number) = vm.as_float(value) {
+        return Ok(Value::float(number));
+    }
+    vm.int_to_float(value).map(Value::float)
+});
+
+pub const INDEX: NativeSpec = special(Special::Index, Parameters::SELF, |vm, args| {
+    vm.exact_int(args.receiver(vm)).ok_or_else(missing)
+});
+
 pub const ITER: NativeSpec = special(Special::Iter, Parameters::SELF, |vm, args| {
     let (id, object) = receiver(vm, args);
     vm.built_in_iter(id, object)?.ok_or_else(missing)
