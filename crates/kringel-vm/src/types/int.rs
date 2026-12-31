@@ -1,20 +1,31 @@
 //! `int`. The arithmetic itself is in `crate::int`.
 
+use std::borrow::Cow;
+
 use num_bigint::{BigInt, Sign};
 
-use crate::error::Raised;
-use crate::heap::{Heap, TypeId};
-use crate::int::{int_slot, int_to_string, is_nonzero_int, negate};
-use crate::native::{NativeSpec, Parameters};
+use crate::error::{ErrorKind, Raised};
+use crate::format::{FormatSpec, format_int};
+use crate::heap::{Bytes, Heap, Type, TypeId};
+use crate::int::{
+    divide_with_rest, int_slot, int_to_string, invert, is_nonzero_int, negate, power_modulo,
+    read_int, round_to_tens,
+};
+use crate::native::{Args, NativeSpec, Parameters};
 use crate::protocol::avoid_minus_one;
+use crate::types::bytes::{self, text_argument};
+use crate::types::str::characters::{decimal_digit, is_number_space};
 use crate::types::str::{TextBuilder, format_without_spec};
-use crate::types::{Comparison, Operator, TypeSpec, UnaryOperator, methods};
+use crate::types::{Comparison, Operator, Special, TypeSpec, UnaryOperator, methods};
 use crate::value::{MaybeBool, MaybeValue, Value};
 use crate::vm::Vm;
 
 pub static TYPE: TypeSpec = TypeSpec {
     methods: &[
-        &methods::REPR,
+        // The shared method would write a `bool` as `True`.
+        &NativeSpec::new("__repr__", Parameters::SELF, |vm, args| {
+            repr(vm, args.receiver(vm))
+        }),
         &methods::FORMAT,
         &methods::BOOL,
         &methods::INT,
@@ -39,45 +50,81 @@ pub static TYPE: TypeSpec = TypeSpec {
         &methods::RFLOOR_DIV,
         &methods::MOD,
         &methods::RMOD,
-        &methods::POW,
-        &methods::RPOW,
+        &NativeSpec::new("__pow__", POWER, |vm, args| power_method(vm, args, false)),
+        &NativeSpec::new("__rpow__", POWER, |vm, args| power_method(vm, args, true)),
+        &NativeSpec::new("__divmod__", OTHER, |vm, args| {
+            divmod(vm, args.receiver(vm), args.required(vm, 1))
+        }),
+        &NativeSpec::new("__rdivmod__", OTHER, |vm, args| {
+            divmod(vm, args.required(vm, 1), args.receiver(vm))
+        }),
         &methods::LSHIFT,
         &methods::RLSHIFT,
         &methods::RSHIFT,
         &methods::RRSHIFT,
-        &methods::AND,
-        &methods::RAND,
-        &methods::OR,
-        &methods::ROR,
-        &methods::XOR,
-        &methods::RXOR,
+        // The shared methods would give a `bool` for two of them.
+        &NativeSpec::new("__and__", OTHER, |vm, args| bits(vm, args, Operator::And)),
+        &NativeSpec::new("__rand__", OTHER, |vm, args| bits(vm, args, Operator::And)),
+        &NativeSpec::new("__or__", OTHER, |vm, args| bits(vm, args, Operator::Or)),
+        &NativeSpec::new("__ror__", OTHER, |vm, args| bits(vm, args, Operator::Or)),
+        &NativeSpec::new("__xor__", OTHER, |vm, args| bits(vm, args, Operator::Xor)),
+        &NativeSpec::new("__rxor__", OTHER, |vm, args| bits(vm, args, Operator::Xor)),
         &methods::NEG,
         &methods::POS,
         &methods::INVERT,
+        &NativeSpec::new("__abs__", Parameters::SELF, |vm, args| {
+            let number = args.receiver(vm);
+            let is_negative = vm.as_int(number).is_some_and(IntRef::is_negative);
+            let positive = if is_negative {
+                negate(vm, number)
+            } else {
+                vm.exact_int(number)
+            };
+            positive.ok_or_else(no_integer)
+        }),
+        &NativeSpec::new(
+            "__round__",
+            Parameters::positional(&["self", "ndigits"]).optional(1),
+            round,
+        ),
+        &NativeSpec::new("bit_length", Parameters::SELF, |vm, args| {
+            let bits = vm.as_int(args.receiver(vm)).map_or(0, IntRef::bits);
+            Ok(vm.int(bits))
+        }),
+        &NativeSpec::new("is_integer", Parameters::SELF, |_, _| Ok(Value::TRUE)),
+        &NativeSpec::new(
+            "to_bytes",
+            Parameters::positional(&["self", "length", "byteorder"])
+                .optional(2)
+                .positional_only(1)
+                .keyword_only(&["signed"]),
+            to_bytes,
+        ),
     ],
+    class_methods: &[NativeSpec::new(
+        "from_bytes",
+        Parameters::positional(&["cls", "bytes", "byteorder"])
+            .optional(1)
+            .positional_only(1)
+            .keyword_only(&["signed"]),
+        from_bytes,
+    )],
     new: Some(NativeSpec::new(
         "__new__",
         Parameters::positional(&["cls", "x", "base"])
             .optional(2)
             .positional_only(2),
-        |vm, args| {
-            let class = args.class(vm, TypeId::INT)?;
-            if args.get(vm, 1).is_some() || args.get(vm, 2).is_some() {
-                return Err(Raised::not_supported("converting a value to 'int'"));
-            }
-            Ok(if class == TypeId::INT {
-                Value::from_i32(0)
-            } else {
-                vm.alloc_as(BigInt::ZERO, class)
-            })
-        },
+        create,
     )),
     can_be_base: true,
-    missing: "__abs__ __ceil__ __divmod__ __floor__ __getnewargs__ __rdivmod__ __round__ \
-              __trunc__ as_integer_ratio bit_count bit_length conjugate denominator from_bytes \
-              imag is_integer numerator real to_bytes",
+    missing: "__ceil__ __floor__ __getnewargs__ __trunc__ as_integer_ratio bit_count conjugate \
+              denominator imag numerator real",
     ..TypeSpec::built_in(TypeId::INT)
 };
+
+const OTHER: Parameters = Parameters::positional(&["self", "other"]);
+
+const POWER: Parameters = Parameters::positional(&["self", "other", "modulus"]).optional(1);
 
 /// Any integer, also a `bool` or an instance of a subclass.
 #[derive(Debug, Clone, Copy)]
@@ -110,6 +157,251 @@ impl<'heap> IntRef<'heap> {
     }
 }
 
+/// The error for a value that another function has checked before.
+#[cold]
+fn no_integer() -> Raised {
+    Raised::type_error("an integer is required")
+}
+
+/// `int(x, base=10)`
+fn create(vm: &mut Vm, args: Args) -> Result<Value, Raised> {
+    let class = args.class(vm, TypeId::INT)?;
+    if class == TypeId::BOOL {
+        // Only `True` and `False` exist.
+        let message = "int.__new__(bool) is not safe, use bool.__new__()";
+        return Err(Raised::type_error(message));
+    }
+    let number = match (args.get(vm, 1), args.get(vm, 2)) {
+        (None, None) => Value::from_i32(0),
+        (None, Some(_)) => return Err(Raised::type_error("int() missing string argument")),
+        (Some(value), Some(base)) => {
+            let base = vm.index(base)?;
+            let base = match vm.as_int(base) {
+                Some(IntRef::Small(base)) => u32::try_from(base).ok(),
+                _ => None,
+            };
+            let base = base.filter(|base| matches!(base, 0 | 2..=36));
+            let base =
+                base.ok_or_else(|| Raised::value_error("int() base must be >= 2 and <= 36, or 0"))?;
+            from_text(vm, value, base)?.ok_or_else(|| {
+                Raised::type_error("int() can't convert non-string with explicit base")
+            })?
+        }
+        (Some(value), None) => convert(vm, value)?,
+    };
+    if class == TypeId::INT {
+        return Ok(number);
+    }
+    let number = match vm.as_int(number) {
+        Some(IntRef::Small(number)) => number.into(),
+        Some(IntRef::Big(number)) => number.clone(),
+        None => return Err(no_integer()),
+    };
+    Ok(vm.alloc_as(number, class))
+}
+
+/// `int(value)`
+fn convert(vm: &mut Vm, value: Value) -> Result<Value, Raised> {
+    if !vm.has_special(value, Special::Int) && !vm.has_special(value, Special::Index) {
+        // Python 3.12 still accepts this method, and warns that it will not for long.
+        let class = vm.type_of(value);
+        if let Some(name) = vm.find_symbol("__trunc__")
+            && vm.lookup_type(class, name)?.is_some()
+        {
+            return Err(Raised::not_supported("'int' of an object with '__trunc__'"));
+        }
+        if let Some(number) = from_text(vm, value, 10)? {
+            return Ok(number);
+        }
+    }
+    vm.to_int(value)
+}
+
+/// Reads a number from a `str` or from `bytes`. Returns `None` for all other values.
+fn from_text(vm: &mut Vm, value: Value, base: u32) -> Result<Option<Value>, Raised> {
+    /// `CPython` shows only the start of a long text.
+    const SHOWN: usize = 200;
+
+    let number = match number_text(vm, value) {
+        Some(text) => read_int(vm, &text, base)?,
+        None => return Ok(None),
+    };
+    if number.is_some() {
+        return Ok(number);
+    }
+    let text = vm.repr(value)?;
+    let text = vm.heap.str(text).map_or("", |text| text.as_str());
+    let shown: String = text.chars().take(SHOWN).collect();
+    Err(Raised::value_error(format!(
+        "invalid literal for int() with base {base}: {shown}"
+    )))
+}
+
+/// The text of a number in a `str` or in `bytes`, for `int` and `float`. It has ASCII
+/// digits and no spaces around it. Returns `None` for all other values.
+pub fn number_text(vm: &Vm, value: Value) -> Option<Cow<'_, str>> {
+    if let Some(text) = vm.heap.str(value) {
+        let text = text.as_str().trim_matches(is_number_space);
+        if text.is_ascii() {
+            return Some(Cow::Borrowed(text));
+        }
+        let ascii = |character| {
+            let digit = decimal_digit(character).and_then(|digit| char::from_digit(digit, 10));
+            digit.unwrap_or(character)
+        };
+        return Some(Cow::Owned(text.chars().map(ascii).collect()));
+    }
+    let data = &vm.heap.get::<Bytes>(value)?.data;
+    // Other scripts have digits in a `str` only. The question mark stands for no number.
+    let text = std::str::from_utf8(data)
+        .ok()
+        .filter(|text| text.is_ascii());
+    Some(Cow::Borrowed(
+        text.map_or("?", |text| text.trim_matches(is_number_space)),
+    ))
+}
+
+/// `__pow__` and `__rpow__`, which can get a modulus.
+fn power_method(vm: &mut Vm, args: Args, is_reflected: bool) -> Result<Value, Raised> {
+    let Some(modulus) = args.get(vm, 2).filter(|&modulus| modulus != Value::NONE) else {
+        let method = if is_reflected {
+            &methods::RPOW
+        } else {
+            &methods::POW
+        };
+        return (method.code)(vm, args);
+    };
+    let (mut base, mut exponent) = (args.receiver(vm), args.required(vm, 1));
+    if is_reflected {
+        std::mem::swap(&mut base, &mut exponent);
+    }
+    let numbers = (vm.as_int(base), vm.as_int(exponent), vm.as_int(modulus));
+    let (Some(base), Some(exponent), Some(modulus)) = numbers else {
+        return Ok(Value::NOT_IMPLEMENTED);
+    };
+    power_modulo(vm, base, exponent, modulus)
+}
+
+/// `divmod(left, right)`
+fn divmod(vm: &Vm, left: Value, right: Value) -> Result<Value, Raised> {
+    let (Some(left), Some(right)) = (vm.as_int(left), vm.as_int(right)) else {
+        return Ok(Value::NOT_IMPLEMENTED);
+    };
+    vm.heap.alloc_tuple(&divide_with_rest(vm, left, right)?)
+}
+
+/// The methods of `&`, `|` and `^`. The order of the operands does not matter.
+fn bits(vm: &mut Vm, args: Args, op: Operator) -> Result<Value, Raised> {
+    let answer = binary_operator(vm, op, args.receiver(vm), args.required(vm, 1))?;
+    Ok(answer.unwrap_or(Value::NOT_IMPLEMENTED))
+}
+
+/// `int.__round__(ndigits)`. Only negative digits change the number.
+fn round(vm: &mut Vm, args: Args) -> Result<Value, Raised> {
+    let digits = match args.get(vm, 1) {
+        Some(digits) => vm.index(digits)?,
+        None => Value::from_i32(0),
+    };
+    let number = args.receiver(vm);
+    let digits = match vm.as_int(digits) {
+        Some(IntRef::Small(digits)) if digits < 0 => digits.unsigned_abs(),
+        Some(digits) if digits.is_negative() => u64::MAX,
+        _ => return vm.exact_int(number).ok_or_else(no_integer),
+    };
+    let rounded = match vm.as_int(number) {
+        Some(IntRef::Small(number)) => round_to_tens(vm, &number.into(), false, digits)?,
+        Some(IntRef::Big(number)) => round_to_tens(vm, number, false, digits)?,
+        None => return Err(no_integer()),
+    };
+    Ok(vm.big_int(rounded))
+}
+
+/// Whether the first byte is the lowest one, for the argument `byteorder`.
+fn is_little_endian(order: Option<&str>) -> Result<bool, Raised> {
+    match order {
+        Some("little") => Ok(true),
+        None | Some("big") => Ok(false),
+        Some(_) => Err(Raised::value_error(
+            "byteorder must be either 'little' or 'big'",
+        )),
+    }
+}
+
+#[cold]
+fn overflow(message: &str) -> Raised {
+    Raised::new(ErrorKind::OverflowError, message)
+}
+
+/// `int.to_bytes(length=1, byteorder='big', *, signed=False)`
+fn to_bytes(vm: &mut Vm, args: Args) -> Result<Value, Raised> {
+    let length = bytes::size_argument(vm, args.get(vm, 1))?.unwrap_or(1);
+    text_argument(vm, "to_bytes", Some("byteorder"), args.get(vm, 2))?;
+    let is_signed = match args.get(vm, 3) {
+        Some(signed) => vm.truth(signed)?,
+        None => false,
+    };
+    let order = text_argument(vm, "to_bytes", Some("byteorder"), args.get(vm, 2))?;
+    let is_little = is_little_endian(order)?;
+    let length = usize::try_from(length)
+        .map_err(|_| Raised::value_error("length argument must be non-negative"))?;
+    let number = vm.as_int(args.receiver(vm)).ok_or_else(no_integer)?;
+    let is_negative = number.is_negative();
+    if is_negative && !is_signed {
+        return Err(overflow("can't convert negative int to unsigned"));
+    }
+    let number = match number {
+        IntRef::Small(number) => number.into(),
+        IntRef::Big(number) => number.clone(),
+    };
+    // The bytes of a negative number are those of `-number - 1` with all bits inverted.
+    let number = if is_negative { !number } else { number };
+    let bits = number.bits();
+    let room = u64::try_from(length).unwrap_or(u64::MAX).saturating_mul(8);
+    // The sign needs a bit too, except for no bytes at all.
+    if bits > room.saturating_sub(is_signed.into()) {
+        return Err(overflow("int too big to convert"));
+    }
+    let mut data = bytes::with_capacity(vm, length)?;
+    if bits > 0 {
+        data.extend(number.magnitude().to_bytes_le());
+    }
+    data.resize(length, 0);
+    if is_negative {
+        for byte in &mut data {
+            *byte = !*byte;
+        }
+    }
+    if !is_little {
+        data.reverse();
+    }
+    Ok(bytes::new(vm, data))
+}
+
+/// `int.from_bytes(bytes, byteorder='big', *, signed=False)`
+fn from_bytes(vm: &mut Vm, args: Args) -> Result<Value, Raised> {
+    text_argument(vm, "from_bytes", Some("byteorder"), args.get(vm, 2))?;
+    let is_signed = match args.get(vm, 3) {
+        Some(signed) => vm.truth(signed)?,
+        None => false,
+    };
+    let order = text_argument(vm, "from_bytes", Some("byteorder"), args.get(vm, 2))?;
+    let is_little = is_little_endian(order)?;
+    let data = bytes::from_object(vm, args.required(vm, 1))?;
+    let data = &vm.object::<Bytes>(data)?.data;
+    let number = match (is_signed, is_little) {
+        (false, false) => BigInt::from_bytes_be(Sign::Plus, data),
+        (false, true) => BigInt::from_bytes_le(Sign::Plus, data),
+        (true, false) => BigInt::from_signed_bytes_be(data),
+        (true, true) => BigInt::from_signed_bytes_le(data),
+    };
+    let number = vm.big_int(number);
+    let class = args.receiver(vm);
+    match vm.heap.get::<Type>(class) {
+        Some(class) if class.id == TypeId::INT => Ok(number),
+        _ => vm.call(class, &[number]),
+    }
+}
+
 pub fn is_nonzero(vm: &Vm, value: Value) -> bool {
     is_nonzero_int(&vm.heap, value)
 }
@@ -123,8 +415,18 @@ pub fn write_repr(vm: &Vm, text: &mut TextBuilder, value: Value) -> Result<(), R
 }
 
 pub fn format(vm: &mut Vm, value: Value, spec: Value) -> Result<Value, Raised> {
-    let text = format_without_spec(vm, value, spec)?;
-    text.ok_or_else(|| Raised::not_supported("formatting an 'int'"))
+    if let Some(text) = format_without_spec(vm, value, spec)? {
+        return Ok(text);
+    }
+    let text = vm.heap.str(spec).map_or("", |spec| spec.as_str());
+    let spec = FormatSpec::parse(text)?;
+    let name = vm.type_name(value);
+    let text = match vm.as_int(value) {
+        Some(IntRef::Small(number)) => format_int(&number.into(), &spec, name)?,
+        Some(IntRef::Big(number)) => format_int(number, &spec, name)?,
+        None => return Err(no_integer()),
+    };
+    vm.heap.alloc_str(&text)
 }
 
 /// The number modulo 2^61 - 1, like in `CPython`. Equal numbers of all types must have
@@ -157,7 +459,7 @@ pub fn compare(
         Comparison::Gt => BinaryOp::Gt,
         Comparison::Ge => BinaryOp::Ge,
     };
-    let answer = int_slot(&mut vm.heap, op, left, right)?;
+    let answer = int_slot(vm, op, left, right)?;
     Ok(MaybeBool::from_bool_value(answer))
 }
 
@@ -175,29 +477,23 @@ pub fn binary_operator(
         Operator::FloorDiv => BinaryOp::FloorDiv,
         Operator::Mod => BinaryOp::Mod,
         Operator::Pow => BinaryOp::Pow,
+        Operator::TrueDiv => BinaryOp::TrueDiv,
+        Operator::LShift => BinaryOp::LShift,
+        Operator::RShift => BinaryOp::RShift,
+        Operator::And => BinaryOp::And,
+        Operator::Or => BinaryOp::Or,
+        Operator::Xor => BinaryOp::Xor,
         Operator::MatMul => return Ok(MaybeValue::NONE),
-        Operator::TrueDiv
-        | Operator::LShift
-        | Operator::RShift
-        | Operator::And
-        | Operator::Or
-        | Operator::Xor => {
-            if vm.as_int(left).is_none() || vm.as_int(right).is_none() {
-                return Ok(MaybeValue::NONE);
-            }
-            let symbol = op.symbol();
-            return Err(Raised::not_supported(&format!("the operator '{symbol}'")));
-        }
     };
-    int_slot(&mut vm.heap, op, left, right)
+    int_slot(vm, op, left, right)
 }
 
 pub fn unary(vm: &mut Vm, op: UnaryOperator, value: Value) -> Result<MaybeValue, Raised> {
-    match op {
-        UnaryOperator::Neg => negate(&vm.types, &vm.heap, value).map(MaybeValue::some),
-        UnaryOperator::Pos => Ok(MaybeValue::from_option(vm.exact_int(value))),
-        UnaryOperator::Invert => Err(Raised::not_supported("the operator '~'")),
-    }
+    Ok(MaybeValue::from_option(match op {
+        UnaryOperator::Neg => negate(vm, value),
+        UnaryOperator::Pos => vm.exact_int(value),
+        UnaryOperator::Invert => invert(vm, value),
+    }))
 }
 
 /// The operators of [`int_slot`].
@@ -206,9 +502,15 @@ pub enum BinaryOp {
     Add,
     Sub,
     Mul,
+    TrueDiv,
     FloorDiv,
     Mod,
     Pow,
+    LShift,
+    RShift,
+    And,
+    Or,
+    Xor,
     Eq,
     Ne,
     Lt,
@@ -219,14 +521,8 @@ pub enum BinaryOp {
 
 /// Evaluates `left op right` for two integers. The tests of `crate::int` use it.
 #[cfg(test)]
-pub fn binary(
-    _types: &super::TypeTable,
-    heap: &mut Heap,
-    op: BinaryOp,
-    left: Value,
-    right: Value,
-) -> Result<Value, Raised> {
-    int_slot(heap, op, left, right).map(|answer| answer.into_option().unwrap())
+pub fn binary(vm: &Vm, op: BinaryOp, left: Value, right: Value) -> Result<Value, Raised> {
+    int_slot(vm, op, left, right).map(|answer| answer.into_option().unwrap())
 }
 
 #[cfg(test)]
@@ -237,9 +533,15 @@ impl BinaryOp {
             Self::Add => "+",
             Self::Sub => "-",
             Self::Mul => "*",
+            Self::TrueDiv => "/",
             Self::FloorDiv => "//",
             Self::Mod => "%",
             Self::Pow => "**",
+            Self::LShift => "<<",
+            Self::RShift => ">>",
+            Self::And => "&",
+            Self::Or => "|",
+            Self::Xor => "^",
             Self::Eq => "==",
             Self::Ne => "!=",
             Self::Lt => "<",
@@ -252,27 +554,37 @@ impl BinaryOp {
 
 /// Evaluates operators on operands that are written like in Python.
 #[cfg(test)]
+#[allow(
+    clippy::arithmetic_side_effects,
+    reason = "a test fails if its numbers get too large"
+)]
 pub mod testing {
     use std::io::Write;
     use std::process::{Command, Stdio};
-    use std::sync::Arc;
 
     use num_bigint::BigInt;
 
     use super::{BinaryOp, binary};
     use crate::error::Raised;
-    use crate::heap::{Heap, Interrupt, TypeId};
+    use crate::format::float_repr;
+    use crate::heap::TypeId;
     use crate::int::{int_to_string, negate, parse_int};
-    use crate::types::TypeTable;
     use crate::value::Value;
+    use crate::vm::{Options, Vm};
 
-    pub const ALL_OPS: [BinaryOp; 12] = [
+    pub const ALL_OPS: [BinaryOp; 18] = [
         BinaryOp::Add,
         BinaryOp::Sub,
         BinaryOp::Mul,
+        BinaryOp::TrueDiv,
         BinaryOp::FloorDiv,
         BinaryOp::Mod,
         BinaryOp::Pow,
+        BinaryOp::LShift,
+        BinaryOp::RShift,
+        BinaryOp::And,
+        BinaryOp::Or,
+        BinaryOp::Xor,
         BinaryOp::Eq,
         BinaryOp::Ne,
         BinaryOp::Lt,
@@ -282,69 +594,108 @@ pub mod testing {
     ];
 
     pub struct Sandbox {
-        pub types: TypeTable,
-        pub heap: Heap,
+        pub vm: Vm,
     }
 
     impl Sandbox {
         pub fn new() -> Self {
-            Self {
-                types: TypeTable::new(),
-                heap: Heap::new(Arc::new(Interrupt::new())),
-            }
+            let vm = Vm::new(Options {
+                output: Box::new(std::io::sink()),
+                recursion_limit: 1000,
+                collect_always: false,
+            });
+            Self { vm }
         }
 
         /// Creates the value of a literal, such as `None`, `-5` or `'a'`.
         pub fn value(&self, literal: &str) -> Value {
             if let Some(text) = literal.strip_prefix('\'') {
                 let text = text.strip_suffix('\'').unwrap();
-                return self.heap.alloc_str(text).unwrap();
+                return self.vm.heap.alloc_str(text).unwrap();
             }
             match literal {
                 "None" => Value::NONE,
                 "False" => Value::FALSE,
                 "True" => Value::TRUE,
+                number if number.contains(['.', 'n']) => Value::float(number.parse().unwrap()),
                 digits => {
                     let number: BigInt = digits.parse().unwrap();
-                    parse_int(&self.heap, &number.to_str_radix(16))
+                    parse_int(&self.vm.heap, &number.to_str_radix(16))
                 }
             }
         }
 
         /// Shows a result like the script in [`cpython`] does.
         pub fn show(&self, result: Result<Value, Raised>) -> String {
-            let result = result.and_then(|value| match self.heap.type_of(value) {
+            let result = result.and_then(|value| match self.vm.heap.type_of(value) {
                 TypeId::NONE => Ok("None".to_owned()),
                 TypeId::BOOL if value == Value::TRUE => Ok("True".to_owned()),
                 TypeId::BOOL => Ok("False".to_owned()),
+                TypeId::FLOAT => Ok(float_repr(value.as_float().unwrap())),
                 _ => {
-                    if let Some(number) = self.heap.get::<BigInt>(value) {
+                    if let Some(number) = self.vm.heap.get::<BigInt>(value) {
                         let small = i64::try_from(number).ok().and_then(Value::small_int);
                         assert_eq!(small, None, "{number} does not belong on the heap");
                     }
-                    int_to_string(&self.heap, value)
+                    int_to_string(&self.vm.heap, value)
                 }
             });
             result.unwrap_or_else(|error| format!("{}: {}", error.kind.class_name(), error.message))
         }
 
-        pub fn binary(&mut self, left: &str, op: BinaryOp, right: &str) -> String {
+        pub fn binary(&self, left: &str, op: BinaryOp, right: &str) -> String {
             let left = self.value(left);
             let right = self.value(right);
-            let result = binary(&self.types, &mut self.heap, op, left, right);
+            let result = binary(&self.vm, op, left, right);
             self.show(result)
         }
 
         pub fn negate(&self, operand: &str) -> String {
-            let operand = self.value(operand);
-            let result = negate(&self.types, &self.heap, operand);
-            self.show(result)
+            let result = negate(&self.vm, self.value(operand));
+            self.show(Ok(result.unwrap()))
         }
     }
 
     pub fn expression(left: &str, op: BinaryOp, right: &str) -> String {
         let symbol = op.symbol();
         format!("({left}) {symbol} ({right})")
+    }
+
+    /// The splitmix64 generator, which is enough for test data.
+    pub struct Random(pub u64);
+
+    impl Random {
+        pub fn next(&mut self) -> u64 {
+            self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut bits = self.0;
+            bits = (bits ^ (bits >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            bits = (bits ^ (bits >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            bits ^ (bits >> 31)
+        }
+
+        pub fn below(&mut self, limit: u64) -> u64 {
+            self.next() % limit
+        }
+
+        /// An integer close to a limit, or one with 40 digits.
+        pub fn integer(&mut self) -> String {
+            let center: i128 = match self.below(8) {
+                0 | 1 => 0,
+                2 => 1 << 47,
+                3 => -(1 << 47),
+                4 => 1 << 63,
+                5 => -(1 << 63),
+                _ => return self.digits(40),
+            };
+            (center + i128::from(self.below(21)) - 10).to_string()
+        }
+
+        pub fn digits(&mut self, count: u64) -> String {
+            let sign = if self.below(2) == 0 { "" } else { "-" };
+            let first = self.below(9) + 1;
+            let rest: String = (1..count).map(|_| self.below(10).to_string()).collect();
+            format!("{sign}{first}{rest}")
+        }
     }
 
     /// Evaluates all expressions in one process.

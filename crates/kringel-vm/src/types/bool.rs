@@ -10,7 +10,15 @@ use crate::vm::Vm;
 
 pub static TYPE: TypeSpec = TypeSpec {
     base: Some(TypeId::INT),
-    methods: &[&methods::REPR],
+    methods: &[
+        &methods::REPR,
+        &methods::AND,
+        &methods::RAND,
+        &methods::OR,
+        &methods::ROR,
+        &methods::XOR,
+        &methods::RXOR,
+    ],
     new: Some(NativeSpec::new(
         "__new__",
         Parameters::positional(&["cls", "object"]).optional(1),
@@ -44,7 +52,14 @@ pub fn format(vm: &mut Vm, value: Value, spec: Value) -> Result<Value, Raised> {
     int::format(vm, value, spec)
 }
 
-/// `&`, `|` and `^` of two truth values will not be the same as those of `int`.
+/// `&`, `|` and `^` of two truth values give a truth value. All others are those of `int`.
 pub fn binary(vm: &mut Vm, op: Operator, left: Value, right: Value) -> Result<MaybeValue, Raised> {
-    int::binary_operator(vm, op, left, right)
+    let answer = int::binary_operator(vm, op, left, right)?;
+    let is_bool = |value| matches!(value, Value::TRUE | Value::FALSE);
+    let keeps_type = matches!(op, Operator::And | Operator::Or | Operator::Xor);
+    if keeps_type && is_bool(left) && is_bool(right) {
+        let is_true = answer.into_option() == Some(Value::from_i32(1));
+        return Ok(MaybeValue::some(Value::bool(is_true)));
+    }
+    Ok(answer)
 }
