@@ -15,9 +15,9 @@ run = [
 ]
 
 [tasks.miri]
-description = "Run the tests under Miri, Rust's checker for invalid memory use"
+description = "Run the tests under Miri, Rust's checker for invalid memory use, optionally with parts of test names"
 env = { MIRIFLAGS = "-Zmiri-strict-provenance" }
-run = "cargo +nightly-2026-09-06 miri test --locked -p kringel-bytecode -p kringel-vm"
+run = "python3.12 scripts/run_miri.py"
 
 [tasks.asan]
 description = "Run the case programs and the tests of the engine with AddressSanitizer, which finds uses of freed memory"
