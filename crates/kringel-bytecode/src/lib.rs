@@ -1,13 +1,16 @@
 //! The compiled program format of Kringel.
 //!
 //! The compiler writes a [`Program`] with [`Program::to_bytes`]. The engine
-//! reads it with [`Program::from_bytes`].
+//! reads it with [`load`], which also checks it, and runs only a [`VerifiedProgram`].
 
 mod decode;
 mod encode;
+mod verify;
 
 use std::error::Error;
 use std::fmt;
+
+pub use verify::{VerifiedProgram, load};
 
 const MAGIC: &[u8; 4] = b"KRNG";
 const VERSION: u16 = 1;

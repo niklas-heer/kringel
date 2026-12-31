@@ -83,6 +83,7 @@ const VERSION: usize = 4;
 const FILE_NAME_LENGTH: usize = 6;
 const FILE_NAME: usize = 10;
 const GLOBAL_COUNT: usize = 11;
+const CONSTANT_COUNT: usize = 20;
 const CONSTANT_KIND: usize = 24;
 const OP: usize = 62;
 
@@ -166,6 +167,12 @@ fn huge_length_does_not_allocate() {
             Err(LoadError::Truncated)
         );
     }
+    // The unknown constant kind after the count shows that nothing reads the
+    // entries: reading one would give `Invalid`.
+    assert_eq!(
+        Program::from_bytes(&damaged(CONSTANT_COUNT, &[255, 255, 255, 255, 2])),
+        Err(LoadError::Truncated)
+    );
 }
 
 #[test]

@@ -16,7 +16,8 @@ impl Program {
     /// Reads a compiled file.
     ///
     /// This checks only that the bytes have the right form. Jump targets,
-    /// registers and indexes can still be wrong.
+    /// registers and indexes can still be wrong until [`Program::verify`]
+    /// checks them.
     ///
     /// # Errors
     ///

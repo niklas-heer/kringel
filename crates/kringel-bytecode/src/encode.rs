@@ -6,6 +6,7 @@ impl Program {
     /// Writes the compiled file.
     ///
     /// The format cannot hold a list or text with more than `u32::MAX` entries or bytes.
+    /// A longer one produces an invalid file.
     #[must_use]
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut out = Vec::new();
