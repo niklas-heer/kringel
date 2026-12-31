@@ -19,11 +19,11 @@ use kringel_bytecode::{Instruction, Op, VerifiedProgram, is_missing_built_in};
 use super::arguments::Given;
 use super::instructions::unknown_instruction;
 use super::items::check_set;
-use super::{Code, Frame, FrameKind, numbers};
+use super::{Code, Frame, FrameKind, Site, numbers};
 use crate::error::{ErrorKind, Raised, RunError, TraceEntry};
-use crate::heap::{CellObject, Function, Instance, NativeFunction, Type};
+use crate::heap::{CellObject, Function, Instance, NativeFunction, NativeKind, Type, TypeId};
 use crate::int::small;
-use crate::native::Keywords;
+use crate::native::{Args, Keywords};
 use crate::types::{Comparison, Operator, Special, UnaryOperator};
 use crate::value::{Truth, Value};
 use crate::vm::Vm;
@@ -80,9 +80,15 @@ impl Vm {
 
     /// Returns the first register of the innermost frame. The pointer is valid until the
     /// stack moves.
+    ///
+    /// # Safety
+    ///
+    /// At least one frame must be active on `self.interpreter.frames`.
     #[inline]
-    fn registers(&mut self) -> *mut Value {
-        let base = self.interpreter.frames.last().map_or(0, |frame| frame.base);
+    unsafe fn current_registers(&mut self) -> *mut Value {
+        // SAFETY: Caller guarantees `frames` is non-empty, and `base` is inside `stack` by
+        // rule 3.
+        let base = unsafe { self.interpreter.frames.last().unwrap_unchecked().base };
         // SAFETY: The position is inside the stack by rule 3.
         unsafe { self.interpreter.stack.as_mut_ptr().add(base) }
     }
@@ -111,25 +117,25 @@ impl Vm {
     // the code around it. That makes calls slower.
     #[inline(never)]
     pub fn execute(&mut self) -> Result<Value, Raised> {
-        let globals = self.interpreter.globals.as_mut_ptr();
         let Some(frame) = self.interpreter.frames.last() else {
             return Ok(Value::NONE);
         };
-        let mut next = frame.next;
+        let mut next: *const Instruction = frame.next;
+        // Kept in a processor register for Task 15 inline caches and attribute lookups.
+        let mut sites: *const Site = frame.code().sites.as_ptr();
         // After every call to code that can run a program, the stack may have moved, and
         // this must be set again.
-        let mut registers = self.registers();
+        // SAFETY: Checked `frames.last()` above.
+        let mut registers = unsafe { self.current_registers() };
 
-        // The current instruction, which is the one before `next`. Do not use it after a
-        // change of `next`.
+        // The current instruction. Arms decode the operands they use before advancing
+        // `next`, so the loop keeps only one instruction pointer in a register.
         macro_rules! instruction {
             () => {
-                // SAFETY: The loop has just moved `next` from this instruction.
-                unsafe { *next.sub(1) }
+                // SAFETY: `next` points to the current instruction by rules 1 and 5.
+                unsafe { *next }
             };
         }
-        // One operand of it. Each arm reads its own ones. If the loop did that for all of
-        // them, every instruction would pay for operands that it does not use.
         macro_rules! operand {
             (value) => {
                 instruction!().value()
@@ -138,6 +144,14 @@ impl Vm {
                 instruction!().$name
             };
         }
+        macro_rules! step {
+            () => {
+                // SAFETY: By rule 1, a function ends with a jump or a return, so
+                // `next.add(1)` points at most to the end of its instructions.
+                next = unsafe { next.add(1) };
+            };
+        }
+
         // Reads a register that the current instruction uses.
         macro_rules! get {
             ($register:expr) => {{
@@ -174,7 +188,7 @@ impl Vm {
             () => {{
                 let distance = operand!(value);
                 // SAFETY: The target is an instruction of this function by rule 1.
-                next = unsafe { next.offset(distance as isize) };
+                next = unsafe { next.offset(distance as isize + 1) };
                 if distance < 0 {
                     handle_interrupts!();
                 }
@@ -185,7 +199,9 @@ impl Vm {
         macro_rules! or_slow {
             ($fast:expr, $slow:expr) => {{
                 if let Some(value) = $fast {
-                    set!(operand!(a), value);
+                    let dst = operand!(a);
+                    step!();
+                    set!(dst, value);
                     continue;
                 }
                 $slow
@@ -195,7 +211,9 @@ impl Vm {
             ($small:path, $float:path) => {{
                 let (left, right) = (get!(operand!(b)), get!(operand!(c)));
                 if let Some(value) = $small(left, right) {
-                    set!(operand!(a), value);
+                    let dst = operand!(a);
+                    step!();
+                    set!(dst, value);
                     continue;
                 }
                 or_slow!($float(left, right), self.slow_operator(instruction!()))
@@ -205,7 +223,9 @@ impl Vm {
             ($small:path, $float:path) => {{
                 let (left, right) = (get!(operand!(b)), get!(operand!(c)));
                 if let Some(value) = small::compare(left, right, $small) {
-                    set!(operand!(a), value);
+                    let dst = operand!(a);
+                    step!();
+                    set!(dst, value);
                     continue;
                 }
                 or_slow!(
@@ -222,71 +242,29 @@ impl Vm {
                     value => {
                         // A bare `bool` would travel through memory.
                         let truth = check!(self.slow_truth(value));
-                        registers = self.registers();
+                        // SAFETY: An active frame is running in this loop.
+                        registers = unsafe { self.current_registers() };
                         truth == Value::TRUE
                     }
                 }
             };
         }
-        // Adds the frame for a function whose parameters are just the `count` registers from
-        // `start` on, and goes on there.
-        macro_rules! enter {
-            ($code:expr, $start:expr, $count:expr, $kind:expr, $result:expr) => {{
-                let code: *const Code = $code;
-                // This reads all operands before `next` changes.
-                let (start, count, result): (usize, usize, u16) = ($start, $count, $result);
-                // SAFETY: The code lives as long as the engine by rule 2.
-                let code = unsafe { &*code };
-                // SAFETY: By rule 1 the last argument is a register, or the callee if there
-                // are no arguments. So this points at most to the end of the registers.
-                let arguments = unsafe { registers.add(start) };
-                // SAFETY: The arguments are registers as above.
-                if (0..count).any(|index| unsafe { *arguments.add(index) } == Value::UNSET) {
-                    break Raised::unset();
-                }
-                if self.interpreter.frames.len() >= self.recursion_limit() {
-                    break Raised::recursion_error();
-                }
-                let Some(caller) = self.interpreter.frames.last_mut() else {
-                    // This cannot happen, because a frame is running.
-                    return Ok(Value::NONE);
-                };
-                caller.next = next;
-                let base = caller.base + start;
-                let end = base + usize::from(code.registers);
-                if end > self.interpreter.stack.len() {
-                    self.interpreter.grow_stack(end);
-                }
-                // The stack may have moved.
-                // SAFETY: The registers of the new frame are inside the stack now, which
-                // rule 3 requires.
-                registers = unsafe { self.interpreter.stack.as_mut_ptr().add(base) };
-                for index in count..usize::from(code.registers) {
-                    // A normal write becomes a call to `bzero`, which takes longer than
-                    // setting the few registers that most functions have.
-                    // SAFETY: As in `set`.
-                    unsafe { registers.add(index).write_volatile(Value::UNSET) };
-                }
-                next = code.instructions.as_ptr();
-                self.interpreter.frames.push(Frame {
-                    next,
-                    code,
-                    base,
-                    result,
-                    kind: $kind,
-                });
-            }};
-        }
         // Handles what `Vm::begin_call` and the others like it return.
         macro_rules! begin {
-            ($register:expr, $call:expr) => {{
-                self.set_next(next);
+            ($register:expr, $skip:expr, $call:expr) => {{
+                // SAFETY: By rule 1, the instruction after this call stays inside the function.
+                let after = unsafe { next.add($skip) };
+                self.set_next(after);
                 let result = check!($call);
-                registers = self.registers();
+                // SAFETY: An active frame is running in this loop.
+                registers = unsafe { self.current_registers() };
                 if result == Value::UNSET {
-                    let frame = self.interpreter.frames.last();
-                    next = frame.map_or(next, |frame| frame.next);
+                    if let Some(frame) = self.interpreter.frames.last() {
+                        next = frame.next;
+                        sites = frame.code().sites.as_ptr();
+                    }
                 } else {
+                    next = after;
                     set!($register, result);
                 }
                 handle_interrupts!();
@@ -295,28 +273,33 @@ impl Vm {
         }
 
         let raised = loop {
-            // SAFETY: `next` points to an instruction. That is true at the start by
-            // rule 5, and rule 1 keeps it true after a jump and after any other
-            // instruction, because the last one is a jump or a return. So the result
-            // points at most to the end of the instructions.
-            next = unsafe { next.add(1) };
-            let result = match instruction!().op {
+            // SAFETY: `next` points to an instruction by rules 1 and 5.
+            let op = unsafe { (*next).op };
+            let result = match op {
                 Op::LoadConst => {
+                    let dst = operand!(a);
                     let index = operand!(value) as usize;
+                    step!();
                     // SAFETY: The constant exists by rule 1.
-                    set!(operand!(a), unsafe {
+                    set!(dst, unsafe {
                         *self.interpreter.constants.get_unchecked(index)
                     });
                     continue;
                 }
                 Op::LoadInt => {
-                    set!(operand!(a), Value::from_i32(operand!(value)));
+                    let dst = operand!(a);
+                    let value = operand!(value);
+                    step!();
+                    set!(dst, Value::from_i32(value));
                     continue;
                 }
                 Op::LoadSpecial => {
+                    let dst = operand!(a);
+                    let kind = operand!(value);
+                    step!();
                     set!(
-                        operand!(a),
-                        match operand!(value) {
+                        dst,
+                        match kind {
                             0 => Value::NONE,
                             1 => Value::FALSE,
                             2 => Value::TRUE,
@@ -331,18 +314,22 @@ impl Vm {
                     if value == Value::UNSET {
                         break Raised::unset();
                     }
-                    set!(operand!(a), value);
+                    let dst = operand!(a);
+                    step!();
+                    set!(dst, value);
                     continue;
                 }
                 Op::LoadGlobal => {
                     let slot = operand!(value) as usize;
-                    // SAFETY: The global exists by rule 1, and `globals` does not
-                    // move while a program runs.
-                    let value = unsafe { *globals.add(slot) };
+                    // SAFETY: The global exists by rule 1. Reading through `globals` here
+                    // avoids a cached pointer that could dangle when Step 4 loads new code.
+                    let value = unsafe { *self.interpreter.globals.get_unchecked(slot) };
                     if value == Value::UNSET {
                         break self.missing_global(slot);
                     }
-                    set!(operand!(a), value);
+                    let dst = operand!(a);
+                    step!();
+                    set!(dst, value);
                     continue;
                 }
                 Op::StoreGlobal => {
@@ -351,17 +338,20 @@ impl Vm {
                         break Raised::unset();
                     }
                     let slot = operand!(value) as usize;
+                    step!();
                     // SAFETY: As for `LoadGlobal`. `is_own` is as long as `globals`.
                     unsafe {
-                        *globals.add(slot) = value;
+                        *self.interpreter.globals.get_unchecked_mut(slot) = value;
                         *self.interpreter.is_own.get_unchecked_mut(slot) = true;
                     }
                     continue;
                 }
                 Op::CheckLocal => {
-                    if get!(operand!(a)) == Value::UNSET {
-                        break self.unbound_local(operand!(a));
+                    let local = operand!(a);
+                    if get!(local) == Value::UNSET {
+                        break self.unbound_local(local);
                     }
+                    step!();
                     continue;
                 }
                 Op::Add | Op::InPlaceAdd => arithmetic!(small::add, numbers::add),
@@ -402,12 +392,16 @@ impl Vm {
                 Op::Ge => comparison!(i64::ge, f64::ge),
                 Op::Is => {
                     let is_same = get!(operand!(b)) == get!(operand!(c));
-                    set!(operand!(a), Value::bool(is_same));
+                    let dst = operand!(a);
+                    step!();
+                    set!(dst, Value::bool(is_same));
                     continue;
                 }
                 Op::IsNot => {
                     let is_same = get!(operand!(b)) == get!(operand!(c));
-                    set!(operand!(a), Value::bool(!is_same));
+                    let dst = operand!(a);
+                    step!();
+                    set!(dst, Value::bool(!is_same));
                     continue;
                 }
                 Op::In | Op::NotIn => self.membership(instruction!()),
@@ -418,7 +412,9 @@ impl Vm {
                 Op::Pos | Op::Invert => self.slow_unary(instruction!()),
                 Op::Not => {
                     let truth = truth!(operand!(b));
-                    set!(operand!(a), Value::bool(!truth));
+                    let dst = operand!(a);
+                    step!();
+                    set!(dst, Value::bool(!truth));
                     continue;
                 }
                 Op::Jump => jump!(),
@@ -426,109 +422,170 @@ impl Vm {
                     if !truth!(operand!(a)) {
                         jump!();
                     }
+                    step!();
                     continue;
                 }
                 Op::JumpIfTrue => {
                     if truth!(operand!(a)) {
                         jump!();
                     }
+                    step!();
                     continue;
                 }
                 Op::JumpIfSet => {
                     if get!(operand!(a)) != Value::UNSET {
                         jump!();
                     }
+                    step!();
                     continue;
                 }
-                Op::Call => {
-                    let callee = get!(operand!(b));
-                    let first = usize::from(operand!(b)) + 1;
-                    let count = usize::from(operand!(c));
-                    if let Some(code) = self.plain_code(callee, count) {
-                        enter!(code, first, count, FrameKind::Call, operand!(a));
+                Op::Call | Op::CallMethod => {
+                    let (a, b, c) = (operand!(a), operand!(b), operand!(c));
+                    let callee = get!(b);
+                    let (mut first, mut count) = if op == Op::Call {
+                        (usize::from(b) + 1, usize::from(c))
+                    } else {
+                        // A method takes its object as the first argument.
+                        let is_method = usize::from(get!(usize::from(b) + 1) != Value::UNSET);
+                        (usize::from(b) + 2 - is_method, usize::from(c) + is_method)
+                    };
+                    let mut new_object = Value::UNSET;
+                    let code: *const Code = if let Some(code) = self.plain_code(callee, count) {
+                        code
+                    } else if let Some(native) = self.heap.get::<NativeFunction>(callee) {
+                        let (function, kind) = (native.function, native.kind);
+                        // SAFETY: By rule 1, `first..first + count` are registers of the
+                        // current frame, or one-past-the-end when `count == 0`.
+                        let args_ptr = unsafe { registers.add(first) };
+                        let has_unset = (0..count).any(|index| {
+                            // SAFETY: `index < count`, so this is a register of the current frame.
+                            unsafe { *args_ptr.add(index) == Value::UNSET }
+                        });
+                        let parameters = &function.parameters;
+                        let named = parameters.positional.len();
+                        let receiver_ok = match kind {
+                            NativeKind::Method(id) => {
+                                count > 0 && {
+                                    // SAFETY: `count > 0` guarantees `*args_ptr` is a register.
+                                    let actual = self.type_of(unsafe { *args_ptr });
+                                    actual == id || id == TypeId::OBJECT
+                                }
+                            }
+                            _ => true,
+                        };
+                        let fits = !has_unset
+                            && receiver_ok
+                            && count >= usize::from(parameters.required)
+                            && (count <= named || parameters.rest);
+                        let value = if fits {
+                            // SAFETY: An active frame is running in this loop.
+                            let base =
+                                unsafe { self.interpreter.frames.last().unwrap_unchecked().base };
+                            let args = Args::direct(base + first, count, named);
+                            check!((function.code)(self, args))
+                        } else {
+                            check!(self.call_built_in(function, kind, first, count))
+                        };
+                        step!();
+                        // SAFETY: An active frame is running in this loop.
+                        registers = unsafe { self.current_registers() };
+                        set!(a, value);
                         handle_interrupts!();
                         continue;
-                    }
-                    if let Some(function) = self.heap.get::<NativeFunction>(callee) {
-                        let (function, kind) = (function.function, function.kind);
-                        let value = check!(self.call_built_in(function, kind, first, count));
-                        registers = self.registers();
-                        set!(operand!(a), value);
-                        handle_interrupts!();
-                        continue;
-                    }
-                    let object = self.new_instance(callee, first, count);
-                    if object != Value::UNSET {
-                        // The new object is the first argument now, instead of the class.
-                        let init = self.special(object, Special::Init);
-                        if let Some(code) = self.plain_code(init, count + 1) {
-                            enter!(code, first - 1, count + 1, FrameKind::Init, operand!(a));
-                            self.interpreter.new_objects.push(object);
+                    } else {
+                        let (object, init_code) = self.new_instance(callee, first, count);
+                        if init_code.is_null() {
+                            begin!(a, 1, self.begin_local_call(callee, first, count, a))
                         }
-                        handle_interrupts!();
-                        continue;
+                        // `new_instance` placed `object` at `first - 1` instead of the class.
+                        new_object = object;
+                        first -= 1;
+                        count += 1;
+                        init_code
+                    };
+                    // Single entry path for plain Python calls, methods and `__init__`.
+                    // SAFETY: The code lives as long as the engine by rule 2.
+                    let code = unsafe { &*code };
+                    // SAFETY: By rule 1, `first..first + count` are registers of the caller.
+                    let arguments = unsafe { registers.add(first) };
+                    // SAFETY: The arguments are registers as above.
+                    if (0..count).any(|index| unsafe { *arguments.add(index) } == Value::UNSET) {
+                        break Raised::unset();
                     }
-                    begin!(
-                        operand!(a),
-                        self.begin_local_call(callee, first, count, operand!(a))
-                    )
-                }
-                Op::CallMethod => {
-                    let callee = get!(operand!(b));
-                    // A method takes its object as the first argument.
-                    let is_method = usize::from(get!(operand!(b) + 1) != Value::UNSET);
-                    let first = usize::from(operand!(b)) + 2 - is_method;
-                    let count = usize::from(operand!(c)) + is_method;
-                    if let Some(code) = self.plain_code(callee, count) {
-                        enter!(code, first, count, FrameKind::Call, operand!(a));
-                        handle_interrupts!();
-                        continue;
+                    if self.interpreter.frames.len() >= self.recursion_limit() {
+                        break Raised::recursion_error();
                     }
-                    if let Some(function) = self.heap.get::<NativeFunction>(callee) {
-                        let (function, kind) = (function.function, function.kind);
-                        let value = check!(self.call_built_in(function, kind, first, count));
-                        registers = self.registers();
-                        set!(operand!(a), value);
-                        handle_interrupts!();
-                        continue;
+                    // SAFETY: An active frame is running in this loop.
+                    let current = unsafe { self.interpreter.frames.last_mut().unwrap_unchecked() };
+                    // SAFETY: By rule 1, the instruction after this call stays inside the function.
+                    current.next = unsafe { next.add(1) };
+                    let base = current.base + first;
+                    let end = base + usize::from(code.registers);
+                    if end > self.interpreter.stack.len() {
+                        self.interpreter.grow_stack(end);
                     }
-                    begin!(
-                        operand!(a),
-                        self.begin_local_call(callee, first, count, operand!(a))
-                    )
+                    // The stack may have moved.
+                    // SAFETY: The registers of the new frame are inside the stack now, which
+                    // rule 3 requires.
+                    registers = unsafe { self.interpreter.stack.as_mut_ptr().add(base) };
+                    for index in count..usize::from(code.registers) {
+                        // A normal write becomes a call to `bzero`, which takes longer than
+                        // setting the few registers that most functions have.
+                        // SAFETY: As in `set`.
+                        unsafe { registers.add(index).write_volatile(Value::UNSET) };
+                    }
+                    next = code.instructions.as_ptr();
+                    sites = code.sites.as_ptr();
+                    let kind = if new_object == Value::UNSET {
+                        FrameKind::Call
+                    } else {
+                        self.interpreter.new_objects.push(new_object);
+                        FrameKind::Init
+                    };
+                    self.interpreter.frames.push(Frame {
+                        next,
+                        code,
+                        base,
+                        result: a,
+                        kind,
+                    });
+                    handle_interrupts!();
+                    continue;
                 }
                 Op::CallKeywords => {
                     let call = instruction!();
                     // SAFETY: `Op::KeywordNames` follows by rule 1, and it is not the last
-                    // instruction, so `next` stays inside the function.
-                    next = unsafe { next.add(1) };
-                    let names = operand!(value) as usize;
-                    begin!(call.a, self.begin_keyword_call(call, names))
+                    // instruction, so `next.add(1)` is inside the function.
+                    let names = unsafe { (*next.add(1)).value() } as usize;
+                    begin!(call.a, 2, self.begin_keyword_call(call, names))
                 }
-                Op::CallSpread => begin!(operand!(a), self.begin_spread(instruction!())),
+                Op::CallSpread => begin!(operand!(a), 1, self.begin_spread(instruction!())),
                 Op::Return => {
                     let value = get!(operand!(a));
                     if value == Value::UNSET {
                         break Raised::unset();
                     }
-                    let Some(frame) = self.interpreter.frames.pop() else {
-                        // This cannot happen, because a frame is running.
-                        return Ok(value);
-                    };
+                    // SAFETY: An active frame (at least the `Entry` frame checked on entry to
+                    // `execute`) is always on `frames`.
+                    let frame = unsafe { self.interpreter.frames.pop().unwrap_unchecked() };
                     if frame.kind == FrameKind::Entry {
                         return Ok(value);
                     }
-                    let Some(caller) = self.interpreter.frames.last() else {
-                        // This cannot happen, because a call needs a caller.
-                        return Ok(value);
-                    };
+                    // SAFETY: A non-`Entry` frame was pushed by a call above an `Entry` frame,
+                    // so its caller is still on `frames`.
+                    let caller = unsafe { self.interpreter.frames.last().unwrap_unchecked() };
                     next = caller.next;
+                    sites = caller.code().sites.as_ptr();
                     // SAFETY: The position is inside the stack by rule 3.
                     registers = unsafe { self.interpreter.stack.as_mut_ptr().add(caller.base) };
                     if frame.kind == FrameKind::Init {
                         let object = self.interpreter.new_objects.pop();
                         let object = object.unwrap_or(Value::NONE);
                         if value != Value::NONE {
+                            // `caller.next` points after the call; step back so `unwind`
+                            // reports the call instruction's line.
+                            // SAFETY: `caller.next` was moved past a call instruction.
+                            next = unsafe { next.sub(1) };
                             break self.wrong_init_result(value);
                         }
                         set!(frame.result, object);
@@ -546,16 +603,19 @@ impl Vm {
                         item
                     } else {
                         let item = check!(self.next_other(iterator));
-                        registers = self.registers();
+                        // SAFETY: An active frame is running in this loop.
+                        registers = unsafe { self.current_registers() };
                         if item == Value::UNSET {
                             // The next instruction leaves the loop.
+                            step!();
                             continue;
                         }
                         item
                     };
-                    set!(operand!(a), item);
+                    let dst = operand!(a);
                     // SAFETY: A jump follows by rule 1, and it is not the last instruction.
-                    next = unsafe { next.add(1) };
+                    next = unsafe { next.add(2) };
+                    set!(dst, item);
                     continue;
                 }
                 Op::GetItem => {
@@ -566,13 +626,22 @@ impl Vm {
                     let (object, key) = (get!(operand!(a)), get!(operand!(b)));
                     let value = get!(operand!(c));
                     if self.set_list_item(object, key, value) {
+                        step!();
                         continue;
                     }
                     self.set_other_item(object, key, value)
                 }
-                Op::GetAttr => self.load_attribute(get!(operand!(b)), operand!(c)),
+                Op::GetAttr => {
+                    let site = usize::from(operand!(c));
+                    // SAFETY: The site index is verified by rule 1.
+                    let name = unsafe { (*sites.add(site)).name };
+                    self.load_attribute(get!(operand!(b)), name)
+                }
                 Op::SetAttr => {
-                    self.store_attribute(get!(operand!(a)), get!(operand!(b)), operand!(c))
+                    let site = usize::from(operand!(c));
+                    // SAFETY: The site index is verified by rule 1.
+                    let name = unsafe { (*sites.add(site)).name };
+                    self.store_attribute(get!(operand!(a)), get!(operand!(b)), name)
                 }
                 Op::LoadCell => {
                     let cell = self.heap.get::<CellObject>(get!(operand!(b)));
@@ -580,7 +649,9 @@ impl Vm {
                     if value == Value::UNSET {
                         break self.no_cell_value(operand!(b));
                     }
-                    set!(operand!(a), value);
+                    let dst = operand!(a);
+                    step!();
+                    set!(dst, value);
                     continue;
                 }
                 Op::StoreCell => {
@@ -589,27 +660,40 @@ impl Vm {
                         Some(cell) if value != Value::UNSET => cell.value = value,
                         _ => break self.no_store(instruction!()),
                     }
+                    step!();
                     continue;
                 }
                 Op::BuildList | Op::BuildTuple | Op::BuildSlice => self.build(instruction!()),
                 Op::LoadMethod => {
+                    let dst = operand!(a);
                     let object = get!(operand!(b));
-                    check!(self.load_method(object, operand!(c), operand!(a)));
-                    registers = self.registers();
+                    let site = usize::from(operand!(c));
+                    // SAFETY: The site index is verified by rule 1.
+                    let name = unsafe { (*sites.add(site)).name };
+                    check!(self.load_method(object, name, dst));
+                    step!();
+                    // SAFETY: An active frame is running in this loop.
+                    registers = unsafe { self.current_registers() };
                     continue;
                 }
                 Op::Unpack => {
                     check!(self.unpack(instruction!()));
-                    registers = self.registers();
+                    step!();
+                    // SAFETY: An active frame is running in this loop.
+                    registers = unsafe { self.current_registers() };
                     continue;
                 }
                 Op::ListAppend => {
                     let (list, item) = (get!(operand!(a)), get!(operand!(b)));
                     check!(self.append_to_list(list, item));
+                    step!();
                     continue;
                 }
                 // `Op::CallKeywords` has read it.
-                Op::KeywordNames => continue,
+                Op::KeywordNames => {
+                    step!();
+                    continue;
+                }
                 // These are rare, or they do so much that the way to them does not matter.
                 Op::DeleteLocal
                 | Op::DeleteGlobal
@@ -640,15 +724,22 @@ impl Vm {
                 | Op::DeleteNamespace
                 | Op::RaiseAssertion => {
                     check!(self.execute_other(instruction!()));
-                    registers = self.registers();
+                    step!();
+                    // SAFETY: An active frame is running in this loop.
+                    registers = unsafe { self.current_registers() };
                     continue;
                 }
             };
             let value = check!(result);
-            registers = self.registers();
-            set!(operand!(a), value);
+            // SAFETY: An active frame is running in this loop.
+            registers = unsafe { self.current_registers() };
+            let dst = operand!(a);
+            step!();
+            set!(dst, value);
         };
-        Err(self.unwind(raised, next))
+        // SAFETY: `next` points to the instruction that failed, so `next.add(1)` is at most
+        // one past the end of its function by rule 1.
+        Err(self.unwind(raised, unsafe { next.add(1) }))
     }
 
     /// Removes the frames that an exception ends, up to the innermost entry frame, and
@@ -792,26 +883,25 @@ impl Vm {
     }
 
     /// Creates an object if `callee` is a class that needs only that and a frame for its
-    /// `__init__`. The object takes the place of the class, before the arguments.
-    ///
-    /// Returns [`Value::UNSET`] for everything else.
+    /// `__init__`. The object takes the place of the class, before the arguments, and
+    /// returns it together with the code of `__init__` (or null otherwise, in two registers).
     #[inline(never)]
-    fn new_instance(&mut self, callee: Value, first: usize, count: usize) -> Value {
+    fn new_instance(&mut self, callee: Value, first: usize, count: usize) -> (Value, *const Code) {
         let Some(id) = self.heap.get_exact::<Type>(callee).map(|class| class.id) else {
-            return Value::UNSET;
+            return (Value::UNSET, ptr::null());
         };
         let class = self.type_object(id);
         if crate::types::is_built_in(id) || !class.has_default_new {
-            return Value::UNSET;
+            return (Value::UNSET, ptr::null());
         }
         let init = class.special(Special::Init);
-        if self.plain_code(init, count + 1).is_none() {
-            return Value::UNSET;
-        }
+        let Some(code) = self.plain_code(init, count + 1) else {
+            return (Value::UNSET, ptr::null());
+        };
         let object = self.alloc_as(Instance {}, id);
         let position = self.interpreter.base() + first - 1;
         self.interpreter.set_register(position, object);
-        object
+        (object, code)
     }
 
     /// Calls any value with the `count` registers of the running function from `first` on.

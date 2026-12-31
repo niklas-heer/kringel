@@ -622,18 +622,10 @@ impl Vm {
 
 /// Attributes.
 impl Vm {
-    /// The name that an instruction with a site reads or changes.
-    fn site_name(&self, site: u16) -> Result<Symbol, Raised> {
-        let code = self.interpreter.frames.last().map(Frame::code);
-        let site = code.and_then(|code| code.sites.get(usize::from(site)));
-        site.map(|site| site.name).ok_or_else(Raised::unset)
-    }
-
     /// `GetAttr`
     #[inline(never)]
-    pub(super) fn load_attribute(&mut self, object: Value, site: u16) -> Result<Value, Raised> {
+    pub(super) fn load_attribute(&mut self, object: Value, name: Symbol) -> Result<Value, Raised> {
         check_set(object)?;
-        let name = self.site_name(site)?;
         self.get_attr_in_registers(object, name)
     }
 
@@ -643,11 +635,10 @@ impl Vm {
         &mut self,
         object: Value,
         value: Value,
-        site: u16,
+        name: Symbol,
     ) -> Result<Value, Raised> {
         check_set(object)?;
         check_set(value)?;
-        let name = self.site_name(site)?;
         self.set_attr_in_registers(object, name, value)?;
         Ok(object)
     }
@@ -657,11 +648,10 @@ impl Vm {
     pub(super) fn load_method(
         &mut self,
         object: Value,
-        site: u16,
+        name: Symbol,
         target: u16,
     ) -> Result<(), Raised> {
         check_set(object)?;
-        let name = self.site_name(site)?;
         let (function, receiver) = self.find_method(object, name)?;
         self.interpreter.set_local(target, function);
         self.interpreter.set_local(target + 1, receiver);

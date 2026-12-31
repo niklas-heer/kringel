@@ -211,7 +211,7 @@ impl Vm {
             first_free: function.first_free,
             free: function.free.clone(),
             sites: sites
-                .map(|&name| tables.name(name).map(|name| Site { name }))
+                .map(|&name| tables.name(name).map(Site::new))
                 .collect::<Option<_>>()
                 .ok_or_else(too_many_programs)?,
             instructions: instructions

@@ -322,3 +322,65 @@ fn collect_always_does_not_wait_for_a_full_heap() {
     assert_eq!(vm.run(&big_loop(2)), Ok(()));
     assert!(vm.interrupt().is_collection_requested());
 }
+
+#[test]
+fn site_is_thirty_two_bytes_and_direct_native_checks_receiver() {
+    assert_eq!(size_of::<super::Site>(), 32);
+
+    // Call `list.append(1, 2)` via `Op::Call`: direct native path must reject the wrong
+    // receiver and fall back to the exact TypeError.
+    let main = vec![
+        wide(Op::LoadGlobal, 0, 0),
+        abc(Op::GetAttr, 0, 0, 0),
+        wide(Op::LoadInt, 1, 1),
+        wide(Op::LoadInt, 2, 2),
+        abc(Op::Call, 0, 0, 2),
+        abc(Op::Return, 0, 0, 0),
+    ];
+    let program = kringel_bytecode::Program {
+        file_name: "test.py".to_owned(),
+        globals: vec!["list".to_owned()],
+        names: vec!["append".to_owned()],
+        constants: vec![],
+        functions: vec![kringel_bytecode::Function {
+            sites: vec![0],
+            ..module(3, main)
+        }],
+    };
+    let program = kringel_bytecode::load(&program.to_bytes()).unwrap();
+    let (mut vm, _) = new_vm(true);
+    let Err(RunError::Python(error)) = vm.run(&program) else {
+        panic!("expected TypeError for list.append(1, 2)");
+    };
+    assert_eq!(error.kind, ErrorKind::TypeError);
+    assert_eq!(
+        error.message,
+        "descriptor 'append' for 'list' objects doesn't apply to a 'int' object"
+    );
+
+    // Call `list.append()` with zero arguments on the highest register of the frame:
+    // must not read past `stack_end()` and must raise TypeError.
+    let empty_call = vec![
+        wide(Op::LoadGlobal, 0, 0),
+        abc(Op::GetAttr, 0, 0, 0),
+        abc(Op::Call, 0, 0, 0),
+        abc(Op::Return, 0, 0, 0),
+    ];
+    let program = kringel_bytecode::Program {
+        file_name: "test.py".to_owned(),
+        globals: vec!["list".to_owned()],
+        names: vec!["append".to_owned()],
+        constants: vec![],
+        functions: vec![kringel_bytecode::Function {
+            sites: vec![0],
+            ..module(1, empty_call)
+        }],
+    };
+    let program = kringel_bytecode::load(&program.to_bytes()).unwrap();
+    let (mut vm, _) = new_vm(true);
+    let Err(RunError::Python(error)) = vm.run(&program) else {
+        panic!("expected TypeError for list.append()");
+    };
+    assert_eq!(error.kind, ErrorKind::TypeError);
+    assert!(error.message.contains("needs an argument"), "{error:?}");
+}

@@ -11,8 +11,10 @@
 //!    function or an entry of a table, a jump stays inside the function, and a function
 //!    ends with a jump or a return.
 //! 2. The tables `codes`, `constants` and `globals` never get shorter, `is_own` is as long
-//!    as `globals`, and no entry of `codes` is dropped before the engine. No program loads while
-//!    another one runs, so the tables do not move either.
+//!    as `globals`, and no entry of `codes` is dropped before the engine. `codes` keeps each
+//!    function in a `Box`, so pointers into `instructions` and `sites` stay valid even when
+//!    another program is loaded. `globals` is read through the engine where used rather than
+//!    cached across calls, so loading another program while one runs cannot dangle it.
 //! 3. The registers of every frame are inside `stack`, and all of `stack` is
 //!    initialized. Only [`Interpreter::grow_stack`] moves the stack. Built-in code can do
 //!    that, so the main loop gets its pointer again after each call to such code.
@@ -41,6 +43,7 @@ mod tests;
 #[path = "../../tests/programs/mod.rs"]
 pub mod programs;
 
+use std::cell::Cell;
 use std::sync::Arc;
 
 use kringel_bytecode::{Instruction, LineEntry};
@@ -48,7 +51,7 @@ use kringel_bytecode::{Instruction, LineEntry};
 pub use load::CodeId;
 
 use crate::types::NameTable;
-use crate::types::shape::Symbol;
+use crate::types::shape::{ShapeId, Symbol};
 use crate::value::Value;
 #[cfg(doc)]
 use crate::vm::Vm;
@@ -91,11 +94,62 @@ impl Code {
     const NEVER_PLAIN: u32 = u32::MAX;
 }
 
+/// What kind of cached entry a [`Site`] holds. Task 15 populates and reads these.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+#[allow(dead_code, reason = "populated and read by Task 15 inline caches")]
+enum CacheKind {
+    Empty = 0,
+    /// Plain `Kind::Instance` inline slot (`slot < 4`); `byte_offset = 16 + slot * 8`.
+    InlineSlot = 1,
+    /// Plain `Kind::Instance` shape transition adding inline slot `slot < 4`.
+    TransitionInline = 2,
+    /// Bound method (`Function` or `NativeFunction`) stored in `value`.
+    Method = 3,
+}
+
 /// What one instruction that reads or changes an attribute knows about it.
 ///
-/// There is one for each such instruction, so a cache can be here.
+/// There is one for each such instruction, in a 32-byte `Cell`-based layout prepared for
+/// Task 15. Never cache plain class data values in `value`, because
+/// [`Vm::set_class_attribute`] keeps `class_epoch` unchanged when replacing them.
+#[repr(C)]
+#[allow(dead_code, reason = "cache fields are populated and read by Task 15")]
 struct Site {
+    /// Class epoch when cached (`0` means empty/invalid; `TypeTable::class_epoch` starts at `1`).
+    epoch: Cell<u64>,
+    /// Cached `Method` value (`Function` or `NativeFunction`); preserves pointer provenance.
+    value: Cell<Value>,
+    /// Expected `Header::shape` (never `ShapeId::IN_TABLE`).
+    shape: Cell<ShapeId>,
+    /// New `Header::shape` for `CacheKind::TransitionInline`.
+    target_shape: Cell<ShapeId>,
+    /// Attribute name (immutable after loading).
     name: Symbol,
+    kind: Cell<CacheKind>,
+    /// Byte offset of an inline slot (`16`, `24`, `32`, or `40` for slots `0..4`).
+    byte_offset: Cell<u8>,
+    /// New `Attributes::len` (`slot + 1`) for `CacheKind::TransitionInline`.
+    new_len: Cell<u8>,
+    _pad: u8,
+}
+
+const _: () = assert!(size_of::<Site>() == 32);
+
+impl Site {
+    const fn new(name: Symbol) -> Self {
+        Self {
+            epoch: Cell::new(0),
+            value: Cell::new(Value::UNSET),
+            shape: Cell::new(ShapeId(0)),
+            target_shape: Cell::new(ShapeId(0)),
+            name,
+            kind: Cell::new(CacheKind::Empty),
+            byte_offset: Cell::new(0),
+            new_len: Cell::new(0),
+            _pad: 0,
+        }
+    }
 }
 
 /// What a frame does when it ends.

@@ -23,12 +23,10 @@ use crate::types::attribute::Binding;
 use crate::value::Value;
 use crate::vm::Vm;
 
-// SAFETY: Both pointers refer to a `Code`, which is `Send` and `Sync`. Nothing
-// changes it, and it moves to the other thread together with its engine.
-//
-// A `Site` is a part of `Code`. A cache in it changes while frames point to the code, so
-// its fields must be `Cell`s. `Code` is not `Sync` then, and this needs another reason: the
-// code and its frames belong to one engine, so only one thread at a time uses them.
+// SAFETY: `next` and `code` point into `Box<Code>` entries owned by the same
+// `Interpreter`. `Code` is `Send` (not `Sync`, because its `Site` cache fields use `Cell`),
+// and frames never leave their engine. Only one thread accesses an engine at a time, and
+// moving the engine moves its frames together with the `codes` they point into.
 unsafe impl Send for Frame {}
 
 impl Frame {

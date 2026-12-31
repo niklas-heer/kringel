@@ -163,6 +163,18 @@ impl Args {
         Self { start, meta }
     }
 
+    /// Builds [`Args`] for a direct positional-only call from the main loop.
+    #[allow(
+        clippy::as_conversions,
+        clippy::cast_possible_truncation,
+        reason = "bytecode calls pass at most u16::MAX + 1 arguments and Parameters::positional <= 255"
+    )]
+    #[inline]
+    pub(crate) const fn direct(start: usize, count: usize, named: usize) -> Self {
+        debug_assert!(count <= u32::MAX as usize && named <= u8::MAX as usize);
+        Self::new(start, count as u32, named as u8, 0, false)
+    }
+
     #[inline]
     const fn with_start(self, start: usize) -> Self {
         Self {
