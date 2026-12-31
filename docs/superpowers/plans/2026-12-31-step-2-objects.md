@@ -575,6 +575,8 @@ pub enum Raised { Error { kind: ErrorKind, message: String }, Stopped }   // ste
 **Rules:**
 - `sort` uses Rust's sort only for lists of small integers or of strings. Everything else uses a stable merge sort in this file that accepts any answers. Items and keys are roots, and `sort` calls `maybe_collect` between two keys and between two comparisons.
 - The list is empty while it is sorted. If a callback changes it, even back to empty, the end raises `ValueError: list modified during sort`. After an error, the list has all its items again.
+- `x in items` with a small integer or a string compares equal and unequal items of the same kind without a call. It needs 678 instructions for `3 in (1, 2, 3, 4)` today, PocketPy 520. Goal: under 200. Long searches still ask for requests to stop.
+- `list.append` looks up its list once, not twice.
 
 - [ ] **Step 1: Write failing cases** for a normal, an edge and an error use of every method and operator, for `xs += ys` on a list that two names share, for `xs.sort(key=tuple)` on nested lists, for a key function that is written in Rust and uses `fold`, for iteration through `__getitem__`, and for Review Focus 1, 2, 3 and 5.
 - [ ] **Step 2: Implement.**
@@ -655,6 +657,7 @@ pub enum Raised { Error { kind: ErrorKind, message: String }, Stopped }   // ste
 - The class epoch is a `u64` for the engine. It changes when a class attribute is added or removed, or when the old or the new value is a Python or built-in function or has `__get__`, `__set__` or `__delete__`. So `Counter.total += 1` keeps all caches.
 - The collector does not look at caches. An entry with an old epoch is never used.
 - A cache lies in `Site`, inside the code that the main loop reads through a shared reference, so its fields are `Cell`s.
+- `task-10a-neon-review.md` in the SDD workspace proposes the fast paths for `a.x`, `a.x = i` and method calls, with about 30 instructions each. Check every condition before you use one: deleted slots, objects with a table, subclasses of built-in types, `__getattribute__`, and a class attribute that becomes a descriptor.
 
 **Rules for behaviour:**
 - `type.__new__` takes `__classcell__` out of the namespace and fills it, then calls `__set_name__` in order, then `__init_subclass__`. If a metaclass drops `__classcell__`, `MakeClass` raises `RuntimeError`.
@@ -701,6 +704,7 @@ pub enum Raised { Error { kind: ErrorKind, message: String }, Stopped }   // ste
 
 - [ ] **Step 1: Run** `mise run measure --instructions` and look for a program above its limit.
 - [ ] **Step 2: Optimize with Neon.** Each attempt has a written reason, one measurement and a record in `evidence/step-2-results.md`, including failures. Stop when every limit is met with 20% to spare, or after six attempts.
+  Known candidates, in this order: free lists for objects up to 64 bytes (`malloc` and `free` are 56% of a small tuple and 72% of a small list), `f(*items)` without a tuple in between, the end of a `for` loop, the split of `execute_other`, and operators with a small constant.
 - [ ] **Step 3: Run** `mise run measure`. The same build must pass three runs in a row.
 - [ ] **Step 4: Write `evidence/step-2-results.md`** with the runs, the limits, the size of each crate, lines of code and what the result does not show.
 - [ ] **Step 5: Neon reviews the finished step.** Fix what it finds, measure again if the runner changed, and commit.
