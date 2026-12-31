@@ -52,6 +52,7 @@ These settle questions that the design leaves to the builder.
 | **Classes live as long as their engine.** | Caches can refer to them without tracking. Programs rarely create classes in a loop. |
 | **Strings are UTF-8 with a stored character count.** | An ASCII string can be indexed directly. Others need a scan. Lone surrogates stay unsupported. |
 | **Sets keep insertion order.** | CPython promises no order, and for strings it changes between runs. Programs that print a set of integers can show another order than CPython. |
+| **`[a] < [b]` gives a boolean.** | If `__lt__` of an item returns another object, CPython returns that object. Kringel returns its truth value, because comparisons of built-in types stay in registers. |
 | **`hash()` of a string is the same in every run.** CPython randomizes it. | Programs in the prototype do not face attackers who choose keys. Reproducible runs are easier to test. |
 | **All NaNs are the same value.** With `a = float('nan'); b = float('nan')`, `a is b` and `[a] == [b]` are true. CPython says false. | Floats live directly in the value, so two NaNs cannot be told apart. `a == a` stays false. |
 | **One object is at most 4 GiB.** Larger requests raise `MemoryError`. | Text lengths then fit into 32 bits, and a typing mistake cannot freeze the machine. |
@@ -594,6 +595,7 @@ pub enum Raised { Error { kind: ErrorKind, message: String }, Stopped }   // ste
 - An operation that replaces the whole table, such as `s &= other`, uses `Table::replace`, which goes on from the old version. A plain assignment, `mem::take` or `mem::swap` could repeat a version, and a running lookup would then trust a stale result.
 - `set.pop()` takes the last entry (`last_index`). Taking the first one again and again needs quadratic time.
 - `try_reserve` counts only new keys.
+- `dict.update` raises `RuntimeError: dict mutated during update` if the other dictionary changes during the update, also when its size stays the same.
 - `copy()` calls neither `__hash__` nor `__eq__`.
 
 - [ ] **Step 1: Write failing cases** for a normal, an edge and an error use of every method and operator, for keys with their own `__eq__` and `__hash__`, for equal keys of type `int`, `float` and `bool`, for keyword arguments named `self`, and for Review Focus 2 and 3. Print sets through `sorted`.
