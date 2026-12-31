@@ -295,6 +295,9 @@ fn pop(vm: &mut Vm, args: Args) -> Result<Value, Raised> {
         Some(position) => position_argument(vm, position)?,
         None => -1,
     };
+    if len(vm, list)? == 0 {
+        return Err(index_error("pop from empty list"));
+    }
     let items = items_mut(vm, list)?;
     if position == -1
         && let Some(item) = items.pop()
@@ -309,7 +312,6 @@ fn pop(vm: &mut Vm, args: Args) -> Result<Value, Raised> {
     };
     match index {
         Some(index) if index < items.len() => Ok(items.remove(index)),
-        _ if items.is_empty() => Err(index_error("pop from empty list")),
         _ => Err(index_error("pop index out of range")),
     }
 }

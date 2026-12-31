@@ -217,6 +217,25 @@ fn a_failed_comparison_loses_no_item() {
     }
 }
 
+/// A `pop` that fails changes nothing, so a key function can catch its error.
+#[test]
+fn a_failed_pop_does_not_count_as_a_change_during_a_sort() {
+    let (mut vm, _) = new_vm(false);
+    let list = list(&vm, vec![int(2), int(1)]);
+    let name = vm.intern("x");
+    vm.interpreter.set_global(name, list).unwrap();
+    let key = native!("key", ANY, |vm, args| {
+        let name = vm.intern("x");
+        let list = vm.interpreter.global(name);
+        let result = call_method(vm, list, "pop", &[]);
+        assert!(result.unwrap_err().is(ErrorKind::IndexError));
+        Ok(args.rest(vm, 0).unwrap())
+    });
+    let key = function(&vm, key);
+    assert_eq!(sort_by(&mut vm, list, key), Ok(Value::NONE));
+    assert_eq!(items(&vm, list), [int(1), int(2)]);
+}
+
 #[test]
 fn a_stop_request_ends_a_sort() {
     let (mut vm, _) = new_vm(false);
