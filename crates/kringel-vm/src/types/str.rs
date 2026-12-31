@@ -1,6 +1,7 @@
 //! `str`, and what all types need to write text.
 
 pub mod characters;
+pub mod encoding;
 
 use std::fmt::Write;
 

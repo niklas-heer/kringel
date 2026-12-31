@@ -2,11 +2,18 @@
 //!
 //! The tests compare all characters with `CPython` 3.12.
 
-/// Whether a character is a space for `str.split()`, `str.isspace()`, `int()` and `float()`.
+/// Whether a character is a space for `str.split()`, `str.strip()` and `str.isspace()`.
 ///
-/// Python also counts four separators between groups of data, which Rust does not.
+/// Python also counts four separators between groups of data, which Rust does not. For
+/// `int()` and `float()`, use [`is_number_space`].
 pub const fn is_space(character: char) -> bool {
     character.is_whitespace() || matches!(character, '\u{1c}'..='\u{1f}')
+}
+
+/// Whether `int()` and `float()` skip a character before and after a number. Unlike
+/// [`is_space`], this leaves out the four separators.
+pub const fn is_number_space(character: char) -> bool {
+    character.is_whitespace()
 }
 
 /// Whether a byte is a space for the methods of `bytes`, and for `int()` and `float()` of

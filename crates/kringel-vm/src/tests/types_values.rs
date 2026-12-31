@@ -9,7 +9,7 @@ use super::*;
 use crate::builtins::BUILT_INS;
 use crate::error::ErrorKind;
 use crate::heap::{Bytes, Float, Set};
-use crate::types::str::characters::{decimal_digit, is_space, is_space_byte};
+use crate::types::str::characters::{decimal_digit, is_number_space, is_space, is_space_byte};
 use crate::types::testing::cpython;
 use crate::types::{Comparison, dict, list as lists, set, slice};
 
@@ -544,6 +544,10 @@ fn spaces_and_digits_match_cpython() {
         .filter(|&character| is_space(character))
         .map(u32::from)
         .collect();
+    let number_spaces: Vec<u32> = characters()
+        .filter(|&character| is_number_space(character))
+        .map(u32::from)
+        .collect();
     let space_bytes: Vec<u8> = (0..=255).filter(|&byte| is_space_byte(byte)).collect();
     let digits: Vec<(u32, u32)> = characters()
         .filter_map(|character| Some((u32::from(character), decimal_digit(character)?)))
@@ -551,9 +555,43 @@ fn spaces_and_digits_match_cpython() {
     let checks = [
         format!("[n for n in range(0x110000) if chr(n).isspace()] == {spaces:?}"),
         format!("[n for n in range(256) if bytes([n]).isspace()] == {space_bytes:?}"),
+        accepts(
+            "int",
+            "chr(n) + '1'",
+            "0x110000",
+            &format!("{number_spaces:?}"),
+        ),
+        accepts(
+            "float",
+            "chr(n) + '1'",
+            "0x110000",
+            &format!("{number_spaces:?}"),
+        ),
+        accepts(
+            "int",
+            "bytes([n]) + b'1'",
+            "256",
+            &format!("{space_bytes:?}"),
+        ),
+        accepts(
+            "float",
+            "bytes([n]) + b'1'",
+            "256",
+            &format!("{space_bytes:?}"),
+        ),
         format!("[(n, int(chr(n))) for n in range(0x110000) if chr(n).isdecimal()] == {digits:?}"),
     ];
-    assert_eq!(cpython(&checks), ["True"; 3]);
+    assert_eq!(cpython(&checks), ["True"; 7]);
+}
+
+/// Checks which characters the constructor of a number accepts before a digit. Digits and
+/// signs are no spaces, and a dot makes another number.
+fn accepts(function: &str, text: &str, end: &str, expected: &str) -> String {
+    format!(
+        "[(ns := {{'n': 0, 'f': {function}}}), exec('''def ok(n):\\n try: return f({text}) == 1 \
+         and not chr(n).isdecimal() and chr(n) != '+'\\n except ValueError: return False''', ns), \
+         [n for n in range({end}) if ns['ok'](n)]][-1] == {expected}"
+    )
 }
 
 /// An error and an empty result need no memory, so every count is fine.

@@ -22,6 +22,7 @@ mod classes;
 mod memory;
 mod protocols;
 mod types_collections;
+mod types_encodings;
 mod types_numbers;
 mod types_sequences;
 mod types_tables;
