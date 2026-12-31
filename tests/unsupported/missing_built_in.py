@@ -1,3 +1,3 @@
-# Line 3: the built-in name 'len'
+# Line 3: the built-in name 'eval'
 print("this must not run")
-print(len("text"))
+print(eval("text"))

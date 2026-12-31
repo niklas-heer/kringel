@@ -406,19 +406,19 @@ fn parameters_are_counted() {
 #[test]
 fn a_class_body_can_set_a_name_that_kringel_does_not_have() {
     for source in [
-        "class C:\n len = 1\n len",
-        "class C:\n while 1:\n  len\n  len = 1",
+        "class C:\n eval = 1\n eval",
+        "class C:\n while 1:\n  eval\n  eval = 1",
     ] {
         assert!(compile(source).is_ok(), "{source}");
     }
     for source in [
-        "class C:\n len",
-        "class C:\n len = 1\nclass D:\n len",
-        "class C:\n len = 1\n def f(self): len",
+        "class C:\n eval",
+        "class C:\n eval = 1\nclass D:\n eval",
+        "class C:\n eval = 1\n def f(self): eval",
     ] {
         let error = compile(source).unwrap_err();
         assert_eq!(
-            error.message, "the built-in name 'len' is not supported yet",
+            error.message, "the built-in name 'eval' is not supported yet",
             "{source}"
         );
     }

@@ -696,7 +696,7 @@ fn unsupported_features_are_named() {
         ("'a' '\\U0000dfff'", 1, "a string with a surrogate"),
         ("f'\\ud800'", 1, "a string with a surrogate"),
         ("f'{x:\\ud800}'", 1, "a string with a surrogate"),
-        ("\nx = len('a')", 2, "the built-in name 'len'"),
+        ("\nx = eval('a')", 2, "the built-in name 'eval'"),
         ("print(__file__)", 1, "the built-in name '__file__'"),
         ("print(__debug__)", 1, "the built-in name '__debug__'"),
         // Code that never runs is checked too.
@@ -720,12 +720,12 @@ fn unsupported_features_are_named() {
 #[test]
 fn a_missing_built_in_that_the_file_assigns_fails_when_it_is_read() {
     for (source, name) in [
-        ("print(max(1, 2))\nmax = 3", "max"),
-        ("if 0: abs = 1\nprint(abs(-1))", "abs"),
-        ("print(len)\nlen = 1", "len"),
+        ("print(open(1, 2))\nopen = 3", "open"),
+        ("if 0: eval = 1\nprint(eval(-1))", "eval"),
+        ("print(exec)\nexec = 1", "exec"),
         ("print(__file__)\n__file__ = 1", "__file__"),
     ] {
-        let line = if name == "abs" { 2 } else { 1 };
+        let line = if name == "eval" { 2 } else { 1 };
         assert_eq!(
             kringel(source),
             format!(
