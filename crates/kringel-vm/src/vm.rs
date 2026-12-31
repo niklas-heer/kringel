@@ -29,9 +29,12 @@
 //! main loop.
 
 use std::alloc::{Layout, handle_alloc_error};
+use std::cell::{Cell, OnceCell};
+#[cfg(not(miri))]
 use std::hint::black_box;
 use std::io::Write;
 use std::ops::ControlFlow;
+#[cfg(not(miri))]
 use std::ptr;
 use std::sync::Arc;
 
@@ -107,7 +110,7 @@ impl Vm {
             interpreter: Interpreter::new(),
             options,
             interrupt,
-            symbols: Symbols(Table::new()),
+            symbols: Symbols::new(),
             no_collection: 0,
             collection_is_due: false,
             #[cfg(not(miri))]
@@ -124,13 +127,9 @@ impl Vm {
     }
 
     fn set_up(&mut self) -> Result<(), Raised> {
-        // The numbers of these symbols are those of the methods, see `Special::symbol`.
-        for special in Special::ALL {
-            self.intern(special.name());
-        }
         self.set_up_types()?;
         self.set_up_built_ins()?;
-        let main = self.heap.alloc_str("__main__")?;
+        let main = self.heap.alloc_str_ascii("__main__")?;
         let name = self.intern("__name__");
         self.interpreter.set_global(name, main)
     }
@@ -567,23 +566,34 @@ impl Vm {
     /// Returns the symbol of a name that is already interned. No object has an attribute
     /// with any other name.
     pub fn find_symbol(&self, name: &str) -> Option<Symbol> {
+        if let Some(special) = Special::find(name) {
+            return Some(special.symbol());
+        }
+        let hash = hash_name(name);
         let mut search = Search::new();
         loop {
-            let (index, key) = self.symbols.0.candidate(hash_name(name), &mut search)?;
+            let (index, key) = self.symbols.dynamic.candidate(hash, &mut search)?;
             if self.heap.str(key).is_some_and(|text| text.as_str() == name) {
-                return u32::try_from(index).ok().map(Symbol);
+                let number = index.checked_add(Special::COUNT)?;
+                return u32::try_from(number).ok().map(Symbol);
             }
         }
     }
 
     pub fn symbol_name(&self, name: Symbol) -> &str {
-        let text = self.heap.str(self.symbol_value(name));
+        if let Some(special) = Special::from_symbol(name) {
+            return special.name();
+        }
+        let text = self.heap.str(self.symbols.dynamic_value(name));
         text.map_or("", |text| text.as_str())
     }
 
     /// The name as a Python string.
     pub fn symbol_value(&self, name: Symbol) -> Value {
-        self.symbols.value(name)
+        if let Some(special) = Special::from_symbol(name) {
+            return self.symbols.special_value(special, &self.heap);
+        }
+        self.symbols.dynamic_value(name)
     }
 }
 
@@ -624,7 +634,13 @@ impl Vm {
     /// not have it, and [`Value::NONE`] if a class has switched it off.
     #[inline]
     pub fn special(&self, value: Value, method: Special) -> Value {
-        self.type_object(self.type_of(value)).special(method)
+        self.types.special(self.type_of(value), method)
+    }
+
+    /// The special method of `id`, or [`Value::UNSET`].
+    #[inline]
+    pub fn special_of(&self, id: TypeId, method: Special) -> Value {
+        self.types.special(id, method)
     }
 }
 
@@ -633,25 +649,72 @@ fn wrong_object() -> Raised {
     Raised::type_error("built-in code got an object of the wrong type")
 }
 
-/// Every name of an engine, in one table. No entry is ever removed, so the position of a
-/// name never changes. That is the number of its symbol.
-struct Symbols(Table<()>);
+/// Every name of an engine, in one table. The first [`Special::COUNT`] symbols are the
+/// fixed names of [`Special::ALL`] and allocate their Python strings only on demand.
+/// Dynamic names follow from `Special::COUNT` on; no entry is ever removed, so symbol
+/// numbers never change.
+struct Symbols {
+    special_values: OnceCell<Box<[Cell<Value>; Special::COUNT]>>,
+    dynamic: Table<()>,
+}
 
 impl Symbols {
+    const fn new() -> Self {
+        Self {
+            special_values: OnceCell::new(),
+            dynamic: Table::new(),
+        }
+    }
+
     fn add(&mut self, hash: i64, name: Value) -> Result<Symbol, Raised> {
-        let symbol = u32::try_from(self.0.len()).map_err(|_| Raised::memory_error())?;
-        let added = self.0.insert_new(hash, name, ());
+        let symbol = self
+            .dynamic
+            .len()
+            .checked_add(Special::COUNT)
+            .and_then(|number| u32::try_from(number).ok())
+            .ok_or_else(Raised::memory_error)?;
+        let added = self.dynamic.insert_new(hash, name, ());
         added.map_err(|_| Raised::memory_error())?;
         Ok(Symbol(symbol))
     }
 
-    fn value(&self, name: Symbol) -> Value {
-        let entry = usize::try_from(name.0).ok().and_then(|at| self.0.entry(at));
+    fn dynamic_value(&self, name: Symbol) -> Value {
+        let index = usize::try_from(name.0)
+            .ok()
+            .and_then(|at| at.checked_sub(Special::COUNT));
+        let entry = index.and_then(|at| self.dynamic.entry(at));
         entry.map_or(Value::UNSET, |(_, value, ())| value)
     }
 
+    #[inline(never)]
+    fn special_value(&self, special: Special, heap: &Heap) -> Value {
+        let values = self
+            .special_values
+            .get_or_init(|| Box::new(std::array::from_fn(|_| Cell::new(Value::UNSET))));
+        let Some(slot) = values.get(special.index()) else {
+            return Value::UNSET;
+        };
+        let cached = slot.get();
+        if cached != Value::UNSET {
+            return cached;
+        }
+        let Ok(value) = heap.alloc_str_ascii(special.name()) else {
+            handle_alloc_error(Layout::for_value(special.name()));
+        };
+        slot.set(value);
+        value
+    }
+
     fn values(&self) -> impl Iterator<Item = Value> {
-        (0..self.0.len()).filter_map(|index| self.0.entry(index).map(|(_, value, ())| value))
+        let specials = self
+            .special_values
+            .get()
+            .into_iter()
+            .flat_map(|values| values.iter().map(Cell::get))
+            .filter(|&value| value != Value::UNSET);
+        let dynamic = (0..self.dynamic.len())
+            .filter_map(|index| self.dynamic.entry(index).map(|(_, value, ())| value));
+        specials.chain(dynamic)
     }
 }
 

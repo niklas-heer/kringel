@@ -165,20 +165,158 @@ specials! {
     reason = "this is how an enum becomes a number"
 )]
 impl Special {
-    const fn index(self) -> usize {
+    pub(crate) const fn index(self) -> usize {
         self as usize
     }
 
-    /// The name of the method. `Vm::new` interns these names first, so the symbols have
-    /// the same numbers.
+    /// The name of the method. These names are fixed symbols `0..Special::COUNT`, so
+    /// [`Vm::intern`](crate::vm::Vm::intern) allocates nothing for them.
     pub const fn symbol(self) -> Symbol {
         Symbol(self as u32)
     }
 
-    fn from_symbol(name: Symbol) -> Option<Self> {
+    pub(crate) fn from_symbol(name: Symbol) -> Option<Self> {
         Self::ALL.get(usize::try_from(name.0).ok()?).copied()
     }
+
+    /// Finds a special method by its exact Python name without touching the heap.
+    #[inline]
+    pub fn find(name: &str) -> Option<Self> {
+        let bytes = name.as_bytes();
+        if bytes.len() < 5 || !matches!(bytes, [b'_', b'_', .., b'_', b'_']) {
+            return None;
+        }
+        Self::find_dunder(name)
+    }
+
+    #[inline(never)]
+    fn find_dunder(name: &str) -> Option<Self> {
+        let index = SORTED_SPECIALS
+            .binary_search_by_key(&name, |special| special.name())
+            .ok()?;
+        SORTED_SPECIALS.get(index).copied()
+    }
 }
+
+/// Every [`Special`] sorted by ASCII name for binary search in [`Special::find`].
+/// Storing only the 1-byte discriminants keeps this table to 87 bytes with no pointers.
+const SORTED_SPECIALS: [Special; Special::COUNT] = [
+    Special::Abs,
+    Special::Add,
+    Special::And,
+    Special::Bool,
+    Special::Bytes,
+    Special::Call,
+    Special::ClassGetItem,
+    Special::Contains,
+    Special::DelAttr,
+    Special::Delete,
+    Special::DelItem,
+    Special::Dir,
+    Special::DivMod,
+    Special::Eq,
+    Special::Float,
+    Special::FloorDiv,
+    Special::Format,
+    Special::Ge,
+    Special::Get,
+    Special::GetAttr,
+    Special::GetAttribute,
+    Special::GetItem,
+    Special::Gt,
+    Special::Hash,
+    Special::IAdd,
+    Special::IAnd,
+    Special::IFloorDiv,
+    Special::ILShift,
+    Special::IMatMul,
+    Special::IMod,
+    Special::IMul,
+    Special::Index,
+    Special::Init,
+    Special::InitSubclass,
+    Special::InstanceCheck,
+    Special::Int,
+    Special::Invert,
+    Special::IOr,
+    Special::IPow,
+    Special::IRShift,
+    Special::ISub,
+    Special::Iter,
+    Special::ITrueDiv,
+    Special::IXor,
+    Special::Le,
+    Special::Len,
+    Special::LShift,
+    Special::Lt,
+    Special::MatMul,
+    Special::Missing,
+    Special::Mod,
+    Special::Mul,
+    Special::Ne,
+    Special::Neg,
+    Special::New,
+    Special::Next,
+    Special::Or,
+    Special::Pos,
+    Special::Pow,
+    Special::Prepare,
+    Special::RAdd,
+    Special::RAnd,
+    Special::RDivMod,
+    Special::Repr,
+    Special::Reversed,
+    Special::RFloorDiv,
+    Special::RLShift,
+    Special::RMatMul,
+    Special::RMod,
+    Special::RMul,
+    Special::ROr,
+    Special::Round,
+    Special::RPow,
+    Special::RRShift,
+    Special::RShift,
+    Special::RSub,
+    Special::RTrueDiv,
+    Special::RXor,
+    Special::Set,
+    Special::SetName,
+    Special::SetAttr,
+    Special::SetItem,
+    Special::Str,
+    Special::Sub,
+    Special::SubclassCheck,
+    Special::TrueDiv,
+    Special::Xor,
+];
+
+#[allow(
+    clippy::indexing_slicing,
+    clippy::arithmetic_side_effects,
+    reason = "compile-time verification of SORTED_SPECIALS"
+)]
+const _: () = {
+    const fn str_lt(a: &str, b: &str) -> bool {
+        let (a, b) = (a.as_bytes(), b.as_bytes());
+        let len = if a.len() < b.len() { a.len() } else { b.len() };
+        let mut i = 0;
+        while i < len {
+            if a[i] != b[i] {
+                return a[i] < b[i];
+            }
+            i += 1;
+        }
+        a.len() < b.len()
+    }
+    let mut i = 1;
+    while i < SORTED_SPECIALS.len() {
+        assert!(str_lt(
+            SORTED_SPECIALS[i - 1].name(),
+            SORTED_SPECIALS[i].name()
+        ));
+        i += 1;
+    }
+};
 
 /// An operator with two operands that has an in-place form.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -428,6 +566,16 @@ impl NameTable {
         Self(Table::new())
     }
 
+    pub fn with_capacity(count: usize) -> Result<Self, Raised> {
+        let mut table = Table::new();
+        if count > 0 {
+            table
+                .try_reserve(count)
+                .map_err(|_| Raised::memory_error())?;
+        }
+        Ok(Self(table))
+    }
+
     /// Returns where a name is. Positions stay the same until a name is removed.
     #[inline]
     pub fn position(&self, name: Symbol) -> Option<usize> {
@@ -505,7 +653,12 @@ pub struct TypeObject {
     pub can_be_base: bool,
     /// The type as a Python value.
     pub value: Value,
-    specials: [Value; Special::COUNT],
+    /// Inherited `object.__init__` for built-in types without their own `__init__`.
+    default_init: Value,
+    /// Bit `method.index()` is set when a built-in type has or inherits that special method.
+    has_special: u128,
+    /// Allocated for user classes only. Built-in types use `has_special`, `attributes` and MRO.
+    specials: Option<Box<[Value; Special::COUNT]>>,
 }
 
 impl TypeObject {
@@ -522,7 +675,9 @@ impl TypeObject {
             has_default_new: false,
             can_be_base: true,
             value: Value::UNSET,
-            specials: [Value::UNSET; Special::COUNT],
+            default_init: Value::UNSET,
+            has_special: 0,
+            specials: None,
         }
     }
 
@@ -534,10 +689,28 @@ impl TypeObject {
     /// The special method that the type has or inherits, or [`Value::UNSET`].
     #[inline]
     pub fn special(&self, method: Special) -> Value {
-        self.specials
-            .get(method.index())
-            .copied()
-            .unwrap_or(Value::UNSET)
+        if let Some(specials) = self.specials.as_deref() {
+            return specials
+                .get(method.index())
+                .copied()
+                .unwrap_or(Value::UNSET);
+        }
+        self.built_in_own_special(method)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn built_in_own_special(&self, method: Special) -> Value {
+        if (self.has_special & special_bit(method)) == 0 {
+            return Value::UNSET;
+        }
+        if let Some(value) = self.attributes.get(method.symbol()) {
+            return value;
+        }
+        if method == Special::Init {
+            return self.default_init;
+        }
+        Value::UNSET
     }
 }
 
@@ -555,31 +728,32 @@ impl TypeTable {
     }
 
     fn add_built_in(&mut self, spec: &TypeSpec) {
-        let mut mro = vec![spec.id];
-        if let Some(base) = spec.base {
-            let inherited = self.built_in_mro(base);
-            mro.extend(inherited);
-        }
-        let bases = spec.base.into_iter().collect();
+        let mro = match spec.base {
+            None => vec![spec.id],
+            Some(TypeId::OBJECT) => vec![spec.id, TypeId::OBJECT],
+            Some(base) => {
+                let mut mro = Vec::with_capacity(3);
+                mro.push(spec.id);
+                if let Some(object) = self.0.get(index_of(base)) {
+                    mro.extend_from_slice(&object.mro);
+                } else {
+                    let specs = BUILT_IN_TYPES.iter();
+                    mro.extend(std::iter::successors(Some(base), |&id| {
+                        specs
+                            .clone()
+                            .find(|spec| spec.id == id)
+                            .and_then(|spec| spec.base)
+                    }));
+                }
+                mro
+            }
+        };
+        let bases = spec.base.map_or_else(Vec::new, |base| vec![base]);
         let object = TypeObject::new(spec.name.to_owned(), bases, mro, spec.id);
         self.0.push(TypeObject {
             can_be_base: spec.can_be_base,
             ..object
         });
-    }
-
-    /// A base can come later in the table, so this looks at the descriptions.
-    fn built_in_mro(&self, id: TypeId) -> Vec<TypeId> {
-        let known = self.0.get(index_of(id));
-        if let Some(object) = known {
-            return object.mro.clone();
-        }
-        let specs = BUILT_IN_TYPES.iter();
-        std::iter::successors(Some(id), |&id| {
-            let spec = specs.clone().find(|spec| spec.id == id);
-            spec.and_then(|spec| spec.base)
-        })
-        .collect()
     }
 
     /// Returns a type without a name or methods if `id` is not from this table.
@@ -614,6 +788,40 @@ impl TypeTable {
         classes.find_map(|&class| self.get(class).attributes.get(name))
     }
 
+    /// Looks up a special method of a built-in type through its MRO.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn built_in_special(&self, id: TypeId, method: Special) -> Value {
+        let class = self.get(id);
+        if (class.has_special & special_bit(method)) == 0 {
+            return Value::UNSET;
+        }
+        if method == Special::New {
+            // Built-in types never inherit `object.__new__`.
+            return class
+                .attributes
+                .get(method.symbol())
+                .unwrap_or(Value::UNSET);
+        }
+        self.lookup(id, method.symbol()).unwrap_or(Value::UNSET)
+    }
+
+    /// Looks up a special method of any type.
+    #[inline]
+    pub fn special(&self, id: TypeId, method: Special) -> Value {
+        let class = self.get(id);
+        if let Some(specials) = class.specials.as_deref() {
+            return specials
+                .get(method.index())
+                .copied()
+                .unwrap_or(Value::UNSET);
+        }
+        if (class.has_special & special_bit(method)) == 0 {
+            return Value::UNSET;
+        }
+        self.built_in_special(id, method)
+    }
+
     /// Every value that belongs to a type. They are roots, because types live as long as
     /// the engine.
     pub fn values(&self) -> impl Iterator<Item = Value> {
@@ -642,15 +850,39 @@ impl Vm {
         for spec in BUILT_IN_TYPES {
             self.fill_type(spec)?;
         }
+        let default_init = self
+            .types
+            .get(TypeId::OBJECT)
+            .attributes
+            .get(Special::Init.symbol())
+            .unwrap_or(Value::UNSET);
+        let object_specials =
+            self.types.get(TypeId::OBJECT).has_special & !special_bit(Special::New);
+        let int_specials = self.types.get(TypeId::INT).has_special | object_specials;
         // A type can come before its base, so this needs all of them.
         for spec in BUILT_IN_TYPES {
-            self.link_type(spec);
+            if let Some(base) = spec.base.and_then(|base| self.types.get_mut(base)) {
+                base.subclasses.push(spec.id);
+            }
+            let inherited = match spec.base {
+                None => 0,
+                Some(TypeId::OBJECT) => object_specials,
+                Some(TypeId::INT) => int_specials,
+                Some(base) => self.types.get(base).has_special | object_specials,
+            };
+            if let Some(object) = self.types.get_mut(spec.id) {
+                object.default_init = default_init;
+                object.has_default_new = spec.id == TypeId::OBJECT;
+                object.has_special |= inherited;
+            }
         }
         for &id in NAMED_TYPES {
-            let object = self.types.get(id);
-            let value = object.value;
-            let name = object.name.clone();
-            let name = self.intern(&name);
+            let value = self.types.get(id).value;
+            let name = TypeId::BUILT_IN_NAMES
+                .get(index_of(id))
+                .copied()
+                .unwrap_or("");
+            let name = self.intern(name);
             self.interpreter.set_built_in(name, value)?;
         }
         Ok(())
@@ -662,7 +894,10 @@ impl Vm {
         assert_eq!(index_of(spec.id), self.types.0.len());
         self.types.add_built_in(spec);
         self.fill_type(spec).unwrap();
-        self.link_type(spec);
+        if let Some(base) = spec.base.and_then(|base| self.types.get_mut(base)) {
+            base.subclasses.push(spec.id);
+        }
+        self.find_specials(spec.id);
         let object = self.types.get(spec.id);
         // The functions in the files of the types do not know this one.
         let (value, layout) = (object.value, TypeId::OBJECT);
@@ -674,7 +909,16 @@ impl Vm {
     /// Creates the Python object of a built-in type and its attributes.
     fn fill_type(&mut self, spec: &'static TypeSpec) -> Result<(), Raised> {
         let id = spec.id;
-        let mut attributes = NameTable::new();
+        let count = spec
+            .methods
+            .len()
+            .saturating_add(spec.static_methods.len())
+            .saturating_add(spec.class_methods.len())
+            .saturating_add(usize::from(spec.new.is_some()))
+            .saturating_add(spec.properties.len())
+            .saturating_add(usize::from(!spec.hashable));
+        let mut attributes = NameTable::with_capacity(count)?;
+        let mut own_specials = 0_u128;
         for method in spec.methods {
             let function = NativeFunction {
                 function: method,
@@ -683,7 +927,11 @@ impl Vm {
             let value = self
                 .heap
                 .alloc_with_type(function, TypeId::METHOD_DESCRIPTOR);
-            attributes.set(self.intern(method.name), value)?;
+            let name = self.intern(method.name);
+            if let Some(special) = Special::from_symbol(name) {
+                own_specials |= special_bit(special);
+            }
+            attributes.set(name, value)?;
         }
         let functions = [
             (spec.static_methods, NativeKind::StaticMethod),
@@ -693,7 +941,11 @@ impl Vm {
         for (specs, kind) in functions {
             for function in specs {
                 let value = self.heap.alloc(NativeFunction { function, kind });
-                attributes.set(self.intern(function.name), value)?;
+                let name = self.intern(function.name);
+                if let Some(special) = Special::from_symbol(name) {
+                    own_specials |= special_bit(special);
+                }
+                attributes.set(name, value)?;
             }
         }
         for property in spec.properties {
@@ -712,24 +964,23 @@ impl Vm {
                 deleter: Value::UNSET,
                 doc: Value::UNSET,
             });
-            attributes.set(self.intern(property.name), value)?;
+            let name = self.intern(property.name);
+            if let Some(special) = Special::from_symbol(name) {
+                own_specials |= special_bit(special);
+            }
+            attributes.set(name, value)?;
         }
         if !spec.hashable {
+            own_specials |= special_bit(Special::Hash);
             attributes.set(Special::Hash.symbol(), Value::NONE)?;
         }
         let value = self.heap.alloc(Type { id });
         if let Some(object) = self.types.get_mut(id) {
             object.value = value;
             object.attributes = attributes;
+            object.has_special = own_specials;
         }
         Ok(())
-    }
-
-    fn link_type(&mut self, spec: &TypeSpec) {
-        if let Some(base) = spec.base.and_then(|base| self.types.get_mut(base)) {
-            base.subclasses.push(spec.id);
-        }
-        self.find_specials(spec.id);
     }
 
     /// Creates a class.
@@ -783,10 +1034,10 @@ impl Vm {
         Some(removed)
     }
 
-    /// Fills the table of a new type.
+    /// Fills the boxed special-method table of a new user class.
     fn find_specials(&mut self, id: TypeId) {
         let object = self.types.get(id);
-        let mut specials = [Value::UNSET; Special::COUNT];
+        let mut specials = Box::new([Value::UNSET; Special::COUNT]);
         // The classes in front of the list win, so they come last.
         for &class in object.mro.iter().rev() {
             for (name, value) in self.types.get(class).attributes.iter() {
@@ -797,7 +1048,7 @@ impl Vm {
             }
         }
         if let Some(object) = self.types.get_mut(id) {
-            object.specials = specials;
+            object.specials = Some(specials);
         }
         // This one has an additional rule.
         self.find_special(id, Special::New);
@@ -816,7 +1067,11 @@ impl Vm {
         let Some(object) = self.types.get_mut(id) else {
             return;
         };
-        if let Some(entry) = object.specials.get_mut(special.index()) {
+        if let Some(entry) = object
+            .specials
+            .as_deref_mut()
+            .and_then(|specials| specials.get_mut(special.index()))
+        {
             *entry = value;
         }
         if special == Special::New {
@@ -861,6 +1116,11 @@ impl Vm {
         }
         self.type_object(id).layout
     }
+}
+
+#[inline]
+const fn special_bit(method: Special) -> u128 {
+    1_u128 << method.index()
 }
 
 /// Whether this is an exact built-in type. Programs cannot change these.

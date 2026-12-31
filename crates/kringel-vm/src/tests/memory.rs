@@ -17,6 +17,15 @@ fn a_symbol_keeps_its_text() {
     assert_eq!(vm.symbol_name(symbol), "a name that nothing else holds");
     assert_eq!(vm.intern("a name that nothing else holds"), symbol);
     assert_eq!(vm.find_symbol("another name"), None);
+
+    // Fixed special names allocate their Python string on demand and keep it rooted.
+    let len = crate::types::Special::Len.symbol();
+    assert_eq!(vm.find_symbol("__len__"), Some(len));
+    assert_eq!(vm.symbol_name(len), "__len__");
+    let first = vm.symbol_value(len);
+    vm.collect();
+    assert_eq!(vm.symbol_value(len), first);
+    assert_eq!(show(&mut vm, Ok(first)), "'__len__'");
 }
 
 #[test]
