@@ -114,6 +114,24 @@ fn a_later_operand_can_change_a_local_that_was_read_before() {
     );
 }
 
+/// `__a` and `_C__a` are the same variable in the class `C`.
+#[test]
+fn a_later_operand_can_use_another_spelling_of_a_private_name() {
+    for (left, right) in [("__a", "_C__a"), ("_C__a", "__a")] {
+        assert_instructions(
+            &format!("class C:\n def f(__a): return {left} + ({right} := 1)"),
+            "f",
+            &["Move 1 0", "LoadInt 0 1", "Add 1 1 0", "Return 1"],
+        );
+    }
+    // These are two variables outside of a class.
+    assert_instructions(
+        "def f(__a, _C__a): return __a + (_C__a := 1)",
+        "f",
+        &["LoadInt 1 1", "Add 2 0 1", "Return 2"],
+    );
+}
+
 #[test]
 fn an_assignment_in_an_expression_gives_the_local_itself() {
     assert_instructions(

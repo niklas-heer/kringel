@@ -2,8 +2,10 @@
 
 use kringel_bytecode::{Constant, Instruction, Op};
 use ruff_python_ast::statement_visitor::{StatementVisitor, walk_stmt};
+use ruff_python_ast::visitor::{Visitor, walk_comprehension, walk_expr, walk_parameters};
 use ruff_python_ast::{
-    Expr, Stmt, StmtAnnAssign, StmtAssert, StmtAssign, StmtAugAssign, StmtFor, StmtIf, StmtWhile,
+    Comprehension, Expr, Stmt, StmtAnnAssign, StmtAssert, StmtAssign, StmtAugAssign, StmtFor,
+    StmtIf, StmtWhile,
 };
 use ruff_text_size::{Ranged, TextRange, TextSize};
 
@@ -231,6 +233,10 @@ impl Lowering<'_> {
     }
 
     fn annotated_assign(&mut self, assign: &StmtAnnAssign) -> Lowered {
+        // If the parentheses are around the whole target, the statement starts before it.
+        if assign.start() == assign.target.start() && starts_in_parentheses(&assign.target) {
+            return Err(self.syntax(&*assign.target, "illegal target for annotation"));
+        }
         let mark = self.body.next_register;
         if let Some(value) = &assign.value {
             if let Expr::Name(name) = &*assign.target
@@ -246,9 +252,8 @@ impl Lowering<'_> {
             self.discard_target(&assign.target)?;
         }
         self.body.next_register = mark;
-        // Python never evaluates the annotations of variables in a function.
         if self.is_function() {
-            return Ok(());
+            return self.skip_annotation(&assign.annotation);
         }
         match &*assign.target {
             Expr::Name(name) if assign.simple => {
@@ -256,6 +261,16 @@ impl Lowering<'_> {
             }
             _ => self.discard(&assign.annotation),
         }
+    }
+
+    /// Python never evaluates the annotations of variables in a function. But a `yield`
+    /// in there still makes the function a generator.
+    fn skip_annotation(&self, annotation: &Expr) -> Lowered {
+        let mut finder = SuspensionFinder::default();
+        finder.visit_expr(annotation);
+        finder.found.map_or(Ok(()), |(position, feature)| {
+            Err(self.module.source.unsupported(position, feature))
+        })
     }
 
     /// Runs the parts of a target that has an annotation but gets no value.
@@ -548,6 +563,65 @@ impl StatementVisitor<'_> for AnnotationFinder {
             _ => walk_stmt(self, statement),
         }
     }
+}
+
+/// Looks for the first expression that makes the function around it a generator or a
+/// coroutine.
+#[derive(Default)]
+struct SuspensionFinder {
+    found: Option<(TextSize, &'static str)>,
+}
+
+impl Visitor<'_> for SuspensionFinder {
+    fn visit_comprehension(&mut self, comprehension: &Comprehension) {
+        if comprehension.is_async {
+            let found = (comprehension.start(), "async for");
+            self.found.get_or_insert(found);
+        }
+        walk_comprehension(self, comprehension);
+    }
+
+    fn visit_expr(&mut self, expression: &Expr) {
+        let feature = match expression {
+            Expr::Yield(_) => "yield",
+            Expr::YieldFrom(_) => "yield from",
+            Expr::Await(_) => "await",
+            // The other parts of these two belong to functions of their own.
+            Expr::Lambda(lambda) => {
+                if let Some(parameters) = &lambda.parameters {
+                    walk_parameters(self, parameters);
+                }
+                return;
+            }
+            Expr::Generator(generator) => {
+                if let Some(first) = generator.generators.first() {
+                    self.visit_expr(&first.iter);
+                }
+                return;
+            }
+            _ => return walk_expr(self, expression),
+        };
+        let found = (expression.start(), feature);
+        self.found.get_or_insert(found);
+    }
+}
+
+/// Returns true for targets like `(a).b` and `(a)[1].b`. `CPython` allows no annotation
+/// for these, but it does for `(a()).b`.
+fn starts_in_parentheses(target: &Expr) -> bool {
+    let mut node = target;
+    while node.start() == target.start() {
+        node = match node {
+            Expr::Attribute(node) => &node.value,
+            Expr::Subscript(node) => &node.value,
+            Expr::Call(node) => &node.func,
+            _ => return false,
+        };
+    }
+    matches!(
+        node,
+        Expr::Name(_) | Expr::Attribute(_) | Expr::Subscript(_)
+    )
 }
 
 /// Returns the range from the first node to the last one.

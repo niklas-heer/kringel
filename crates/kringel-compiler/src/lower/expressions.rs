@@ -76,7 +76,7 @@ impl Lowering<'_> {
         later: TextRange,
     ) -> Result<u16, CompileError> {
         if let Some((name, _)) = self.local_of(expression)
-            && self.module.assignments.contain(later, name)
+            && self.is_assigned_in(later, name)
         {
             return self.push(expression);
         }

@@ -84,16 +84,15 @@ impl<'ast> Assignments<'ast> {
         assignments
     }
 
-    /// Returns true if something in the range assigns the name. This can also be a
-    /// variable of an inner scope with the same name.
-    fn contain(&self, range: TextRange, name: &str) -> bool {
+    /// Returns the names that something in the range assigns, as they are in the source.
+    fn within(&self, range: TextRange) -> impl Iterator<Item = &'ast str> {
         let first = self
             .0
             .partition_point(|&(position, _)| position < range.start());
         let later = self.0.iter().skip(first);
         later
-            .take_while(|(position, _)| *position < range.end())
-            .any(|&(_, assigned)| assigned == name)
+            .take_while(move |(position, _)| *position < range.end())
+            .map(|&(_, name)| name)
     }
 }
 
@@ -596,6 +595,15 @@ impl Lowering<'_> {
     /// Returns `_C__x` for the name `__x` in the class `C`, and other names as they are.
     fn mangle<'name>(&self, name: &'name str) -> Cow<'name, str> {
         self.module.scopes.mangle(self.body.scope, name)
+    }
+
+    /// Returns true if something in the range assigns the name. This can also be a
+    /// variable of an inner scope with the same name.
+    fn is_assigned_in(&self, range: TextRange, name: &str) -> bool {
+        // `__x` and `_C__x` can be the same variable.
+        let name = self.mangle(name);
+        let mut assigned = self.module.assignments.within(range);
+        assigned.any(|assigned| self.mangle(assigned) == name)
     }
 
     /// Returns the register of a local that is not in a cell.

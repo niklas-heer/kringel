@@ -3,6 +3,7 @@
 //! `compile` also runs the verifier on every program here.
 
 #![allow(
+    clippy::expect_used,
     clippy::panic,
     clippy::unwrap_used,
     clippy::indexing_slicing,
@@ -10,9 +11,12 @@
     reason = "clippy.toml allows these in test functions, but not in their helpers"
 )]
 
+mod common;
 mod listing;
 
+use common::{describe, error, python};
 use kringel_bytecode::Op;
+use kringel_compiler::{CompileErrorKind, compile};
 use listing::{assert_instructions, function, program};
 
 #[test]
@@ -54,6 +58,12 @@ fn targets_are_assigned_from_left_to_right() {
         "def f(a, b):\n a[(a := b)] = 1",
         "f",
         &["LoadInt 2 1", "Move 3 0", "Move 0 1", "SetItem 3 0 2"],
+    );
+    // `__a` and `_C__a` are the same variable in the class `C`.
+    assert_instructions(
+        "class C:\n def f(__a, b): _C__a = b[__a] = __a",
+        "f",
+        &["Move 2 0", "Move 0 2", "SetItem 1 0 2"],
     );
 }
 
@@ -121,6 +131,23 @@ fn an_augmented_assignment_reads_its_target_first() {
         "def f(a):\n a += (a := 1)",
         "f",
         &["Move 1 0", "LoadInt 0 1", "InPlaceAdd 0 1 0"],
+    );
+    // `__a` and `_C__a` are the same variable in the class `C`.
+    assert_instructions(
+        "class C:\n def f(__a): __a += (_C__a := 1)",
+        "f",
+        &["Move 1 0", "LoadInt 0 1", "InPlaceAdd 0 1 0"],
+    );
+    assert_instructions(
+        "class C:\n def f(__a): __a.x += (_C__a := 1)",
+        "f",
+        &[
+            "Move 1 0",
+            "GetAttr 2 1 x",
+            "LoadInt 0 1",
+            "InPlaceAdd 2 2 0",
+            "SetAttr 1 2 x",
+        ],
     );
     assert_instructions(
         "def f(a, b):\n a.x *= b",
@@ -258,6 +285,115 @@ fn annotations_are_stored_in_modules_and_classes() {
         "f",
         &["LoadInt 1 1", "Return 1"],
     );
+}
+
+/// Prints if the function `f` is a generator or coroutine.
+const SUSPENDS: &str = "\
+import sys
+def suspends(source):
+    names = {}
+    exec(source, names)
+    return str(names['f'].__code__.co_flags & 0x2a0 != 0)
+print(*map(suspends, sys.stdin.read().split('\\0')), sep='\\0', end='')
+";
+
+/// Python does not evaluate the annotations of variables in a function. But a `yield`
+/// in there still turns the function into a generator.
+#[test]
+fn an_annotation_that_is_not_evaluated_can_make_a_function_a_generator() {
+    let sources = [
+        "def f(): x: (yield)",
+        "def f(): x: (yield) = 1",
+        "def f(): x: (yield from y)",
+        "def f(): x: (await y)",
+        "def f(): (x): (yield)",
+        "def f(): x.y: (yield)",
+        "def f(): x[y]: z[(yield)]",
+        "def f(): x: f'{(yield)}'",
+        "def f(): x: f'{y:{(yield)}}'",
+        "def f(): x: [y for y in (yield)]",
+        "def f(): x: (y for y in (yield))",
+        "def f(): x: (lambda y=(yield): y)",
+        "def f(): x: (lambda *, y=(yield): y)",
+        "def f(): x: [y async for y in z]",
+        "def f(): x: {y: y async for y in z}",
+        "def f(): x: [y for x in z async for y in x]",
+        "def f():\n if 0: x: (yield)",
+        "def f():\n return\n x: (yield)",
+        "def f():\n return\n (yield)",
+        "def f():\n while 1: pass\n else: (yield)",
+        // The body of another function does not count.
+        "def f(): x: y",
+        "def f(): x: (lambda: (yield))",
+        "def f(): x: (lambda: (yield from y))",
+        "def f(): x: (y async for y in z)",
+        "def f(): x: (await y for y in z)",
+        "def f():\n class C:\n  x: y",
+    ];
+    for (source, suspends) in sources.iter().zip(python(SUSPENDS, &sources)) {
+        let kind = compile(source, "app.py").map_err(|error| error.kind).err();
+        let expected = (suspends == "True").then_some(CompileErrorKind::Unsupported);
+        assert_eq!(kind, expected, "{source}");
+    }
+    let error = error("def f():\n x: [\n  (yield)]");
+    assert_eq!(
+        describe(&error),
+        "line 3: Unsupported: yield is not supported yet"
+    );
+}
+
+/// Compiles each source and prints the error, or nothing.
+const ERRORS: &str = "\
+import sys
+def check(source):
+    try:
+        compile(source, 'app.py', 'exec')
+    except SyntaxError as error:
+        return f'line {error.lineno}: {type(error).__name__}: {error.msg}'
+    return ''
+print(*map(check, sys.stdin.read().split('\\0')), sep='\\0', end='')
+";
+
+#[test]
+fn an_annotated_target_cannot_start_with_parentheses() {
+    let sources = [
+        "(a)[1]: 2",
+        "(a).x: 2",
+        "(a).x: 2 = 3",
+        "((a)).x: 2",
+        "(a.b).x: 2",
+        "(a[0])[1]: 2",
+        "(a).x.y: 2",
+        "(a)(1).x: 2",
+        "((a)[1]).x: 2",
+        "((a())[1]).x: 2",
+        "\n(\na).x: 2",
+        "(__debug__).x: 2",
+        "def f():\n (a).x: 2",
+        // Python allows these.
+        "(a): 2",
+        "(a.x): 2",
+        "(a[1]): 2",
+        "((a.x)): 2",
+        "(((a).x)): 2",
+        "((a().b).x): 2",
+        "(\n(a).x): 2",
+        "(a()).x: 2",
+        "((a)(1)).x: 2",
+        "(a, b)[0]: 2",
+        "(a + b).x: 2",
+        "('a').x: 2",
+        "(1).x: 2",
+        "(None).x: 2",
+        "[(a)][0]: 2",
+        "a[(b)]: 2",
+        "a((b)).x: 2",
+    ];
+    for (source, expected) in sources.iter().zip(python(ERRORS, &sources)) {
+        let result = compile(source, "app.py");
+        let actual = result.map_or_else(|error| describe(&error), |_| String::new());
+        assert_eq!(actual, expected, "\n{source}");
+    }
 }
 
 #[test]
