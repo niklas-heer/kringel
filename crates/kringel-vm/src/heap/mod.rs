@@ -647,17 +647,27 @@ impl Heap {
     /// For a class, use [`Heap::alloc_subclass`].
     #[inline]
     pub fn alloc_with_type<T: HeapType>(&self, object: T, type_id: TypeId) -> Value {
-        const { assert!(align_of::<Object<T>>() == MIN_ALIGNMENT) };
-        assert!(
-            type_matches_kind(type_id, T::KIND),
-            "built-in type id does not match object kind"
-        );
-        let bytes = size_of::<Object<T>>().saturating_add(object.owned_bytes());
-        let object = Object {
-            header: self.new_header(type_id, ShapeId::of_type(type_id), T::KIND, 0),
-            data: object,
+        const {
+            assert!(align_of::<Object<T>>() == MIN_ALIGNMENT);
+            assert!(size_of::<Object<T>>() > 0);
+            assert!(size_of::<Object<T>>().is_multiple_of(MIN_ALIGNMENT));
         };
-        self.add_box(Box::new(object), bytes)
+        let owned = object.owned_bytes();
+        // SAFETY: `size_of::<Object<T>>()` satisfies the layout preconditions of
+        // `alloc_raw`, and `data` is initialized below before returning `value`.
+        let (value, memory) = unsafe {
+            self.alloc_raw(
+                size_of::<Object<T>>(),
+                owned,
+                type_id,
+                ShapeId::of_type(type_id),
+                T::KIND,
+                0,
+            )
+        };
+        // SAFETY: `memory` has room for `Object<T>` and `data` is uninitialized.
+        unsafe { ptr::write(&raw mut (*memory.cast::<Object<T>>()).data, object) };
+        value
     }
 
     /// Creates an instance of a class. Its attributes start empty, with the root shape of
@@ -670,23 +680,33 @@ impl Heap {
         root_shape: ShapeId,
     ) -> Value {
         const {
-            // `attributes_of` and `free_object` rely on this.
+            // `attributes_of`, `alloc_raw`, and `free_object` rely on this.
             assert!(align_of::<ObjectWithAttributes<T>>() == MIN_ALIGNMENT);
             assert!(offset_of!(ObjectWithAttributes<T>, attributes) == size_of::<Object<T>>());
+            assert!(
+                size_of::<ObjectWithAttributes<T>>()
+                    == size_of::<Object<T>>() + size_of::<Attributes>()
+            );
+            assert!(size_of::<ObjectWithAttributes<T>>().is_multiple_of(MIN_ALIGNMENT));
         };
-        assert!(
-            type_matches_kind(type_id, T::KIND),
-            "built-in type id does not match object kind"
-        );
-        let bytes = size_of::<ObjectWithAttributes<T>>().saturating_add(object.owned_bytes());
-        let object = ObjectWithAttributes {
-            object: Object {
-                header: self.new_header(type_id, root_shape, T::KIND, HAS_ATTRIBUTES),
-                data: object,
-            },
-            attributes: Attributes::new(),
+        let owned = object.owned_bytes();
+        // SAFETY: `size_of::<ObjectWithAttributes<T>>()` satisfies the layout
+        // preconditions of `alloc_raw` (including room for trailing `Attributes`), and
+        // `data` is initialized below before returning `value`.
+        let (value, memory) = unsafe {
+            self.alloc_raw(
+                size_of::<ObjectWithAttributes<T>>(),
+                owned,
+                type_id,
+                root_shape,
+                T::KIND,
+                HAS_ATTRIBUTES,
+            )
         };
-        self.add_box(Box::new(object), bytes)
+        // SAFETY: `ObjectWithAttributes<T>` starts with `Object<T>`, and `data` is
+        // uninitialized.
+        unsafe { ptr::write(&raw mut (*memory.cast::<Object<T>>()).data, object) };
+        value
     }
 
     /// Creates an iterator. The state decides about its type.
@@ -695,16 +715,70 @@ impl Heap {
         self.alloc_with_type(IteratorObject { state }, type_id)
     }
 
-    /// `O` is an `Object` or an `ObjectWithAttributes`.
-    #[inline]
-    fn add_box<O>(&self, object: Box<O>, bytes: usize) -> Value {
-        let object = Box::into_raw(object);
-        // SAFETY: Both types start with a header. The object is complete, and the
-        // pointer may access all of it.
-        let value = unsafe { self.add_object(object.cast(), bytes) };
-        // The address needs more than 48 bits. Current systems return one only on
-        // request, so treat it like memory that cannot be used.
-        value.unwrap_or_else(|| handle_alloc_error(Layout::new::<O>()))
+    /// Non-generic allocation core shared by every fixed-size [`HeapType`].
+    ///
+    /// # Safety
+    ///
+    /// `size` must be non-zero, a multiple of [`MIN_ALIGNMENT`], at most `isize::MAX`,
+    /// and at least `size_of::<Header>() + size_of::<Attributes>()` when `HAS_ATTRIBUTES`
+    /// is set in `flags`. The caller must initialize the object's payload before
+    /// returning `value` or triggering a collection.
+    #[inline(never)]
+    unsafe fn alloc_raw(
+        &self,
+        size: usize,
+        owned_bytes: usize,
+        type_id: TypeId,
+        shape: ShapeId,
+        kind: Kind,
+        flags: u8,
+    ) -> (Value, *mut Header) {
+        assert!(
+            type_matches_kind(type_id, kind),
+            "built-in type id does not match object kind"
+        );
+        // SAFETY: The caller guarantees `size` is a valid non-zero multiple of
+        // `MIN_ALIGNMENT`.
+        let layout = unsafe { Layout::from_size_align_unchecked(size, MIN_ALIGNMENT) };
+        // SAFETY: `layout.size()` is non-zero.
+        let raw = unsafe { alloc::alloc(layout) };
+        #[allow(
+            clippy::cast_ptr_alignment,
+            reason = "layout alignment is MIN_ALIGNMENT, which equals align_of::<Header>()"
+        )]
+        let memory = raw.cast::<Header>();
+        if memory.is_null() {
+            handle_alloc_error(layout);
+        }
+        // SAFETY: `memory` is freshly allocated and large enough for `Header`.
+        unsafe { memory.write(self.new_header(type_id, shape, kind, flags)) };
+        if flags & HAS_ATTRIBUTES != 0 {
+            #[allow(
+                clippy::arithmetic_side_effects,
+                reason = "caller guarantees size >= size_of::<Header>() + size_of::<Attributes>()"
+            )]
+            let offset = size - size_of::<Attributes>();
+            // SAFETY: `offset + size_of::<Attributes>() == size`, inside this allocation.
+            let attributes = unsafe { raw.add(offset) };
+            #[allow(
+                clippy::cast_ptr_alignment,
+                reason = "raw is aligned to MIN_ALIGNMENT and offset is a multiple of it"
+            )]
+            let attributes = attributes.cast::<Attributes>();
+            // SAFETY: `attributes` points to uninitialized room for `Attributes`.
+            unsafe { attributes.write(Attributes::new()) };
+        }
+        // SAFETY: The header (and attributes if flagged) are initialized; the caller
+        // initializes the payload before returning `value` to any code that can read or
+        // collect it.
+        let value = unsafe { self.add_object(memory, size.saturating_add(owned_bytes)) };
+        let Some(value) = value else {
+            // SAFETY: `memory` came from `alloc` with `layout` and did not join the list.
+            // Freshly initialized `Attributes` owns no heap memory.
+            unsafe { alloc::dealloc(memory.cast(), layout) };
+            handle_alloc_error(layout);
+        };
+        (value, memory)
     }
 
     const fn new_header(&self, type_id: TypeId, shape: ShapeId, kind: Kind, flags: u8) -> Header {
@@ -762,8 +836,14 @@ impl Heap {
         let bytes = self.bytes.get().saturating_add(bytes);
         self.bytes.set(bytes);
         if bytes > self.threshold {
-            self.interrupt.request_collection();
+            self.request_collection();
         }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn request_collection(&self) {
+        self.interrupt.request_collection();
     }
 }
 
@@ -1062,6 +1142,17 @@ impl Heap {
     /// - Every heap value that is used after this call must be reachable from
     ///   `roots`: it is a root itself, or an object that is reachable holds it.
     pub unsafe fn collect(&mut self, roots: impl Iterator<Item = Value>) {
+        let mut marker = self.begin_collect();
+        for root in roots {
+            marker.mark(root);
+        }
+        // SAFETY: The caller guarantees every live value used afterwards is reachable
+        // from `roots`, and `marker` has marked all of `roots`.
+        unsafe { self.finish_collect(marker) };
+    }
+
+    #[inline(never)]
+    fn begin_collect(&mut self) -> Marker {
         self.interrupt.clear_collection();
         if self.is_collecting {
             // A panic ended the last collection, so objects can have mixed mark bits.
@@ -1070,7 +1161,26 @@ impl Heap {
         self.is_collecting = true;
         // Now every object has the old mark bit, and none has the flipped one.
         self.mark_bit ^= MARK_BIT;
-        let bytes = self.mark(roots);
+        Marker {
+            mark_bit: self.mark_bit,
+            pending: Vec::new(),
+            bytes: 0,
+        }
+    }
+
+    /// Finishes tracing from `marker.pending`, updates the threshold, and frees unmarked
+    /// objects.
+    ///
+    /// # Safety
+    ///
+    /// Every heap value used after this call must already be marked or reachable from
+    /// `marker.pending`.
+    #[inline(never)]
+    unsafe fn finish_collect(&mut self, mut marker: Marker) {
+        // SAFETY: Pending objects are live by rule 2, because marking frees nothing.
+        // `&mut Heap` rules out other references.
+        unsafe { marker.drain() };
+        let bytes = marker.bytes;
         self.bytes.set(bytes);
         self.threshold = bytes.saturating_mul(2).max(MIN_THRESHOLD);
         self.free_unmarked();
@@ -1087,28 +1197,6 @@ impl Heap {
                 object = (*object).next;
             }
         }
-    }
-
-    /// Marks every object that `roots` reach and returns their size in bytes.
-    fn mark(&self, roots: impl Iterator<Item = Value>) -> usize {
-        let mut marker = Marker {
-            mark_bit: self.mark_bit,
-            pending: Vec::new(),
-            bytes: 0,
-        };
-        for root in roots {
-            marker.mark(root);
-            while let Some(object) = marker.pending.pop() {
-                // SAFETY: Pending objects are live by rule 2, because marking frees
-                // nothing. `&mut Heap` in `collect` rules out other references, and
-                // `Marker::mark` changes only headers.
-                unsafe {
-                    trace_object(object, &mut |value| marker.mark(value));
-                    marker.count(object);
-                }
-            }
-        }
-        marker.bytes
     }
 
     fn free_unmarked(&mut self) {
@@ -1202,7 +1290,29 @@ impl Marker {
             // SAFETY: The object is live, and marking creates no `&mut` to data.
             unsafe { self.count(object) };
         } else {
-            self.pending.push(object);
+            self.push_pending(object);
+        }
+    }
+
+    #[inline(never)]
+    fn push_pending(&mut self, object: *mut Header) {
+        self.pending.push(object);
+    }
+
+    /// Traces every pending object until none remain.
+    ///
+    /// # Safety
+    ///
+    /// Every pending object must be live, and no `&mut` to any object's data may exist.
+    #[inline(never)]
+    unsafe fn drain(&mut self) {
+        while let Some(object) = self.pending.pop() {
+            // SAFETY: The caller guarantees all pending objects are live and no `&mut`
+            // exists. `Marker::mark` changes only headers.
+            unsafe {
+                trace_object(object, &mut |value| self.mark(value));
+                self.count(object);
+            }
         }
     }
 

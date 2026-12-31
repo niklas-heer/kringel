@@ -217,7 +217,6 @@ impl Heap {
     ///
     /// Raises `MemoryError` if the text has 4 GiB or more, or if there is not enough
     /// memory.
-    #[inline]
     pub fn alloc_str(&self, text: &str) -> Result<Value, Raised> {
         self.alloc_text(&[text], TypeId::STR, None)
     }
