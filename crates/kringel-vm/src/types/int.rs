@@ -5,7 +5,7 @@ use std::borrow::Cow;
 use num_bigint::{BigInt, Sign};
 
 use crate::error::{ErrorKind, Raised};
-use crate::format::{FormatSpec, format_int};
+use crate::format::{FormatSpec, format_float, format_int};
 use crate::heap::{Bytes, Heap, Type, TypeId};
 use crate::int::{
     divide_with_rest, int_slot, int_to_string, invert, is_nonzero_int, negate, power_modulo,
@@ -420,6 +420,21 @@ pub fn format(vm: &mut Vm, value: Value, spec: Value) -> Result<Value, Raised> {
     }
     let text = vm.heap.str(spec).map_or("", |spec| spec.as_str());
     let spec = FormatSpec::parse(text)?;
+    if matches!(spec.kind, Some('e' | 'E' | 'f' | 'F' | 'g' | 'G' | '%')) {
+        // A subclass can have a `__float__` of its own.
+        let number = vm.to_float(value)?;
+        let text = format_float(number, &spec, vm.type_name(value))?;
+        return vm.heap.alloc_str(&text);
+    }
+    let bits = vm.as_int(value).map_or(0, IntRef::bits);
+    let digits = match spec.kind {
+        Some('b') => bits,
+        Some('o') => bits / 3,
+        Some('x' | 'X') => bits / 4,
+        // The decimal format has a limit of its own.
+        _ => 0,
+    };
+    vm.reserve(usize::try_from(digits).unwrap_or(usize::MAX))?;
     let name = vm.type_name(value);
     let text = match vm.as_int(value) {
         Some(IntRef::Small(number)) => format_int(&number.into(), &spec, name)?,

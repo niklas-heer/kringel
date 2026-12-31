@@ -16,6 +16,15 @@ print(B(b"ab"), type(B(b"ab")), B(3), B("a", "utf-8"), type(bytes(B(b"ab"))), B(
 def count(): return iter(range(200))
 print(len(bytes(count())), bytes(count())[195:])
 # ---
+# `str` does not use the `__repr__` of a subclass.
+class Own(bytes):
+    def __repr__(self): return "own"
+class Text(bytes):
+    def __str__(self): return "text"
+print(Own(b"a"), str(Own(b"a")), repr(Own(b"a")), [Own(b"a")], f"{Own(b'a')} {Own(b'a')!r}")
+print(Text(b"a"), repr(Text(b"a")), Own(b"a").__str__(), bytes.__str__(Text(b"a")), str(b"a"))
+print(hash(b""), hash(Own()), Own().__hash__(), hash(Own(b"a")) == hash(b"a"))
+# ---
 # Operators.
 class B(bytes): pass
 print(b"a" + b"b", b"ab" * 3, 2 * b"ab", b"a" * -1, b"a" * True, b"" * 2**62, b"ab" * 0)

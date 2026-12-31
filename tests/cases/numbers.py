@@ -168,6 +168,14 @@ print((5).__format__("05"), (10**50).__format__(","), (-5).__format__("#b"), (5)
 print((1.5).__format__(".2f"), (1.5).__format__(">8"), (1.5).__format__("%"), (1e10).__format__(","), (I(5)).__format__(">3"))
 print(f"{2 / 3:.3f} {255:#06x} {1234567.891:,.1f}")
 # ---
+# A format for floats converts an integer like `float`, but not a float.
+class I(int):
+    def __float__(self): return 2.5
+class F(float):
+    def __float__(self): return 2.5
+print(f"{I(5):.1f} {I(5):e} {I(5):g} {I(5):.0%} {I(5):d} {I(5):x} {I(5):>3} {F(5):.1f}")
+print(f"{I(10**400):.1f}")
+# ---
 # In-place operators.
 a = 5
 a /= 2

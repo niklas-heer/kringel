@@ -16,6 +16,10 @@ use crate::vm::Vm;
 
 pub static TYPE: TypeSpec = TypeSpec {
     methods: &[
+        // Without this, `str` would call the `__repr__` of a subclass.
+        &NativeSpec::new("__str__", Parameters::SELF, |vm, args| {
+            repr(vm, args.receiver(vm))
+        }),
         &methods::LEN,
         &methods::ITER,
         &methods::CONTAINS,
@@ -719,9 +723,12 @@ fn repeat(vm: &Vm, part: &[u8], count: isize) -> Result<Vec<u8>, Raised> {
     Ok(data)
 }
 
-/// The FNV-1a hash, which is the same in every run.
+/// The FNV-1a hash, which is the same in every run. As in `CPython`, it is 0 without data.
 pub fn hash(vm: &mut Vm, value: Value) -> Result<i64, Raised> {
     let data = &vm.object::<Bytes>(value)?.data;
+    if data.is_empty() {
+        return Ok(0);
+    }
     let hash = data.iter().fold(0xCBF2_9CE4_8422_2325_u64, |hash, &byte| {
         (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01B3)
     });
