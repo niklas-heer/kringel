@@ -36,8 +36,7 @@ impl Frame {
 
     /// The position after the last register.
     pub(super) fn end(&self) -> usize {
-        let end = self.base + usize::from(self.code().registers);
-        end + usize::from(self.kind == FrameKind::Init)
+        self.base + usize::from(self.code().registers)
     }
 }
 
@@ -117,13 +116,22 @@ impl Interpreter {
         Ok(())
     }
 
+    /// Removes the innermost frame.
+    pub(super) fn pop_frame(&mut self) -> Option<Frame> {
+        let frame = self.frames.pop()?;
+        if frame.kind == FrameKind::Init {
+            self.new_objects.pop();
+        }
+        Some(frame)
+    }
+
     /// Takes the innermost frame off the stack, so that it can continue later.
     ///
     /// Returns `None` if there is no frame. Call this only while the main loop is
     /// not running.
     #[cfg_attr(not(test), expect(dead_code, reason = "generators will use this"))]
     pub fn save_frame(&mut self) -> Option<SavedFrame> {
-        let frame = self.frames.pop()?;
+        let frame = self.pop_frame()?;
         let registers = self.stack.get(frame.base..frame.end())?.to_vec();
         let paused = Some(PausedFrame { frame, registers });
         let free = self.paused_frames.iter().position(Option::is_none);
@@ -353,7 +361,9 @@ impl Vm {
             vm.push_function(function, given, base, 0, FrameKind::Entry)?;
             let result = vm.execute();
             // A request to stop leaves the frames there.
-            vm.interpreter.frames.truncate(depth);
+            while vm.interpreter.depth() > depth {
+                vm.interpreter.pop_frame();
+            }
             result
         })
     }
@@ -472,11 +482,7 @@ impl Vm {
             keywords,
         };
         self.begin_function(init, given, result, FrameKind::Init)?;
-        if let Some(frame) = self.interpreter.frames.last() {
-            let end = frame.end();
-            self.interpreter.make_room(end);
-            self.interpreter.set_register(end - 1, object);
-        }
+        self.interpreter.new_objects.push(object);
         Ok(Value::UNSET)
     }
 

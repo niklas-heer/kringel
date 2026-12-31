@@ -101,9 +101,8 @@ struct Site {
 enum FrameKind {
     /// The main loop goes on with the caller.
     Call,
-    /// Like `Call`, for the `__init__` of a new object. The object is in one more register
-    /// after those of the function, because `__init__` can assign to `self`. It is the
-    /// result of the call.
+    /// Like `Call`, for the `__init__` of a new object. The result of the call is the
+    /// object, which is the last one in `new_objects`.
     Init,
     /// [`Vm::execute`] returns.
     Entry,
@@ -145,6 +144,10 @@ pub struct Interpreter {
     reserved_end: usize,
     /// The running functions. The innermost one is last.
     frames: Vec<Frame>,
+    /// The object of each frame of the kind [`FrameKind::Init`], in the same order. A
+    /// register cannot keep it: `__init__` can assign to `self`, and the functions that it
+    /// calls use the registers after its own.
+    new_objects: Vec<Value>,
     paused_frames: Vec<Option<PausedFrame>>,
     #[allow(
         clippy::vec_box,
@@ -169,6 +172,7 @@ impl Interpreter {
             stack: vec![Value::UNSET; FIRST_STACK_SIZE],
             reserved_end: 0,
             frames: Vec::new(),
+            new_objects: Vec::new(),
             paused_frames: Vec::new(),
             codes: Vec::new(),
             constants: Vec::new(),
@@ -182,6 +186,7 @@ impl Interpreter {
     /// panicked and the host continued.
     pub fn reset(&mut self) {
         self.frames.clear();
+        self.new_objects.clear();
         self.reserved_end = 0;
     }
 
@@ -232,6 +237,7 @@ impl Interpreter {
             .iter()
             .take(self.stack_end())
             .chain(paused.flat_map(|paused| &paused.registers))
+            .chain(&self.new_objects)
             .chain(&self.constants)
             .chain(&self.globals)
             .copied()

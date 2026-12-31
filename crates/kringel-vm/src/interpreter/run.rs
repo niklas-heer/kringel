@@ -252,8 +252,7 @@ impl Vm {
                 };
                 caller.next = next;
                 let base = caller.base + start;
-                let extra = usize::from($kind == FrameKind::Init);
-                let end = base + usize::from(code.registers) + extra;
+                let end = base + usize::from(code.registers);
                 if end > self.interpreter.stack.len() {
                     self.interpreter.grow_stack(end);
                 }
@@ -457,15 +456,13 @@ impl Vm {
                         handle_interrupts!();
                         continue;
                     }
-                    let class = self.new_instance(callee, first, count);
-                    if class != Value::UNSET {
+                    let object = self.new_instance(callee, first, count);
+                    if object != Value::UNSET {
                         // The new object is the first argument now, instead of the class.
-                        let init = self.special(class, Special::Init);
+                        let init = self.special(object, Special::Init);
                         if let Some(code) = self.plain_code(init, count + 1) {
                             enter!(code, first - 1, count + 1, FrameKind::Init, operand!(a));
-                            // SAFETY: `enter` has made room for this register, which comes
-                            // after those of the function.
-                            unsafe { *registers.add(usize::from((*code).registers)) = class };
+                            self.interpreter.new_objects.push(object);
                         }
                         handle_interrupts!();
                         continue;
@@ -528,11 +525,12 @@ impl Vm {
                     // SAFETY: The position is inside the stack by rule 3.
                     registers = unsafe { self.interpreter.stack.as_mut_ptr().add(caller.base) };
                     if frame.kind == FrameKind::Init {
+                        let object = self.interpreter.new_objects.pop();
+                        let object = object.unwrap_or(Value::NONE);
                         if value != Value::NONE {
                             break self.wrong_init_result(value);
                         }
-                        let position = Self::object_of(frame.code, frame.base);
-                        set!(frame.result, self.interpreter.register(position));
+                        set!(frame.result, object);
                         continue;
                     }
                     // The register belongs to the call that created the frame, so it is
@@ -651,7 +649,7 @@ impl Vm {
         };
         let mut next = Some(next);
         let mut places = Vec::new();
-        while let Some(frame) = self.interpreter.frames.pop() {
+        while let Some(frame) = self.interpreter.pop_frame() {
             let code = frame.code();
             places.push(TraceEntry {
                 file: code.file.as_ref().to_owned(),
@@ -832,13 +830,6 @@ impl Vm {
             keywords: Keywords::Named { names, first },
         };
         self.begin_call(callee, given, call.a)
-    }
-
-    /// The position of the object for a frame of the kind [`FrameKind::Init`].
-    #[inline(never)]
-    fn object_of(code: *const Code, base: usize) -> usize {
-        // SAFETY: The code lives as long as the engine by rule 2.
-        base + usize::from(unsafe { &*code }.registers)
     }
 
     #[cold]
