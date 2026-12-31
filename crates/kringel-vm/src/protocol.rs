@@ -1236,11 +1236,12 @@ fn big_int_to_float(number: &BigInt) -> Option<f64> {
         .trailing_zeros()
         .is_some_and(|zeros| zeros < shift);
     let first = u64::try_from(magnitude >> shift).ok()? | u64::from(has_more);
-    // Two steps, because 2^1024 is no `f64`, but a smaller number can have 1024 bits.
-    let exponent = i32::try_from(shift).ok()?;
-    let half = exponent / 2;
-    let rest = exponent.saturating_sub(half);
-    let float = first as f64 * 2_f64.powi(half) * 2_f64.powi(rest);
+    // The bits of 2^shift. `powi` is no choice, because Rust does not promise its last bit.
+    let exponent = shift.saturating_add(1023);
+    if exponent >= 2047 {
+        return None;
+    }
+    let float = first as f64 * f64::from_bits(exponent << 52);
     let float = if number.sign() == Sign::Minus {
         -float
     } else {
