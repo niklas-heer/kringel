@@ -838,3 +838,93 @@ class A:
         self.x = [A(x - 1)] if x else None
         self.y = 1 // (2 - x)
 A(2)
+# ---
+# Two built-in methods that call each other.
+# type only
+# raises: RecursionError
+class A: pass
+A.__repr__ = object.__str__
+repr(A())
+# ---
+# Endless recursion through iter().
+# raises: RecursionError
+class A:
+    def __iter__(self): return iter(self)
+iter(A())
+# ---
+# Endless recursion through next().
+# raises: RecursionError
+class A:
+    def __next__(self): return next(self)
+next(A())
+# ---
+# Endless recursion through __index__.
+# raises: RecursionError
+class A:
+    def __index__(self): return range(self)[0]
+range(A())
+# ---
+# A list that contains itself.
+x = []
+x.append(x)
+print(x, x == x)
+y = [x]
+x == y
+# ---
+# Two lists that contain each other.
+# type only
+# raises: RecursionError
+x = []
+y = []
+x.append(y); y.append(x)
+x == y
+# ---
+# Endless recursion through len().
+# raises: RecursionError
+class A:
+    def __len__(self): return len(self)
+len(A())
+# ---
+# Endless recursion through __contains__.
+# raises: RecursionError
+class A:
+    def __contains__(self, x): return x in self
+1 in A()
+# ---
+# Endless recursion through an item.
+# raises: RecursionError
+class A:
+    def __getitem__(self, x): return self[x]
+A()[1]
+# ---
+# Endless recursion through an operator.
+# raises: RecursionError
+class A:
+    def __add__(self, x): return self + x
+A() + 1
+# ---
+# Endless recursion through __set__.
+# raises: RecursionError
+class A:
+    def __set__(self, o, v): o.x = v
+class B: x = A()
+B().x = 1
+# ---
+# Endless recursion through __format__.
+# raises: RecursionError
+class A:
+    def __format__(self, s): return f"{self}"
+f"{A()}"
+# ---
+# len as its own __len__.
+# raises: TypeError
+f = len
+class A:
+    __len__ = len
+len(A())
+# ---
+# A class as __len__.
+# raises: TypeError
+class A: pass
+A.__len__ = A
+len(A())
