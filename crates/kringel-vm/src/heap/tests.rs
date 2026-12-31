@@ -1243,7 +1243,8 @@ fn owned_memory_of_attributes_has_the_expected_size() {
 
 #[test]
 fn growth_requests_a_collection() {
-    const MAX_ROUNDS: usize = 200;
+    // 39 rounds are enough. If the count is wrong, the list still stays small.
+    const MAX_ROUNDS: usize = 50;
 
     let (mut heap, interrupt) = new_heap();
     let items = list(&heap, vec![]);

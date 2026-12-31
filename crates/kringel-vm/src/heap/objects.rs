@@ -677,7 +677,7 @@ impl Attributes {
     ///
     /// Only for shape-backed attributes. Calling this after attributes have moved to a
     /// table returns an error and changes nothing; use [`Attributes::set`] or
-    /// [`Heap::push_cached_slot`](super::Heap::push_cached_slot) instead.
+    /// [`Heap::set_attr`](super::Heap::set_attr) instead.
     ///
     /// Returns 0 on the inline fast path. The caller updates the shape and passes any
     /// non-zero growth to [`Heap::grew`](super::Heap::grew).
