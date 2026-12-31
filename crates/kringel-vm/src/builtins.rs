@@ -1,6 +1,6 @@
 //! The built-in functions.
 
-use std::io;
+use std::{io, mem};
 
 use crate::error::{ErrorKind, Raised};
 use crate::heap::{IteratorState, Type, TypeId};
@@ -42,7 +42,10 @@ pub static BUILT_INS: [NativeSpec; 9] = [
                 Some(reverse) => vm.truth(reverse)?,
                 None => false,
             };
-            list::sorted(vm, args.required(vm, 0), key, reverse)
+            let items = vm.list_from(args.required(vm, 0))?;
+            let items = mem::take(list::items_mut(vm, items)?);
+            let items = vm.sort(items, key, reverse)?;
+            Ok(list::new(vm, items))
         },
     ),
     NativeSpec::new(

@@ -1,10 +1,11 @@
 //! `tuple`.
 
-use crate::error::{ErrorKind, Raised};
+use crate::error::Raised;
 use crate::heap::{IteratorState, TypeId};
 use crate::native::{NativeSpec, Parameters};
+use crate::types::slice::Sequence;
 use crate::types::str::TextBuilder;
-use crate::types::{Comparison, Operator, TypeSpec, list, methods, slice};
+use crate::types::{Comparison, Operator, TypeSpec, iterators, list, methods, slice};
 use crate::value::Value;
 use crate::vm::Vm;
 
@@ -51,7 +52,8 @@ pub fn new(vm: &Vm, items: &[Value], class: TypeId) -> Result<Value, Raised> {
 
 /// `tuple(iterable)`. The class is `tuple` or a subclass of it.
 ///
-/// **A collection can happen inside.** The iterable must be a root.
+/// **A collection can happen inside.** Values that only a Rust variable holds are lost after
+/// this, except for the result. The iterable must be a root.
 pub fn from_iterable(vm: &mut Vm, iterable: Value, class: TypeId) -> Result<Value, Raised> {
     if class == TypeId::TUPLE && vm.heap.tuple_exact(iterable).is_some() {
         return Ok(iterable);
@@ -59,7 +61,7 @@ pub fn from_iterable(vm: &mut Vm, iterable: Value, class: TypeId) -> Result<Valu
     if let Some(items) = list::exact_items(vm, iterable) {
         return new(vm, items, class);
     }
-    let list = list::from_iterable(vm, iterable)?;
+    let list = vm.list_from(iterable)?;
     new(vm, list::exact_items(vm, list).unwrap_or_default(), class)
 }
 
@@ -159,10 +161,27 @@ pub fn contains(vm: &mut Vm, tuple: Value, item: Value) -> Result<bool, Raised> 
     list::contains_item(vm, tuple, item, items)
 }
 
+const READ: Sequence = Sequence {
+    kind: "tuple",
+    out_of_range: "tuple index out of range",
+    len,
+};
+
 pub fn get_item(vm: &mut Vm, tuple: Value, key: Value) -> Result<Value, Raised> {
-    let index = slice::item_index(vm, key, "tuple")?;
-    let items = items(vm, tuple);
-    let item = slice::position(index, items.len()).and_then(|index| items.get(index));
-    item.copied()
-        .ok_or_else(|| Raised::new(ErrorKind::IndexError, "tuple index out of range"))
+    let position = slice::item_position(vm, tuple, key, &READ)?;
+    let item = items(vm, tuple).get(position).copied();
+    Ok(item.unwrap_or(Value::NONE))
+}
+
+/// The next item of an iterator over a tuple, or `None` at the end.
+pub fn step(vm: &mut Vm, iterator: Value) -> Result<Option<Value>, Raised> {
+    let &IteratorState::Tuple { tuple, index } = iterators::state(vm, iterator)? else {
+        return Ok(None);
+    };
+    let Some(&item) = items(vm, tuple).get(index) else {
+        return iterators::end(vm, iterator);
+    };
+    let index = index.saturating_add(1);
+    iterators::set_state(vm, iterator, IteratorState::Tuple { tuple, index })?;
+    Ok(Some(item))
 }

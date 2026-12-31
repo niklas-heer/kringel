@@ -20,6 +20,7 @@ mod classes;
 mod memory;
 mod protocols;
 mod types_collections;
+mod types_values;
 
 use std::ops::ControlFlow;
 

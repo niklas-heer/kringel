@@ -19,6 +19,8 @@ pub static TYPE: TypeSpec = TypeSpec {
         methods::REPR,
         methods::FORMAT,
         methods::BOOL,
+        methods::INT,
+        methods::FLOAT,
         methods::HASH,
         methods::EQ,
         methods::NE,

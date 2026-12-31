@@ -6,8 +6,9 @@ use crate::error::{ErrorKind, Raised};
 use crate::heap::{Dict, DictPart, DictView, HeapType, IteratorState, Set, TypeId};
 use crate::native::{Args, NativeSpec, Parameters};
 use crate::table::{Search, Table};
+use crate::types::iterators::{SIZE_CHANGED, to_u32, to_usize};
 use crate::types::str::TextBuilder;
-use crate::types::{Comparison, Operator, Special, TypeSpec, list, methods, tuple};
+use crate::types::{Comparison, Operator, Special, TypeSpec, iterators, methods, tuple};
 use crate::value::Value;
 use crate::vm::Vm;
 
@@ -182,29 +183,30 @@ pub fn find<T: Hashed>(
     }
 }
 
-/// Adds a key, or replaces what the table stores for an equal one. The old key stays.
-pub fn insert<T: Hashed>(
+/// Adds a key, or replaces what the table stores for an equal one and returns that. The old
+/// key stays.
+pub fn insert_entry<T: Hashed>(
     vm: &mut Vm,
     owner: Value,
     hash: i64,
     key: Value,
     item: T::Item,
-) -> Result<(), Raised> {
+) -> Result<Option<T::Item>, Raised> {
     if key == Value::UNSET {
         // Only a damaged file leads to this. The table uses this value for gaps.
         return Err(Raised::unset());
     }
-    let index = find::<T>(vm, owner, hash, key)?;
-    let table = vm.object_mut::<T>(owner)?.table_mut();
-    if let Some(index) = index {
+    if let Some(index) = find::<T>(vm, owner, hash, key)? {
+        let table = vm.object_mut::<T>(owner)?.table_mut();
+        let old = table.entry(index).map(|(_, _, old)| old);
         table.set(index, item);
-        return Ok(());
+        return Ok(old);
     }
-    let before = table.owned_bytes();
-    let added = table.insert_new(hash, key, item);
-    let grown = table.owned_bytes().saturating_sub(before);
-    vm.heap.grew(grown);
-    added.map_err(|_| Raised::memory_error())
+    let added = vm.change(owner, |owner: &mut T| {
+        owner.table_mut().insert_new(hash, key, item)
+    })?;
+    added.map_err(|_| Raised::memory_error())?;
+    Ok(None)
 }
 
 /// Returns the entry at `index`, or the next one after a gap.
@@ -253,10 +255,31 @@ pub fn get(vm: &mut Vm, dict: Value, key: Value) -> Result<Option<Value>, Raised
     Ok(entry.map(|(_, _, value)| value))
 }
 
+/// `dict[key] = value`, which returns the old value. No subclass can change this.
+///
+/// It counts the new memory of the dictionary. Values in Rust variables are still there
+/// after this, as for every function here without a note.
+pub fn insert(vm: &mut Vm, dict: Value, key: Value, value: Value) -> Result<Option<Value>, Raised> {
+    let hash = vm.hash(key)?;
+    insert_entry::<Dict>(vm, dict, hash, key, value)
+}
+
+/// `del dict[key]`, which returns the old value, or `None` if the key is missing. No
+/// subclass can change this.
+pub fn remove(vm: &mut Vm, dict: Value, key: Value) -> Result<Option<Value>, Raised> {
+    let hash = vm.hash(key)?;
+    let Some(index) = find::<Dict>(vm, dict, hash, key)? else {
+        return Ok(None);
+    };
+    let removed = vm.object_mut::<Dict>(dict)?.table.remove(index);
+    Ok(removed.map(|(_, value)| value))
+}
+
 /// Adds all entries of a mapping, which is an object with `keys()` and `__getitem__`. An
 /// object without `keys` raises `AttributeError`.
 ///
-/// **A collection can happen inside.** Both values must be roots.
+/// **A collection can happen inside.** Values that only a Rust variable holds are lost after
+/// this. Both arguments must be roots.
 pub fn merge(vm: &mut Vm, dict: Value, mapping: Value) -> Result<(), Raised> {
     merge_entries::<false>(vm, dict, mapping).map(drop)
 }
@@ -303,7 +326,7 @@ fn merge_entry<const UNIQUE: bool>(
     if UNIQUE && find::<Dict>(vm, dict, hash, key)?.is_some() {
         return Ok(false);
     }
-    insert::<Dict>(vm, dict, hash, key, value)?;
+    insert_entry::<Dict>(vm, dict, hash, key, value)?;
     Ok(true)
 }
 
@@ -344,10 +367,7 @@ fn merge_dict<const UNIQUE: bool>(
         // The comparison of two keys can change the other dictionary.
         let new_size = len(vm, other)?;
         if new_size > size {
-            return Err(Raised::new(
-                ErrorKind::RuntimeError,
-                "dict mutated during update",
-            ));
+            return Err(changed("dict mutated during update"));
         }
         size = new_size;
     }
@@ -356,7 +376,8 @@ fn merge_dict<const UNIQUE: bool>(
 
 /// Adds the entries of a mapping, or those of an iterable of pairs, for `dict(other)`.
 ///
-/// **A collection can happen inside.** Both values must be roots.
+/// **A collection can happen inside.** Values that only a Rust variable holds are lost after
+/// this. Both arguments must be roots.
 pub fn update(vm: &mut Vm, dict: Value, other: Value) -> Result<(), Raised> {
     let keys = vm.intern("keys");
     if is_plain(vm, other) || vm.find_attr(other, keys)?.is_some() {
@@ -515,8 +536,7 @@ pub fn iter(vm: &mut Vm, dict: Value) -> Result<Value, Raised> {
 }
 
 fn iterator(vm: &Vm, dict: Value, part: DictPart) -> Result<Value, Raised> {
-    // A table never has more entries than fit.
-    let size = u32::try_from(len(vm, dict)?).map_err(|_| Raised::memory_error())?;
+    let size = to_u32(len(vm, dict)?)?;
     Ok(vm.heap.alloc_iterator(IteratorState::Dict {
         dict,
         index: 0,
@@ -569,32 +589,17 @@ pub fn get_item(vm: &mut Vm, dict: Value, key: Value) -> Result<Value, Raised> {
     {
         return Err(Raised::not_supported("'__missing__'"));
     }
-    Err(key_error(vm, key))
-}
-
-/// The message of a `KeyError` is the `repr` of the key.
-#[cold]
-pub fn key_error(vm: &mut Vm, key: Value) -> Raised {
-    match vm.repr(key) {
-        Ok(text) => {
-            let text = vm.heap.str(text).map_or("", |text| text.as_str());
-            Raised::new(ErrorKind::KeyError, text)
-        }
-        Err(raised) => raised,
-    }
+    Err(Raised::key_error(vm, key))
 }
 
 pub fn set_item(vm: &mut Vm, dict: Value, key: Value, item: Value) -> Result<(), Raised> {
-    let hash = vm.hash(key)?;
-    insert::<Dict>(vm, dict, hash, key, item)
+    insert(vm, dict, key, item).map(drop)
 }
 
 pub fn delete_item(vm: &mut Vm, dict: Value, key: Value) -> Result<(), Raised> {
-    let hash = vm.hash(key)?;
-    let Some(index) = find::<Dict>(vm, dict, hash, key)? else {
-        return Err(key_error(vm, key));
-    };
-    vm.object_mut::<Dict>(dict)?.table.remove(index);
+    if remove(vm, dict, key)?.is_none() {
+        return Err(Raised::key_error(vm, key));
+    }
     Ok(())
 }
 
@@ -629,11 +634,65 @@ pub fn repr_view(vm: &mut Vm, view: Value) -> Result<Value, Raised> {
 
 fn repr_view_items(vm: &mut Vm, view: Value) -> Result<TextBuilder, Raised> {
     // Like in `CPython`, the list keeps what the view has now.
-    let items = list::from_iterable(vm, view)?;
+    let items = vm.list_from(view)?;
     let mut text = TextBuilder::new();
     text.push(vm, vm.type_name(view))?;
     text.push(vm, "(")?;
     text.push_repr(vm, items)?;
     text.push(vm, ")")?;
     Ok(text)
+}
+
+/// The next item of an iterator over a dictionary or a view, or `None` at the end.
+///
+/// A new size is always an error. The iterator also counts the entries that it still
+/// expects, so it notices some changes that keep the size. It never asks for the version of
+/// the table, because `CPython` allows a loop to replace an entry.
+pub fn step(vm: &mut Vm, iterator: Value) -> Result<Option<Value>, Raised> {
+    let &IteratorState::Dict {
+        dict,
+        index,
+        size,
+        remaining,
+        part,
+    } = iterators::state(vm, iterator)?
+    else {
+        return Err(Raised::not_supported("iterating over a 'dict' backwards"));
+    };
+    if len(vm, dict)? != to_usize(size) {
+        let state = IteratorState::Dict {
+            dict,
+            index,
+            size: SIZE_CHANGED,
+            remaining,
+            part,
+        };
+        iterators::set_state(vm, iterator, state)?;
+        return Err(changed("dictionary changed size during iteration"));
+    }
+    let Some(entry) = next_entry::<Dict>(vm, dict, to_usize(index))? else {
+        return iterators::end(vm, iterator);
+    };
+    let Some(remaining) = remaining.checked_sub(1) else {
+        iterators::end(vm, iterator)?;
+        return Err(changed("dictionary keys changed during iteration"));
+    };
+    let state = IteratorState::Dict {
+        dict,
+        index: to_u32(entry.next)?,
+        size,
+        remaining,
+        part,
+    };
+    iterators::set_state(vm, iterator, state)?;
+    Ok(Some(match part {
+        DictPart::Keys => entry.key,
+        DictPart::Values => entry.item,
+        DictPart::Items => vm.heap.alloc_tuple(&[entry.key, entry.item])?,
+    }))
+}
+
+#[cold]
+fn changed(message: &str) -> Raised {
+    Raised::new(ErrorKind::RuntimeError, message)
 }

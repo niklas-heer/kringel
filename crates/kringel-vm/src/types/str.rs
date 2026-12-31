@@ -5,7 +5,8 @@ use std::fmt::Write;
 use crate::error::{ErrorKind, Raised};
 use crate::heap::{IteratorState, Str, TypeId};
 use crate::native::{NativeSpec, Parameters};
-use crate::types::{Comparison, Operator, TypeSpec, methods, slice};
+use crate::types::slice::Sequence;
+use crate::types::{Comparison, Operator, TypeSpec, iterators, methods, slice};
 use crate::value::Value;
 use crate::vm::Vm;
 
@@ -212,23 +213,66 @@ fn write_escape(target: &mut String, character: char, quote: char) -> bool {
     true
 }
 
-/// Whether `repr` shows a character that is not ASCII. The rule of `CPython` is that of
-/// `escape_debug`, but Rust knows newer characters.
+/// Whether `repr` shows a character that is not ASCII.
+///
+/// Rust also escapes the marks that change the character before them, and `CPython` does not.
+/// Rust knows newer characters than Python 3.12 does, so those are shown too.
 fn is_printable(character: char) -> bool {
-    if character.escape_debug().count() == 1 {
+    if character.escape_debug().count() == 1 || character.is_alphabetic() {
         return true;
     }
-    // Rust also escapes a character that changes the one before it, but only at the start
-    // of a text.
-    let mut buffer = [b'a'; 5];
-    let Some((_, place)) = buffer.split_first_mut() else {
-        return false;
-    };
-    let length = character.encode_utf8(place).len().saturating_add(1);
-    let text = buffer.get(..length).map(str::from_utf8);
-    text.and_then(Result::ok)
-        .is_some_and(|text| text.escape_debug().count() == 2)
+    let next = MARKS.partition_point(|&(_, last)| last < character);
+    MARKS
+        .get(next)
+        .is_some_and(|&(first, _)| first <= character)
 }
+
+/// The first and last characters of the groups of marks that `CPython` shows and Rust escapes.
+/// The test `printable_characters_match_cpython` compares all characters with `CPython`.
+#[rustfmt::skip]
+const MARKS: &[(char, char)] = &[
+    ('\u{300}', '\u{362}'), ('\u{483}', '\u{489}'), ('\u{591}', '\u{5af}'),
+    ('\u{658}', '\u{658}'), ('\u{6df}', '\u{6ec}'), ('\u{740}', '\u{74a}'),
+    ('\u{7eb}', '\u{7f3}'), ('\u{7fd}', '\u{82d}'), ('\u{859}', '\u{85b}'),
+    ('\u{898}', '\u{8e1}'), ('\u{8ea}', '\u{954}'), ('\u{9bc}', '\u{9bc}'),
+    ('\u{9cd}', '\u{9cd}'), ('\u{9fe}', '\u{9fe}'), ('\u{a3c}', '\u{a3c}'),
+    ('\u{a4d}', '\u{a4d}'), ('\u{abc}', '\u{abc}'), ('\u{acd}', '\u{acd}'),
+    ('\u{afd}', '\u{aff}'), ('\u{b3c}', '\u{b3c}'), ('\u{b4d}', '\u{b4d}'),
+    ('\u{b55}', '\u{b55}'), ('\u{bcd}', '\u{bcd}'), ('\u{c3c}', '\u{c3c}'),
+    ('\u{c4d}', '\u{c4d}'), ('\u{cbc}', '\u{cbc}'), ('\u{ccd}', '\u{ccd}'),
+    ('\u{d3b}', '\u{d3c}'), ('\u{d4d}', '\u{d4d}'), ('\u{dca}', '\u{dca}'),
+    ('\u{e47}', '\u{e4e}'), ('\u{eba}', '\u{eba}'), ('\u{ec8}', '\u{ece}'),
+    ('\u{f18}', '\u{f39}'), ('\u{f84}', '\u{f87}'), ('\u{fc6}', '\u{fc6}'),
+    ('\u{1037}', '\u{103a}'), ('\u{135d}', '\u{135f}'), ('\u{1714}', '\u{1715}'),
+    ('\u{1734}', '\u{1734}'), ('\u{17b4}', '\u{17dd}'), ('\u{180b}', '\u{180d}'),
+    ('\u{180f}', '\u{180f}'), ('\u{1939}', '\u{193b}'), ('\u{1a60}', '\u{1a7c}'),
+    ('\u{1a7f}', '\u{1a7f}'), ('\u{1ab0}', '\u{1acb}'), ('\u{1b34}', '\u{1b44}'),
+    ('\u{1b6b}', '\u{1bf3}'), ('\u{1c37}', '\u{1c37}'), ('\u{1cd0}', '\u{1cf9}'),
+    ('\u{1dc0}', '\u{1dff}'), ('\u{20d0}', '\u{20f0}'), ('\u{2cef}', '\u{2cf1}'),
+    ('\u{2d7f}', '\u{2d7f}'), ('\u{302a}', '\u{302f}'), ('\u{3099}', '\u{309a}'),
+    ('\u{a66f}', '\u{a6f1}'), ('\u{a806}', '\u{a82c}'), ('\u{a8c4}', '\u{a8c4}'),
+    ('\u{a8e0}', '\u{a953}'), ('\u{a9b3}', '\u{a9c0}'), ('\u{aabf}', '\u{aac1}'),
+    ('\u{aaf6}', '\u{aaf6}'), ('\u{abed}', '\u{abed}'), ('\u{fe00}', '\u{fe0f}'),
+    ('\u{fe20}', '\u{fe2f}'), ('\u{101fd}', '\u{101fd}'), ('\u{102e0}', '\u{102e0}'),
+    ('\u{10a38}', '\u{10a3a}'), ('\u{10a3f}', '\u{10a3f}'), ('\u{10ae5}', '\u{10ae6}'),
+    ('\u{10efd}', '\u{10eff}'), ('\u{10f46}', '\u{10f50}'), ('\u{10f82}', '\u{10f85}'),
+    ('\u{11046}', '\u{11046}'), ('\u{11070}', '\u{11070}'), ('\u{1107f}', '\u{110ba}'),
+    ('\u{11133}', '\u{11134}'), ('\u{11173}', '\u{11173}'), ('\u{111c0}', '\u{111cc}'),
+    ('\u{11235}', '\u{11236}'), ('\u{112e9}', '\u{112ea}'), ('\u{1133b}', '\u{1133c}'),
+    ('\u{1134d}', '\u{1134d}'), ('\u{11366}', '\u{1136c}'), ('\u{11370}', '\u{11374}'),
+    ('\u{11442}', '\u{11446}'), ('\u{1145e}', '\u{1145e}'), ('\u{114c2}', '\u{114c3}'),
+    ('\u{115bf}', '\u{115c0}'), ('\u{1163f}', '\u{1163f}'), ('\u{116b6}', '\u{116b7}'),
+    ('\u{1172b}', '\u{1172b}'), ('\u{11839}', '\u{1183a}'), ('\u{1193d}', '\u{11943}'),
+    ('\u{119e0}', '\u{119e0}'), ('\u{11a33}', '\u{11a47}'), ('\u{11a98}', '\u{11a99}'),
+    ('\u{11c3f}', '\u{11c3f}'), ('\u{11d42}', '\u{11d45}'), ('\u{11d97}', '\u{11d97}'),
+    ('\u{11f41}', '\u{11f42}'), ('\u{13440}', '\u{13455}'), ('\u{16af0}', '\u{16af4}'),
+    ('\u{16b30}', '\u{16b36}'), ('\u{16fe4}', '\u{16fe4}'), ('\u{1bc9d}', '\u{1bc9d}'),
+    ('\u{1cf00}', '\u{1cf2d}'), ('\u{1cf30}', '\u{1cf46}'), ('\u{1d165}', '\u{1d172}'),
+    ('\u{1d17b}', '\u{1d244}'), ('\u{1da00}', '\u{1da84}'), ('\u{1da9b}', '\u{1da9f}'),
+    ('\u{1daa1}', '\u{1daaf}'), ('\u{1e130}', '\u{1e136}'), ('\u{1e2ae}', '\u{1e2ae}'),
+    ('\u{1e2ec}', '\u{1e2ef}'), ('\u{1e4ec}', '\u{1e4ef}'), ('\u{1e8d0}', '\u{1e8d6}'),
+    ('\u{1e944}', '\u{1e94a}'), ('\u{e0100}', '\u{e01ef}'),
+];
 
 pub fn contains(vm: &mut Vm, text: Value, part: Value) -> Result<bool, Raised> {
     let Some(part_text) = vm.heap.str(part) else {
@@ -241,16 +285,39 @@ pub fn contains(vm: &mut Vm, text: Value, part: Value) -> Result<bool, Raised> {
     Ok(text.contains(part_text.as_str()))
 }
 
+const READ: Sequence = Sequence {
+    kind: "string",
+    out_of_range: "string index out of range",
+    len,
+};
+
 pub fn get_item(vm: &mut Vm, text: Value, key: Value) -> Result<Value, Raised> {
-    let index = slice::item_index(vm, key, "string")?;
-    let out_of_range = || Raised::new(ErrorKind::IndexError, "string index out of range");
-    let text = vm.heap.str(text).ok_or_else(out_of_range)?;
-    let index = slice::position(index, text.char_len()).ok_or_else(out_of_range)?;
-    let all = text.as_str();
-    let character = if text.is_ascii() {
-        all.get(index..).and_then(|rest| rest.chars().next())
-    } else {
-        all.chars().nth(index)
+    let position = slice::item_position(vm, text, key, &READ)?;
+    let character = vm.heap.str(text).and_then(|text| {
+        if text.is_ascii() {
+            text.as_str().get(position..)?.chars().next()
+        } else {
+            text.as_str().chars().nth(position)
+        }
+    });
+    // The number of characters is a hint, so the last one can be missing.
+    let error = || Raised::new(ErrorKind::IndexError, READ.out_of_range);
+    from_char(vm, character.ok_or_else(error)?)
+}
+
+/// The next character of an iterator over a string, or `None` at the end.
+pub fn step(vm: &mut Vm, iterator: Value) -> Result<Option<Value>, Raised> {
+    let &IteratorState::Str { text, offset } = iterators::state(vm, iterator)? else {
+        return Ok(None);
     };
-    from_char(vm, character.ok_or_else(out_of_range)?)
+    let rest = vm
+        .heap
+        .str(text)
+        .and_then(|text| text.as_str().get(offset..));
+    let Some(character) = rest.and_then(|rest| rest.chars().next()) else {
+        return iterators::end(vm, iterator);
+    };
+    let offset = offset.saturating_add(character.len_utf8());
+    iterators::set_state(vm, iterator, IteratorState::Str { text, offset })?;
+    from_char(vm, character).map(Some)
 }

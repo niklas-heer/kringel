@@ -2,13 +2,14 @@
 
 use std::ops::ControlFlow;
 
-use crate::error::Raised;
+use crate::error::{ErrorKind, Raised};
 use crate::heap::{IteratorState, Set, TypeId};
 use crate::native::{Args, NativeSpec, Parameters};
 use crate::table::Table;
-use crate::types::dict::{find, insert, next_entry};
+use crate::types::dict::{find, insert_entry, next_entry};
+use crate::types::iterators::{SIZE_CHANGED, to_u32, to_usize};
 use crate::types::str::TextBuilder;
-use crate::types::{Comparison, Operator, TypeSpec, methods};
+use crate::types::{Comparison, Operator, TypeSpec, iterators, methods};
 use crate::value::Value;
 use crate::vm::Vm;
 
@@ -97,12 +98,13 @@ pub fn new(vm: &Vm) -> Value {
 /// `set.add(item)`. An equal item stays in the set, and the new one is dropped.
 pub fn add(vm: &mut Vm, set: Value, item: Value) -> Result<(), Raised> {
     let hash = vm.hash(item)?;
-    insert::<Set>(vm, set, hash, item, ())
+    insert_entry::<Set>(vm, set, hash, item, ()).map(drop)
 }
 
 /// `set.update(iterable)`
 ///
-/// **A collection can happen inside.** Both values must be roots.
+/// **A collection can happen inside.** Values that only a Rust variable holds are lost after
+/// this. Both arguments must be roots.
 pub fn update(vm: &mut Vm, set: Value, iterable: Value) -> Result<(), Raised> {
     fill(vm, set, iterable).map(drop)
 }
@@ -209,8 +211,7 @@ pub fn in_place(
 }
 
 pub fn iter(vm: &mut Vm, set: Value) -> Result<Value, Raised> {
-    // A table never has more entries than fit.
-    let size = u32::try_from(len(vm, set)?).map_err(|_| Raised::memory_error())?;
+    let size = to_u32(len(vm, set)?)?;
     let index = 0;
     Ok(vm
         .heap
@@ -264,4 +265,25 @@ pub fn contains(vm: &mut Vm, set: Value, item: Value) -> Result<bool, Raised> {
     }
     let hash = vm.hash(item)?;
     Ok(find::<Set>(vm, set, hash, item)?.is_some())
+}
+
+/// The next item of an iterator over a set, or `None` at the end.
+pub fn step(vm: &mut Vm, iterator: Value) -> Result<Option<Value>, Raised> {
+    let &IteratorState::Set { set, index, size } = iterators::state(vm, iterator)? else {
+        return Ok(None);
+    };
+    if len(vm, set)? != to_usize(size) {
+        let size = SIZE_CHANGED;
+        iterators::set_state(vm, iterator, IteratorState::Set { set, index, size })?;
+        return Err(Raised::new(
+            ErrorKind::RuntimeError,
+            "Set changed size during iteration",
+        ));
+    }
+    let Some(entry) = next_entry::<Set>(vm, set, to_usize(index))? else {
+        return iterators::end(vm, iterator);
+    };
+    let index = to_u32(entry.next)?;
+    iterators::set_state(vm, iterator, IteratorState::Set { set, index, size })?;
+    Ok(Some(entry.key))
 }

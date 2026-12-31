@@ -1,4 +1,6 @@
-//! `slice`, and the indexes of all sequences.
+//! `slice`, and the positions in all sequences.
+
+use std::ops::Range;
 
 use crate::error::{ErrorKind, Raised};
 use crate::heap::{Slice, TypeId};
@@ -47,34 +49,184 @@ pub fn is_index(vm: &Vm, key: Value) -> bool {
     vm.as_int(key).is_some() || vm.special(key, Special::Index) != Value::UNSET
 }
 
-/// Reads the index of one item. It can be negative or too large, see [`position`].
-///
-/// `kind` is the word for the sequence in messages. The caller handles slices before this,
-/// once it supports them. `__index__` can run Python code that changes a list, so look at
-/// the length after this.
-pub fn item_index(vm: &mut Vm, key: Value, kind: &str) -> Result<isize, Raised> {
-    if !is_index(vm, key) {
-        if vm.heap.get::<Slice>(key).is_some() {
-            return Err(Raised::not_supported("a slice of a sequence"));
-        }
-        let name = vm.type_name(key);
-        return Err(Raised::type_error(if kind == "string" {
-            format!("string indices must be integers, not '{name}'")
-        } else {
-            format!("{kind} indices must be integers or slices, not {name}")
-        }));
-    }
-    vm.index_or(key, ErrorKind::IndexError)
+/// What [`item_position`] needs to know about a type.
+pub struct Sequence {
+    /// The word for the type in messages about wrong keys, such as `list` or `byte`.
+    pub kind: &'static str,
+    /// The message of the `IndexError`.
+    pub out_of_range: &'static str,
+    pub len: fn(&Vm, Value) -> Result<usize, Raised>,
 }
 
-/// The position of an item, or `None` if the index is outside of the sequence. A negative
-/// index counts from the end.
-pub fn position(index: isize, length: usize) -> Option<usize> {
-    let position = match usize::try_from(index) {
-        Ok(index) => index,
-        Err(_) => length.checked_sub(index.unsigned_abs())?,
+/// The position of the item `sequence[key]`. A negative key counts from the end.
+///
+/// Handle slices before this. The position is right when this returns, but `__index__` can
+/// run Python code that changes a list, so get the items after this.
+pub fn item_position(
+    vm: &mut Vm,
+    sequence: Value,
+    key: Value,
+    about: &Sequence,
+) -> Result<usize, Raised> {
+    if !is_index(vm, key) {
+        return Err(wrong_key(vm, key, about.kind));
+    }
+    let index = vm.index_or(key, ErrorKind::IndexError)?;
+    let length = (about.len)(vm, sequence)?;
+    let position = if index < 0 {
+        length.checked_sub(index.unsigned_abs())
+    } else {
+        Some(index.unsigned_abs())
     };
-    (position < length).then_some(position)
+    position
+        .filter(|&position| position < length)
+        .ok_or_else(|| Raised::new(ErrorKind::IndexError, about.out_of_range))
+}
+
+/// The error for a key that is no index.
+#[cold]
+pub fn wrong_key(vm: &Vm, key: Value, kind: &str) -> Raised {
+    if vm.heap.get::<Slice>(key).is_some() {
+        return Raised::not_supported("a slice of a sequence");
+    }
+    let name = vm.type_name(key);
+    Raised::type_error(if kind == "string" {
+        format!("string indices must be integers, not '{name}'")
+    } else {
+        format!("{kind} indices must be integers or slices, not {name}")
+    })
+}
+
+/// The parts of a slice before anybody knows the length of the sequence.
+#[derive(Debug, Clone, Copy)]
+pub struct Bounds {
+    start: i64,
+    stop: i64,
+    step: i64,
+}
+
+/// The items that a slice chooses from a sequence with a certain length.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Indices {
+    /// The position of the first item. Without items, it is where an assignment inserts
+    /// the new ones, or -1 for an empty sequence and a negative step.
+    pub start: isize,
+    pub step: isize,
+    pub count: usize,
+}
+
+impl Indices {
+    /// The positions of the items, in the order of the slice.
+    pub fn positions(self) -> impl Iterator<Item = usize> {
+        (0..self.count).scan(self.start, move |next, _| {
+            let position = usize::try_from(*next).ok()?;
+            // After the last item, nobody reads the result.
+            *next = next.wrapping_add(self.step);
+            Some(position)
+        })
+    }
+}
+
+/// Reads a slice for a sequence whose length no Python code can change.
+///
+/// `__index__` of the parts can run Python code. For a list, call [`bounds`] first and give
+/// [`Bounds::indices`] the length that the list has after it.
+pub fn indices(vm: &mut Vm, slice: Value, length: usize) -> Result<Indices, Raised> {
+    Ok(bounds(vm, slice)?.indices(length))
+}
+
+/// Reads the parts of a slice. The errors are those of `CPython`.
+#[allow(clippy::similar_names, reason = "these are the names in Python")]
+pub fn bounds(vm: &mut Vm, slice: Value) -> Result<Bounds, Raised> {
+    let &Slice { start, stop, step } = vm.object(slice)?;
+    let step = bound(vm, Some(step), 1)?;
+    if step == 0 {
+        return Err(Raised::value_error("slice step cannot be zero"));
+    }
+    let (first, last) = if step < 0 {
+        (i64::MAX, i64::MIN)
+    } else {
+        (0, i64::MAX)
+    };
+    Ok(Bounds {
+        start: bound(vm, Some(start), first)?,
+        stop: bound(vm, Some(stop), last)?,
+        // The opposite number must exist.
+        step: step.max(-i64::MAX),
+    })
+}
+
+impl Bounds {
+    #[allow(clippy::similar_names, reason = "these are the names in Python")]
+    #[allow(
+        clippy::arithmetic_side_effects,
+        reason = "the numbers have 64 bits and cannot overflow 128 bits, and the step is not 0"
+    )]
+    pub fn indices(self, length: usize) -> Indices {
+        let length = i128::try_from(length).unwrap_or(i128::MAX);
+        let step = i128::from(self.step);
+        // Backwards, a slice can end before the first item.
+        let (lowest, highest) = if step < 0 {
+            (-1, length - 1)
+        } else {
+            (0, length)
+        };
+        let inside = |bound: i64| {
+            let bound = i128::from(bound);
+            let bound = if bound < 0 { bound + length } else { bound };
+            bound.clamp(lowest, highest)
+        };
+        let (start, stop) = (inside(self.start), inside(self.stop));
+        let distance = if step < 0 { start - stop } else { stop - start };
+        let count = if distance > 0 {
+            (distance - 1) / step.abs() + 1
+        } else {
+            0
+        };
+        // All of these are inside of the sequence or next to it, except for the step.
+        Indices {
+            start: isize::try_from(start).unwrap_or(isize::MAX),
+            step: isize::try_from(self.step).unwrap_or(if step < 0 {
+                -isize::MAX
+            } else {
+                isize::MAX
+            }),
+            count: usize::try_from(count).unwrap_or(usize::MAX),
+        }
+    }
+}
+
+/// Reads one end of a range of positions, as in `a[start:stop]` and `text.find(part, start,
+/// stop)`. `None` and a missing argument give `missing`. A number that is too large becomes
+/// the largest or the smallest one.
+pub fn bound(vm: &mut Vm, value: Option<Value>, missing: i64) -> Result<i64, Raised> {
+    match value {
+        None | Some(Value::NONE) => Ok(missing),
+        Some(value) => vm.index_clamped(value),
+    }
+}
+
+/// The part of a sequence in which `find`, `count`, `startswith` and similar methods
+/// search. The result is `None` if it starts after its end. Not even an empty text is there
+/// then, although it is in an empty part.
+pub fn search_range(
+    vm: &mut Vm,
+    start: Option<Value>,
+    end: Option<Value>,
+    length: usize,
+) -> Result<Option<Range<usize>>, Raised> {
+    let start = bound(vm, start, 0)?;
+    let end = bound(vm, end, i64::MAX)?;
+    let from_front = |bound: i64| {
+        let distance = usize::try_from(bound.unsigned_abs()).unwrap_or(usize::MAX);
+        if bound < 0 {
+            length.saturating_sub(distance)
+        } else {
+            distance
+        }
+    };
+    let (start, end) = (from_front(start), from_front(end).min(length));
+    Ok((start <= end).then_some(start..end))
 }
 
 pub fn compare(

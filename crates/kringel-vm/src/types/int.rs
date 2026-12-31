@@ -5,8 +5,8 @@ use num_bigint::{BigInt, Sign};
 use crate::error::Raised;
 use crate::heap::{Heap, TypeId};
 use crate::int::{int_slot, int_to_string, is_nonzero_int, negate};
+use crate::native::{NativeSpec, Parameters};
 use crate::protocol::avoid_minus_one;
-use crate::types::class::NEW_LATER;
 use crate::types::{Comparison, Operator, TypeSpec, UnaryOperator, methods};
 use crate::value::Value;
 use crate::vm::Vm;
@@ -16,6 +16,9 @@ pub static TYPE: TypeSpec = TypeSpec {
         methods::REPR,
         methods::FORMAT,
         methods::BOOL,
+        methods::INT,
+        methods::FLOAT,
+        methods::INDEX,
         methods::HASH,
         methods::EQ,
         methods::NE,
@@ -51,7 +54,23 @@ pub static TYPE: TypeSpec = TypeSpec {
         methods::POS,
         methods::INVERT,
     ],
-    new: Some(NEW_LATER),
+    new: Some(NativeSpec::new(
+        "__new__",
+        Parameters::positional(&["cls", "x", "base"])
+            .optional(2)
+            .positional_only(2),
+        |vm, args| {
+            let class = args.class(vm, TypeId::INT)?;
+            if args.get(vm, 1).is_some() || args.get(vm, 2).is_some() {
+                return Err(Raised::not_supported("converting a value to 'int'"));
+            }
+            Ok(if class == TypeId::INT {
+                Value::from_i32(0)
+            } else {
+                vm.alloc_as(BigInt::ZERO, class)
+            })
+        },
+    )),
     can_be_base: true,
     ..TypeSpec::built_in(TypeId::INT)
 };
@@ -338,7 +357,7 @@ for line in sys.stdin.read().splitlines():
         print(f'{type(error).__name__}: {error}')
 ";
         let mut python = Command::new("python3.12")
-            .args(["-I", "-c", SCRIPT])
+            .args(["-I", "-W", "ignore", "-c", SCRIPT])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()

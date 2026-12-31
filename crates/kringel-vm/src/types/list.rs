@@ -1,14 +1,14 @@
 //! `list`.
 
-use std::mem;
 use std::ops::ControlFlow;
 
 use crate::error::{ErrorKind, Raised};
 use crate::heap::{IteratorState, List, Str, TypeId};
 use crate::native::{Args, NativeSpec, Parameters};
 use crate::types::int::IntRef;
+use crate::types::slice::Sequence;
 use crate::types::str::TextBuilder;
-use crate::types::{Comparison, Operator, Special, TypeSpec, methods, slice};
+use crate::types::{Comparison, Operator, Special, TypeSpec, iterators, methods, slice};
 use crate::value::Value;
 use crate::vm::Vm;
 
@@ -67,7 +67,10 @@ pub fn new(vm: &Vm, items: Vec<Value>) -> Value {
     vm.heap.alloc(List { items, is_sorting })
 }
 
-/// `list.append(item)`
+/// `list.append(item)`. It counts the new memory of the list.
+///
+/// That can ask for a collection, but the collection waits for `fold` or `maybe_collect`.
+/// So values in Rust variables are still there after this function.
 pub fn append(vm: &mut Vm, list: Value, item: Value) -> Result<(), Raised> {
     let object = vm.object_mut::<List>(list)?;
     if object.items.len() == object.items.capacity() {
@@ -81,11 +84,7 @@ pub fn append(vm: &mut Vm, list: Value, item: Value) -> Result<(), Raised> {
 fn make_room(vm: &mut Vm, list: Value, more: usize) -> Result<(), Raised> {
     let count = len(vm, list)?.saturating_add(more);
     vm.reserve(count.saturating_mul(size_of::<Value>()))?;
-    let items = items_mut(vm, list)?;
-    let before = items.capacity();
-    let result = items.try_reserve(more);
-    let added = items.capacity().saturating_sub(before);
-    vm.heap.grew(added.saturating_mul(size_of::<Value>()));
+    let result = vm.change(list, |list: &mut List| list.items.try_reserve(more))?;
     result.map_err(|_| Raised::memory_error())
 }
 
@@ -99,7 +98,8 @@ pub fn items_mut(vm: &mut Vm, list: Value) -> Result<&mut Vec<Value>, Raised> {
 
 /// `list.extend(iterable)`
 ///
-/// **A collection can happen inside.** Both values must be roots.
+/// **A collection can happen inside.** Values that only a Rust variable holds are lost after
+/// this. Both arguments must be roots.
 pub fn extend(vm: &mut Vm, list: Value, iterable: Value) -> Result<(), Raised> {
     fill(vm, list, iterable).map(drop)
 }
@@ -145,12 +145,15 @@ pub fn exact_items(vm: &Vm, value: Value) -> Option<&[Value]> {
         .or_else(|| vm.heap.tuple_exact(value))
 }
 
-/// `list(iterable)`
-///
-/// **A collection can happen inside.** The iterable must be a root.
-pub fn from_iterable(vm: &mut Vm, iterable: Value) -> Result<Value, Raised> {
-    let list = new(vm, Vec::new());
-    fill(vm, list, iterable)
+impl Vm {
+    /// `list(iterable)`
+    ///
+    /// **A collection can happen inside.** Values that only a Rust variable holds are lost
+    /// after this, except for the result. The iterable must be a root.
+    pub fn list_from(&mut self, iterable: Value) -> Result<Value, Raised> {
+        let list = new(self, Vec::new());
+        fill(self, list, iterable)
+    }
 }
 
 /// `list.__init__`, which drops the old items.
@@ -198,22 +201,6 @@ impl Vm {
         }
         Ok(items)
     }
-}
-
-/// `sorted(iterable)`
-///
-/// **A collection can happen inside.** The iterable must be a root.
-pub fn sorted(
-    vm: &mut Vm,
-    iterable: Value,
-    key: Option<Value>,
-    reverse: bool,
-) -> Result<Value, Raised> {
-    let list = from_iterable(vm, iterable)?;
-    let items = mem::take(items_mut(vm, list)?);
-    let items = vm.sort(items, key, reverse)?;
-    *items_mut(vm, list)? = items;
-    Ok(list)
 }
 
 /// Reads the items of a value whose type the caller has checked.
@@ -372,24 +359,27 @@ pub fn contains(vm: &mut Vm, list: Value, item: Value) -> Result<bool, Raised> {
     contains_item(vm, list, item, items)
 }
 
-pub fn get_item(vm: &mut Vm, list: Value, key: Value) -> Result<Value, Raised> {
-    let index = slice::item_index(vm, key, "list")?;
-    let items = items(vm, list);
-    let item = slice::position(index, items.len()).and_then(|index| items.get(index));
-    item.copied()
-        .ok_or_else(|| Raised::new(ErrorKind::IndexError, "list index out of range"))
-}
+const READ: Sequence = Sequence {
+    kind: "list",
+    out_of_range: "list index out of range",
+    len,
+};
 
-/// Finds the item that an assignment or `del` changes.
-fn target(vm: &mut Vm, list: Value, key: Value) -> Result<usize, Raised> {
-    let index = slice::item_index(vm, key, "list")?;
-    slice::position(index, len(vm, list)?)
-        .ok_or_else(|| Raised::new(ErrorKind::IndexError, "list assignment index out of range"))
+/// `CPython` has another message for changes, also for `del`.
+const CHANGE: Sequence = Sequence {
+    out_of_range: "list assignment index out of range",
+    ..READ
+};
+
+pub fn get_item(vm: &mut Vm, list: Value, key: Value) -> Result<Value, Raised> {
+    let position = slice::item_position(vm, list, key, &READ)?;
+    let item = items(vm, list).get(position).copied();
+    Ok(item.unwrap_or(Value::NONE))
 }
 
 pub fn set_item(vm: &mut Vm, list: Value, key: Value, item: Value) -> Result<(), Raised> {
-    let index = target(vm, list, key)?;
-    if let Some(place) = items_mut(vm, list)?.get_mut(index) {
+    let position = slice::item_position(vm, list, key, &CHANGE)?;
+    if let Some(place) = items_mut(vm, list)?.get_mut(position) {
         *place = item;
     }
     Ok(())
@@ -397,7 +387,20 @@ pub fn set_item(vm: &mut Vm, list: Value, key: Value, item: Value) -> Result<(),
 
 pub fn delete_item(vm: &mut Vm, list: Value, key: Value) -> Result<(), Raised> {
     // The position is inside the list, so this does not panic.
-    let index = target(vm, list, key)?;
-    items_mut(vm, list)?.remove(index);
+    let position = slice::item_position(vm, list, key, &CHANGE)?;
+    items_mut(vm, list)?.remove(position);
     Ok(())
+}
+
+/// The next item of an iterator over a list, or `None` at the end.
+pub fn step(vm: &mut Vm, iterator: Value) -> Result<Option<Value>, Raised> {
+    let &IteratorState::List { list, index } = iterators::state(vm, iterator)? else {
+        return Err(Raised::not_supported("iterating over a 'list' backwards"));
+    };
+    let Some(&item) = items(vm, list).get(index) else {
+        return iterators::end(vm, iterator);
+    };
+    let index = index.saturating_add(1);
+    iterators::set_state(vm, iterator, IteratorState::List { list, index })?;
+    Ok(Some(item))
 }
