@@ -17,16 +17,13 @@ use std::cmp::Ordering;
 use num_bigint::{BigInt, BigUint, Sign};
 
 use crate::error::{ErrorKind, Raised};
-use crate::format::{FormatSpec, format_int};
+use crate::format::{FormatSpec, MAX_INT_DIGITS, format_int};
 use crate::heap::Heap;
 use crate::types::BinaryOp;
 use crate::types::float;
 use crate::types::int::IntRef;
 use crate::value::{MaybeValue, Value};
 use crate::vm::Vm;
-
-/// `CPython` refuses to read longer numbers, because that takes too long.
-const MAX_STRING_DIGITS: usize = 4300;
 
 /// The largest result of `*`, `<<` and `**`, in bits. That is 128 MiB. `num-bigint` ends the
 /// process if there is not enough memory, so a program must not get close to that.
@@ -699,9 +696,9 @@ pub fn read_int(vm: &Vm, text: &str, base: u32) -> Result<Option<Value>, Raised>
     if count == 0 || !can_separate || is_old_octal {
         return Ok(None);
     }
-    if count > MAX_STRING_DIGITS && !radix.is_power_of_two() {
+    if count > MAX_INT_DIGITS && !radix.is_power_of_two() {
         return Err(Raised::value_error(format!(
-            "Exceeds the limit ({MAX_STRING_DIGITS} digits) for integer string conversion: \
+            "Exceeds the limit ({MAX_INT_DIGITS} digits) for integer string conversion: \
              value has {count} digits; use sys.set_int_max_str_digits() to increase the limit"
         )));
     }

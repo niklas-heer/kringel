@@ -30,8 +30,8 @@ const MAX_FLOAT_PRECISION: usize = 2_147_483_647;
 /// if it should write more than 65,535 digits.
 const MAX_EXACT_DIGITS: usize = 1100;
 
-/// `CPython` refuses to write longer integers, because that takes too long.
-const MAX_INT_DIGITS: usize = 4300;
+/// `CPython` refuses to read and write longer integers, because that takes too long.
+pub const MAX_INT_DIGITS: usize = 4300;
 
 /// The size of the largest integer with [`MAX_INT_DIGITS`] digits, in bits.
 const MAX_INT_BITS: u64 = 14_285;

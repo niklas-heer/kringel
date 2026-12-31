@@ -3,6 +3,7 @@
 //! The main loop tries them after those for small integers. `None` means that the operands
 //! are something else, or that the operator raises an error.
 
+use crate::types::float;
 use crate::value::Value;
 
 /// Returns both numbers if one is a float and the other one a float or a small integer.
@@ -56,43 +57,16 @@ pub fn true_div(left: Value, right: Value) -> Option<Value> {
     (right != 0.0).then(|| Value::float(left / right))
 }
 
-/// Rounds down in the same steps as `CPython`, so that the last bit is the same.
 #[inline(never)]
 pub fn floor_div(left: Value, right: Value) -> Option<Value> {
     let (left, right) = floats(left, right)?;
-    if right == 0.0 {
-        return None;
-    }
-    let remainder = left % right;
-    let mut quotient = (left - remainder) / right;
-    if remainder != 0.0 && (right < 0.0) != (remainder < 0.0) {
-        quotient -= 1.0;
-    }
-    if quotient == 0.0 {
-        return Some(Value::float(0.0_f64.copysign(left / right)));
-    }
-    let floor = quotient.floor();
-    Some(Value::float(if quotient - floor > 0.5 {
-        floor + 1.0
-    } else {
-        floor
-    }))
+    (right != 0.0).then(|| Value::float(float::floor_quotient(left, right)))
 }
 
 #[inline(never)]
 pub fn modulo(left: Value, right: Value) -> Option<Value> {
     let (left, right) = floats(left, right)?;
-    if right == 0.0 {
-        return None;
-    }
-    let remainder = left % right;
-    Some(Value::float(if remainder == 0.0 {
-        0.0_f64.copysign(right)
-    } else if (right < 0.0) != (remainder < 0.0) {
-        remainder + right
-    } else {
-        remainder
-    }))
+    (right != 0.0).then(|| Value::float(float::modulo(left, right)))
 }
 
 #[inline]
