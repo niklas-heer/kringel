@@ -9,8 +9,10 @@ on:
 permissions:
   contents: read
 
+# A new push to a pull request cancels its earlier run. Every other run has a
+# group of its own, so each push to main is checked to the end.
 concurrency:
-  group: ci-${{ github.ref }}
+  group: ci-${{ github.event.pull_request.number || github.run_id }}
   cancel-in-progress: true
 
 jobs:
@@ -38,12 +40,11 @@ jobs:
 
   macos:
     name: macOS
-    runs-on: macos-latest
+    runs-on: macos-26
     timeout-minutes: 30
     env:
       CARGO_PROFILE_DEV_DEBUG: "0"
       MISE_AUTO_INSTALL: "false"
-      GITHUB_TOKEN: ${{ github.token }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -54,3 +55,6 @@ jobs:
           install_args: rust python
           cache: true
       - run: mise run check
+        env:
+          # mise-action hands its token to all later steps. The checks need none.
+          MISE_GITHUB_TOKEN: ""

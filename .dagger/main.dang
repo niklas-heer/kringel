@@ -57,13 +57,16 @@ type KringelCi {
   }
 
   """
-  Add the source and the caches. Each job has its own build folder, so that both
-  can run at the same time.
+  Add the source and the downloaded crates. The build folder is not cached: all
+  checkouts would share it, and Cargo compares only file times, so it could pass
+  a changed file with an old time without building it.
+
+  Cargo's own lock is outside of this volume. LOCKED and one volume per job keep
+  two runs from unpacking the same crate at the same time.
   """
   let withSource(base: Container!, job: String!): Container! {
     base
       .withDirectory("/src", source)
-      .withMountedCache("/usr/local/cargo/registry", cacheVolume("kringel-cargo-registry"))
-      .withMountedCache("/src/target", cacheVolume("kringel-target-" + job), sharing: CacheSharingMode.LOCKED)
+      .withMountedCache("/usr/local/cargo/registry", cacheVolume("kringel-cargo-registry-" + job), sharing: CacheSharingMode.LOCKED)
   }
 }
