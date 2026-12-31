@@ -5,6 +5,36 @@ use std::process::{Command, Stdio};
 
 use kringel_compiler::{CompileError, compile};
 
+/// Prints the `SyntaxError` for each source.
+#[allow(dead_code, reason = "not every test file needs this")]
+pub const ERRORS: &str = r#"
+import sys, warnings
+warnings.simplefilter("ignore")
+results = []
+for source in sys.stdin.buffer.read().decode().split("\0"):
+    try:
+        compile(source, "app.py", "exec")
+        results.append("no error")
+    except SyntaxError as error:
+        results.append(f"line {error.lineno}: {type(error).__name__}: {error.msg}")
+sys.stdout.buffer.write("\0".join(results).encode())
+"#;
+
+/// Prints the line in the module body that fails.
+#[allow(dead_code, reason = "not every test file needs this")]
+pub const FAILING_LINES: &str = r#"
+import sys, traceback, warnings
+warnings.simplefilter("ignore")
+results = []
+for source in sys.stdin.buffer.read().decode().split("\0"):
+    try:
+        exec(compile(source, "app.py", "exec"), {})
+        results.append("no error")
+    except Exception as error:
+        results.append(str(traceback.extract_tb(error.__traceback__)[1].lineno))
+sys.stdout.buffer.write("\0".join(results).encode())
+"#;
+
 /// Returns the error for a source that must not compile.
 pub fn error(source: &str) -> CompileError {
     match compile(source, "app.py") {

@@ -17,6 +17,22 @@ pub fn function<'program>(program: &'program Program, name: &str) -> &'program F
     functions.find(|function| function.name == name).unwrap()
 }
 
+/// Returns the line of the first such instruction in the module body.
+#[allow(dead_code, reason = "not every test file needs this")]
+pub fn line_of(source: &str, op: Op) -> String {
+    let program = program(source);
+    let main = &program.functions[0];
+    let mut instructions = main.instructions.iter();
+    let index = instructions
+        .position(|instruction| instruction.op == op)
+        .unwrap();
+    let mut entries = main.lines.iter().rev();
+    let entry = entries
+        .find(|entry| usize::try_from(entry.start).unwrap() <= index)
+        .unwrap();
+    entry.line.to_string()
+}
+
 /// Compares the instructions of the function with this name, without those that
 /// return `None` at the end.
 ///

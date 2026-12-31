@@ -14,24 +14,10 @@
 mod common;
 mod listing;
 
-use common::{describe, error, python};
+use common::{ERRORS, FAILING_LINES, describe, error, python};
 use kringel_bytecode::Op;
 use kringel_compiler::{CompileErrorKind, compile};
-use listing::{assert_instructions, function, program};
-
-/// Prints the `SyntaxError` for each source.
-const ERRORS: &str = r#"
-import sys, warnings
-warnings.simplefilter("ignore")
-results = []
-for source in sys.stdin.buffer.read().decode().split("\0"):
-    try:
-        compile(source, "app.py", "exec")
-        results.append("no error")
-    except SyntaxError as error:
-        results.append(f"line {error.lineno}: {type(error).__name__}: {error.msg}")
-sys.stdout.buffer.write("\0".join(results).encode())
-"#;
+use listing::{assert_instructions, function, line_of, program};
 
 /// Prints the doc string of `f` for each source.
 const DOC_STRINGS: &str = r#"
@@ -43,20 +29,6 @@ for source in sys.stdin.buffer.read().decode().split("\0"):
     exec(source, names)
     text = names["f"].__doc__
     results.append("no doc string" if text is None else text)
-sys.stdout.buffer.write("\0".join(results).encode())
-"#;
-
-/// Prints the line in the module body that fails.
-const FAILING_LINES: &str = r#"
-import sys, traceback, warnings
-warnings.simplefilter("ignore")
-results = []
-for source in sys.stdin.buffer.read().decode().split("\0"):
-    try:
-        exec(compile(source, "app.py", "exec"), {})
-        results.append("no error")
-    except Exception as error:
-        results.append(str(traceback.extract_tb(error.__traceback__)[1].lineno))
 sys.stdout.buffer.write("\0".join(results).encode())
 "#;
 
@@ -371,21 +343,6 @@ fn a_module_has_a_doc_string_too() {
     assert_eq!(program("x = 1\n'b'").functions[0].doc, None);
 }
 
-/// Returns the line of the first such instruction in the module body.
-fn line_of(source: &str, op: Op) -> String {
-    let program = program(source);
-    let main = &program.functions[0];
-    let mut instructions = main.instructions.iter();
-    let index = instructions
-        .position(|instruction| instruction.op == op)
-        .unwrap();
-    let mut entries = main.lines.iter().rev();
-    let entry = entries
-        .find(|entry| usize::try_from(entry.start).unwrap() <= index)
-        .unwrap();
-    entry.line.to_string()
-}
-
 /// A decorator is called in its own line, and not in that of the function.
 #[test]
 fn a_failing_decorator_has_the_line_of_cpython() {
@@ -432,6 +389,29 @@ fn syntax_errors_are_the_same_as_in_cpython() {
         "lambda *a, /: 1",
         "lambda *a=1: 1",
         "lambda **k=1: 1",
+        "def f(*a,\n *, b): pass",
+        "def f(*a,\n *): pass",
+        "def f(*, *): pass",
+        "def f(*,\n *,): pass",
+        "def f(*, a, * # comment\n): pass",
+        "def f(*, /): pass",
+        "def f(* # comment\n , # comment\n /, a): pass",
+        "def f(/): pass",
+        "def f(**k: int = 1): pass",
+        "def f(**k: {**a} \\\n = 1): pass",
+        "def f(*a: b ** c = 1): pass",
+        "def f(*a: (lambda **k: 1) = 1): pass",
+        "def f(*a, b=lambda **k=1: 1): pass",
+        "def f(*, # comment\n **k): pass",
+        "def f(*, # a, * b\n\n # c\n **k): pass",
+        "def f(* # comment\n , **k): pass",
+        "(lambda *, # comment\n **k: 1)",
+        "(lambda\n *\n :\n 1)",
+        "def f(a=lambda\n *,\n **k: 1): pass",
+        "lambda *a, *, b: 1",
+        "lambda *, *: 1",
+        "lambda *, /: 1",
+        "lambda /: 1",
         // Names of parameters.
         "def f(a, a): pass",
         "def f(a, /,\n *,\n a): pass",
@@ -445,6 +425,7 @@ fn syntax_errors_are_the_same_as_in_cpython() {
         "def f(**__debug__): pass",
         "lambda __debug__: 1",
         "(lambda *,\n __debug__=1: 1)",
+        "(lambda a=(lambda\n __debug__: 1),\n __debug__=1: 1)",
         // The parameters come before the decorators, and the name after the body.
         "@(lambda __debug__: 1)\ndef f(\n __debug__): pass",
         "@d\n@e\ndef __debug__(): pass",

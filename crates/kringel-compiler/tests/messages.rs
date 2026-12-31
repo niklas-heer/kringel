@@ -10,22 +10,8 @@
 
 mod common;
 
-use common::{describe, error, python};
+use common::{ERRORS, describe, error, python};
 use kringel_compiler::{CompileErrorKind, compile};
-
-/// Prints the `SyntaxError` for each source.
-const ERRORS: &str = r#"
-import sys, warnings
-warnings.simplefilter("ignore")
-results = []
-for source in sys.stdin.buffer.read().decode().split("\0"):
-    try:
-        compile(source, "app.py", "exec")
-        results.append("no error")
-    except SyntaxError as error:
-        results.append(f"line {error.lineno}: {type(error).__name__}: {error.msg}")
-sys.stdout.buffer.write("\0".join(results).encode())
-"#;
 
 /// What stands at the place of a target.
 const TARGETS: &[&str] = &[

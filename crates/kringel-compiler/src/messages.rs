@@ -1,8 +1,8 @@
 //! Turns the errors of Ruff's parser into those of Kringel.
 
-use ruff_python_ast::token::TokenKind;
-use ruff_python_ast::visitor::{Visitor, walk_expr, walk_stmt};
-use ruff_python_ast::{Expr, Mod, Stmt, StmtAssign, UnaryOp};
+use ruff_python_ast::token::{Token, TokenKind, Tokens};
+use ruff_python_ast::visitor::{Visitor, walk_expr, walk_parameters, walk_stmt};
+use ruff_python_ast::{Expr, Mod, Parameters, Stmt, StmtAssign, UnaryOp};
 use ruff_python_parser::{LexicalErrorType, ParseError, ParseErrorType, Parsed};
 use ruff_text_size::{Ranged, TextRange, TextSize};
 
@@ -15,12 +15,12 @@ use crate::{CompileError, CompileErrorKind, Source, indentation};
 /// source code of Ruff or Rust, or that do not say what is wrong.
 pub fn from_ruff(source: &Source<'_>, parsed: &Parsed<Mod>) -> Option<CompileError> {
     let error = parsed.errors().first()?;
-    Some(describe(source, parsed.syntax(), error))
+    Some(describe(source, parsed, error))
 }
 
-fn describe(source: &Source<'_>, tree: &Mod, error: &ParseError) -> CompileError {
+fn describe(source: &Source<'_>, parsed: &Parsed<Mod>, error: &ParseError) -> CompileError {
     let start = error.location.start();
-    if let Some((position, message)) = wrong_target(source, tree, error) {
+    if let Some((position, message)) = wrong_target(source, parsed.syntax(), error) {
         return source.syntax(position, message);
     }
     let message = match &error.error {
@@ -76,21 +76,10 @@ fn describe(source: &Source<'_>, tree: &Mod, error: &ParseError) -> CompileError
             wrong_number(number).unwrap_or_else(|| text.to_string())
         }
         ParseErrorType::ExpectedKeywordParam => {
-            // For `*, **k`, the location is `**`.
-            let (before, after) = source
-                .text
-                .split_at_checked(start.to_usize())
-                .unwrap_or_default();
-            let before = before.trim_end().strip_suffix(',').map(str::trim_end);
-            let star = before
-                .filter(|_| after.starts_with("**"))
-                .and_then(|text| TextSize::of(text).checked_sub(TextSize::of('*')));
-            let message = "named arguments must follow bare *";
-            return source.syntax(star.unwrap_or(start), message);
+            let position = missing_parameter(source, parsed, start);
+            return source.syntax(position, "named arguments must follow bare *");
         }
-        other => {
-            wrong_parameters(source, start, other).map_or_else(|| other.to_string(), str::to_owned)
-        }
+        other => wrong_parameters(parsed, error).map_or_else(|| other.to_string(), str::to_owned),
     };
     source.syntax(start, message)
 }
@@ -304,43 +293,111 @@ const fn kind(expression: &Expr) -> &'static str {
 }
 
 /// Returns the message of `CPython` for wrong parameters of a function or `lambda`.
-fn wrong_parameters(
-    source: &Source<'_>,
-    start: TextSize,
-    error: &ParseErrorType,
-) -> Option<&'static str> {
-    Some(match error {
+fn wrong_parameters(parsed: &Parsed<Mod>, error: &ParseError) -> Option<&'static str> {
+    let start = error.location.start();
+    let text = match &error.error {
         ParseErrorType::NonDefaultParamAfterDefaultParam => {
-            "parameter without a default follows parameter with a default"
+            return Some("parameter without a default follows parameter with a default");
         }
-        ParseErrorType::ParamAfterVarKeywordParam => "arguments cannot follow var-keyword argument",
+        ParseErrorType::ParamAfterVarKeywordParam => {
+            return Some("arguments cannot follow var-keyword argument");
+        }
         ParseErrorType::VarParameterWithDefault => {
-            // The error is at the `=`. An annotation can come before that.
-            let before = source.text.get(..start.to_usize())?.trim_end();
-            let is_name = |character: char| character == '_' || character.is_alphanumeric();
-            let before_name = before.trim_end_matches(is_name).trim_end();
-            if before_name.ends_with("**") {
+            // The error is at the `=`.
+            let keywords = parameters_at(parsed, start)?.kwarg.as_ref();
+            let is_keywords = keywords.is_some_and(|parameter| parameter.end() <= start);
+            return Some(if is_keywords {
                 "var-keyword argument cannot have default value"
-            } else if before_name.ends_with('*') {
-                "var-positional argument cannot have default value"
             } else {
-                return None;
-            }
+                "var-positional argument cannot have default value"
+            });
         }
-        // Ruff has no types for these. A test notices if the texts change.
-        ParseErrorType::OtherError(text) => match text.as_str() {
-            "Only one '*' parameter allowed" | "Only one '*' separator allowed" => {
+        ParseErrorType::OtherError(text) => text.as_str(),
+        _ => return None,
+    };
+    let is_last = || {
+        let after = parsed.tokens().after(error.location.end());
+        let next = after.iter().map(Token::kind).find(|kind| !kind.is_trivia());
+        matches!(next, Some(TokenKind::Rpar | TokenKind::Colon))
+    };
+    // Ruff has no types for these. A test notices if the texts change.
+    Some(match text {
+        "Only one '*' parameter allowed" => "* argument may appear only once",
+        "Only one '*' separator allowed"
+        | "Keyword-only parameter separator not allowed after '*' parameter" => {
+            if is_last() {
+                "invalid syntax"
+            } else {
                 "* argument may appear only once"
             }
-            "Only one '/' separator allowed" => "/ may appear only once",
-            "'/' parameter must appear before '*' parameter" => "/ must be ahead of *",
-            "Position-only parameter separator not allowed as first parameter" => {
+        }
+        "Only one '/' separator allowed" => "/ may appear only once",
+        "'/' parameter must appear before '*' parameter" => "/ must be ahead of *",
+        "Position-only parameter separator not allowed as first parameter" => {
+            if bare_star(parsed.tokens(), start).is_some() {
+                "/ must be ahead of *"
+            } else if is_last() {
+                "invalid syntax"
+            } else {
                 "at least one argument must precede /"
             }
-            _ => return None,
-        },
+        }
         _ => return None,
     })
+}
+
+/// Returns where the `*` is if there is only `*,` before a parameter.
+fn bare_star(tokens: &Tokens, parameter: TextSize) -> Option<TextSize> {
+    let before = tokens.before(parameter).iter().rev();
+    let mut before = before.filter(|token| !token.kind().is_trivia());
+    before
+        .next()
+        .filter(|token| token.kind() == TokenKind::Comma)?;
+    let star = before.next()?;
+    (star.kind() == TokenKind::Star).then(|| star.start())
+}
+
+/// Returns where `CPython` reports that no name follows a bare `*`. The error of Ruff
+/// is at the `*`, or at the `**` after it.
+fn missing_parameter(source: &Source<'_>, parsed: &Parsed<Mod>, start: TextSize) -> TextSize {
+    let tokens = parsed.tokens();
+    let is_function = parameters_at(parsed, start)
+        .and_then(|parameters| source.text.get(parameters.start().to_usize()..))
+        .is_some_and(|text| text.starts_with('('));
+    if is_function {
+        return bare_star(tokens, start).unwrap_or(start);
+    }
+    // In a `lambda`, it is what stands there instead of the name.
+    let mut tokens = tokens.after(start).iter();
+    tokens
+        .find(|token| matches!(token.kind(), TokenKind::DoubleStar | TokenKind::Colon))
+        .map_or(start, Ranged::start)
+}
+
+/// Returns the innermost parameters around a position.
+fn parameters_at(parsed: &Parsed<Mod>, position: TextSize) -> Option<&Parameters> {
+    let mut finder = ParametersFinder {
+        position,
+        parameters: None,
+    };
+    if let Mod::Module(module) = parsed.syntax() {
+        finder.visit_body(&module.body);
+    }
+    finder.parameters
+}
+
+struct ParametersFinder<'ast> {
+    position: TextSize,
+    parameters: Option<&'ast Parameters>,
+}
+
+impl<'ast> Visitor<'ast> for ParametersFinder<'ast> {
+    fn visit_parameters(&mut self, parameters: &'ast Parameters) {
+        if parameters.range().contains_inclusive(self.position) {
+            self.parameters = Some(parameters);
+            walk_parameters(self, parameters);
+        }
+    }
 }
 
 /// Returns the name of a token for users.
