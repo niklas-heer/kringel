@@ -470,8 +470,6 @@ impl Lowering<'_, '_> {
         self.bind(position, &mut end)
     }
 
-    /// Compiles the test twice, before and after the body. So each round takes
-    /// only one jump.
     fn while_statement(&mut self, repeat: &StmtWhile) -> Lowered {
         let position = repeat.start();
         if self.loops.len() >= MAX_NESTED_LOOPS {
@@ -479,17 +477,36 @@ impl Lowering<'_, '_> {
         }
         let mut body = Label::default();
         let mut otherwise = Label::default();
-        self.jump_if(&repeat.test, false, &mut otherwise)?;
-        self.bind(position, &mut body)?;
-        self.loops.push(Loop::default());
-        self.statements(&repeat.body)?;
-        let mut inner = self.loops.pop().unwrap_or_default();
-        self.bind(position, &mut inner.next_round)?;
-        self.jump_if(&repeat.test, true, &mut body)?;
+        let mut inner = if is_always_true(&repeat.test) {
+            self.bind(position, &mut body)?;
+            let mut inner = self.loop_body(repeat, body)?;
+            self.jump(position, Op::Jump, 0, &mut inner.next_round)?;
+            inner
+        } else {
+            // The test comes before and after the body, so that each round takes
+            // only one jump.
+            self.jump_if(&repeat.test, false, &mut otherwise)?;
+            self.bind(position, &mut body)?;
+            let mut inner = self.loop_body(repeat, Label::default())?;
+            self.bind(position, &mut inner.next_round)?;
+            self.jump_if(&repeat.test, true, &mut body)?;
+            inner
+        };
+        // An endless loop never jumps here, so its `else` creates no instructions.
         self.bind(position, &mut otherwise)?;
         // A `break` in here belongs to the loop around this one.
         self.statements(&repeat.orelse)?;
         self.bind(position, &mut inner.end)
+    }
+
+    /// Compiles the body of a loop and returns the labels that it used.
+    fn loop_body(&mut self, repeat: &StmtWhile, next_round: Label) -> Result<Loop, CompileError> {
+        self.loops.push(Loop {
+            end: Label::default(),
+            next_round,
+        });
+        self.statements(&repeat.body)?;
+        Ok(self.loops.pop().unwrap_or_default())
     }
 
     /// Jumps to a label of the innermost loop.
@@ -982,6 +999,19 @@ impl Lowering<'_, '_> {
             .and_then(|digits| BigUint::parse_bytes(digits.as_bytes(), radix))
             .map(|number| number.to_string())
             .ok_or_else(|| self.syntax(node, "invalid number"))
+    }
+}
+
+/// Recognizes the test of an endless loop, which needs no instructions.
+///
+/// This is the only constant condition that the compiler evaluates.
+fn is_always_true(test: &Expr) -> bool {
+    match test {
+        Expr::BooleanLiteral(literal) => literal.value,
+        Expr::NumberLiteral(number) => {
+            matches!(&number.value, Number::Int(int) if int.as_u64() == Some(1))
+        }
+        _ => false,
     }
 }
 

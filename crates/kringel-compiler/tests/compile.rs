@@ -197,6 +197,37 @@ fn a_loop_takes_one_jump_in_each_round() {
 }
 
 #[test]
+fn an_endless_loop_has_no_test() {
+    for test in ["True", "1"] {
+        assert_instructions(
+            &format!("def f(a):\n while {test}:\n  if a: continue\n  if f: break\n return a\n"),
+            &[
+                "JumpIfFalse 0 1",
+                "Jump -2",
+                "LoadGlobal 1 0",
+                "JumpIfFalse 1 1",
+                "Jump 1",
+                "Jump -6",
+                "Return 0",
+            ],
+        );
+    }
+    // Nothing after a loop without `break` runs, not even its `else`.
+    assert_instructions(
+        "def f():\n while True:\n  pass\n else:\n  print(1)\n print(2)\n",
+        &["Jump -1"],
+    );
+}
+
+#[test]
+fn an_endless_loop_can_be_stopped() {
+    let program = compile("while True: pass", "app.py").unwrap();
+    let mut engine = Engine::builder().build();
+    engine.stop_handle().stop();
+    assert_eq!(engine.run(&program), Err(RunError::Stopped));
+}
+
+#[test]
 fn conditions_jump_without_a_bool() {
     assert_instructions(
         "def f(a, b, c):\n if not a or b and not c:\n  return 1\n",
@@ -277,6 +308,19 @@ fn locals_are_checked_only_if_they_can_be_unset() {
             " x = 1\n while x:\n  x = x - 1\n  if x: continue\n  print(x)\n return x",
             0,
         ),
+        (" while True:\n  x = 1\n  if a: break\n return x", 0),
+        (" while 1:\n  if a: break\n  x = 1\n return x", 1),
+        (
+            " while 1:\n  if a: break\n  x = 1\n else:\n  x = 2\n return x",
+            1,
+        ),
+        (" while 1:\n  if a: continue\n  print(x)\n  x = 1", 1),
+        (
+            " while 1:\n  x = 1\n  while 1:\n   break\n  break\n return x",
+            0,
+        ),
+        (" while 1: pass\n print(x)\n x = 1", 0),
+        (" while 0:\n  x = 1\n return x", 1),
         (" return a and x\n x = 1", 1),
         (" a and print(x)\n print(x)\n x = 1", 2),
         (" print(x) if a else x\n print(x)\n x = 1", 2),
@@ -362,6 +406,10 @@ const PROGRAMS: &[&str] = &[
     "i = 0\nwhile i < 3 and i != 2 or i == 0:\n i += 1\nprint(i)",
     "def f():\n while True:\n  return 1\nprint(f())",
     "def f(n):\n while n:\n  while n:\n   n -= 1\n   if n % 2: break\n   print('odd', n)\n  else:\n   return 'done'\n  print('even', n)\nprint(f(5), f(0))",
+    "def f(a):\n while True:\n  a -= 1\n  if a > 3: continue\n  if a: x = a\n  if a < 2: break\n else:\n  x = 9\n return x\nprint(f(6), f(2))\nf(1)",
+    "i = 0\nwhile 1:\n i += 1\n while True:\n  if i % 2: break\n  i += 1\n else:\n  print('never')\n if i < 5: continue\n print(i)\n break\nprint('end')",
+    "def f():\n while 1:\n  print(x)\n  x = 1\nf()",
+    "while True:\n print('once')\n zz",
     // Functions and global names.
     "def f(): pass\nprint(f())\ndef f(): return\nprint(f())\ndef f():\n return 1\n return 2\nprint(f())",
     "x = 1\ndef f():\n global x\n x += 1\n x = x * 3\n return x\nprint(f(), x)",
