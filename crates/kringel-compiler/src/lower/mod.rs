@@ -1,45 +1,43 @@
 //! Turns the syntax tree into a program.
 //!
-//! The first registers of a function hold its locals. The registers after them
-//! are a stack of temporary values.
+//! The first registers of a function hold its locals. Cells of variables from other
+//! functions follow. The registers after them are a stack of temporary values.
 
+mod classes;
 mod expressions;
 mod functions;
 mod statements;
+#[cfg(test)]
+mod tests;
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
 use kringel_bytecode::{
     Constant, Function, Instruction, LineEntry, Op, Program, is_missing_built_in,
 };
 use ruff_python_ast::Stmt;
-use ruff_text_size::{Ranged, TextSize};
+use ruff_text_size::{Ranged, TextRange, TextSize};
 
 use crate::literals::NONE;
-use crate::scope::check_module;
-use crate::{CompileError, Source};
+use crate::scope::{Place, Preparation, ScopeId, ScopeKind, Scopes, too_many_registers};
+use crate::{CompileError, CompileErrorKind, Source};
 use statements::Loop;
 
 pub fn lower(source: &Source<'_>, body: &[Stmt]) -> Result<Program, CompileError> {
-    check_module(source, body)?;
-    let mut module = Module {
-        source,
-        globals: Table::default(),
-        stored_globals: HashSet::new(),
-        missing_built_ins: Vec::new(),
-        constant_indexes: HashMap::new(),
-        constants: Vec::new(),
-        functions: Vec::new(),
-    };
-    let start = TextSize::new(0);
-    let main = Lowering::new(&mut module, None).finish("<module>", 0, body, start)?;
+    let scopes = Scopes::new(source, body)?;
+    let mut lowering = Lowering::new(source, &scopes);
+    lowering.statements(body)?;
+    let end = body.last().map_or(TextSize::new(0), Ranged::start);
+    let main = lowering.finish_scope(end)?;
+    let mut module = lowering.module;
     module.check_built_ins()?;
     let mut functions = vec![main];
     functions.append(&mut module.functions);
     Ok(Program {
         file_name: source.file_name.to_owned(),
         globals: module.globals.names,
-        names: Vec::new(),
+        names: module.names.names,
         constants: module.constants,
         functions,
     })
@@ -69,14 +67,26 @@ impl Table {
 /// What the functions of a program share.
 struct Module<'source> {
     source: &'source Source<'source>,
+    scopes: &'source Scopes<'source>,
     globals: Table,
+    /// The names of attributes and of variables in class bodies.
+    names: Table,
     stored_globals: HashSet<String>,
-    /// Built-in names that the program reads and Kringel does not have.
-    missing_built_ins: Vec<(String, TextSize)>,
+    /// The names that each class body stores in its namespace.
+    stored_in_classes: HashSet<(ScopeId, String)>,
+    missing_built_ins: Vec<MissingBuiltIn>,
     constant_indexes: HashMap<Constant, usize>,
     constants: Vec<Constant>,
     /// Without the module body, which becomes the first function.
     functions: Vec<Function>,
+}
+
+/// A built-in name that the program reads and Kringel does not have.
+struct MissingBuiltIn {
+    name: String,
+    position: TextSize,
+    /// The class body that looks for the name in its namespace first.
+    class: Option<ScopeId>,
 }
 
 impl Module<'_> {
@@ -92,14 +102,18 @@ impl Module<'_> {
 
     /// Without this check, the program would fail with a misleading `NameError`.
     fn check_built_ins(&self) -> Lowered {
-        self.missing_built_ins
-            .iter()
-            .find(|(name, _)| !self.stored_globals.contains(name))
-            .map_or(Ok(()), |(name, position)| {
-                Err(self
-                    .source
-                    .unsupported(*position, &format!("the built-in name '{name}'")))
-            })
+        let is_missing = |missing: &&MissingBuiltIn| {
+            let is_in_class = missing.class.is_some_and(|class| {
+                let name = (class, missing.name.clone());
+                self.stored_in_classes.contains(&name)
+            });
+            !is_in_class && !self.stored_globals.contains(&missing.name)
+        };
+        let missing = self.missing_built_ins.iter().find(is_missing);
+        missing.map_or(Ok(()), |missing| {
+            let feature = format!("the built-in name '{}'", missing.name);
+            Err(self.source.unsupported(missing.position, &feature))
+        })
     }
 }
 
@@ -130,11 +144,16 @@ fn join(left: State, right: State) -> State {
     }
 }
 
-/// Creates the instructions of one function.
-struct Lowering<'module, 'source> {
-    module: &'module mut Module<'source>,
-    /// The registers of the locals. The module body has none.
-    locals: Option<HashMap<String, u16>>,
+/// The function, class body or module whose instructions are being created.
+#[derive(Default)]
+struct Body {
+    /// The scope for names. In a comprehension, this is not the one of the function.
+    scope: ScopeId,
+    qualified_name: String,
+    /// The one who compiles a function or class sets this.
+    doc: Option<String>,
+    /// For each attribute instruction, the index of its name.
+    sites: Vec<u32>,
     instructions: Vec<Instruction>,
     lines: Vec<LineEntry>,
     /// The first register that is not in use.
@@ -147,61 +166,34 @@ struct Lowering<'module, 'source> {
     loops: Vec<Loop>,
 }
 
-impl<'module, 'source> Lowering<'module, 'source> {
-    fn new(module: &'module mut Module<'source>, locals: Option<HashMap<String, u16>>) -> Self {
-        let count = locals.as_ref().map_or(0, HashMap::len);
-        Self {
-            module,
-            locals,
-            instructions: Vec::new(),
-            lines: Vec::new(),
-            next_register: count,
-            registers: count,
-            state: Some(vec![false; count]),
-            loops: Vec::new(),
-        }
-    }
+/// Creates the instructions of a program.
+struct Lowering<'source> {
+    module: Module<'source>,
+    body: Body,
+    /// The functions around the current one. The innermost comes last.
+    outer: Vec<Body>,
+}
 
-    /// Compiles the body and returns the function without the names of its locals.
-    fn finish(
-        mut self,
-        name: &str,
-        parameters: u16,
-        body: &[Stmt],
-        start: TextSize,
-    ) -> Result<Function, CompileError> {
-        if let Some(state) = &mut self.state {
-            state
-                .iter_mut()
-                .take(parameters.into())
-                .for_each(|is_set| *is_set = true);
+impl<'source> Lowering<'source> {
+    /// Starts with the module body.
+    fn new(source: &'source Source<'source>, scopes: &'source Scopes<'source>) -> Self {
+        let name = scopes.get(ScopeId::MODULE).name;
+        Self {
+            module: Module {
+                source,
+                scopes,
+                globals: Table::default(),
+                names: Table::default(),
+                stored_globals: HashSet::new(),
+                stored_in_classes: HashSet::new(),
+                missing_built_ins: Vec::new(),
+                constant_indexes: HashMap::new(),
+                constants: Vec::new(),
+                functions: Vec::new(),
+            },
+            body: Body::new(scopes, ScopeId::MODULE, name.to_owned()),
+            outer: Vec::new(),
         }
-        self.statements(body)?;
-        if self.state.is_some() {
-            let end = body.last().map_or(start, Ranged::start);
-            let none = self.push_register(end)?;
-            self.emit(end, Instruction::wide(Op::LoadSpecial, none, NONE))?;
-            self.emit(end, Instruction::abc(Op::Return, none, 0, 0))?;
-        }
-        let locals = self.locals.as_ref().map_or(0, HashMap::len);
-        let first_free = self.register(locals, start)?;
-        Ok(Function {
-            name: name.to_owned(),
-            qualified_name: name.to_owned(),
-            doc: None,
-            positional_only: 0,
-            positional: parameters,
-            keyword_only: 0,
-            has_rest: false,
-            has_keywords: false,
-            registers: self.register(self.registers, start)?,
-            locals: Vec::new(),
-            first_free,
-            free: Vec::new(),
-            sites: Vec::new(),
-            instructions: self.instructions,
-            lines: self.lines,
-        })
     }
 
     fn unsupported(&self, node: &impl Ranged, feature: &str) -> CompileError {
@@ -213,23 +205,182 @@ impl<'module, 'source> Lowering<'module, 'source> {
     }
 }
 
-/// Registers, instructions and jumps.
-impl Lowering<'_, '_> {
-    fn register(&self, register: usize, position: TextSize) -> Result<u16, CompileError> {
-        u16::try_from(register).map_err(|_| {
-            self.module
-                .source
-                .unsupported(position, "a function that needs more than 65,535 registers")
+impl Body {
+    fn new(scopes: &Scopes<'_>, scope: ScopeId, qualified_name: String) -> Self {
+        let names = scopes.get(scope);
+        let mut state = vec![false; names.locals.len()];
+        for is_set in state.iter_mut().take(names.signature.count()) {
+            *is_set = true;
+        }
+        let registers = names.locals.len().saturating_add(names.free.len());
+        Self {
+            scope,
+            qualified_name,
+            next_register: registers,
+            registers,
+            state: Some(state),
+            ..Self::default()
+        }
+    }
+
+    fn set_assigned(&mut self, local: u16, is_assigned: bool) {
+        let state = self.state.as_mut();
+        if let Some(is_set) = state.and_then(|state| state.get_mut(usize::from(local))) {
+            *is_set = is_assigned;
+        }
+    }
+}
+
+/// Scopes.
+impl<'source> Lowering<'source> {
+    /// Returns the scope that a function, class, `lambda` or comprehension creates.
+    fn scope_of(&self, node: &impl Ranged) -> Result<ScopeId, CompileError> {
+        let Module { source, scopes, .. } = &self.module;
+        scopes.of(node).ok_or_else(|| {
+            let message = "the compiler does not know this scope; this is a bug in Kringel";
+            source.error(node.start(), CompileErrorKind::Unsupported, message)
         })
+    }
+
+    /// Starts to create the instructions of a function, `lambda`, generator expression
+    /// or class body, until [`Lowering::leave_scope`].
+    ///
+    /// The registers of the parameters come first. Captured variables get their cells
+    /// here.
+    fn enter_scope(&mut self, position: TextSize, scope: ScopeId) -> Lowered {
+        let name = self.qualified_name(scope);
+        let body = Body::new(self.module.scopes, scope, name);
+        self.outer.push(std::mem::replace(&mut self.body, body));
+        self.prepare(position, scope)
+    }
+
+    /// Ends the function and returns its index for [`Op::MakeFunction`].
+    ///
+    /// The function returns `None` if it gets to its end. The position is used for
+    /// that.
+    fn leave_scope(&mut self, position: TextSize) -> Result<usize, CompileError> {
+        let function = self.finish_scope(position)?;
+        self.module.functions.push(function);
+        // The module body comes before these functions.
+        Ok(self.module.functions.len())
+    }
+
+    fn finish_scope(&mut self, position: TextSize) -> Result<Function, CompileError> {
+        if self.body.state.is_some() {
+            let none = self.push_register(position)?;
+            self.emit(position, Instruction::wide(Op::LoadSpecial, none, NONE))?;
+            self.emit(position, Instruction::abc(Op::Return, none, 0, 0))?;
+        }
+        let outer = self.outer.pop().unwrap_or_default();
+        let body = std::mem::replace(&mut self.body, outer);
+        let scope = self.module.scopes.get(body.scope);
+        let signature = scope.signature;
+        Ok(Function {
+            name: scope.name.to_owned(),
+            qualified_name: body.qualified_name,
+            doc: body.doc,
+            positional_only: self.register(signature.positional_only, position)?,
+            positional: self.register(signature.positional, position)?,
+            keyword_only: self.register(signature.keyword_only, position)?,
+            has_rest: signature.has_rest,
+            has_keywords: signature.has_keywords,
+            registers: self.register(body.registers, position)?,
+            locals: to_strings(&scope.locals),
+            first_free: self.register(scope.locals.len(), position)?,
+            free: to_strings(&scope.free),
+            sites: body.sites,
+            instructions: body.instructions,
+            lines: body.lines,
+        })
+    }
+
+    /// Changes to the names of a comprehension, until
+    /// [`Lowering::leave_comprehension`].
+    ///
+    /// Call this after the first iterable, which belongs to the scope outside.
+    #[cfg_attr(not(test), expect(dead_code, reason = "Task 8 uses this"))]
+    fn enter_comprehension(&mut self, position: TextSize, scope: ScopeId) -> Lowered {
+        self.body.scope = scope;
+        self.prepare(position, scope)
+    }
+
+    #[cfg_attr(not(test), expect(dead_code, reason = "Task 8 uses this"))]
+    fn leave_comprehension(&mut self) {
+        self.body.scope = self.module.scopes.get(self.body.scope).parent;
+    }
+
+    /// Prepares the registers of the variables that need it.
+    fn prepare(&mut self, position: TextSize, scope: ScopeId) -> Lowered {
+        for preparation in &self.module.scopes.get(scope).preparations {
+            match *preparation {
+                Preparation::NewCell(register) => {
+                    self.emit(position, Instruction::abc(Op::MakeCell, register, 0, 0))?;
+                }
+                Preparation::WrapParameter(register) => {
+                    self.emit(position, Instruction::abc(Op::MakeCell, register, 1, 0))?;
+                }
+                Preparation::Unset(register) => {
+                    // `DeleteLocal` needs a value.
+                    self.emit(position, Instruction::wide(Op::LoadSpecial, register, NONE))?;
+                    self.emit(position, Instruction::abc(Op::DeleteLocal, register, 0, 0))?;
+                    self.body.set_assigned(register, false);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Returns the registers with the cells for [`Op::SetClosure`], in the order of the
+    /// free names of a function inside this one. Copy them to neighbouring registers.
+    #[expect(dead_code, reason = "Task 8 uses this")]
+    fn closure(&self, scope: ScopeId) -> &'source [u16] {
+        let scopes = self.module.scopes;
+        &scopes.get(scope).closure
+    }
+
+    /// Returns the `__qualname__` of a function or class inside this one.
+    fn qualified_name(&self, scope: ScopeId) -> String {
+        let scopes = self.module.scopes;
+        let Body {
+            scope: outer,
+            qualified_name,
+            ..
+        } = &self.body;
+        let name = scopes.get(scope).name;
+        match scopes.get(scopes.get(*outer).function).kind {
+            ScopeKind::Module => name.to_owned(),
+            _ if scopes.is_declared_global(*outer, name) => name.to_owned(),
+            ScopeKind::Class => format!("{qualified_name}.{name}"),
+            _ => format!("{qualified_name}.<locals>.{name}"),
+        }
+    }
+
+    /// Returns true for the body of a function, but not of a class.
+    fn is_function(&self) -> bool {
+        self.module.scopes.get(self.body.scope).kind == ScopeKind::Function
+    }
+}
+
+fn to_strings<'names>(names: impl IntoIterator<Item = &'names Cow<'names, str>>) -> Vec<String> {
+    names
+        .into_iter()
+        .map(|name| name.clone().into_owned())
+        .collect()
+}
+
+/// Registers, instructions and jumps.
+impl Lowering<'_> {
+    fn register(&self, register: usize, position: TextSize) -> Result<u16, CompileError> {
+        u16::try_from(register).map_err(|_| too_many_registers(self.module.source, position))
     }
 
     /// Takes the next register.
     fn push_register(&mut self, position: TextSize) -> Result<u16, CompileError> {
-        let register = self.register(self.next_register, position)?;
-        self.next_register = self.next_register.saturating_add(1);
-        self.registers = self.registers.max(self.next_register);
+        let register = self.register(self.body.next_register, position)?;
+        self.body.next_register = self.body.next_register.saturating_add(1);
+        self.body.registers = self.body.registers.max(self.body.next_register);
         // The number of registers must fit into 16 bits too.
-        self.register(self.registers, position)?;
+        self.register(self.body.registers, position)?;
         Ok(register)
     }
 
@@ -251,18 +402,18 @@ impl Lowering<'_, '_> {
     /// The position is where the expression or statement starts. `CPython` reports
     /// that line too.
     fn emit(&mut self, position: TextSize, instruction: Instruction) -> Lowered {
-        if self.state.is_none() {
+        if self.body.state.is_none() {
             return Ok(());
         }
         let line = self.module.source.line(position);
-        if self.lines.last().is_none_or(|last| last.line != line) {
-            let start = self.operand_value(self.instructions.len(), position)?;
-            self.lines.push(LineEntry {
+        if self.body.lines.last().is_none_or(|last| last.line != line) {
+            let start = self.operand_value(self.body.instructions.len(), position)?;
+            self.body.lines.push(LineEntry {
                 start: start.unsigned_abs(),
                 line,
             });
         }
-        self.instructions.push(instruction);
+        self.body.instructions.push(instruction);
         Ok(())
     }
 
@@ -274,34 +425,49 @@ impl Lowering<'_, '_> {
 
     /// Adds a jump. The register is only used by conditional jumps.
     fn jump(&mut self, position: TextSize, op: Op, register: u16, label: &mut Label) -> Lowered {
-        if self.state.is_none() {
+        if self.body.state.is_none() {
             return Ok(());
         }
-        let jump = self.instructions.len();
+        let jump = self.body.instructions.len();
         self.emit(position, Instruction::wide(op, register, 0))?;
         if let Some(target) = label.position {
-            // Locals never lose their value, so the state at the start of a loop
-            // also holds for later rounds. `del` will change that.
+            // `bind_loop` has made sure that the state there holds for later rounds.
             self.set_target(position, jump, target)?;
         } else {
             label.jumps.push(jump);
-            label.state = join(label.state.take(), self.state.clone());
+            label.state = join(label.state.take(), self.body.state.clone());
         }
         if op == Op::Jump {
-            self.state = None;
+            self.body.state = None;
         }
         Ok(())
     }
 
     /// Puts a label after the last instruction.
     fn bind(&mut self, position: TextSize, label: &mut Label) -> Lowered {
-        let target = self.instructions.len();
+        let target = self.body.instructions.len();
         label.position = Some(target);
         for jump in std::mem::take(&mut label.jumps) {
             self.set_target(position, jump, target)?;
         }
-        self.state = join(self.state.take(), label.state.take());
+        self.body.state = join(self.body.state.take(), label.state.take());
         Ok(())
+    }
+
+    /// Puts the label for the start of a loop after the last instruction. The range is
+    /// the whole loop.
+    fn bind_loop(&mut self, loop_range: TextRange, label: &mut Label) -> Lowered {
+        // A `del` in the loop can already have run in an earlier round. Nothing else
+        // unsets a local.
+        let scopes = self.module.scopes;
+        for (position, name) in &scopes.get(self.body.scope).deletions {
+            if loop_range.contains(*position)
+                && let Place::Local(local) = self.place(name)
+            {
+                self.body.set_assigned(local, false);
+            }
+        }
+        self.bind(loop_range.start(), label)
     }
 
     fn set_target(&mut self, position: TextSize, jump: usize, target: usize) -> Lowered {
@@ -309,7 +475,7 @@ impl Lowering<'_, '_> {
         let next = self.operand_value(jump.saturating_add(1), position)?;
         // Neither is negative, so the difference fits.
         let distance = target.saturating_sub(next);
-        if let Some(instruction) = self.instructions.get_mut(jump) {
+        if let Some(instruction) = self.body.instructions.get_mut(jump) {
             *instruction = Instruction::wide(instruction.op, instruction.a, distance);
         }
         Ok(())
@@ -317,61 +483,185 @@ impl Lowering<'_, '_> {
 }
 
 /// Names.
-impl Lowering<'_, '_> {
-    /// Returns the register of a local.
+///
+/// All of these take names as they are in the source and mangle them.
+impl Lowering<'_> {
+    fn place(&self, name: &str) -> Place {
+        self.module.scopes.place(self.body.scope, name)
+    }
+
+    /// Returns `_C__x` for the name `__x` in the class `C`, and other names as they are.
+    fn mangle<'name>(&self, name: &'name str) -> Cow<'name, str> {
+        self.module.scopes.mangle(self.body.scope, name)
+    }
+
+    /// Returns the register of a local that is not in a cell.
+    ///
+    /// The value of an assignment can go straight to this register. Then call
+    /// [`Lowering::store_name`] with it.
     fn local(&self, name: &str) -> Option<u16> {
-        self.locals.as_ref()?.get(name).copied()
+        match self.place(name) {
+            Place::Local(local) => Some(local),
+            _ => None,
+        }
     }
 
-    /// Returns the register of a local, or a new one with the value of a global.
+    /// Returns the register of a local, or a new one with the value of another name.
     fn read_name(&mut self, position: TextSize, name: &str) -> Result<u16, CompileError> {
-        let Some(local) = self.local(name) else {
-            let register = self.push_register(position)?;
-            self.load_global(position, name, register)?;
-            return Ok(register);
-        };
-        let is_set = self
-            .state
-            .as_ref()
-            .and_then(|state| state.get(usize::from(local)));
-        if is_set == Some(&false) {
-            self.emit(position, Instruction::abc(Op::CheckLocal, local, 0, 0))?;
-            // The program only continues if the local has a value.
-            self.set_assigned(local);
+        if let Some(local) = self.local(name) {
+            self.check_local(position, local)?;
+            return Ok(local);
         }
-        Ok(local)
+        let register = self.push_register(position)?;
+        self.load_name(position, name, register)?;
+        Ok(register)
     }
 
-    fn copy_name(&mut self, position: TextSize, name: &str, target: u16) -> Lowered {
-        if self.local(name).is_none() {
-            return self.load_global(position, name, target);
+    /// Writes the value of a name to a register.
+    fn load_name(&mut self, position: TextSize, name: &str, target: u16) -> Lowered {
+        match self.place(name) {
+            Place::Local(local) => {
+                self.check_local(position, local)?;
+                if local == target {
+                    return Ok(());
+                }
+                self.emit(position, Instruction::abc(Op::Move, target, local, 0))
+            }
+            Place::Cell(cell) => {
+                self.emit(position, Instruction::abc(Op::LoadCell, target, cell, 0))
+            }
+            Place::Global => self.load_global(position, name, target, None),
+            Place::ClassLocal => {
+                self.load_from_namespace(position, name, target)?;
+                self.load_global(position, name, target, Some(self.body.scope))
+            }
+            Place::ClassFree(cell) => {
+                self.load_from_namespace(position, name, target)?;
+                self.emit(position, Instruction::abc(Op::LoadCell, target, cell, 0))
+            }
         }
-        let local = self.read_name(position, name)?;
-        if local == target {
-            return Ok(());
-        }
-        self.emit(position, Instruction::abc(Op::Move, target, local, 0))
     }
 
-    fn load_global(&mut self, position: TextSize, name: &str, target: u16) -> Lowered {
-        if is_missing_built_in(name) {
-            let missing = &mut self.module.missing_built_ins;
-            missing.push((name.to_owned(), position));
+    /// Skips the next instruction if the class body has set the name.
+    fn load_from_namespace(&mut self, position: TextSize, name: &str, target: u16) -> Lowered {
+        let index = self.name_index(name);
+        self.emit_index(position, Op::LoadNamespace, target, index)?;
+        self.emit(position, Instruction::wide(Op::JumpIfSet, target, 1))
+    }
+
+    fn load_global(
+        &mut self,
+        position: TextSize,
+        name: &str,
+        target: u16,
+        class: Option<ScopeId>,
+    ) -> Lowered {
+        let name = self.mangle(name);
+        if is_missing_built_in(&name) {
+            self.module.missing_built_ins.push(MissingBuiltIn {
+                name: name.clone().into_owned(),
+                position,
+                class,
+            });
         }
-        let index = self.module.globals.index(name);
+        let index = self.module.globals.index(&name);
         self.emit_index(position, Op::LoadGlobal, target, index)
     }
 
-    fn store_global(&mut self, position: TextSize, name: &str, value: u16) -> Lowered {
-        self.module.stored_globals.insert(name.to_owned());
-        let index = self.module.globals.index(name);
-        self.emit_index(position, Op::StoreGlobal, value, index)
+    /// Assigns the value in a register to a name. For a local, this can be its own
+    /// register.
+    fn store_name(&mut self, position: TextSize, name: &str, value: u16) -> Lowered {
+        self.check_assignable(position, name)?;
+        match self.place(name) {
+            Place::Local(local) => {
+                if local != value {
+                    self.emit(position, Instruction::abc(Op::Move, local, value, 0))?;
+                }
+                self.body.set_assigned(local, true);
+                Ok(())
+            }
+            Place::Cell(cell) | Place::ClassFree(cell) => {
+                self.emit(position, Instruction::abc(Op::StoreCell, cell, value, 0))
+            }
+            Place::Global => {
+                let name = self.mangle(name);
+                let index = self.module.globals.index(&name);
+                self.module.stored_globals.insert(name.into_owned());
+                self.emit_index(position, Op::StoreGlobal, value, index)
+            }
+            Place::ClassLocal => {
+                let index = self.name_index(name);
+                let stored = (self.body.scope, self.mangle(name).into_owned());
+                self.module.stored_in_classes.insert(stored);
+                self.emit_index(position, Op::StoreNamespace, value, index)
+            }
+        }
     }
 
-    fn set_assigned(&mut self, local: u16) {
-        let state = self.state.as_mut();
-        if let Some(is_set) = state.and_then(|state| state.get_mut(usize::from(local))) {
-            *is_set = true;
+    #[cfg_attr(not(test), expect(dead_code, reason = "Task 7 uses this"))]
+    fn delete_name(&mut self, position: TextSize, name: &str) -> Lowered {
+        if name == "__debug__" {
+            let source = self.module.source;
+            return Err(source.syntax(position, "cannot delete __debug__"));
         }
+        match self.place(name) {
+            Place::Local(local) => {
+                self.emit(position, Instruction::abc(Op::DeleteLocal, local, 0, 0))?;
+                self.body.set_assigned(local, false);
+                Ok(())
+            }
+            Place::Cell(cell) | Place::ClassFree(cell) => {
+                self.emit(position, Instruction::abc(Op::DeleteCell, cell, 0, 0))
+            }
+            Place::Global => {
+                let index = self.module.globals.index(&self.mangle(name));
+                self.emit_index(position, Op::DeleteGlobal, 0, index)
+            }
+            Place::ClassLocal => {
+                let index = self.name_index(name);
+                self.emit_index(position, Op::DeleteNamespace, 0, index)
+            }
+        }
+    }
+
+    /// Returns an error for the one name that looks normal but cannot be assigned.
+    /// Attributes and keywords of calls cannot have it either.
+    fn check_assignable(&self, position: TextSize, name: &str) -> Lowered {
+        if name == "__debug__" {
+            let source = self.module.source;
+            return Err(source.syntax(position, "cannot assign to __debug__"));
+        }
+        Ok(())
+    }
+
+    /// Checks that a local has a value, unless that is certain.
+    fn check_local(&mut self, position: TextSize, local: u16) -> Lowered {
+        let state = self.body.state.as_ref();
+        if state.and_then(|state| state.get(usize::from(local))) == Some(&false) {
+            self.emit(position, Instruction::abc(Op::CheckLocal, local, 0, 0))?;
+            // The program only continues if the local has a value.
+            self.body.set_assigned(local, true);
+        }
+        Ok(())
+    }
+
+    /// Returns the index of the name of an attribute or of a variable in a class body.
+    fn name_index(&mut self, name: &str) -> usize {
+        let name = self.mangle(name);
+        self.module.names.index(&name)
+    }
+
+    /// Returns a new site for an attribute instruction. Two instructions can never use
+    /// the same one, not even for the same name.
+    #[cfg_attr(not(test), expect(dead_code, reason = "Task 7 uses this"))]
+    fn site(&mut self, position: TextSize, name: &str) -> Result<u16, CompileError> {
+        let index = self.name_index(name);
+        let index = self.operand_value(index, position)?.unsigned_abs();
+        let site = u16::try_from(self.body.sites.len()).map_err(|_| {
+            let feature = "a function that uses more than 65,536 attributes";
+            self.module.source.unsupported(position, feature)
+        })?;
+        self.body.sites.push(index);
+        Ok(site)
     }
 }

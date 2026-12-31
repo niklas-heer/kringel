@@ -11,13 +11,13 @@ use super::{Label, Lowered, Lowering};
 use crate::CompileError;
 use crate::literals::{Literal, literal};
 
-impl Lowering<'_, '_> {
+impl Lowering<'_> {
     /// Returns a register with the value of an expression.
     ///
     /// For a local, this is its own register and not a copy. That is only correct
     /// because no expression can change a local while another operand is
-    /// evaluated. `:=` and closures will break this: `x + (x := 1)` must add the
-    /// old value.
+    /// evaluated. `:=` will break this: `x + (x := 1)` must add the old value.
+    /// Inner functions cannot, because their variables are in cells.
     pub fn operand(&mut self, expression: &Expr) -> Result<u16, CompileError> {
         if let Expr::Name(name) = expression {
             return self.read_name(name.start(), &name.id);
@@ -27,7 +27,7 @@ impl Lowering<'_, '_> {
 
     /// Writes the value of an expression to the next register and takes it.
     fn push(&mut self, expression: &Expr) -> Result<u16, CompileError> {
-        let target = self.register(self.next_register, expression.start())?;
+        let target = self.register(self.body.next_register, expression.start())?;
         self.evaluate(expression, target)?;
         self.push_register(expression.start())
     }
@@ -44,25 +44,25 @@ impl Lowering<'_, '_> {
         }
         // Do not add a `_` arm. A new kind of expression must not be ignored.
         let feature = match expression {
-            Expr::Name(name) => return self.copy_name(position, &name.id, target),
+            Expr::Name(name) => return self.load_name(position, &name.id, target),
             Expr::BinOp(operation) => return self.binary(operation, target),
             Expr::UnaryOp(operation) => return self.unary(operation, target),
             Expr::Compare(comparison) => return self.compare(comparison, target),
             Expr::BoolOp(operation) => return self.and_or(operation, target),
             Expr::If(choice) => return self.choose(choice, target),
             Expr::Call(call) => return self.call(call, target),
+            Expr::Lambda(lambda) => return self.lambda(lambda, target),
+            Expr::ListComp(_) | Expr::SetComp(_) | Expr::DictComp(_) => {
+                return self.comprehension(expression, target);
+            }
             // `literal` has already handled these.
             Expr::StringLiteral(_)
             | Expr::NumberLiteral(_)
             | Expr::BooleanLiteral(_)
             | Expr::NoneLiteral(_) => "this literal",
             Expr::Named(_) => "the operator ':='",
-            Expr::Lambda(_) => "lambda",
             Expr::Dict(_) => "a dictionary",
             Expr::Set(_) => "a set",
-            Expr::ListComp(_) => "a list comprehension",
-            Expr::SetComp(_) => "a set comprehension",
-            Expr::DictComp(_) => "a dictionary comprehension",
             Expr::Generator(_) => "a generator expression",
             Expr::Await(_) => "await",
             Expr::Yield(_) => "yield",
@@ -132,10 +132,10 @@ impl Lowering<'_, '_> {
         right: &Expr,
         target: u16,
     ) -> Lowered {
-        let mark = self.next_register;
+        let mark = self.body.next_register;
         let left = self.operand(left)?;
         let right = self.operand(right)?;
-        self.next_register = mark;
+        self.body.next_register = mark;
         self.emit(node.start(), Instruction::abc(op, target, left, right))
     }
 
@@ -148,16 +148,16 @@ impl Lowering<'_, '_> {
                 return Err(self.unsupported(operation, &feature));
             }
         };
-        let mark = self.next_register;
+        let mark = self.body.next_register;
         let operand = self.operand(&operation.operand)?;
-        self.next_register = mark;
+        self.body.next_register = mark;
         self.emit(operation.start(), Instruction::abc(op, target, operand, 0))
     }
 
     /// `and` and `or` return the value of the operand that decides.
     fn and_or(&mut self, operation: &ExprBoolOp, target: u16) -> Lowered {
         let position = operation.start();
-        let mark = self.next_register;
+        let mark = self.body.next_register;
         // This writes the result before it runs the next operand, which may still
         // read the local.
         let result = self.register(mark, position)?;
@@ -177,7 +177,7 @@ impl Lowering<'_, '_> {
             return Ok(());
         }
         self.push_register(position)?;
-        self.next_register = mark;
+        self.body.next_register = mark;
         self.emit(position, Instruction::abc(Op::Move, target, result, 0))
     }
 
@@ -203,12 +203,12 @@ impl Lowering<'_, '_> {
             return Err(self.unsupported(keyword, feature));
         }
         let position = call.start();
-        let mark = self.next_register;
+        let mark = self.body.next_register;
         let callee = self.push(&call.func)?;
         for argument in &call.arguments.args {
             self.push(argument)?;
         }
-        self.next_register = mark;
+        self.body.next_register = mark;
         let count = self.register(call.arguments.args.len(), position)?;
         self.emit(position, Instruction::abc(Op::Call, target, callee, count))
     }
@@ -221,9 +221,9 @@ impl Lowering<'_, '_> {
             }
             Expr::BoolOp(operation) => self.jump_if_and_or(operation, when, label),
             _ => {
-                let mark = self.next_register;
+                let mark = self.body.next_register;
                 let register = self.operand(test)?;
-                self.next_register = mark;
+                self.body.next_register = mark;
                 let op = if when {
                     Op::JumpIfTrue
                 } else {

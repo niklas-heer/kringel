@@ -7,27 +7,23 @@
     reason = "clippy.toml allows these in test functions, but not in their helpers"
 )]
 
+mod common;
+
 use std::fmt::Write as _;
 use std::io::{self, Write};
-use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 
 use kringel_bytecode::{Constant, Function, Op, Program};
-use kringel_compiler::{CompileError, CompileErrorKind, compile};
+use kringel_compiler::{CompileErrorKind, compile};
 use kringel_vm::{Engine, RunError};
+
+use common::{describe, error, python};
 
 const FIB: &str = include_str!("../../../evidence/benchmarks/fib.py");
 const LOOP: &str = include_str!("../../../evidence/benchmarks/loop.py");
 
 fn program(source: &str) -> Program {
     compile(source, "app.py").unwrap().program().clone()
-}
-
-fn error(source: &str) -> CompileError {
-    match compile(source, "app.py") {
-        Err(error) => error,
-        Ok(_) => panic!("this must not compile: {source:?}"),
-    }
 }
 
 /// Shows the instructions of a function, one per line.
@@ -87,21 +83,7 @@ for source in sys.stdin.buffer.read().decode().split("\0"):
     results.append(output.getvalue())
 sys.stdout.buffer.write("\0".join(results).encode())
 "#;
-    let mut python = Command::new("python3.12")
-        .args(["-I", "-c", SCRIPT])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()
-        .expect("this test needs python3.12");
-    let mut input = python.stdin.take().unwrap();
-    input.write_all(sources.join("\0").as_bytes()).unwrap();
-    drop(input);
-    let output = python.wait_with_output().unwrap();
-    assert!(output.status.success());
-    let results = String::from_utf8(output.stdout).unwrap();
-    let results: Vec<String> = results.split('\0').map(str::to_owned).collect();
-    assert_eq!(results.len(), sources.len());
-    results
+    python(SCRIPT, sources)
 }
 
 #[derive(Clone, Default)]
@@ -115,12 +97,6 @@ impl Write for Output {
     fn flush(&mut self) -> io::Result<()> {
         Ok(())
     }
-}
-
-/// Describes an error like [`cpython`].
-fn describe(error: &CompileError) -> String {
-    let text = error.to_string();
-    format!("line {}: {}", error.line, text.lines().last().unwrap())
 }
 
 /// Cuts off the message, so that the line and the class remain.
@@ -721,7 +697,6 @@ fn unsupported_features_are_named() {
         ("assert 1", 1, "assert"),
         ("del x", 1, "del"),
         ("type X = 1", 1, "a type alias"),
-        ("def f():\n nonlocal x", 2, "nonlocal"),
         ("x: int = 1", 1, "a type annotation"),
         ("async def f(): pass", 1, "async def"),
         ("@x\ndef f(): pass", 1, "a decorator"),

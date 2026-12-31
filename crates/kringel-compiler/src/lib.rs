@@ -19,6 +19,9 @@ use kringel_bytecode::VerifiedProgram;
 use ruff_python_ast::{ModModule, PythonVersion};
 use ruff_python_parser::{Mode, ParseOptions, Parsed, parse};
 use ruff_text_size::{Ranged, TextSize};
+use scope::Scopes;
+
+pub use scope::{Place, Preparation, ScopeKind};
 
 /// Parsing, compiling and dropping the syntax tree use recursion. The nesting
 /// check limits its depth so that it fits into this stack, even in a debug build.
@@ -57,22 +60,8 @@ pub fn compile(source: &str, file_name: &str) -> Result<VerifiedProgram, Compile
 /// Compiles on the current thread, which needs a stack of [`STACK_SIZE`].
 fn compile_here(source: &str, file_name: &str) -> Result<VerifiedProgram, CompileError> {
     let source = Source::new(source, file_name);
-    let source = &source;
-    if u32::try_from(source.text.len()).is_err() {
-        return Err(source.unsupported(TextSize::new(0), "a file of 4 GB or more"));
-    }
-    if let Some(position) = source.text.find('\0') {
-        // Ruff accepts these in comments and strings.
-        let position = TextSize::try_from(position).unwrap_or_default();
-        return Err(source.syntax(position, "source code cannot contain null bytes"));
-    }
-    let module = match (indentation::check(source), parse_module(source)) {
-        // The first error in the file counts.
-        (Err(error), Err(earlier)) if earlier.line < error.line => return Err(earlier),
-        (Err(error), _) | (Ok(()), Err(error)) => return Err(error),
-        (Ok(()), Ok(module)) => module,
-    };
-    lower::lower(source, module.suite())?
+    let module = check_and_parse(&source)?;
+    lower::lower(&source, module.suite())?
         .verify()
         .map_err(|error| {
             source.error(
@@ -83,6 +72,66 @@ fn compile_here(source: &str, file_name: &str) -> Result<VerifiedProgram, Compil
                 ),
             )
         })
+}
+
+/// Reports everything that is wrong with the source before its meaning matters.
+fn check_and_parse(source: &Source<'_>) -> Result<Parsed<ModModule>, CompileError> {
+    if u32::try_from(source.text.len()).is_err() {
+        return Err(source.unsupported(TextSize::new(0), "a file of 4 GB or more"));
+    }
+    if let Some(position) = source.text.find('\0') {
+        // Ruff accepts these in comments and strings.
+        let position = TextSize::try_from(position).unwrap_or_default();
+        return Err(source.syntax(position, "source code cannot contain null bytes"));
+    }
+    match (indentation::check(source), parse_module(source)) {
+        // The first error in the file counts.
+        (Err(error), Err(earlier)) if earlier.line < error.line => Err(earlier),
+        (Err(error), _) | (Ok(()), Err(error)) => Err(error),
+        (Ok(()), Ok(module)) => Ok(module),
+    }
+}
+
+/// What the compiler knows about the names in one scope. Only for tests.
+#[doc(hidden)]
+#[derive(Debug)]
+pub struct ScopeNames {
+    pub kind: ScopeKind,
+    pub name: String,
+    pub locals: Vec<String>,
+    pub free: Vec<String>,
+    pub closure: Vec<u16>,
+    /// The index of the scope whose registers this one uses.
+    pub function: usize,
+    pub preparations: Vec<Preparation>,
+    pub places: Vec<(String, Place)>,
+}
+
+/// Returns the names of all scopes in a file. Only for tests.
+///
+/// The tests compare them with `CPython`, also for code that cannot run yet.
+#[doc(hidden)]
+pub fn scope_names(source: &str, file_name: &str) -> Result<Vec<ScopeNames>, CompileError> {
+    let to_strings = |names: &mut dyn Iterator<Item = &Cow<'_, str>>| {
+        names.map(|name| name.clone().into_owned()).collect()
+    };
+    let source = Source::new(source, file_name);
+    let module = check_and_parse(&source)?;
+    let scopes = Scopes::new(&source, module.suite())?;
+    let names = scopes.iter().map(|scope| ScopeNames {
+        kind: scope.kind,
+        name: scope.name.to_owned(),
+        locals: to_strings(&mut scope.locals.iter()),
+        free: to_strings(&mut scope.free.iter()),
+        closure: scope.closure.clone(),
+        function: scope.function.index(),
+        preparations: scope.preparations.clone(),
+        places: scope
+            .places()
+            .map(|(name, place)| (name.to_owned(), place))
+            .collect(),
+    });
+    Ok(names.collect())
 }
 
 fn parse_module(source: &Source<'_>) -> Result<Parsed<ModModule>, CompileError> {

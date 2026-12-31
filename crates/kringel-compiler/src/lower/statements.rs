@@ -8,7 +8,6 @@ use super::expressions::arithmetic;
 use super::{Label, Lowered, Lowering};
 use crate::CompileError;
 use crate::literals::{NONE, is_always_true, literal};
-use crate::scope::check_assignable;
 
 /// The limit of `CPython`.
 const MAX_NESTED_LOOPS: usize = 21;
@@ -20,7 +19,7 @@ pub struct Loop {
     next_round: Label,
 }
 
-impl Lowering<'_, '_> {
+impl Lowering<'_> {
     pub fn statements(&mut self, body: &[Stmt]) -> Lowered {
         body.iter()
             .try_for_each(|statement| self.statement(statement))
@@ -35,8 +34,9 @@ impl Lowering<'_, '_> {
             Stmt::If(branch) => return self.if_statement(branch),
             Stmt::While(repeat) => return self.while_statement(repeat),
             Stmt::FunctionDef(function) => return self.function(function),
+            Stmt::ClassDef(class) => return self.class(class),
             Stmt::Return(node) => {
-                if self.locals.is_none() {
+                if !self.is_function() {
                     return Err(self.syntax(node, "'return' outside function"));
                 }
                 return self.return_value(node.start(), node.value.as_deref());
@@ -50,8 +50,7 @@ impl Lowering<'_, '_> {
                 });
             }
             // `scope.rs` has already used these.
-            Stmt::Global(_) | Stmt::Pass(_) => return Ok(()),
-            Stmt::ClassDef(_) => "class",
+            Stmt::Global(_) | Stmt::Nonlocal(_) | Stmt::Pass(_) => return Ok(()),
             Stmt::Delete(_) => "del",
             Stmt::TypeAlias(_) => "a type alias",
             Stmt::AnnAssign(_) => "a type annotation",
@@ -64,7 +63,6 @@ impl Lowering<'_, '_> {
             Stmt::Try(_) => "try",
             Stmt::Assert(_) => "assert",
             Stmt::Import(_) | Stmt::ImportFrom(_) => "import",
-            Stmt::Nonlocal(_) => "nonlocal",
             Stmt::IpyEscapeCommand(_) => "an IPython command",
         };
         Err(self.unsupported(statement, feature))
@@ -75,9 +73,9 @@ impl Lowering<'_, '_> {
         if literal(self.module.source, expression)?.is_some() {
             return Ok(());
         }
-        let mark = self.next_register;
+        let mark = self.body.next_register;
         self.operand(expression)?;
-        self.next_register = mark;
+        self.body.next_register = mark;
         Ok(())
     }
 
@@ -86,15 +84,15 @@ impl Lowering<'_, '_> {
             return Err(self.unsupported(assign, "an assignment with several targets"));
         };
         let name = self.target(target)?;
-        if let Some(local) = self.local(name) {
+        let mark = self.body.next_register;
+        let value = if let Some(local) = self.local(name) {
             self.evaluate(&assign.value, local)?;
-            self.set_assigned(local);
-            return Ok(());
-        }
-        let mark = self.next_register;
-        let value = self.operand(&assign.value)?;
-        self.next_register = mark;
-        self.store_global(target.start(), name, value)
+            local
+        } else {
+            self.operand(&assign.value)?
+        };
+        self.body.next_register = mark;
+        self.store_name(target.start(), name, value)
     }
 
     fn augmented_assign(&mut self, assign: &StmtAugAssign) -> Lowered {
@@ -104,17 +102,14 @@ impl Lowering<'_, '_> {
             return Err(self.unsupported(assign, &feature));
         };
         let position = assign.start();
-        let mark = self.next_register;
+        let mark = self.body.next_register;
         // Python reads the target before it runs the right side.
         let old = self.read_name(assign.target.start(), name)?;
         let value = self.operand(&assign.value)?;
-        self.next_register = mark;
-        // `old` is the register of the local, or a temporary copy of the global.
+        self.body.next_register = mark;
+        // `old` is the register of the local, or a temporary copy.
         self.emit(position, Instruction::abc(op, old, old, value))?;
-        if self.local(name).is_none() {
-            self.store_global(position, name, old)?;
-        }
-        Ok(())
+        self.store_name(position, name, old)
     }
 
     /// Returns the name that an assignment changes.
@@ -122,7 +117,6 @@ impl Lowering<'_, '_> {
         let Expr::Name(name) = target else {
             return Err(self.unsupported(target, "an assignment to anything but a name"));
         };
-        check_assignable(self.module.source, &name.id, name)?;
         Ok(&name.id)
     }
 
@@ -147,13 +141,13 @@ impl Lowering<'_, '_> {
 
     fn while_statement(&mut self, repeat: &StmtWhile) -> Lowered {
         let position = repeat.start();
-        if self.loops.len() >= MAX_NESTED_LOOPS {
+        if self.body.loops.len() >= MAX_NESTED_LOOPS {
             return Err(self.syntax(repeat, "too many statically nested blocks"));
         }
         let mut body = Label::default();
         let mut otherwise = Label::default();
         let mut inner = if is_always_true(&repeat.test) {
-            self.bind(position, &mut body)?;
+            self.bind_loop(repeat.range(), &mut body)?;
             let mut inner = self.loop_body(repeat, body)?;
             self.jump(position, Op::Jump, 0, &mut inner.next_round)?;
             inner
@@ -161,7 +155,7 @@ impl Lowering<'_, '_> {
             // The test comes before and after the body, so that each round takes
             // only one jump.
             self.jump_if(&repeat.test, false, &mut otherwise)?;
-            self.bind(position, &mut body)?;
+            self.bind_loop(repeat.range(), &mut body)?;
             let mut inner = self.loop_body(repeat, Label::default())?;
             self.bind(position, &mut inner.next_round)?;
             self.jump_if(&repeat.test, true, &mut body)?;
@@ -176,12 +170,12 @@ impl Lowering<'_, '_> {
 
     /// Compiles the body of a loop and returns the labels that it used.
     fn loop_body(&mut self, repeat: &StmtWhile, next_round: Label) -> Result<Loop, CompileError> {
-        self.loops.push(Loop {
+        self.body.loops.push(Loop {
             end: Label::default(),
             next_round,
         });
         self.statements(&repeat.body)?;
-        Ok(self.loops.pop().unwrap_or_default())
+        Ok(self.body.loops.pop().unwrap_or_default())
     }
 
     /// Jumps to a label of the innermost loop.
@@ -191,11 +185,11 @@ impl Lowering<'_, '_> {
         message: &str,
         label: impl FnOnce(&mut Loop) -> &mut Label,
     ) -> Lowered {
-        let Some(mut inner) = self.loops.pop() else {
+        let Some(mut inner) = self.body.loops.pop() else {
             return Err(self.syntax(node, message));
         };
         self.jump(node.start(), Op::Jump, 0, label(&mut inner))?;
-        self.loops.push(inner);
+        self.body.loops.push(inner);
         Ok(())
     }
 
@@ -208,7 +202,7 @@ impl Lowering<'_, '_> {
             self.bind(position, &mut otherwise)?;
             return self.return_value(position, Some(&choice.orelse));
         }
-        let mark = self.next_register;
+        let mark = self.body.next_register;
         let register = if let Some(value) = value {
             self.operand(value)?
         } else {
@@ -216,9 +210,9 @@ impl Lowering<'_, '_> {
             self.emit(position, Instruction::wide(Op::LoadSpecial, none, NONE))?;
             none
         };
-        self.next_register = mark;
+        self.body.next_register = mark;
         self.emit(position, Instruction::abc(Op::Return, register, 0, 0))?;
-        self.state = None;
+        self.body.state = None;
         Ok(())
     }
 }
