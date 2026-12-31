@@ -600,6 +600,7 @@ pub enum Raised { Error { kind: ErrorKind, message: String }, Stopped }   // ste
 - `try_reserve` counts only new keys.
 - `dict.update` raises `RuntimeError: dict mutated during update` if the other dictionary changes during the update, also when its size stays the same.
 - `copy()` calls neither `__hash__` nor `__eq__`.
+- Merging into an empty dictionary, as `dict(d)`, `{**d}` and `f(**d)` do, copies the table and compares no keys, as in CPython.
 
 - [ ] **Step 1: Write failing cases** for a normal, an edge and an error use of every method and operator, for keys with their own `__eq__` and `__hash__`, for equal keys of type `int`, `float` and `bool`, for keyword arguments named `self`, and for Review Focus 2 and 3. Print sets through `sorted`.
 - [ ] **Step 2: Implement.**
