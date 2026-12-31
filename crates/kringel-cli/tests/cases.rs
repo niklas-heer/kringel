@@ -44,8 +44,12 @@ const REPOSITORY: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
 const THREADS: usize = 6;
 const SEPARATOR: &str = "# ---";
 
-/// How long one program can run. `scripts/run_cases.py` has the same limit.
-const TIME_LIMIT: Duration = Duration::from_secs(10);
+/// How long one program can run. `scripts/run_cases.py` has the same limit. The slower build
+/// for `mise run asan` sets more seconds with `KRINGEL_CASE_SECONDS`.
+static TIME_LIMIT: LazyLock<Duration> = LazyLock::new(|| {
+    let seconds = env::var("KRINGEL_CASE_SECONDS").map_or(10, |text| text.parse().unwrap());
+    Duration::from_secs(seconds)
+});
 
 /// Whether a `# waits for:` line must name exactly what is missing.
 static STRICT_WAITS: LazyLock<bool> =
@@ -249,7 +253,7 @@ fn run_kringel(case: &Case, collect_always: bool) -> Run {
 )]
 fn with_time_limit<R>(case: &Case, stop: impl FnOnce() + Send, run: impl FnOnce() -> R) -> R {
     let (running, ended) = mpsc::channel::<()>();
-    let is_late = move || ended.recv_timeout(TIME_LIMIT) == Err(RecvTimeoutError::Timeout);
+    let is_late = move || ended.recv_timeout(*TIME_LIMIT) == Err(RecvTimeoutError::Timeout);
     thread::scope(|scope| {
         scope.spawn(move || {
             if !is_late() {
@@ -273,7 +277,7 @@ fn with_time_limit<R>(case: &Case, stop: impl FnOnce() + Send, run: impl FnOnce(
 fn check_program(case: &Case, expected: &Outcome) -> Result<(), String> {
     let error = expected.error_type();
     if error == "TimeLimit" {
-        return Err(format!("CPython did not end within {TIME_LIMIT:?}."));
+        return Err(format!("CPython did not end within {:?}.", *TIME_LIMIT));
     }
     match case.raises.as_deref() {
         None if !error.is_empty() => Err(format!(
@@ -331,7 +335,7 @@ fn compare(case: &Case, expected: &Outcome, collect_always: bool) -> Result<(), 
     let actual = match run {
         Ok(Run::Ended(actual)) => actual,
         Ok(Run::Unsupported(actual)) => return check_unsupported(case, expected, &actual),
-        Ok(Run::TimeLimit) => return Err(format!("Kringel did not end within {TIME_LIMIT:?}.")),
+        Ok(Run::TimeLimit) => return Err(format!("Kringel did not end within {:?}.", *TIME_LIMIT)),
         Err(_) => return Err("Kringel panicked.".to_owned()),
     };
     let is_same_error = if case.type_only {

@@ -19,9 +19,20 @@ description = "Run the tests under Miri, Rust's checker for invalid memory use"
 env = { MIRIFLAGS = "-Zmiri-strict-provenance" }
 run = "cargo +nightly-2026-09-06 miri test --locked -p kringel-bytecode -p kringel-vm"
 
+[tasks.asan]
+description = "Run the case programs and the tests of the engine with AddressSanitizer, which finds uses of freed memory"
+# With `--target`, build scripts and macros of the compiler run without it.
+env = { RUSTFLAGS = "-Zsanitizer=address", KRINGEL_CASE_SECONDS = "60" }
+run = """
+host=$(rustc +nightly-2026-09-06 -vV | sed -n 's/^host: //p')
+# Two tests compare all letters with CPython. This compiler has older Unicode tables.
+cargo +nightly-2026-09-06 test --locked --target "$host" -p kringel-vm --lib -p kringel-cli --test cases -- \\
+  --skip upper_and_lower_match_cpython --skip other_changes_of_case_match_cpython
+"""
+
 [tasks.ci]
-description = "Run the Linux checks and Miri in containers, like GitHub does; needs a container engine"
-run = ["dagger call check", "dagger call miri"]
+description = "Run the Linux checks, Miri and AddressSanitizer in containers, like GitHub does; needs a container engine"
+run = ["dagger call check", "dagger call miri", "dagger call asan"]
 
 [tasks.compare-random]
 description = "Compare random programs with CPython, optionally with --seed NUMBER"

@@ -40,6 +40,20 @@ type KringelCi {
   }
 
   """
+  Run the case programs and the tests of the engine with AddressSanitizer.
+  """
+  pub asan: String! {
+    withSource(
+      tools.withExec([
+        "rustup", "toolchain", "install", "nightly-2026-09-06", "--profile", "minimal",
+      ]),
+      "asan",
+    )
+      .withExec(["mise", "run", "asan"])
+      .combinedOutput
+  }
+
+  """
   Rust and Python in the versions of mise.toml, without the source, so that a
   changed source file does not install them again.
   """
