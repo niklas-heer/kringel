@@ -3,11 +3,11 @@
 use std::mem;
 
 use crate::error::{ErrorKind, Raised};
-use crate::heap::{Dict, IteratorState, Set, TypeId};
+use crate::heap::{Dict, IteratorObject, IteratorState, Set, TypeId};
 use crate::native::{Args, NativeSpec, Parameters};
 use crate::table::Table;
 use crate::types::dict::{
-    self, each_entry, each_item, find, insert_entry, next_entry, remove_entry,
+    self, check_moves, each_entry, each_item, find, insert_entry, next_entry, remove_entry,
 };
 use crate::types::iterators::{SIZE_CHANGED, to_u32, to_usize};
 use crate::types::str::{TextBuilder, repr_with};
@@ -627,12 +627,15 @@ pub fn in_place(vm: &mut Vm, op: Operator, set: Value, other: Value) -> Result<M
 }
 
 pub fn iter(vm: &mut Vm, set: Value) -> Result<Value, Raised> {
-    let size = to_u32(len(vm, set)?)?;
+    let table = &mut vm.object_mut::<Set>(set)?.table;
+    let size = to_u32(table.len())?;
+    let moves = table.watch();
     Ok(vm.heap.alloc_iterator(IteratorState::Set {
         set,
         index: 0,
         size,
         remaining: size,
+        moves,
     }))
 }
 
@@ -726,35 +729,55 @@ pub fn find_item(vm: &mut Vm, set: Value, item: Value) -> Result<Option<usize>, 
 /// The next item of an iterator over a set, or `None` at the end.
 ///
 /// It ends after as many items as the set had at the start. So a loop that removes an item
-/// and adds it again ends too, although the item is then a new last entry.
+/// and adds it again ends too, although the item is then a new last entry. If the table has
+/// moved its entries before that, the index is wrong and the step fails. `CPython` has no such
+/// error, because its order allows it to leave items in their places.
 pub fn step(vm: &mut Vm, iterator: Value) -> Result<Option<Value>, Raised> {
     let &IteratorState::Set {
         set,
         index,
         size,
         remaining,
+        moves,
     } = iterators::state(vm, iterator)?
     else {
         return Ok(None);
     };
-    let state = |index, size, remaining| IteratorState::Set {
-        set,
-        index,
-        size,
-        remaining,
-    };
-    if len(vm, set)? != to_usize(size) {
-        iterators::set_state(vm, iterator, state(index, SIZE_CHANGED, remaining))?;
-        return Err(Raised::new(
-            ErrorKind::RuntimeError,
-            "Set changed size during iteration",
-        ));
+    let table = &vm.object::<Set>(set)?.table;
+    if table.len() != to_usize(size) {
+        return Err(size_changed(vm, iterator));
     }
-    let entry = next_entry::<Set>(vm, set, to_usize(index))?;
-    let (Some(entry), Some(remaining)) = (entry, remaining.checked_sub(1)) else {
+    let Some(still_expected) = remaining.checked_sub(1) else {
         return iterators::end(vm, iterator);
     };
-    let state = state(to_u32(entry.next)?, size, remaining);
-    iterators::set_state(vm, iterator, state)?;
+    if table.moves() != moves {
+        let message = "Set changed during iteration";
+        check_moves::<Set>(vm, iterator, set, index, moves, message)?;
+        return step(vm, iterator);
+    }
+    let Some(entry) = next_entry::<Set>(vm, set, to_usize(index))? else {
+        return iterators::end(vm, iterator);
+    };
+    let next = to_u32(entry.next)?;
+    // Writing only what changes is faster than a new state.
+    if let IteratorState::Set {
+        index, remaining, ..
+    } = &mut vm.object_mut::<IteratorObject>(iterator)?.state
+    {
+        *index = next;
+        *remaining = still_expected;
+    }
     Ok(Some(entry.key))
+}
+
+/// The error of an iterator whose set has another size now. All later steps fail too.
+#[cold]
+fn size_changed(vm: &mut Vm, iterator: Value) -> Raised {
+    if let Some(IteratorObject {
+        state: IteratorState::Set { size, .. },
+    }) = vm.heap.get_mut(iterator)
+    {
+        *size = SIZE_CHANGED;
+    }
+    Raised::new(ErrorKind::RuntimeError, "Set changed size during iteration")
 }

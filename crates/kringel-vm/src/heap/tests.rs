@@ -345,6 +345,7 @@ fn all_objects() -> Vec<(Kind, Create)> {
             index: 0,
             size: 0,
             remaining: 0,
+            moves: 0,
             part: DictPart::Keys
         },
         |new| IteratorState::DictReversed {
@@ -352,13 +353,15 @@ fn all_objects() -> Vec<(Kind, Create)> {
             index: 0,
             size: 0,
             remaining: 0,
+            moves: 0,
             part: DictPart::Keys
         },
         |new| IteratorState::Set {
             set: new(),
             index: 0,
             size: 0,
-            remaining: 0
+            remaining: 0,
+            moves: 0
         },
         |new| IteratorState::Sequence {
             object: new(),

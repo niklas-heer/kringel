@@ -553,3 +553,15 @@ frozenset([1], a=1)
 # ---
 # raises: TypeError
 frozenset.__new__(frozenset, [1], a=1)
+# ---
+# An item that comes and goes in every step moves nothing.
+for size in [1, 5, 7, 8, 9, 10, 20]:
+    s = set(range(size))
+    seen = []
+    for x in s:
+        seen.append(x)
+        s.add("new")
+        s.remove("new")
+        s.add("new")
+        s.discard("new")
+    print(sorted(seen), len(s))

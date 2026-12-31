@@ -341,17 +341,13 @@ pub fn next_entry<T: Hashed>(
     index: usize,
 ) -> Result<Option<Entry<T::Item>>, Raised> {
     let table = vm.object::<T>(owner)?.table();
-    let found = table.next_index(index).and_then(|index| {
-        let (hash, key, item) = table.entry(index)?;
-        let next = index.saturating_add(1);
-        Some(Entry {
-            hash,
-            key,
-            item,
-            next,
-        })
-    });
-    Ok(found)
+    let found = table.next_entry(index);
+    Ok(found.map(|(index, hash, key, item)| Entry {
+        hash,
+        key,
+        item,
+        next: index.saturating_add(1),
+    }))
 }
 
 /// One entry of a table.
@@ -951,27 +947,34 @@ pub fn iter(vm: &mut Vm, dict: Value) -> Result<Value, Raised> {
     iterator(vm, dict, DictPart::Keys)
 }
 
-fn iterator(vm: &Vm, dict: Value, part: DictPart) -> Result<Value, Raised> {
-    let size = to_u32(len(vm, dict)?)?;
+fn iterator(vm: &mut Vm, dict: Value, part: DictPart) -> Result<Value, Raised> {
+    let table = &mut vm.object_mut::<Dict>(dict)?.table;
+    let size = to_u32(table.len())?;
+    let moves = table.watch();
     Ok(vm.heap.alloc_iterator(IteratorState::Dict {
         dict,
         index: 0,
         size,
         remaining: size,
+        moves,
         part,
     }))
 }
 
 /// `reversed()` of a dictionary or a view.
-fn reversed(vm: &Vm, dict: Value, part: DictPart) -> Result<Value, Raised> {
-    let table = &vm.object::<Dict>(dict)?.table;
+fn reversed(vm: &mut Vm, dict: Value, part: DictPart) -> Result<Value, Raised> {
+    let table = &mut vm.object_mut::<Dict>(dict)?.table;
     let size = to_u32(table.len())?;
-    let index = to_u32(table.end())?;
+    let moves = table.watch();
+    // Gaps after the last entry do not matter. Without them, more changes are allowed.
+    let index = table.last_index().map_or(0, |last| last.saturating_add(1));
+    let index = to_u32(index)?;
     Ok(vm.heap.alloc_iterator(IteratorState::DictReversed {
         dict,
         index,
         size,
         remaining: size,
+        moves,
         part,
     }))
 }
@@ -1078,17 +1081,20 @@ fn write_view_items(vm: &mut Vm, text: &mut TextBuilder, view: Value) -> Result<
     text.push(vm, ")")
 }
 
+const KEYS_CHANGED: &str = "dictionary keys changed during iteration";
+
 /// The next item of an iterator over a dictionary or a view, or `None` at the end.
 ///
-/// A new size is always an error. The iterator also counts the entries that it still
-/// expects, so it notices some changes that keep the size. It never asks for the version of
-/// the table, because `CPython` allows a loop to replace an entry.
+/// A new size is always an error. A loop may replace an entry, but then the table can move
+/// its entries when it drops the gaps. The index is wrong after that, so it is an error too.
+/// The third error is that of `CPython` for more entries than at the start.
 pub fn step(vm: &mut Vm, iterator: Value) -> Result<Option<Value>, Raised> {
     let &IteratorState::Dict {
         dict,
         index,
         size,
         remaining,
+        moves,
         part,
     } = iterators::state(vm, iterator)?
     else {
@@ -1098,14 +1104,16 @@ pub fn step(vm: &mut Vm, iterator: Value) -> Result<Option<Value>, Raised> {
     if table.len() != to_usize(size) {
         return Err(size_changed(vm, iterator));
     }
-    let found = table.next_index(to_usize(index));
-    let Some((found, (_, key, value))) = found.and_then(|index| Some((index, table.entry(index)?)))
-    else {
+    if table.moves() != moves {
+        check_moves::<Dict>(vm, iterator, dict, index, moves, KEYS_CHANGED)?;
+        return step(vm, iterator);
+    }
+    let Some((found, _, key, value)) = table.next_entry(to_usize(index)) else {
         return iterators::end(vm, iterator);
     };
     let Some(still_expected) = remaining.checked_sub(1) else {
         iterators::end(vm, iterator)?;
-        return Err(changed("dictionary keys changed during iteration"));
+        return Err(changed(KEYS_CHANGED));
     };
     let next = to_u32(found)?.saturating_add(1);
     // Writing only what changes is faster than a new state.
@@ -1117,6 +1125,33 @@ pub fn step(vm: &mut Vm, iterator: Value) -> Result<Option<Value>, Raised> {
         *remaining = still_expected;
     }
     part_of(vm, part, key, value).map(Some)
+}
+
+/// Decides what an iterator does after its table has moved entries. If those before `index`
+/// are still in their places, it can go on and remembers the new number of moves. Otherwise it
+/// ends with an error.
+#[cold]
+pub fn check_moves<T: Hashed>(
+    vm: &mut Vm,
+    iterator: Value,
+    owner: Value,
+    index: u32,
+    since: u32,
+    message: &str,
+) -> Result<(), Raised> {
+    let table = vm.object_mut::<T>(owner)?.table_mut();
+    let now = table.watch();
+    if table.has_moved(to_usize(index), since) {
+        iterators::end(vm, iterator)?;
+        return Err(changed(message));
+    }
+    if let IteratorState::Dict { moves, .. }
+    | IteratorState::DictReversed { moves, .. }
+    | IteratorState::Set { moves, .. } = &mut vm.object_mut::<IteratorObject>(iterator)?.state
+    {
+        *moves = now;
+    }
+    Ok(())
 }
 
 /// The error of an iterator whose dictionary has another size now. All later steps fail too.
@@ -1139,6 +1174,7 @@ fn step_back(vm: &mut Vm, iterator: Value) -> Result<Option<Value>, Raised> {
         index,
         size,
         remaining,
+        moves,
         part,
     } = iterators::state(vm, iterator)?
     else {
@@ -1147,6 +1183,10 @@ fn step_back(vm: &mut Vm, iterator: Value) -> Result<Option<Value>, Raised> {
     let table = &vm.object::<Dict>(dict)?.table;
     if table.len() != to_usize(size) {
         return Err(size_changed(vm, iterator));
+    }
+    if table.moves() != moves {
+        check_moves::<Dict>(vm, iterator, dict, index, moves, KEYS_CHANGED)?;
+        return step_back(vm, iterator);
     }
     let previous = table.previous_index(to_usize(index));
     let Some((index, (_, key, item))) =
@@ -1159,6 +1199,7 @@ fn step_back(vm: &mut Vm, iterator: Value) -> Result<Option<Value>, Raised> {
         index: to_u32(index)?,
         size,
         remaining: remaining.saturating_sub(1),
+        moves,
         part,
     };
     iterators::set_state(vm, iterator, state)?;

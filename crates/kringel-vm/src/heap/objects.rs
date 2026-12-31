@@ -407,11 +407,26 @@ traced_enum! {
         Str { text: Value, offset: usize },
         Bytes { bytes: Value, index: usize },
         /// `index` belongs to [`Table::next_index`]. `size` is the size of the
-        /// dictionary at the start, and `remaining` counts the entries to come.
-        Dict { dict: Value, index: u32, size: u32, remaining: u32, part: DictPart },
+        /// dictionary at the start, and `remaining` counts the entries to come. `moves`
+        /// is [`Table::moves`] at the last step.
+        Dict {
+            dict: Value,
+            index: u32,
+            size: u32,
+            remaining: u32,
+            moves: u32,
+            part: DictPart
+        },
         /// `index` belongs to [`Table::previous_index`].
-        DictReversed { dict: Value, index: u32, size: u32, remaining: u32, part: DictPart },
-        Set { set: Value, index: u32, size: u32, remaining: u32 },
+        DictReversed {
+            dict: Value,
+            index: u32,
+            size: u32,
+            remaining: u32,
+            moves: u32,
+            part: DictPart
+        },
+        Set { set: Value, index: u32, size: u32, remaining: u32, moves: u32 },
         /// Calls `__getitem__` with 0, 1 and so on.
         Sequence { object: Value, index: i64 },
         /// `reversed()` of a sequence. The iterator ends below 0.

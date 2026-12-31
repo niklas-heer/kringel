@@ -861,3 +861,52 @@ print(i.copy(), type(i.copy()).__name__, i | {}, i | {1: 2})
 print({} | i, dict(i), {**i})
 i[5] = 6
 print(i.copy(), i | {})
+# ---
+# A table drops its gaps when it needs room. Then a loop cannot go on.
+# raises: RuntimeError
+d = {1: 1, 2: 2, 3: 3, 4: 4, 5: 5, 6: 6}
+for k in d:
+    v = d.pop(k)
+    d[k] = v
+# ---
+# raises: RuntimeError
+d = dict.fromkeys(range(50))
+for k, v in d.items():
+    del d[k]
+    d[k] = v
+# ---
+# raises: RuntimeError
+d = dict.fromkeys(range(8))
+for k in d:
+    if k == 7:
+        del d[k]
+        d[8] = 8
+# ---
+# A key that comes and goes in every step moves nothing.
+def visit(d, items):
+    result = []
+    for item in items:
+        result.append(item)
+        d["new"] = 0
+        d.pop("new")
+        d["other"] = 0
+        for i in range(10):
+            d["new"] = 0
+            del d["new"]
+        del d["other"]
+    return len(d), result
+
+for size in [1, 5, 7, 8, 9, 10, 20]:
+    d = dict.fromkeys(range(size), 0)
+    print(visit(d, d))
+    print(visit(d, d.values()))
+    print(visit(d, d.items()))
+    print(visit(d, reversed(d)))
+    print(visit(d, reversed(d.items())))
+# ---
+# A reversed loop never sees a key that comes back.
+d = dict.fromkeys(range(30))
+for k in reversed(d):
+    print(k)
+    del d[k]
+    d[k] = 1
