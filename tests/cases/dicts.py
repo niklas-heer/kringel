@@ -942,3 +942,50 @@ def paths(d, depth, end):
 for size in [1, 4, 5, 6, 8, 12]:
     d = dict.fromkeys(range(size))
     print(paths(d, 4, True), paths(d, 4, False), len(d))
+# ---
+# Keys that have the same hash, in every order. In Kringel, the two strings have the hashes
+# of the two large numbers.
+class Same:
+    def __init__(self, number):
+        self.number = number
+
+    def __hash__(self):
+        return hash(self.number)
+
+    def __eq__(self, other):
+        print("eq", self.number, other)
+        return self.number == other
+
+class Int(int):
+    pass
+
+class Str(str):
+    def __eq__(self, other):
+        return str.__eq__(self, other)
+
+    def __hash__(self):
+        return str.__hash__(self)
+
+groups = [
+    [-1, -2, -1.0, -2.0, Int(-1)],
+    [0, False, 0.0, -0.0, Int(0)],
+    [1, True, 1.0, Int(1), Same(1)],
+    [2, Same(2), 2.0],
+    ["k75273", -22642489471783, Str("k75273"), -22642489471783.0],
+    ["k177526", 82808109522084, Int(82808109522084), "k" + "177526"],
+    [2**70, 2.0**70, hash(2**70), Int(2**70)],
+]
+for group in groups:
+    for first in group:
+        for second in group:
+            for others in [0, 20]:
+                d = {}
+                for i in range(others):
+                    d[i + 1000] = i
+                d[first] = "a"
+                print(d.get(second), d.get(second, 7), second in d)
+                d[second] = "b"
+                print(d[first], d[second], len(d))
+                print(d.setdefault(first, "c"), d.setdefault(second, "c"))
+                print(d.pop(second), d.pop(first, "gone"), len(d))
+                print(d.setdefault(first, "c"), len(d))

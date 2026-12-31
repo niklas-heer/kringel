@@ -4,9 +4,11 @@ use std::ops::ControlFlow;
 
 use crate::error::{ErrorKind, Raised};
 use crate::heap::{
-    Dict, DictPart, DictView, HeapType, IteratorObject, IteratorState, MappingProxy, Set, TypeId,
+    Dict, DictPart, DictView, Heap, HeapType, IteratorObject, IteratorState, MappingProxy, Set,
+    TypeId,
 };
 use crate::native::{Args, NativeSpec, Parameters};
+use crate::protocol::avoid_minus_one;
 use crate::table::{Search, Table};
 use crate::types::iterators::{SIZE_CHANGED, to_u32, to_usize};
 use crate::types::str::{TextBuilder, repr_with};
@@ -228,6 +230,44 @@ impl Hashed for Set {
     fn table_mut(&mut self) -> &mut Table<()> {
         &mut self.table
     }
+}
+
+/// What [`find_simple`] found.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Found {
+    /// The position of the key.
+    Entry(usize),
+    /// The key is not there. This is its hash.
+    Missing(i64),
+    /// Only [`find`] can tell.
+    Unknown,
+}
+
+/// Searches for an exact string or a small integer without running any Python code.
+#[inline]
+pub fn find_simple<V: Copy>(heap: &Heap, table: &Table<V>, key: Value) -> Found {
+    let text = heap.str_exact(key);
+    let hash = match (text, key.as_small_int()) {
+        (Some(text), _) => text.hash(),
+        // A small integer is its own hash.
+        (None, Some(number)) => avoid_minus_one(number),
+        (None, None) => return Found::Unknown,
+    };
+    let mut search = Search::new();
+    while let Some((index, candidate)) = table.candidate(hash, &mut search) {
+        if candidate == key {
+            return Found::Entry(index);
+        }
+        if let Some(other) = heap.str_exact(candidate) {
+            if text.is_some_and(|text| text.as_str() == other.as_str()) {
+                return Found::Entry(index);
+            }
+        } else if candidate.as_small_int().is_none() {
+            // It can be `1.0`, `True` or an object with an `__eq__` of its own.
+            return Found::Unknown;
+        }
+    }
+    Found::Missing(hash)
 }
 
 /// Returns the position of a key. `hash` is the hash of `key`.

@@ -581,3 +581,47 @@ def paths(s, depth):
 for size in [1, 4, 5, 6, 8, 12]:
     s = set(range(size))
     print(paths(s, 4), sorted(s))
+# ---
+# Keys that have the same hash, in every order. In Kringel, the two strings have the hashes
+# of the two large numbers.
+class Same:
+    def __init__(self, number):
+        self.number = number
+
+    def __hash__(self):
+        return hash(self.number)
+
+    def __eq__(self, other):
+        print("eq", self.number, other)
+        return self.number == other
+
+class Int(int):
+    pass
+
+class Str(str):
+    def __eq__(self, other):
+        return str.__eq__(self, other)
+
+    def __hash__(self):
+        return str.__hash__(self)
+
+groups = [
+    [-1, -2, -1.0, -2.0, Int(-1)],
+    [0, False, 0.0, -0.0, Int(0)],
+    [1, True, 1.0, Int(1), Same(1)],
+    [2, Same(2), 2.0],
+    ["k75273", -22642489471783, Str("k75273"), -22642489471783.0],
+    ["k177526", 82808109522084, Int(82808109522084), "k" + "177526"],
+    [2**70, 2.0**70, hash(2**70), Int(2**70)],
+]
+for group in groups:
+    for first in group:
+        for second in group:
+            for others in [0, 20]:
+                s = set(range(1000, 1000 + others))
+                s.add(first)
+                print(second in s, second in frozenset(s))
+                s.add(second)
+                print(first in s, second in s, len(s))
+                s.discard(second)
+                print(first in s, len(s))

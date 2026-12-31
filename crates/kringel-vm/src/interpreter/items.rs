@@ -10,19 +10,9 @@
 
 use crate::error::Raised;
 use crate::heap::{Dict, IteratorObject, IteratorState, List};
-use crate::protocol::avoid_minus_one;
-use crate::table::Search;
+use crate::types::dict::{Found, find_simple};
 use crate::value::Value;
 use crate::vm::Vm;
-
-/// What a short search in a dictionary found.
-enum Found {
-    Entry(usize),
-    /// The key is not there. This is its hash.
-    Missing(i64),
-    /// Only the normal way can tell.
-    Unknown,
-}
 
 /// Iterating.
 impl Vm {
@@ -96,7 +86,7 @@ impl Vm {
             return Ok(item);
         }
         if let Some(dict) = self.heap.get_exact::<Dict>(object)
-            && let Found::Entry(index) = self.find_key(dict, key)
+            && let Found::Entry(index) = find_simple(&self.heap, &dict.table, key)
             && let Some((_, _, value)) = dict.table.entry(index)
         {
             return Ok(value);
@@ -152,7 +142,7 @@ impl Vm {
         check_set(key)?;
         check_set(value)?;
         if let Some(dict) = self.heap.get_exact::<Dict>(object) {
-            let found = self.find_key(dict, key);
+            let found = find_simple(&self.heap, &dict.table, key);
             if let Some(dict) = self.heap.get_exact_mut::<Dict>(object) {
                 let table = &mut dict.table;
                 match found {
@@ -179,33 +169,6 @@ impl Vm {
         }
         self.set_item_in_registers(object, key, value)?;
         Ok(object)
-    }
-
-    /// Searches for an exact string or a small integer without running any Python code.
-    fn find_key(&self, dict: &Dict, key: Value) -> Found {
-        let text = self.heap.str_exact(key);
-        let hash = match (text, key.as_small_int()) {
-            (Some(text), _) => text.hash(),
-            // A small integer is its own hash.
-            (None, Some(number)) => avoid_minus_one(number),
-            (None, None) => return Found::Unknown,
-        };
-        let mut search = Search::new();
-        while let Some((index, candidate)) = dict.table.candidate(hash, &mut search) {
-            if candidate == key {
-                return Found::Entry(index);
-            }
-            let other = self.heap.str_exact(candidate);
-            match (text, other) {
-                (Some(text), Some(other)) if text.as_str() == other.as_str() => {
-                    return Found::Entry(index);
-                }
-                (Some(_), Some(_)) => {}
-                // It can be `1.0`, `True` or an object with an `__eq__` of its own.
-                _ => return Found::Unknown,
-            }
-        }
-        Found::Missing(hash)
     }
 }
 

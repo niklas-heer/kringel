@@ -5,6 +5,7 @@ use std::cell::RefCell;
 
 use super::*;
 use crate::heap::{Dict, IteratorState, Set};
+use crate::types::dict::{Found, find_simple};
 use crate::types::{Comparison, Operator, dict, set};
 
 fn call_method(vm: &mut Vm, object: Value, name: &str, arguments: &[Value]) -> Value {
@@ -907,4 +908,66 @@ fn the_text_of_a_changing_dictionary_loses_nothing() {
         }
     }
     assert!(errors > 0);
+}
+
+/// A string and an integer can have the same hash, and so do -1 and -2. They are never equal.
+#[test]
+fn the_simple_search_knows_all_strings_and_small_integers() {
+    const TEXT: &str = "k75273";
+    const HASH: i64 = -22_642_489_471_783;
+    let (mut vm, _) = new_vm(false);
+    let vm = &mut vm;
+    let text = vm.heap.alloc_str(TEXT).unwrap();
+    assert_eq!(
+        vm.hash(text).unwrap(),
+        HASH,
+        "the test needs another string"
+    );
+    let same_text = vm.heap.alloc_str(TEXT).unwrap();
+    for (first, second, hash) in [
+        (int(-1), int(-2), -2),
+        (int(-2), int(-1), -2),
+        (int(HASH), text, HASH),
+        (text, int(HASH), HASH),
+    ] {
+        // More than 8 entries make another kind of table.
+        for others in [0, 20] {
+            let owner = dict_of(vm, 0..others);
+            let start = usize::try_from(others).unwrap();
+            let search = |vm: &Vm, key: Value| {
+                let table = &vm.object::<Dict>(owner).unwrap().table;
+                find_simple(&vm.heap, table, key)
+            };
+            dict::set_item(vm, owner, first, int(1)).unwrap();
+            assert_eq!(search(vm, first), Found::Entry(start));
+            assert_eq!(search(vm, second), Found::Missing(hash));
+            dict::set_item(vm, owner, second, int(2)).unwrap();
+            assert_eq!(search(vm, second), Found::Entry(start.strict_add(1)));
+        }
+    }
+    let owner = dict_of(vm, []);
+    dict::set_item(vm, owner, int(HASH), int(1)).unwrap();
+    dict::set_item(vm, owner, text, int(2)).unwrap();
+    let table = &vm.object::<Dict>(owner).unwrap().table;
+    assert_eq!(find_simple(&vm.heap, table, same_text), Found::Entry(1));
+}
+
+/// These can equal an integer or a string, and only the full comparison knows it.
+#[test]
+fn the_simple_search_leaves_other_keys_to_the_full_one() {
+    let (mut vm, _) = new_vm(false);
+    let vm = &mut vm;
+    let one = Value::float(1.0);
+    for (present, key) in [
+        (Value::TRUE, int(1)),
+        (one, int(1)),
+        (int(1), Value::TRUE),
+        (int(1), one),
+    ] {
+        let owner = dict_of(vm, []);
+        dict::set_item(vm, owner, present, int(5)).unwrap();
+        let table = &vm.object::<Dict>(owner).unwrap().table;
+        assert_eq!(find_simple(&vm.heap, table, key), Found::Unknown);
+        assert_eq!(dict::get(vm, owner, key).unwrap(), Some(int(5)));
+    }
 }
