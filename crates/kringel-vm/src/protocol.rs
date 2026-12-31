@@ -120,6 +120,7 @@ impl Vm {
             TypeId::NONE => Ok(false),
             TypeId::BOOL | TypeId::INT => Ok(int::is_nonzero(self, value)),
             TypeId::FLOAT => Ok(self.as_float(value).is_none_or(|number| number != 0.0)),
+            TypeId::RANGE => range::is_nonempty(self, value),
             _ => {
                 let length = self.built_in_len(id, value)?;
                 Ok(length.is_none_or(|length| length > 0))
