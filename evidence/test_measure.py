@@ -1,5 +1,6 @@
 """Tests for measure.py and benchmark.py, with made-up results and made-up engines."""
 import contextlib
+import hashlib
 import io
 import json
 import shlex
@@ -141,11 +142,32 @@ class Waiting(unittest.TestCase):
         self.assertIs(found, GOOD)
         self.assertEqual((tries, now), (3, 2 * measure.CHECK_EVERY))
 
+    def test_a_run_that_ends_busy_does_not_count(self):
+        ended_busy = GOOD | {"busy": True, "load_average_at_end": 9.0, "cores": 12}
+        found, tries, _ = self.wait([ended_busy, GOOD], 60)
+        self.assertIs(found, GOOD)
+        self.assertEqual(tries, 2)
+
     def test_gives_up_when_the_time_is_over(self):
         busy = {"busy": True, "load_average": 30.0, "cores": 12}
         found, _, now = self.wait([busy], 60)
         self.assertIsNone(found)
         self.assertEqual(now, 60)
+
+
+def digest(text):
+    return hashlib.sha256(text.encode()).hexdigest()
+
+
+HOST_PROGRAM = Path(measure.__file__).parent / "embedders/pocketpy.c"
+# What build_pocketpy.sh writes for the made-up program of call_main().
+RECORD = f"""\
+flags: -O2 -DNDEBUG -std=c11
+pocketpy.c: 195e4401002afd4ff15d8ece0632bfc6695079e9813baf26f4842b7b8ac3bdd2
+pocketpy.h: 4a761b5891bcdb88a4caba735e05a830ea7db1579e5facd398c155796a0e80a4
+host program: {digest(HOST_PROGRAM.read_text())}
+program: {digest("pocketpy")}
+"""
 
 
 class Saving(unittest.TestCase):
@@ -180,20 +202,67 @@ class Saving(unittest.TestCase):
         self.assertEqual(saved.runs, [])
         self.assertFalse(self.file.exists())
 
-    def call_main(self, *more, **replaced):
+    def call_main(self, *more, record=RECORD, **replaced):
         """Call main() with made-up programs and return its exit code."""
         arguments = ["measure.py", "--runs", str(self.file)]
         for name in measure.BUILT:
             path = self.folder / name
             path.write_text(name)
             arguments += [f"--{name}", str(path)]
+        if record is not None:
+            (self.folder / "pocketpy.build").write_text(record)
         arguments += more
         with (
             mock.patch("sys.argv", arguments),
             mock.patch.multiple(measure, **replaced),
             contextlib.redirect_stdout(io.StringIO()),
+            contextlib.redirect_stderr(io.StringIO()),
         ):
             return measure.main()
+
+    def test_the_exit_code_says_stop(self):
+        run_benchmark = mock.Mock(return_value=BAD)
+        self.assertEqual(self.call_main(run_benchmark=run_benchmark), 4)
+        self.assertEqual(run_benchmark.call_count, 3)
+
+    def test_the_exit_code_says_that_the_machine_was_never_quiet(self):
+        busy = mock.Mock(return_value={"busy": True, "load_average": 30.0, "cores": 12})
+        self.assertEqual(self.call_main("--wait", "0", run_benchmark=busy), 3)
+
+    def test_the_size_is_that_of_the_runner(self):
+        without_size = {name: value for name, value in GOOD.items() if name != "size"}
+        self.call_main(run_benchmark=mock.Mock(return_value=without_size))
+        [entry] = json.loads(self.file.read_text())
+        self.assertEqual([saved["size"] for saved in entry["runs"]], [len("runner")] * 3)
+
+    def test_a_build_that_changes_during_a_run_decides_nothing(self):
+        for name in measure.BUILT:
+            with self.subTest(changed=name):
+
+                def change(_, name=name):
+                    (self.folder / name).write_text("changed")
+                    return GOOD
+
+                with self.assertRaisesRegex(measure.MeasurementError, "changed during the run"):
+                    self.call_main(run_benchmark=change)
+                self.assertFalse(self.file.exists())
+
+    def test_an_unknown_or_different_pocketpy_decides_nothing(self):
+        records = {
+            "missing": None,
+            "empty": "",
+            "without -DNDEBUG": RECORD.replace(" -DNDEBUG", ""),
+            "of another program": RECORD.replace(digest("pocketpy"), digest("older")),
+            "of other sources": RECORD.replace("pocketpy.c: 195e", "pocketpy.c: 0000"),
+            "of another host program": RECORD.replace("host program: ", "host program: 0"),
+        }
+        for name, record in records.items():
+            with self.subTest(record=name):
+                self.assertNotEqual(record, RECORD)
+                run_benchmark = mock.Mock(return_value=GOOD)
+                with self.assertRaisesRegex(measure.MeasurementError, "build-pocketpy"):
+                    self.call_main(record=record, run_benchmark=run_benchmark)
+                run_benchmark.assert_not_called()
 
     def test_a_run_is_saved_before_it_is_printed(self):
         run_benchmark = mock.Mock(return_value=GOOD)
@@ -221,9 +290,28 @@ class Saving(unittest.TestCase):
         paths = {name: self.folder / name for name in measure.BUILT}
         for path in paths.values():
             path.write_text("")
-        names = measure.fingerprints(mock.Mock(**paths)).keys()
-        for name in ["runner", "benchmark.py", "benchmarks/hello.py", "benchmarks/churn.py"]:
-            self.assertIn(name, names)
+        self.assertEqual(
+            set(measure.fingerprints(mock.Mock(**paths))),
+            {"pocketpy", "runner", "compiler", "benchmark.py"}
+            | {f"benchmarks/{program}.py" for program in POCKETPY},
+        )
+
+    def test_the_benchmark_gets_the_runner_and_refuses_a_busy_machine(self):
+        paths = {name: Path(f"/a folder/{name}") for name in measure.BUILT}
+        process = mock.Mock(stdout='{"busy": true}')
+        with mock.patch.object(measure.subprocess, "run", return_value=process) as start:
+            self.assertEqual(measure.run_benchmark(mock.Mock(**paths)), {"busy": True})
+        self.assertEqual(
+            start.call_args.args[0],
+            [
+                sys.executable,
+                str(Path(benchmark.__file__).resolve()),
+                "--require-idle",
+                "--json",
+                "pocketpy='/a folder/pocketpy'",
+                "kringel='/a folder/runner'|'/a folder/compiler' compile {source} {output}",
+            ],
+        )
 
 
 # Stands in for `/usr/bin/time -l -o FILE COMMAND`, which only macOS has.
@@ -280,6 +368,22 @@ class Engines(unittest.TestCase):
         with self.assertRaises(measure.MeasurementError):
             self.count(sys.executable, "import sys; sys.exit(125)")
 
+    def time_engine(self, engine):
+        return benchmark.measure("hello", {"engine": engine}, self.folder)["engine"]
+
+    def test_the_benchmark_accepts_only_the_right_result(self):
+        self.assertIsNotNone(self.time_engine(sys.executable))
+        self.assertIsNone(self.time_engine(self.script("wrong.py", "print('something else')")))
+        right_then_fails = self.script("fails.py", "print('hi'); raise SystemExit(1)")
+        self.assertIsNone(self.time_engine(right_then_fails))
+
+    def test_a_program_that_never_ends_has_failed(self):
+        endless = self.script("endless.py", "print('hi', flush=True)\nwhile True: pass")
+        with mock.patch.object(benchmark, "MAX_SECONDS", 0.3):
+            self.assertIsNone(self.time_engine(endless))
+            silent = self.script("silent.py", "while True: pass")
+            self.assertIsNone(self.time_engine(f"{sys.executable}|{silent}"))
+
     def test_a_program_that_does_not_compile_has_failed(self):
         compiler = self.script("compiler.py", "raise SystemExit(1)")
         engine = f"{sys.executable}|{compiler} {{source}} {{output}}"
@@ -287,6 +391,36 @@ class Engines(unittest.TestCase):
         self.assertEqual(
             benchmark.measure("hello", {"engine": engine}, self.folder), {"engine": None}
         )
+
+
+class Load(unittest.TestCase):
+    """12 cores, so the limit is 6 at the start and 7 at the end."""
+
+    def report(self, *loads):
+        output = io.StringIO()
+        with (
+            mock.patch("sys.argv", ["benchmark.py", "--require-idle", "--json", "one=one"]),
+            mock.patch.object(benchmark.os, "cpu_count", return_value=12),
+            mock.patch.object(benchmark.os, "getloadavg", side_effect=[(n, 0, 0) for n in loads]),
+            mock.patch.object(benchmark, "measure", return_value={"one": None}),
+            contextlib.redirect_stdout(output),
+            contextlib.suppress(SystemExit),
+        ):
+            benchmark.main()
+        return json.loads(output.getvalue())
+
+    def test_a_quiet_machine_may_have_the_load_of_the_benchmark_at_the_end(self):
+        self.assertFalse(self.report(6.0, 7.0)["busy"])
+
+    def test_nothing_is_measured_on_a_busy_machine(self):
+        report = self.report(6.1)
+        self.assertTrue(report["busy"])
+        self.assertNotIn("programs", report)
+
+    def test_a_run_that_ends_busy_says_so(self):
+        report = self.report(2.0, 7.1)
+        self.assertTrue(report["busy"])
+        self.assertEqual(report["load_average_at_end"], 7.1)
 
 
 if __name__ == "__main__":

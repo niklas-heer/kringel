@@ -11,7 +11,11 @@ python3.12 evidence/benchmark.py one=./engine two=./other
 
 - `--programs hello,fib` measures only the named programs.
 - `--json` prints one JSON object with unrounded numbers instead of the table.
-- `--require-idle` refuses to run if the load average is above half the number of cores.
+- `--require-idle` refuses to run if the load average is above half the number of cores. It checks again at the end, with a limit that is 1 higher.
+
+A program that needs more than 10 seconds counts as failed. The slowest one needs 0.13 seconds in PocketPy on a busy Mac.
+
+The limit at the end is higher because the benchmark itself adds load. It runs one program at a time, so it adds at most 1. The load average covers about the last minute, and a run is shorter than that. So a short burst of other work can still go unnoticed.
 
 ## Comparing Kringel with PocketPy
 
@@ -22,7 +26,7 @@ mise run build-pocketpy
 mise run measure
 ```
 
-The first command needs a C compiler, but only for PocketPy. The second measures all seven programs on a quiet machine and waits up to nine minutes for one. The same build must pass three runs in a row within five.
+The first command needs a C compiler, but only for PocketPy. The second measures all seven programs on a quiet machine and waits up to nine minutes for one. A run that ends on a busy machine does not count. The same build must pass three runs in a row within five.
 
 | | Limit |
 |---|---|
@@ -52,7 +56,9 @@ The [step 1 result](step-1-results.md) and its [runs](step-1-runs.json) come fro
 c4590f6679b68409ccbc37a014185f711e9ebec2cfc777e328eb605482989165
 ```
 
-Another compiler version may give another file. These are the numbers of this build, counted with `--instructions`:
+The script also writes `pocketpy.build` next to the program, with the flags and the SHA-256 of the sources and of the program. `measure.py` decides nothing if this file is missing or does not match. With `--instructions` it only prints a warning.
+
+Another compiler version may give another program. These are the numbers of this build, counted with `--instructions`:
 
 | | Million instructions | Peak memory in MB |
 |---|---:|---:|

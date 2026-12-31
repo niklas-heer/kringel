@@ -9,42 +9,60 @@ needs a compile command too, which is not timed:
     'kringel=./kringel-run|./kringel compile {source} {output}'
 
 Prints the median wall time in milliseconds, including process startup, and
-the peak memory in MB. --require-idle refuses to run on a busy machine.
+the peak memory in MB. A program that needs more than 10 seconds has failed.
+
+--require-idle refuses to run if the load average is above half the number of
+cores. It also looks at the load at the end, and then the limit is 1 higher:
+the benchmark runs one program at a time, so it adds at most 1 itself. If the
+load is above that, the numbers do not count.
 
 --programs takes names separated by commas and leaves out all others. --json
 prints one JSON object with unrounded numbers instead of the table. In it, null
-means that the program did not compile, failed or printed something else than
-CPython.
+means that the program did not compile, failed, took too long or printed
+something else than CPython. "busy": true means that nothing may be decided.
 """
 import argparse
 import json
 import os
 import shlex
+import signal
 import statistics
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
 
 PROGRAMS = {
     "hello": 31, "fib": 9, "loop": 9, "containers": 9, "methods": 9, "strings": 9, "churn": 9,
 }
+# The slowest program needs 0.13 seconds in PocketPy on a busy Mac. A correct
+# engine is far below this limit, and an endless loop still ends.
+MAX_SECONDS = 10
 MEMORY_UNIT = 1 if sys.platform == "darwin" else 1024
 
 
 def compile_program(command, source, output):
     """Return whether the program compiled. The compiler itself says why not."""
     parts = [part.format(source=source, output=output) for part in shlex.split(command)]
-    return subprocess.run(parts, check=False).returncode == 0
+    try:
+        return subprocess.run(parts, check=False, timeout=MAX_SECONDS).returncode == 0
+    except subprocess.TimeoutExpired:
+        return False
 
 
 def launch(command):
+    """Return the milliseconds, the peak memory and the output, or None if it failed."""
     with tempfile.TemporaryFile() as output:
         start = time.perf_counter()
         process = subprocess.Popen(command, stdout=output, stderr=subprocess.DEVNULL)
+        # process.kill() would collect the exit status that wait4 needs.
+        limit = threading.Timer(MAX_SECONDS, os.kill, [process.pid, signal.SIGKILL])
+        limit.start()
         _, status, usage = os.wait4(process.pid, 0)
         elapsed = (time.perf_counter() - start) * 1000
+        limit.cancel()
         process.returncode = os.waitstatus_to_exitcode(status)
         output.seek(0)
         text = output.read() if process.returncode == 0 else None
@@ -99,15 +117,18 @@ def measure(program, engines, folder):
     commands, expected = prepare(program, engines, folder)
     results = {name: [] for name, command in commands.items() if command}
     for _ in range(PROGRAMS[program] + 1):
-        for name in results:
-            results[name].append(launch(commands[name]))
+        for name in list(results):
+            elapsed, peak, text = launch(commands[name])
+            if text == expected:
+                results[name].append((elapsed, peak))
+            else:
+                # One failure is enough. Do not wait for the time limit again.
+                del results[name]
     measured = dict.fromkeys(engines)
-    for name in results:
-        if any(text != expected for _, _, text in results[name]):
-            continue
+    for name, starts in results.items():
         measured[name] = {
-            "milliseconds": statistics.median(elapsed for elapsed, _, _ in results[name][1:]),
-            "peak_megabytes": max(peak for _, peak, _ in results[name]),
+            "milliseconds": statistics.median(elapsed for elapsed, _ in starts[1:]),
+            "peak_megabytes": max(peak for _, peak in starts),
         }
     return measured
 
@@ -122,7 +143,8 @@ def main():
     options = parse_arguments()
     engines = options.engines
     load = os.getloadavg()[0]
-    busy = options.require_idle and load > os.cpu_count() / 2
+    limit = os.cpu_count() / 2
+    busy = options.require_idle and load > limit
     report = {"load_average": load, "cores": os.cpu_count(), "busy": busy}
     if not options.json:
         print(f"load average {load:.1f} on {os.cpu_count()} cores")
@@ -140,8 +162,13 @@ def main():
             if not options.json:
                 cells = "".join(table_cell(result).rjust(18) for result in measured.values())
                 print(program.ljust(12) + cells, flush=True)
+    load = os.getloadavg()[0]
+    report["load_average_at_end"] = load
+    report["busy"] = options.require_idle and load > limit + 1
     if options.json:
         print(json.dumps(report))
+    if report["busy"]:
+        sys.exit(f"the machine became too busy: load average {load:.1f} at the end")
 
 
 if __name__ == "__main__":

@@ -8,8 +8,12 @@ One run measures all seven programs with benchmark.py --require-idle. The same
 build must pass three runs in a row within five. The limits cover the size of
 the runner, and the time and the peak memory of every program.
 
-On a busy machine nothing is measured, and that does not count as a run. The
-script then tries again every few seconds, for at most --wait seconds in total.
+A run on a busy machine does not count, whether the machine was busy at the start
+or became busy until the end. The script then tries again every few seconds, for
+at most --wait seconds in total.
+
+PocketPy must come from build_pocketpy.sh. The script checks the record that it
+leaves next to the program, and decides nothing without it.
 
 Every run is kept in the --runs file, separately for each build. A build here is
 the three programs together with benchmark.py and the benchmarks. A later call
@@ -59,6 +63,14 @@ MAX_MEMORY_RATIO = 1.5
 
 RUNS = 5
 GOOD_RUNS_IN_A_ROW = 3
+
+# What build_pocketpy.sh must have recorded. A program built without -DNDEBUG is
+# slower, so comparing with it would favor Kringel.
+POCKETPY_BUILD = {
+    "flags": "-O2 -DNDEBUG -std=c11",
+    "pocketpy.c": "195e4401002afd4ff15d8ece0632bfc6695079e9813baf26f4842b7b8ac3bdd2",
+    "pocketpy.h": "4a761b5891bcdb88a4caba735e05a830ea7db1579e5facd398c155796a0e80a4",
+}
 
 TIME = ["/usr/bin/time", "-l"]
 COUNTED_STARTS = 3
@@ -138,7 +150,10 @@ def wait_for_run(measure, deadline, clock=time.monotonic, sleep=time.sleep, say=
         result = measure()
         if not result.get("busy"):
             return result
-        load = result["load_average"]
+        # The end is missing if the machine was already busy at the start.
+        load = result.get("load_average_at_end", result["load_average"])
+        if "load_average_at_end" in result:
+            say(f"a run does not count: load average {load:.1f} at its end")
         lowest = load if lowest is None else min(lowest, load)
         now = clock()
         if now >= deadline:
@@ -234,12 +249,34 @@ def print_counts(options):
             print(row, flush=True)
 
 
+def sha256(file):
+    return hashlib.sha256(file.read_bytes()).hexdigest()
+
+
+def check_pocketpy(program):
+    """Raise an error unless build_pocketpy.sh built this program from the expected sources."""
+    record = program.with_name(program.name + ".build")
+    again = "run `mise run build-pocketpy` again"
+    if not record.is_file():
+        raise MeasurementError(f"{record} is missing, so the build is unknown; {again}")
+    recorded = dict(line.partition(": ")[::2] for line in record.read_text().splitlines())
+    expected = POCKETPY_BUILD | {
+        "host program": sha256(EVIDENCE / "embedders/pocketpy.c"),
+        "program": sha256(program),
+    }
+    for name, value in expected.items():
+        if recorded.get(name) != value:
+            raise MeasurementError(
+                f"{record} has {recorded.get(name)!r} for {name!r}, not {value!r}; {again}"
+            )
+
+
 def fingerprints(options):
     """Return the SHA-256 of every file that the numbers depend on."""
     files = {name: getattr(options, name) for name in BUILT}
     benchmarks = [f"benchmarks/{program}.py" for program in benchmark.PROGRAMS]
     files |= {name: EVIDENCE / name for name in ["benchmark.py", *benchmarks]}
-    return {name: hashlib.sha256(file.read_bytes()).hexdigest() for name, file in files.items()}
+    return {name: sha256(file) for name, file in files.items()}
 
 
 class SavedRuns:
@@ -295,8 +332,13 @@ def parse_arguments():
 def main():
     options = parse_arguments()
     if options.instructions:
+        try:
+            check_pocketpy(options.pocketpy)
+        except MeasurementError as error:
+            print(f"warning: {error}", file=sys.stderr)
         print_counts(options)
         return 0
+    check_pocketpy(options.pocketpy)
     build = fingerprints(options)
     size = options.runner.stat().st_size
     for name, fingerprint in build.items():
