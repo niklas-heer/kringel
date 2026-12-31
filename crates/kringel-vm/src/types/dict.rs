@@ -244,30 +244,52 @@ pub enum Found {
 }
 
 /// Searches for an exact string or a small integer without running any Python code.
-#[inline]
+///
+/// The search for an integer calls no other function, which makes it faster.
 pub fn find_simple<V: Copy>(heap: &Heap, table: &Table<V>, key: Value) -> Found {
-    let text = heap.str_exact(key);
-    let hash = match (text, key.as_small_int()) {
-        (Some(text), _) => text.hash(),
-        // A small integer is its own hash.
-        (None, Some(number)) => avoid_minus_one(number),
-        (None, None) => return Found::Unknown,
+    let Some(number) = key.as_small_int() else {
+        return find_text(heap, table, key);
     };
+    // A small integer is its own hash.
+    let hash = avoid_minus_one(number);
+    let mut search = Search::new();
+    while let Some((index, candidate)) = table.candidate(hash, &mut search) {
+        if candidate == key {
+            return Found::Entry(index);
+        }
+        if !is_simple(heap, candidate) {
+            return Found::Unknown;
+        }
+    }
+    Found::Missing(hash)
+}
+
+#[inline(never)]
+fn find_text<V: Copy>(heap: &Heap, table: &Table<V>, key: Value) -> Found {
+    let Some(text) = heap.str_exact(key) else {
+        return Found::Unknown;
+    };
+    let hash = text.hash();
     let mut search = Search::new();
     while let Some((index, candidate)) = table.candidate(hash, &mut search) {
         if candidate == key {
             return Found::Entry(index);
         }
         if let Some(other) = heap.str_exact(candidate) {
-            if text.is_some_and(|text| text.as_str() == other.as_str()) {
+            if text.as_str() == other.as_str() {
                 return Found::Entry(index);
             }
-        } else if candidate.as_small_int().is_none() {
-            // It can be `1.0`, `True` or an object with an `__eq__` of its own.
+        } else if !is_simple(heap, candidate) {
             return Found::Unknown;
         }
     }
     Found::Missing(hash)
+}
+
+/// Whether this is an exact string or a small integer. Others can equal one of these, such as
+/// `1.0`, `True` or an object with an `__eq__` of its own.
+fn is_simple(heap: &Heap, key: Value) -> bool {
+    key.as_small_int().is_some() || heap.str_exact(key).is_some()
 }
 
 /// Returns the position of a key. `hash` is the hash of `key`.
@@ -281,6 +303,19 @@ pub fn find<T: Hashed>(
     key: Value,
 ) -> Result<Option<usize>, Raised> {
     search::<T>(vm, owner, hash, key, false)
+}
+
+/// Like [`find`], but it also computes the hash if it needs one.
+#[inline(never)]
+fn find_key(vm: &mut Vm, dict: Value, key: Value) -> Result<Option<usize>, Raised> {
+    match find_simple(&vm.heap, &vm.object::<Dict>(dict)?.table, key) {
+        Found::Entry(index) => Ok(Some(index)),
+        Found::Missing(_) => Ok(None),
+        Found::Unknown => {
+            let hash = vm.hash(key)?;
+            find::<Dict>(vm, dict, hash, key)
+        }
+    }
 }
 
 /// Like [`find`]. With `trusts_equal`, the position can be outdated: it only says that an
@@ -539,8 +574,7 @@ pub fn new(vm: &Vm) -> Value {
 
 /// `dict.get(key)`, but `None` means that the key is missing. No subclass can change this.
 pub fn get(vm: &mut Vm, dict: Value, key: Value) -> Result<Option<Value>, Raised> {
-    let hash = vm.hash(key)?;
-    let index = find::<Dict>(vm, dict, hash, key)?;
+    let index = find_key(vm, dict, key)?;
     let table = &vm.object::<Dict>(dict)?.table;
     let entry = index.and_then(|index| table.entry(index));
     Ok(entry.map(|(_, _, value)| value))
@@ -558,8 +592,10 @@ pub fn insert(vm: &mut Vm, dict: Value, key: Value, value: Value) -> Result<Opti
 /// `del dict[key]`, which returns the old value, or `None` if the key is missing. No
 /// subclass can change this.
 pub fn remove(vm: &mut Vm, dict: Value, key: Value) -> Result<Option<Value>, Raised> {
-    let hash = vm.hash(key)?;
-    remove_entry::<Dict>(vm, dict, hash, key)
+    let index = find_key(vm, dict, key)?;
+    let table = &mut vm.object_mut::<Dict>(dict)?.table;
+    let removed = index.and_then(|index| table.remove(index));
+    Ok(removed.map(|(_, value)| value))
 }
 
 /// `dict.copy()`. It reads a subclass with its own `__iter__` like any other mapping, unless
@@ -833,6 +869,12 @@ fn pop_item(vm: &mut Vm, args: Args) -> Result<Value, Raised> {
 /// `dict.setdefault`
 fn set_default(vm: &mut Vm, args: Args) -> Result<Value, Raised> {
     let (dict, key) = (args.receiver(vm), args.required(vm, 1));
+    let table = &vm.object::<Dict>(dict)?.table;
+    if let Found::Entry(index) = find_simple(&vm.heap, table, key)
+        && let Some((_, _, value)) = table.entry(index)
+    {
+        return Ok(value);
+    }
     let hash = vm.hash(key)?;
     let index = find::<Dict>(vm, dict, hash, key)?;
     let table = &vm.object::<Dict>(dict)?.table;
@@ -1132,8 +1174,7 @@ fn write_entries(vm: &mut Vm, text: &mut TextBuilder, dict: Value) -> Result<(),
 }
 
 pub fn contains(vm: &mut Vm, dict: Value, key: Value) -> Result<bool, Raised> {
-    let hash = vm.hash(key)?;
-    Ok(find::<Dict>(vm, dict, hash, key)?.is_some())
+    Ok(find_key(vm, dict, key)?.is_some())
 }
 
 pub fn get_item(vm: &mut Vm, dict: Value, key: Value) -> Result<Value, Raised> {

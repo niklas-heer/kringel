@@ -7,8 +7,8 @@ use crate::heap::{Dict, IteratorObject, IteratorState, Set, TypeId};
 use crate::native::{Args, NativeSpec, Parameters};
 use crate::table::Table;
 use crate::types::dict::{
-    self, check_moves, each_entry, each_entry_once, each_item, find, insert_entry, next_entry,
-    remove_entry,
+    self, Found, check_moves, each_entry, each_entry_once, each_item, find, find_simple,
+    insert_entry, next_entry, remove_entry,
 };
 use crate::types::iterators::{SIZE_CHANGED, to_u32, to_usize};
 use crate::types::str::{TextBuilder, repr_with};
@@ -711,6 +711,11 @@ pub fn contains(vm: &mut Vm, set: Value, item: Value) -> Result<bool, Raised> {
 ///
 /// An item that is a `set` has no hash. It stands for the frozenset with the same items.
 pub fn find_item(vm: &mut Vm, set: Value, item: Value) -> Result<Option<usize>, Raised> {
+    match find_simple(&vm.heap, &vm.object::<Set>(set)?.table, item) {
+        Found::Entry(index) => return Ok(Some(index)),
+        Found::Missing(_) => return Ok(None),
+        Found::Unknown => {}
+    }
     let hash = match vm.hash(item) {
         Ok(hash) => hash,
         Err(raised) => {

@@ -989,3 +989,38 @@ for group in groups:
                 print(d.setdefault(first, "c"), d.setdefault(second, "c"))
                 print(d.pop(second), d.pop(first, "gone"), len(d))
                 print(d.setdefault(first, "c"), len(d))
+# ---
+# `get` in all the ways to call it.
+class D(dict):
+    def __getitem__(self, key):
+        return "own"
+
+    def __missing__(self, key):
+        return "missing"
+
+d = {1: "a", "b": None, None: 3, (1, 2): 4, 1.5: 5}
+for key in [1, True, 1.0, "b", "c", None, (1, 2), 1.5, 2**70, -1]:
+    print(d.get(key), d.get(key, "no"), dict.get(d, key, "no"), D(d).get(key), D(d).get(key, "no"))
+get = d.get
+print(get(1), get(7), get(7, 8), get(*[7, 9]), {}.get(1), {}.get("a", d) is d)
+# ---
+# raises: TypeError
+{}.get([])
+# ---
+# raises: TypeError
+{1: 2}.get([], 3)
+# ---
+# raises: TypeError
+{}.get()
+# ---
+# raises: TypeError
+{}.get(1, 2, 3)
+# ---
+# raises: TypeError
+dict.get([1], 0)
+# ---
+# raises: TypeError
+dict.get(5, 0, 1)
+# ---
+# raises: TypeError
+{}.get(1, default=2)
