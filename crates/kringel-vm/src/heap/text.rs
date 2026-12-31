@@ -17,8 +17,8 @@ use std::cell::Cell;
 use std::ptr;
 
 use super::objects::Attributes;
-use super::{HAS_ATTRIBUTES, Header, Heap, Kind, TypeId, memory_error};
-use crate::error::Raised;
+use super::{HAS_ATTRIBUTES, Header, Heap, Kind, TypeId, memory_error, type_matches_kind};
+use crate::error::{ErrorKind, Raised};
 use crate::types::shape::ShapeId;
 use crate::value::{MIN_ALIGNMENT, Value};
 
@@ -183,6 +183,33 @@ pub(super) unsafe fn offset_of_attributes(object: *mut Header) -> usize {
     attributes_offset(unsafe { text_bytes(object) })
 }
 
+#[cold]
+fn invalid_str_type() -> Raised {
+    Raised::new(ErrorKind::TypeError, "invalid type id for str")
+}
+
+/// Builds a `&Str` view from a live string header pointer.
+///
+/// # Safety
+///
+/// `object` must point to a live object of [`Kind::Str`] that stays alive for `'a`.
+#[inline]
+unsafe fn as_str_ref<'a>(object: *mut Header) -> &'a Str {
+    // SAFETY: By caller contract this is a live string.
+    let bytes = unsafe { text_bytes(object) };
+    // SAFETY: A `Str` starts right after the header.
+    let start = unsafe { object.add(1) }.cast::<u8>();
+    // The cast keeps the length, which belongs to `Str::text` then.
+    #[allow(
+        clippy::as_conversions,
+        reason = "only `as` can turn a slice into another type with a length"
+    )]
+    let text = ptr::slice_from_raw_parts(start, bytes) as *const Str;
+    // SAFETY: `Str` has the same fields at the same places as the rest of a `Prefix`
+    // with the text after it, and `alloc_text` initialized them.
+    unsafe { &*text }
+}
+
 impl Heap {
     /// Copies `text` to the heap.
     ///
@@ -206,6 +233,9 @@ impl Heap {
         type_id: TypeId,
         root_shape: ShapeId,
     ) -> Result<Value, Raised> {
+        if !type_matches_kind(type_id, Kind::Str) {
+            return Err(invalid_str_type());
+        }
         self.alloc_text(&[text], type_id, Some(root_shape))
     }
 
@@ -283,20 +313,26 @@ impl Heap {
     #[inline]
     pub fn str(&self, value: Value) -> Option<&Str> {
         let object = self.find(value, Kind::Str)?;
-        // SAFETY: By rule 2 this is a live string.
-        let bytes = unsafe { text_bytes(object) };
-        // SAFETY: A `Str` starts right after the header.
-        let start = unsafe { object.add(1) }.cast::<u8>();
-        // The cast keeps the length, which belongs to `Str::text` then.
-        #[allow(
-            clippy::as_conversions,
-            reason = "only `as` can turn a slice into another type with a length"
-        )]
-        let text = ptr::slice_from_raw_parts(start, bytes) as *const Str;
-        // SAFETY: `Str` has the same fields at the same places as the rest of a
-        // `Prefix` with the text after it, and `alloc_text` has initialized them. By
-        // rule 4 the object stays alive while the result borrows the heap.
-        Some(unsafe { &*text })
+        // SAFETY: By rule 2 this is a live string, and by rule 4 it stays alive while
+        // the result borrows the heap.
+        Some(unsafe { as_str_ref(object) })
+    }
+
+    /// Returns the string if `value` is an exact `str` (not a subclass).
+    #[inline]
+    #[allow(
+        clippy::unused_self,
+        reason = "the borrow keeps the object alive, as rule 4 needs"
+    )]
+    pub fn str_exact(&self, value: Value) -> Option<&Str> {
+        let object = value.as_heap_pointer()?.cast::<Header>();
+        // SAFETY: The object is live by rule 2.
+        if unsafe { (*object).type_id } != TypeId::STR {
+            return None;
+        }
+        // SAFETY: By rule 6, `TypeId::STR` guarantees `Kind::Str`. By rule 4 the object
+        // stays alive while the result borrows the heap.
+        Some(unsafe { as_str_ref(object) })
     }
 }
 

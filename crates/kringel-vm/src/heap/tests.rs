@@ -624,6 +624,159 @@ fn type_id_raises_memory_error_at_65536() {
 }
 
 #[test]
+fn exact_accessors_match_only_exact_built_in_types() {
+    let (mut heap, _) = new_heap();
+    let exact_list = list(&heap, vec![Value::from_i32(1)]);
+    let sub_list = heap.alloc_subclass(
+        List {
+            items: vec![Value::from_i32(2)],
+            is_sorting: false,
+        },
+        CLASS.0,
+        CLASS.1,
+    );
+    let exact_str = heap.alloc_str("abc").unwrap();
+    let sub_str = heap.alloc_str_subclass("def", CLASS.0, CLASS.1).unwrap();
+    let exact_set = heap.alloc(Set {
+        table: Table::new(),
+    });
+    let frozen_set = heap.alloc_with_type(
+        Set {
+            table: Table::new(),
+        },
+        TypeId::FROZEN_SET,
+    );
+
+    assert_eq!(heap.get_exact::<List>(exact_list).unwrap().items.len(), 1);
+    assert!(heap.get_exact::<List>(sub_list).is_none());
+    assert!(heap.get_exact_mut::<List>(sub_list).is_none());
+    assert!(heap.get_exact::<List>(exact_str).is_none());
+    assert!(heap.get_exact::<List>(Value::NONE).is_none());
+    assert!(heap.get::<List>(sub_list).is_some());
+
+    heap.get_exact_mut::<List>(exact_list)
+        .unwrap()
+        .items
+        .push(Value::from_i32(3));
+    assert_eq!(heap.get_exact::<List>(exact_list).unwrap().items.len(), 2);
+
+    assert_eq!(heap.str_exact(exact_str).map(Str::as_str), Some("abc"));
+    assert!(heap.str_exact(sub_str).is_none());
+    assert!(heap.str_exact(exact_list).is_none());
+    assert!(heap.str_exact(Value::from_i32(7)).is_none());
+    assert_eq!(heap.str(sub_str).map(Str::as_str), Some("def"));
+
+    // `frozenset` shares `Kind::Set` with `set`, so `get` accepts both while `get_exact`
+    // accepts only exact `set`.
+    assert!(heap.get::<Set>(frozen_set).is_some());
+    assert!(heap.get_exact::<Set>(frozen_set).is_none());
+    assert!(heap.get_exact::<Set>(exact_set).is_some());
+
+    // Mismatched built-in type ids are rejected so rule 6 holds.
+    assert!(!type_matches_kind(TypeId::LIST, Kind::Instance));
+    assert!(!type_matches_kind(TypeId::NONE, Kind::Instance));
+    assert_eq!(
+        heap.alloc_str_subclass("x", TypeId::LIST, CLASS.1)
+            .unwrap_err()
+            .kind,
+        ErrorKind::TypeError
+    );
+    assert_eq!(
+        heap.alloc_tuple_subclass(&[], TypeId::LIST, CLASS.1)
+            .unwrap_err()
+            .kind,
+        ErrorKind::TypeError
+    );
+}
+
+#[test]
+fn cached_slot_helpers_work_and_stay_sound_on_bad_inputs() {
+    let (mut heap, _) = new_heap();
+    let mut shapes = Shapes::new();
+    let root = shapes.add_root();
+    let s1 = shapes.with_name(root, Symbol(0)).unwrap();
+    let s2 = shapes.with_name(s1, Symbol(1)).unwrap();
+    let s3 = shapes.with_name(s2, Symbol(2)).unwrap();
+    let s4 = shapes.with_name(s3, Symbol(3)).unwrap();
+    let s5 = shapes.with_name(s4, Symbol(4)).unwrap();
+
+    // Test both a plain instance and a subclass of a built-in type (`List`).
+    for object in [
+        heap.alloc_subclass(Instance {}, CLASS.0, root),
+        heap.alloc_subclass(
+            List {
+                items: vec![Value::TRUE],
+                is_sorting: false,
+            },
+            CLASS.0,
+            root,
+        ),
+    ] {
+        let transitions = [(root, s1), (s1, s2), (s2, s3), (s3, s4), (s4, s5)];
+        for (slot, (old, new)) in transitions.into_iter().enumerate() {
+            let val = Value::from_i32(i32::try_from(slot).unwrap());
+            assert_eq!(heap.push_cached_slot(object, old, new, val), Ok(true));
+            assert_eq!(heap.shape(object), new);
+            assert_eq!(heap.get_cached_slot(object, new, slot), Some(val));
+            assert_eq!(heap.bytes(), measured_bytes(&heap));
+        }
+
+        // Update both inline and overflow slots.
+        assert!(heap.set_cached_slot(object, s5, 0, Value::from_i32(100)));
+        assert!(heap.set_cached_slot(object, s5, 4, Value::from_i32(400)));
+        assert_eq!(
+            heap.get_cached_slot(object, s5, 0),
+            Some(Value::from_i32(100))
+        );
+        assert_eq!(
+            heap.get_cached_slot(object, s5, 4),
+            Some(Value::from_i32(400))
+        );
+
+        // Wrong shapes, IN_TABLE, and out-of-range slots must stay safe and report miss.
+        assert_eq!(heap.get_cached_slot(object, root, 0), None);
+        assert_eq!(heap.get_cached_slot(object, s5, 5), None);
+        assert_eq!(heap.get_cached_slot(object, s5, usize::MAX), None);
+        assert!(!heap.set_cached_slot(object, root, 0, Value::NONE));
+        assert!(!heap.set_cached_slot(object, s5, 5, Value::NONE));
+        assert!(!heap.set_cached_slot(object, s5, usize::MAX, Value::NONE));
+        assert_eq!(
+            heap.push_cached_slot(object, root, s1, Value::NONE),
+            Ok(false)
+        );
+        assert_eq!(
+            heap.push_cached_slot(object, s5, ShapeId::IN_TABLE, Value::NONE),
+            Ok(false)
+        );
+    }
+
+    // Built-in shapes and immediates have no attributes and must return miss cleanly.
+    let plain_list = list(&heap, vec![Value::NONE]);
+    let list_shape = ShapeId(u32::from(TypeId::LIST.0));
+    assert_eq!(heap.get_cached_slot(plain_list, list_shape, 0), None);
+    assert!(!heap.set_cached_slot(plain_list, list_shape, 0, Value::TRUE));
+    assert_eq!(
+        heap.push_cached_slot(plain_list, list_shape, s1, Value::TRUE),
+        Ok(false)
+    );
+    assert_eq!(heap.get_cached_slot(Value::NONE, ShapeId(1), 0), None);
+    assert!(!heap.set_cached_slot(Value::NONE, ShapeId(1), 0, Value::TRUE));
+    assert_eq!(
+        heap.push_cached_slot(Value::NONE, ShapeId(1), s1, Value::TRUE),
+        Ok(false)
+    );
+
+    // A table-backed instance with ShapeId::IN_TABLE must never be updated by cached slots.
+    let in_table = heap.alloc_subclass(Instance {}, CLASS.0, ShapeId::IN_TABLE);
+    assert_eq!(heap.get_cached_slot(in_table, ShapeId::IN_TABLE, 0), None);
+    assert!(!heap.set_cached_slot(in_table, ShapeId::IN_TABLE, 0, Value::TRUE));
+    assert_eq!(
+        heap.push_cached_slot(in_table, ShapeId::IN_TABLE, s1, Value::TRUE),
+        Ok(false)
+    );
+}
+
+#[test]
 fn heap_attr_helpers_update_shape_and_accounting() {
     let (mut heap, _) = new_heap();
     let mut shapes = Shapes::new();

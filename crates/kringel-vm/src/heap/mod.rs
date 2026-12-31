@@ -648,6 +648,10 @@ impl Heap {
     #[inline]
     pub fn alloc_with_type<T: HeapType>(&self, object: T, type_id: TypeId) -> Value {
         const { assert!(align_of::<Object<T>>() == MIN_ALIGNMENT) };
+        assert!(
+            type_matches_kind(type_id, T::KIND),
+            "built-in type id does not match object kind"
+        );
         let bytes = size_of::<Object<T>>().saturating_add(object.owned_bytes());
         let object = Object {
             header: self.new_header(type_id, ShapeId::of_type(type_id), T::KIND, 0),
@@ -670,6 +674,10 @@ impl Heap {
             assert!(align_of::<ObjectWithAttributes<T>>() == MIN_ALIGNMENT);
             assert!(offset_of!(ObjectWithAttributes<T>, attributes) == size_of::<Object<T>>());
         };
+        assert!(
+            type_matches_kind(type_id, T::KIND),
+            "built-in type id does not match object kind"
+        );
         let bytes = size_of::<ObjectWithAttributes<T>>().saturating_add(object.owned_bytes());
         let object = ObjectWithAttributes {
             object: Object {
@@ -792,6 +800,33 @@ impl Heap {
         Some(unsafe { &mut (*object).data })
     }
 
+    /// Returns the object if `value` is on the heap with exact Python type `T::TYPE`
+    /// (not a subclass). Checks only `Header::type_id`.
+    #[inline]
+    pub fn get_exact<T: HeapType>(&self, value: Value) -> Option<&T> {
+        let object = value.as_heap_pointer()?.cast::<Header>();
+        // SAFETY: The object is live by rule 2.
+        if unsafe { (*object).type_id } != T::TYPE {
+            return None;
+        }
+        // SAFETY: By rule 6, `T::TYPE` guarantees `T::KIND` and therefore data of type
+        // `T`. By rule 4 it stays alive while the result borrows the heap.
+        Some(unsafe { &(*object.cast::<Object<T>>()).data })
+    }
+
+    /// Like [`Heap::get_exact`], for mutation. Call [`Heap::grew`] after growing owned
+    /// memory.
+    #[inline]
+    pub fn get_exact_mut<T: HeapType>(&mut self, value: Value) -> Option<&mut T> {
+        let object = value.as_heap_pointer()?.cast::<Header>();
+        // SAFETY: The object is live by rule 2.
+        if unsafe { (*object).type_id } != T::TYPE {
+            return None;
+        }
+        // SAFETY: As in `get_exact`. By rule 4 there is no other reference to the object.
+        Some(unsafe { &mut (*object.cast::<Object<T>>()).data })
+    }
+
     /// Returns the attributes of an instance of a class. Other objects have none here, see
     /// [`Heap::shape`].
     #[inline]
@@ -874,6 +909,97 @@ impl Heap {
             self.grew(growth);
         }
         Ok(removed)
+    }
+
+    /// Reads a cached attribute slot if `value` has `shape`.
+    ///
+    /// Returns `None` on a shape miss, if `value` has no attributes, or if `slot` is
+    /// unset or out of range (including when `shape` is [`ShapeId::IN_TABLE`]). Sound
+    /// for any `shape` and `slot`.
+    #[inline]
+    pub fn get_cached_slot(&self, value: Value, shape: ShapeId, slot: usize) -> Option<Value> {
+        let object = value.as_heap_pointer()?.cast::<Header>();
+        // SAFETY: The object is live by rule 2.
+        if unsafe { (*object).shape } != shape {
+            return None;
+        }
+        // SAFETY: The object is live by rule 2.
+        let attributes = unsafe { attributes_of(object)? };
+        // SAFETY: By rule 4 the attributes stay alive while the heap is borrowed.
+        let found = unsafe { &*attributes }.slot(slot);
+        (found != Value::UNSET).then_some(found)
+    }
+
+    /// Writes a cached attribute slot if `value` has `shape` and `slot` is in use.
+    ///
+    /// Returns `false` on a shape miss, if `value` has no attributes, or if `slot` is out
+    /// of range (including when `shape` is [`ShapeId::IN_TABLE`]). Sound for any `shape`
+    /// and `slot`.
+    #[inline]
+    pub fn set_cached_slot(
+        &mut self,
+        value: Value,
+        shape: ShapeId,
+        slot: usize,
+        new_value: Value,
+    ) -> bool {
+        let Some(object) = value.as_heap_pointer() else {
+            return false;
+        };
+        let object = object.cast::<Header>();
+        // SAFETY: The object is live by rule 2.
+        if unsafe { (*object).shape } != shape {
+            return false;
+        }
+        // SAFETY: The object is live by rule 2.
+        let Some(attributes) = (unsafe { attributes_of(object) }) else {
+            return false;
+        };
+        // SAFETY: By rule 4 there is no other reference to the object.
+        unsafe { &mut *attributes }.set_slot(slot, new_value)
+    }
+
+    /// Appends an attribute for a cached shape transition (`old_shape` to `new_shape`).
+    ///
+    /// Updates the object's header shape and counts any overflow growth in the heap.
+    /// Returns `Ok(false)` if `value` does not have `old_shape`, has no attributes, or
+    /// either shape is [`ShapeId::IN_TABLE`]. Sound for any shapes.
+    ///
+    /// # Errors
+    ///
+    /// Raises `MemoryError` and changes nothing if growing overflow storage fails.
+    #[inline]
+    pub fn push_cached_slot(
+        &mut self,
+        value: Value,
+        old_shape: ShapeId,
+        new_shape: ShapeId,
+        new_value: Value,
+    ) -> Result<bool, Raised> {
+        if old_shape == ShapeId::IN_TABLE || new_shape == ShapeId::IN_TABLE {
+            return Ok(false);
+        }
+        let Some(object) = value.as_heap_pointer() else {
+            return Ok(false);
+        };
+        let object = object.cast::<Header>();
+        // SAFETY: The object is live by rule 2.
+        if unsafe { (*object).shape } != old_shape {
+            return Ok(false);
+        }
+        // SAFETY: The object is live by rule 2.
+        let Some(attributes) = (unsafe { attributes_of(object) }) else {
+            return Ok(false);
+        };
+        // SAFETY: By rule 4 there is no other reference to the object, and `attributes`
+        // does not overlap `Header::shape`.
+        let growth = unsafe { &mut *attributes }.push(new_value)?;
+        // SAFETY: As above. Updated only after `push` succeeds.
+        unsafe { (*object).shape = new_shape };
+        if growth > 0 {
+            self.grew(growth);
+        }
+        Ok(true)
     }
 
     /// Returns the shape of any value. Values with the same shape have the same type and
