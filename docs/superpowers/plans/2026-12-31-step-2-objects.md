@@ -593,7 +593,7 @@ pub enum Raised { Error { kind: ErrorKind, message: String }, Stopped }   // ste
 
 **Rules:**
 - A lookup asks `Table::candidate`, then compares `stored_key == wanted_key`. Identical values, two strings and two small integers need no call. After a comparison that ran Python code, it checks `version` for both answers. If the table changed, it calls `check_stop` and starts again.
-- During iteration, another size raises `RuntimeError: dictionary changed size during iteration`. The iterator also counts down the entries that it still expects, starting with the size at its creation. If it finds an entry after the last expected one, it raises `RuntimeError: dictionary keys changed during iteration`. It never looks at `version`: CPython allows `del d[3]; d[4] = 4` inside a loop, and `try_reserve` may change the version. Sets only have the first error.
+- During iteration, another size raises `RuntimeError: dictionary changed size during iteration`. The iterator also counts down the entries that it still expects, starting with the size at its creation. If it finds an entry after the last expected one, it raises `RuntimeError: dictionary keys changed during iteration`. It never looks at `version`: CPython allows `del d[3]; d[4] = 4` inside a loop, and `try_reserve` may change the version. A set has the first error with its own message. In addition, the table counts how often entries have moved, and the iterator compares that count. If entries moved during the loop, it raises `RuntimeError: dictionary keys changed during iteration` or `RuntimeError: Set changed during iteration`, because it would skip or repeat entries without an error otherwise. CPython lets such a loop over a set go on, so the README lists this difference.
 - An operation that replaces the whole table, such as `s &= other`, uses `Table::replace`, which goes on from the old version. A plain assignment, `mem::take` or `mem::swap` could repeat a version, and a running lookup would then trust a stale result.
 - `set.pop()` takes the last entry (`last_index`). Taking the first one again and again needs quadratic time.
 - `Table::remove` leaves a gap at the end, and only taking the last entry (`popitem`, `set.pop`) drops such gaps, as in CPython. Today `remove` drops them too, so `for k in d: del d[k]; d[k + 1] = 1` ends without an error. This task may change `table.rs` for that. Taking all entries from the end still needs linear time.
@@ -699,6 +699,14 @@ pub enum Raised { Error { kind: ErrorKind, message: String }, Stopped }   // ste
 - [ ] **Step 1: Extend the random programs** with floats, strings, collections, comprehensions, closures and small classes. Run 5,000 programs with four processes and three seeds.
 - [ ] **Step 2: Check the design's list.** For each item under "Python support" that belongs to step 2, name the case that covers its normal, edge and error use, in `tests/cases/README.md`. Add the missing ones.
 - [ ] **Step 3: Fix every difference,** or record it in the README with its reason.
+  Known and accepted so far, for the README:
+  - A `KeyError` from a mapping in `f(**m)` stays a `KeyError`.
+  - A loop over a set or a dictionary raises an error if the program replaces items and the table is rebuilt during the loop.
+  - A lookup in a dictionary does not end by itself if `__eq__` changes the same dictionary on every call. A request to stop ends it.
+  - The order of a set, and so the item that `set.pop()` takes.
+  - A sort of 64 items or more asks for other comparisons. With `nan`, the result can differ.
+  - The hash of a very deep tuple raises a `RecursionError`.
+  - There can be several empty tuples, and the iterator of a very long range is a `range_iterator`.
 - [ ] **Step 3b: Remove outdated `# waits for:` lines** with `KRINGEL_STRICT_WAITS=1`, and make the strict rule the default again. During row 5, such a program may also succeed, so that parallel tasks do not have to edit each other's case files.
 - [ ] **Step 4: Run** `python3.12 evidence/features.py`. Expected: every feature passes that needs no exceptions, generators or imports.
 - [ ] **Step 5: Commit.**
