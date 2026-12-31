@@ -3,7 +3,7 @@ schema_version = 1
 id = "01MB575BSYPCQEFX747HY6TAZ5"
 title = "Prototype a Rust Python engine"
 date = "2026-12-31"
-status = "proposed"
+status = "accepted"
 tags = ["architecture", "kipferl"]
 +++
 
@@ -21,3 +21,4 @@ Kipferl needs small binaries that run fast, and Rust developers need Python they
 - Writing and maintaining a Python engine is a large commitment.
 - Every Rust engine measured so far is much slower than PocketPy at function calls, so the prototype may fail.
 - If it fails, Kipferl tries MicroPython.
+- Cleanup of abandoned generators and unreachable files can happen later than in CPython. Niklas accepted this, because reference counting would slow down calls.

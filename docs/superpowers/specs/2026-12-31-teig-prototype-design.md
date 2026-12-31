@@ -1,6 +1,6 @@
 # Teig prototype design
 
-Status: waiting for Niklas's approval. No engine code exists yet.
+Status: approved by Niklas on 2026-12-31, including the limits and the later cleanup. No engine code exists yet. The first build plan covers [step 1](../plans/2026-12-31-step-1-speed.md).
 
 ## Summary
 
@@ -218,8 +218,6 @@ All limits apply to one program, called the runner. It loads a compiled file, ru
 | Rust only | With the `compiler` feature on, no dependency uses `cc`, `cmake` or `bindgen`. The example also builds with `CC` and `CXX` set to a command that fails. The system linker is allowed. |
 | Memory safety | The Rust tests in `teig-vm` and `teig-bytecode` pass under Miri, including small stored bytecode programs. |
 | Damaged files | Two fuzzers run for 10 minutes each. One feeds random bytes to the loader. The other changes valid programs and runs those that load, with step and memory limits. No panic, abort or invalid memory access is allowed. |
-
-Niklas has seen the size, startup, calls and feature limits. The other limits are new in this design and need his approval.
 
 Measure speed with `evidence/benchmark.py --require-idle`, which refuses to run on a busy machine. It compiles the programs first, outside the measured time, and takes turns between PocketPy and Teig. The same build must pass three runs in a row, within five runs.
 

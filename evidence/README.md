@@ -56,3 +56,9 @@ Two small Rust programs, built for size, show what the parser costs:
 - Results vary with load. In three runs, `fib` took between 2.6 and 5.8 times as long on the Rust engines as on PocketPy.
 - The features are small probes. A pass means one example works. It does not mean the whole feature matches CPython.
 - `import threading` is one of the 25 features. RustPython was built without threads here.
+
+## Ruff parser and nested code
+
+Version 0.0.23 without its `stacker` feature uses Rust recursion. On the main thread's 8 MB stack, a release build parsed 1,000 nested parentheses and crashed at 5,000. It parsed 5,000 repetitions of `not`, `**1`, `lambda:` and `1 if 1 else`, and crashed at 20,000. A chain of 200,000 `+1` parsed, then crashed while the syntax tree was dropped.
+
+With the target set to Python 3.12, parsing `t'x'` still succeeds. The problem appears only in `unsupported_syntax_errors()`.
