@@ -71,27 +71,36 @@ const MIN_THRESHOLD: usize = if cfg!(miri) { 1 << 16 } else { 1 << 20 };
 /// Identifies a Python type.
 ///
 /// The built-in types count up from 0 without gaps. Types that are created at
-/// runtime continue from there.
+/// runtime continue from there, up to 65,536 types in total.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct TypeId(pub u32);
+pub struct TypeId(pub u16);
 
 /// Numbers the built-in types from one list, so that each number has one name.
 macro_rules! built_in_types {
     ($($(#[$doc:meta])* $id:ident = $name:literal,)+) => {
         #[allow(clippy::upper_case_acronyms, non_camel_case_types, reason = "this only counts")]
-        #[repr(u32)]
+        #[repr(u16)]
         enum Number {
             $($id,)+
         }
 
         #[allow(clippy::as_conversions, reason = "this is how an enum becomes a number")]
         impl TypeId {
-            $($(#[$doc])* pub const $id: Self = Self(Number::$id as u32);)+
+            $($(#[$doc])* pub const $id: Self = Self(Number::$id as u16);)+
 
             /// The Python names of the built-in types, in the order of their ids.
             pub const BUILT_IN_NAMES: &[&str] = &[$($name,)+];
 
             pub const BUILT_IN_COUNT: usize = Self::BUILT_IN_NAMES.len();
+
+            /// Converts a type-table index into a type id.
+            ///
+            /// # Errors
+            ///
+            /// Raises `MemoryError` once 65,536 types exist.
+            pub fn from_index(index: usize) -> Result<Self, Raised> {
+                u16::try_from(index).map(Self).map_err(|_| memory_error())
+            }
         }
     };
 }
@@ -308,15 +317,18 @@ macro_rules! match_listed_kind {
 
 /// The object has [`Attributes`] after its data.
 const HAS_ATTRIBUTES: u8 = 1;
+/// Flipped on every collection. Live objects match `Heap::mark_bit`, so surviving
+/// headers need no write during sweep.
+const MARK_BIT: u8 = 2;
 
 /// The start of every object.
 #[repr(C)]
 struct Header {
     /// The next object in the heap's list, or null.
     next: *mut Self,
+    /// The shape of this object, or `ShapeId::of_type(type_id)` when it has no attributes.
+    shape: ShapeId,
     type_id: TypeId,
-    /// The last collection that reached this object.
-    mark: u16,
     kind: Kind,
     flags: u8,
 }
@@ -356,16 +368,32 @@ unsafe fn attributes_of(object: *mut Header) -> Option<*mut Attributes> {
     if flags & HAS_ATTRIBUTES == 0 {
         return None;
     }
+    if kind == Kind::Instance {
+        // Most objects with attributes are plain instances, so keep the jump table out
+        // of the fast path.
+        // SAFETY: By rule 5 the attributes start right after the header.
+        return Some(unsafe { object.byte_add(size_of::<Object<Instance>>()).cast() });
+    }
+    // SAFETY: The object is live and has attributes.
+    Some(unsafe { subclass_attributes_of(object, kind) })
+}
+
+/// Computes the attribute offset for subclasses of built-in types.
+///
+/// # Safety
+///
+/// The pointer must belong to a live object of `kind` that has `HAS_ATTRIBUTES`.
+#[cold]
+#[inline(never)]
+unsafe fn subclass_attributes_of(object: *mut Header, kind: Kind) -> *mut Attributes {
     let offset = match kind {
-        // Most objects with attributes are plain instances, which have nothing else.
-        Kind::Instance => size_of::<Object<Instance>>(),
         // SAFETY: The object is a live string.
         Kind::Str => unsafe { text::offset_of_attributes(object) },
         _ => fixed_size(kind),
     };
-    // SAFETY: By rule 5 the attributes are there. `alloc_subclass` checks that they
-    // follow the data directly.
-    Some(unsafe { object.byte_add(offset).cast() })
+    // SAFETY: By rule 5 the attributes are at this offset. `alloc_subclass` checks that
+    // they follow the data directly.
+    unsafe { object.byte_add(offset).cast() }
 }
 
 /// The size of an object without attributes. For a string, only the part before the text.
@@ -486,9 +514,9 @@ pub struct Heap {
     bytes: Cell<usize>,
     /// Above this size, the heap requests a collection.
     threshold: usize,
-    /// The number of the last collection. An object is marked if it has this number, so
-    /// old marks need no clearing.
-    collection: u16,
+    /// The mark bit of the current collection (`0` or `MARK_BIT`). Every live object
+    /// matches this outside a collection, so old marks need no clearing.
+    mark_bit: u8,
     /// Stays set if a panic ends a collection.
     is_collecting: bool,
     interrupt: Arc<Interrupt>,
@@ -509,7 +537,7 @@ impl Heap {
             live_objects: Cell::new(0),
             bytes: Cell::new(0),
             threshold: MIN_THRESHOLD,
-            collection: 0,
+            mark_bit: 0,
             is_collecting: false,
             interrupt,
             #[cfg(test)]
@@ -535,7 +563,7 @@ impl Heap {
         const { assert!(align_of::<Object<T>>() == MIN_ALIGNMENT) };
         let bytes = size_of::<Object<T>>().saturating_add(object.owned_bytes());
         let object = Object {
-            header: self.new_header(type_id, T::KIND, 0),
+            header: self.new_header(type_id, ShapeId::of_type(type_id), T::KIND, 0),
             data: object,
         };
         self.add_box(Box::new(object), bytes)
@@ -558,10 +586,10 @@ impl Heap {
         let bytes = size_of::<ObjectWithAttributes<T>>().saturating_add(object.owned_bytes());
         let object = ObjectWithAttributes {
             object: Object {
-                header: self.new_header(type_id, T::KIND, HAS_ATTRIBUTES),
+                header: self.new_header(type_id, root_shape, T::KIND, HAS_ATTRIBUTES),
                 data: object,
             },
-            attributes: Attributes::new(root_shape),
+            attributes: Attributes::new(),
         };
         self.add_box(Box::new(object), bytes)
     }
@@ -584,13 +612,13 @@ impl Heap {
         value.unwrap_or_else(|| handle_alloc_error(Layout::new::<O>()))
     }
 
-    const fn new_header(&self, type_id: TypeId, kind: Kind, flags: u8) -> Header {
+    const fn new_header(&self, type_id: TypeId, shape: ShapeId, kind: Kind, flags: u8) -> Header {
         Header {
             next: self.first.get(),
+            shape,
             type_id,
-            mark: self.collection,
             kind,
-            flags,
+            flags: flags | self.mark_bit,
         }
     }
 
@@ -671,12 +699,78 @@ impl Heap {
         unsafe { attributes_of(object).map(|attributes| &*attributes) }
     }
 
-    /// Like [`Heap::attributes`]. Call [`Heap::grew`] after adding some.
+    /// Like [`Heap::attributes`], together with the header's shape. Call [`Heap::grew`]
+    /// after adding memory, or use [`Heap::set_attr`] and [`Heap::remove_attr`].
     #[inline]
-    pub fn attributes_mut(&mut self, value: Value) -> Option<&mut Attributes> {
+    pub fn attributes_mut(&mut self, value: Value) -> Option<(&mut ShapeId, &mut Attributes)> {
         let object = value.as_heap_pointer()?.cast::<Header>();
-        // SAFETY: As in `attributes`. By rule 4 there is no other reference to the object.
-        unsafe { attributes_of(object).map(|attributes| &mut *attributes) }
+        // SAFETY: The object is live by rule 2. By rule 4 there is no other reference to
+        // it, and `Header::shape` (bytes 8..12) is disjoint from `Attributes` (offset >= 16).
+        let attributes = unsafe { attributes_of(object)? };
+        // SAFETY: As above.
+        Some(unsafe { (&mut (*object).shape, &mut *attributes) })
+    }
+
+    /// Reads an attribute of an instance by name.
+    #[inline]
+    pub fn get_attr(
+        &self,
+        value: Value,
+        shapes: &crate::types::shape::Shapes,
+        name: crate::types::shape::Symbol,
+    ) -> Option<Value> {
+        let object = value.as_heap_pointer()?.cast::<Header>();
+        // SAFETY: The object is live by rule 2.
+        let shape = unsafe { (*object).shape };
+        // SAFETY: The object is live by rule 2.
+        let attributes = unsafe { attributes_of(object)? };
+        // SAFETY: By rule 4 the attributes stay alive while the heap is borrowed.
+        unsafe { &*attributes }.get(shape, shapes, name)
+    }
+
+    /// Sets an attribute of an instance by name, updating its shape and heap accounting.
+    /// Returns `Ok(false)` if `value` has no attributes.
+    ///
+    /// # Errors
+    ///
+    /// Raises `MemoryError` and changes nothing if there is not enough memory.
+    pub fn set_attr(
+        &mut self,
+        value: Value,
+        shapes: &mut crate::types::shape::Shapes,
+        name: crate::types::shape::Symbol,
+        new_value: Value,
+    ) -> Result<bool, Raised> {
+        let Some((shape, attributes)) = self.attributes_mut(value) else {
+            return Ok(false);
+        };
+        let growth = attributes.set(shape, shapes, name, new_value)?;
+        if growth > 0 {
+            self.grew(growth);
+        }
+        Ok(true)
+    }
+
+    /// Removes an attribute of an instance by name, updating its shape and heap accounting.
+    ///
+    /// # Errors
+    ///
+    /// Raises `MemoryError` and changes nothing if falling back to a table runs out of
+    /// memory.
+    pub fn remove_attr(
+        &mut self,
+        value: Value,
+        shapes: &mut crate::types::shape::Shapes,
+        name: crate::types::shape::Symbol,
+    ) -> Result<Option<Value>, Raised> {
+        let Some((shape, attributes)) = self.attributes_mut(value) else {
+            return Ok(None);
+        };
+        let (removed, growth) = attributes.remove(shape, shapes, name)?;
+        if growth > 0 {
+            self.grew(growth);
+        }
+        Ok(removed)
     }
 
     /// Returns the shape of any value. Values with the same shape have the same type and
@@ -693,10 +787,11 @@ impl Heap {
     /// For the last three, the shape only tells the type of the value itself.
     #[inline]
     pub fn shape(&self, value: Value) -> ShapeId {
-        self.attributes(value).map_or_else(
-            || ShapeId::of_type(self.type_of(value)),
-            |attributes| attributes.shape,
-        )
+        if let Some(object) = value.as_heap_pointer() {
+            // SAFETY: The object is live by rule 2.
+            return unsafe { (*object.cast::<Header>()).shape };
+        }
+        ShapeId::of_type(immediate_type_of(value))
     }
 
     /// The Python type of any value.
@@ -709,14 +804,7 @@ impl Heap {
             // SAFETY: The object is live by rule 2.
             return unsafe { (*object.cast::<Header>()).type_id };
         }
-        match value {
-            Value::NONE => TypeId::NONE,
-            Value::FALSE | Value::TRUE => TypeId::BOOL,
-            Value::ELLIPSIS => TypeId::ELLIPSIS,
-            Value::NOT_IMPLEMENTED => TypeId::NOT_IMPLEMENTED,
-            Value::UNSET => TypeId::UNSET,
-            _ => TypeId::FLOAT,
-        }
+        immediate_non_int_type_of(value)
     }
 
     pub const fn live_objects(&self) -> usize {
@@ -747,13 +835,12 @@ impl Heap {
     pub unsafe fn collect(&mut self, roots: impl Iterator<Item = Value>) {
         self.interrupt.clear_collection();
         if self.is_collecting {
-            // A panic ended the last collection, so some objects have an older mark. After
-            // many panics, one of them could equal the next number.
+            // A panic ended the last collection, so objects can have mixed mark bits.
             self.reset_marks();
         }
         self.is_collecting = true;
-        // Now every object has the number of the last collection, and none has the next.
-        self.collection = self.collection.wrapping_add(1);
+        // Now every object has the old mark bit, and none has the flipped one.
+        self.mark_bit ^= MARK_BIT;
         let bytes = self.mark(roots);
         self.bytes.set(bytes);
         self.threshold = bytes.saturating_mul(2).max(MIN_THRESHOLD);
@@ -767,7 +854,7 @@ impl Heap {
         while !object.is_null() {
             // SAFETY: The object is in the list, so it is live by rule 1.
             unsafe {
-                (*object).mark = self.collection;
+                (*object).flags = ((*object).flags & !MARK_BIT) | self.mark_bit;
                 object = (*object).next;
             }
         }
@@ -776,7 +863,7 @@ impl Heap {
     /// Marks every object that `roots` reach and returns their size in bytes.
     fn mark(&self, roots: impl Iterator<Item = Value>) -> usize {
         let mut marker = Marker {
-            collection: self.collection,
+            mark_bit: self.mark_bit,
             pending: Vec::new(),
             bytes: 0,
         };
@@ -798,6 +885,7 @@ impl Heap {
     fn free_unmarked(&mut self) {
         // The place that holds the pointer to the current object.
         let mut link: *mut *mut Header = self.first.as_ptr();
+        let mark_bit = self.mark_bit;
         loop {
             // SAFETY: `link` is `self.first` or the `next` field of an object
             // that stays in the list, so it is valid.
@@ -806,7 +894,7 @@ impl Heap {
                 break;
             }
             // SAFETY: The object is in the list, so it is live by rule 1.
-            if unsafe { (*object).mark } == self.collection {
+            if unsafe { (*object).flags } & MARK_BIT == mark_bit {
                 // SAFETY: As above. This only computes an address.
                 link = unsafe { &raw mut (*object).next };
                 continue;
@@ -822,9 +910,41 @@ impl Heap {
     }
 }
 
+/// The type of a value that is not on the heap.
+#[inline]
+fn immediate_type_of(value: Value) -> TypeId {
+    if value.as_small_int().is_some() {
+        return TypeId::INT;
+    }
+    immediate_non_int_type_of(value)
+}
+
+/// The type of a constant or a float. Packing the six constant types into one 64-bit
+/// immediate avoids branches and a data-section lookup.
+#[inline]
+#[allow(
+    clippy::as_conversions,
+    clippy::cast_possible_truncation,
+    reason = "constant type ids are below 256 and packed one per byte"
+)]
+fn immediate_non_int_type_of(value: Value) -> TypeId {
+    const PACKED: u64 = (TypeId::UNSET.0 as u64)
+        | ((TypeId::NONE.0 as u64) << 8)
+        | ((TypeId::BOOL.0 as u64) << 16)
+        | ((TypeId::BOOL.0 as u64) << 24)
+        | ((TypeId::ELLIPSIS.0 as u64) << 32)
+        | ((TypeId::NOT_IMPLEMENTED.0 as u64) << 40);
+    let addr = value.raw_addr();
+    if addr < 6 {
+        TypeId(((PACKED >> (addr * 8)) & 0xFF) as u16)
+    } else {
+        TypeId::FLOAT
+    }
+}
+
 /// The state of a collection while it marks objects.
 struct Marker {
-    collection: u16,
+    mark_bit: u8,
     /// Objects that are marked, but whose own values are not. A list instead of
     /// recursion keeps long chains from overflowing the Rust stack.
     pending: Vec<*mut Header>,
@@ -843,11 +963,12 @@ impl Marker {
         // SAFETY: The object is live by rule 2. A reference to its data can exist
         // here, but none to its header.
         let header = unsafe { &mut *object };
-        if header.mark == self.collection {
+        let flags = header.flags;
+        if flags & MARK_BIT == self.mark_bit {
             return;
         }
-        header.mark = self.collection;
-        if header.kind.is_leaf() && header.flags & HAS_ATTRIBUTES == 0 {
+        header.flags = flags ^ MARK_BIT;
+        if header.kind.is_leaf() && flags & HAS_ATTRIBUTES == 0 {
             // A list of many strings would make `pending` long for no reason.
             // SAFETY: The object is live, and marking creates no `&mut` to data.
             unsafe { self.count(object) };

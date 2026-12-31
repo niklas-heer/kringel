@@ -185,7 +185,7 @@ fn values_outside_the_heap_are_no_objects() {
     let (mut heap, _) = new_heap();
     for (value, type_id) in OTHER_VALUES {
         assert_eq!(heap.type_of(value), type_id);
-        assert_eq!(heap.shape(value), ShapeId(type_id.0));
+        assert_eq!(heap.shape(value), ShapeId(u32::from(type_id.0)));
         assert!(heap.str(value).is_none());
         assert!(heap.get::<BigInt>(value).is_none());
         assert!(heap.get_mut::<Float>(value).is_none());
@@ -399,11 +399,10 @@ fn collections_trace_and_count_every_field() {
                 for index in 0..6 {
                     let value = heap.alloc_str(&inner.len().to_string()).unwrap();
                     inner.push(value);
-                    let attributes = heap.attributes_mut(object).unwrap();
+                    let (shape, attributes) = heap.attributes_mut(object).unwrap();
                     assert!(ptr::from_ref(attributes).is_aligned());
-                    let before = attributes.owned_bytes();
-                    attributes.push(ShapeId(401 + index), value).unwrap();
-                    let growth = attributes.owned_bytes() - before;
+                    let growth = attributes.push(value).unwrap();
+                    *shape = ShapeId(401 + index);
                     heap.grew(growth);
                 }
             }
@@ -437,19 +436,18 @@ fn subclasses_have_the_data_of_their_base_and_attributes() {
         assert_eq!(heap.get_mut::<T>(instance), Some(&mut create()));
 
         assert_eq!(heap.type_of(exact), T::TYPE);
-        assert_eq!(heap.shape(exact), ShapeId(T::TYPE.0));
+        assert_eq!(heap.shape(exact), ShapeId(u32::from(T::TYPE.0)));
         assert!(heap.attributes(exact).is_none());
         assert!(heap.attributes_mut(exact).is_none());
 
         assert_eq!(heap.type_of(instance), type_id);
         assert_eq!(heap.shape(instance), shape);
-        let attributes = heap.attributes_mut(instance).unwrap();
+        let (header_shape, attributes) = heap.attributes_mut(instance).unwrap();
         for number in 0..4 {
-            attributes
-                .push(ShapeId(401), Value::from_i32(number))
-                .unwrap();
+            assert_eq!(attributes.push(Value::from_i32(number)), Ok(0));
+            *header_shape = ShapeId(401);
         }
-        attributes.shape = ShapeId(500);
+        *header_shape = ShapeId(500);
         assert_eq!(heap.get::<T>(instance), Some(&create()));
         assert_eq!(heap.shape(instance), ShapeId(500));
         assert_eq!(
@@ -482,7 +480,7 @@ fn a_type_without_a_shape_of_its_own_is_never_cached() {
         },
         TypeId::FROZEN_SET,
     );
-    assert_eq!(heap.shape(frozen), ShapeId(TypeId::FROZEN_SET.0));
+    assert_eq!(heap.shape(frozen), ShapeId(u32::from(TypeId::FROZEN_SET.0)));
     let ended = heap.alloc_iterator(IteratorState::Range {
         next: 0,
         step: 1,
@@ -580,8 +578,9 @@ fn nested_lists_and_instances_do_not_use_rust_recursion() {
                 list(&heap, vec![outer, outer])
             } else {
                 let instance = heap.alloc_subclass(Instance {}, CLASS.0, CLASS.1);
-                let attributes = heap.attributes_mut(instance).unwrap();
-                attributes.push(ShapeId(401), outer).unwrap();
+                let (shape, attributes) = heap.attributes_mut(instance).unwrap();
+                attributes.push(outer).unwrap();
+                *shape = ShapeId(401);
                 instance
             };
         }
@@ -591,23 +590,76 @@ fn nested_lists_and_instances_do_not_use_rust_recursion() {
     });
 }
 
-/// The marks have 16 bits, so the numbers of the collections start again.
+/// The mark is one bit that flips on each collection, and new objects get the current bit.
 #[test]
-fn marks_survive_more_collections_than_they_can_count() {
+fn marks_alternate_across_collections_and_new_objects() {
     let (mut heap, _) = new_heap();
-    // This is where a new heap would be after that many collections.
-    heap.collection = u16::MAX - 2;
     let drops = Arc::default();
     let inner = heap.alloc(Probe::new(Value::NONE, &drops));
     let outer = heap.alloc(Probe::new(inner, &drops));
     for round in 1..=6 {
-        heap.alloc(Probe::new(outer, &drops));
+        let fresh = heap.alloc(Probe::new(outer, &drops));
+        // Fresh objects must start with the current mark bit, so the next flip clears them.
+        let header = fresh.as_heap_pointer().unwrap().cast::<Header>();
+        // SAFETY: The object was just created.
+        assert_eq!(unsafe { (*header).flags } & MARK_BIT, heap.mark_bit);
         collect(&mut heap, iter::once(outer));
         assert_eq!(heap.live_objects(), 2);
         assert_eq!(drops.load(Ordering::Relaxed), round);
     }
-    assert!(heap.collection < 10);
     assert_eq!(heap.get::<Probe>(outer).unwrap().next, inner);
+}
+
+#[test]
+fn type_id_raises_memory_error_at_65536() {
+    assert_eq!(TypeId::from_index(0), Ok(TypeId(0)));
+    assert_eq!(
+        TypeId::from_index(usize::from(u16::MAX)),
+        Ok(TypeId(u16::MAX))
+    );
+    let error = TypeId::from_index(usize::from(u16::MAX) + 1).unwrap_err();
+    assert_eq!(error.kind, ErrorKind::MemoryError);
+}
+
+#[test]
+fn heap_attr_helpers_update_shape_and_accounting() {
+    let (mut heap, _) = new_heap();
+    let mut shapes = Shapes::new();
+    let root = shapes.add_root();
+    let instance = heap.alloc_subclass(Instance {}, CLASS.0, root);
+    assert_eq!(heap.shape(instance), root);
+
+    for number in 0..8 {
+        assert_eq!(
+            heap.set_attr(
+                instance,
+                &mut shapes,
+                Symbol(number),
+                Value::from_i32(i32::try_from(number).unwrap())
+            ),
+            Ok(true)
+        );
+        assert_eq!(heap.bytes(), measured_bytes(&heap));
+    }
+    assert_ne!(heap.shape(instance), root);
+    assert_eq!(
+        heap.get_attr(instance, &shapes, Symbol(5)),
+        Some(Value::from_i32(5))
+    );
+    assert_eq!(
+        heap.remove_attr(instance, &mut shapes, Symbol(0)),
+        Ok(Some(Value::from_i32(0)))
+    );
+    assert_eq!(heap.get_attr(instance, &shapes, Symbol(0)), None);
+    // Objects without attributes report false / None.
+    assert_eq!(
+        heap.set_attr(Value::NONE, &mut shapes, Symbol(0), Value::TRUE),
+        Ok(false)
+    );
+    assert_eq!(
+        heap.remove_attr(Value::NONE, &mut shapes, Symbol(0)),
+        Ok(None)
+    );
 }
 
 #[test]
@@ -737,12 +789,18 @@ fn owned_memory_of_attributes_has_the_expected_size() {
             OVERFLOW + size_of::<Table<Value>>() + 256 * 4 + 170 * 24,
         ),
     ] {
-        let attributes = heap.attributes_mut(instance).unwrap();
         for number in 0..count {
             let name = Symbol(number);
-            attributes.set(&mut shapes, name, Value::NONE).unwrap();
+            assert_eq!(
+                heap.set_attr(instance, &mut shapes, name, Value::NONE),
+                Ok(true)
+            );
         }
-        assert_eq!(attributes.owned_bytes(), expected, "{count} attributes");
+        assert_eq!(
+            heap.attributes(instance).unwrap().owned_bytes(),
+            expected,
+            "{count} attributes"
+        );
         collect(&mut heap, iter::once(instance));
         assert_eq!(heap.bytes(), 64 + expected, "{count} attributes");
     }
@@ -812,10 +870,9 @@ fn the_size_never_drifts() {
                     let before = list.owned_bytes();
                     list.items.push(root);
                     growth = list.owned_bytes() - before;
-                } else if let Some(attributes) = heap.attributes_mut(root) {
-                    let before = attributes.owned_bytes();
-                    attributes.push(ShapeId(401), root).unwrap();
-                    growth = attributes.owned_bytes() - before;
+                } else if let Some((shape, attributes)) = heap.attributes_mut(root) {
+                    growth = attributes.push(root).unwrap();
+                    *shape = ShapeId(401);
                 }
                 heap.grew(growth);
             }
@@ -851,8 +908,10 @@ fn a_collection_frees_objects_with_attributes_once() {
     let freed = heap.alloc_subclass(Probe::new(kept, &drops), CLASS.0, CLASS.1);
     for object in [kept, freed] {
         for _ in 0..9 {
-            let attributes = heap.attributes_mut(object).unwrap();
-            attributes.push(ShapeId(401), object).unwrap();
+            let (shape, attributes) = heap.attributes_mut(object).unwrap();
+            let growth = attributes.push(object).unwrap();
+            *shape = ShapeId(401);
+            heap.grew(growth);
         }
     }
     collect(&mut heap, iter::once(kept));
@@ -895,12 +954,13 @@ fn a_panic_in_trace_does_not_break_the_next_collection() {
     assert!(result.is_err());
     assert_eq!(heap.live_objects(), 3);
 
-    // `outer` was already marked when it panicked. It must be traced again, even if
-    // so many collections panicked that the next one has the same number.
-    heap.collection = heap.collection.wrapping_sub(1);
-    collect(&mut heap, iter::once(outer));
-    assert_eq!(heap.live_objects(), 2);
+    // `outer` was already marked when it panicked, and an allocation before the next
+    // collection gets the same mark bit. Both must be reset before the next flip.
+    let fresh = heap.alloc_str("fresh").unwrap();
+    collect(&mut heap, [outer, fresh].into_iter());
+    assert_eq!(heap.live_objects(), 3);
     assert_eq!(text(&heap, inner), "inner");
+    assert_eq!(text(&heap, fresh), "fresh");
 }
 
 #[test]

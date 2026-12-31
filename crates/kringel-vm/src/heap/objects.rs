@@ -596,16 +596,17 @@ const INLINE: usize = 4;
 traced_struct! {
     /// The attributes of one instance.
     ///
-    /// The shape says which name belongs to which position. An instance with unusual
-    /// attributes has a table instead, and [`ShapeId::IN_TABLE`] as its shape.
+    /// The shape lives in the object's header (or beside a standalone `Attributes`) and
+    /// says which name belongs to which position. An instance with unusual attributes has
+    /// a table instead, with [`ShapeId::IN_TABLE`] as its shape.
     #[repr(C)]
     pub struct Attributes {
-        pub shape: ShapeId,
-        /// The number of positions that are in use. It is 0 if there is a table.
-        len: u32,
-        /// Free positions are unset.
+        /// Free positions are unset. Placed first so inline slots start right after the
+        /// header of a plain instance.
         inline: [Value; INLINE],
         overflow: Option<Box<Overflow>>,
+        /// The number of positions that are in use. It is 0 if there is a table.
+        len: u32,
     }
 }
 
@@ -626,12 +627,11 @@ traced_enum! {
 
 /// These methods work with positions. `types/shape.rs` has those that work with names.
 impl Attributes {
-    pub const fn new(root_shape: ShapeId) -> Self {
+    pub const fn new() -> Self {
         Self {
-            shape: root_shape,
-            len: 0,
             inline: [Value::UNSET; INLINE],
             overflow: None,
+            len: 0,
         }
     }
 
@@ -645,6 +645,8 @@ impl Attributes {
             .unwrap_or_else(|| self.overflow_slot(index))
     }
 
+    #[cold]
+    #[inline(never)]
     fn overflow_slot(&self, index: usize) -> Value {
         match self.overflow.as_deref() {
             Some(Overflow::Slots { slots }) => {
@@ -656,60 +658,75 @@ impl Attributes {
         .unwrap_or(Value::UNSET)
     }
 
-    /// Changes the value at a position that is in use. Does nothing at others.
+    /// Changes the value at a position that is in use and returns whether it was updated.
     #[inline]
-    pub fn set_slot(&mut self, index: usize, value: Value) {
-        if index < self.len() {
-            self.write(index, value);
+    pub fn set_slot(&mut self, index: usize, value: Value) -> bool {
+        if index >= self.len() {
+            return false;
+        }
+        self.write(index, value);
+        true
+    }
+
+    #[inline]
+    fn write(&mut self, index: usize, value: Value) {
+        if let Some(slot) = self.inline.get_mut(index) {
+            *slot = value;
+        } else {
+            self.write_overflow(index, value);
         }
     }
 
-    fn write(&mut self, index: usize, value: Value) {
-        let slot = match (index.checked_sub(INLINE), self.overflow.as_deref_mut()) {
-            (None, _) => self.inline.get_mut(index),
-            (Some(index), Some(Overflow::Slots { slots })) => slots.get_mut(index),
-            _ => None,
-        };
-        if let Some(slot) = slot {
+    #[cold]
+    #[inline(never)]
+    fn write_overflow(&mut self, index: usize, value: Value) {
+        if let (Some(index), Some(Overflow::Slots { slots })) =
+            (index.checked_sub(INLINE), self.overflow.as_deref_mut())
+            && let Some(slot) = slots.get_mut(index)
+        {
             *slot = value;
         }
     }
 
-    /// Adds an attribute at the next position. `shape` is the shape with its name.
+    /// Adds an attribute at the next position and returns how many owned bytes were added.
+    ///
+    /// Returns 0 on the inline fast path. The caller updates the shape and passes any
+    /// non-zero growth to [`Heap::grew`](super::Heap::grew).
     ///
     /// # Errors
     ///
     /// Raises `MemoryError` and changes nothing if there is not enough memory.
     #[inline]
-    pub fn push(&mut self, shape: ShapeId, value: Value) -> Result<(), Raised> {
+    pub fn push(&mut self, value: Value) -> Result<usize, Raised> {
         let index = self.len();
-        if let Some(slot) = self.inline.get_mut(index) {
+        let growth = if let Some(slot) = self.inline.get_mut(index) {
             *slot = value;
+            0
         } else {
-            self.push_overflow(value)?;
-        }
-        self.shape = shape;
+            self.push_overflow(value)?
+        };
         self.len = self.len.saturating_add(1);
-        Ok(())
+        Ok(growth)
     }
 
+    #[cold]
     #[inline(never)]
-    fn push_overflow(&mut self, value: Value) -> Result<(), Raised> {
+    fn push_overflow(&mut self, value: Value) -> Result<usize, Raised> {
+        let before = self.owned_bytes();
         let overflow = self
             .overflow
             .get_or_insert_with(|| Box::new(Overflow::Slots { slots: Vec::new() }));
         let Overflow::Slots { slots } = overflow.as_mut() else {
             // With a table, `len` is 0 and the inline positions are free.
-            return Ok(());
+            return Ok(0);
         };
         slots.try_reserve(1).map_err(out_of_memory)?;
         slots.push(value);
-        Ok(())
+        Ok(self.owned_bytes().saturating_sub(before))
     }
 
-    /// Removes the attribute at a position and moves the later ones down. `shape` is
-    /// the shape without its name.
-    pub(crate) fn remove_slot(&mut self, index: usize, shape: ShapeId) {
+    /// Removes the attribute at a position and moves the later ones down.
+    pub(crate) fn remove_slot(&mut self, index: usize) {
         let Some(last) = self.len().checked_sub(1).filter(|&last| index <= last) else {
             return;
         };
@@ -721,7 +738,6 @@ impl Attributes {
             slots.truncate(last.saturating_sub(INLINE));
         }
         self.len = self.len.saturating_sub(1);
-        self.shape = shape;
     }
 
     /// The number of positions that are in use.
@@ -730,11 +746,12 @@ impl Attributes {
         usize::try_from(self.len).unwrap_or(usize::MAX)
     }
 
-    /// Moves all attributes to a table. `names` belong to the positions.
+    /// Moves all attributes to a table and returns how many owned bytes were added.
     pub(crate) fn move_to_table(
         &mut self,
         names: impl ExactSizeIterator<Item = Symbol>,
-    ) -> Result<(), Raised> {
+    ) -> Result<usize, Raised> {
+        let before = self.owned_bytes();
         let mut table = Table::new();
         table.try_reserve(names.len()).map_err(out_of_memory)?;
         for (index, name) in names.enumerate() {
@@ -743,11 +760,11 @@ impl Attributes {
                 .insert_new(hash, key, self.slot(index))
                 .map_err(out_of_memory)?;
         }
-        *self = Self::new(ShapeId::IN_TABLE);
+        *self = Self::new();
         self.overflow = Some(Box::new(Overflow::Table {
             table: Box::new(table),
         }));
-        Ok(())
+        Ok(self.owned_bytes().saturating_sub(before))
     }
 
     pub(crate) const fn has_table(&self) -> bool {
@@ -784,17 +801,19 @@ impl Attributes {
         self.table()?.entry(index).map(|(_, _, value)| value)
     }
 
-    pub(crate) fn set_in_table(&mut self, name: Symbol, value: Value) -> Result<(), Raised> {
+    pub(crate) fn set_in_table(&mut self, name: Symbol, value: Value) -> Result<usize, Raised> {
         let index = self.find_in_table(name);
         let Some(table) = self.table_mut() else {
-            return Ok(());
+            return Ok(0);
         };
         if let Some(index) = index {
             table.set(index, value);
-            return Ok(());
+            return Ok(0);
         }
+        let before = table.owned_bytes();
         let (hash, key) = table_key(name);
-        table.insert_new(hash, key, value).map_err(out_of_memory)
+        table.insert_new(hash, key, value).map_err(out_of_memory)?;
+        Ok(table.owned_bytes().saturating_sub(before))
     }
 
     pub(crate) fn remove_in_table(&mut self, name: Symbol) -> Option<Value> {

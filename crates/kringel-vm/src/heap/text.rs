@@ -206,7 +206,7 @@ impl Heap {
         type_id: TypeId,
         root_shape: ShapeId,
     ) -> Result<Value, Raised> {
-        self.alloc_text(&[text], type_id, Some(Attributes::new(root_shape)))
+        self.alloc_text(&[text], type_id, Some(root_shape))
     }
 
     /// Copies all parts into one string.
@@ -222,7 +222,7 @@ impl Heap {
         &self,
         parts: &[&str],
         type_id: TypeId,
-        attributes: Option<Attributes>,
+        root_shape: Option<ShapeId>,
     ) -> Result<Value, Raised> {
         let mut bytes: usize = 0;
         for part in parts {
@@ -234,14 +234,13 @@ impl Heap {
             chars: u32::try_from(parts.iter().map(|part| part.chars().count()).sum::<usize>())
                 .map_err(|_| memory_error())?,
         };
-        let layout = layout_for(bytes, attributes.is_some()).ok_or_else(memory_error)?;
+        let layout = layout_for(bytes, root_shape.is_some()).ok_or_else(memory_error)?;
         let object = self.allocate(layout)?.cast::<Prefix>();
-        let flags = if attributes.is_some() {
-            HAS_ATTRIBUTES
-        } else {
-            0
-        };
-        let header = self.new_header(type_id, Kind::Str, flags);
+        let (flags, shape) = root_shape.map_or_else(
+            || (0, ShapeId::of_type(type_id)),
+            |shape| (HAS_ATTRIBUTES, shape),
+        );
+        let header = self.new_header(type_id, shape, Kind::Str, flags);
         // SAFETY: The memory is new and large enough for `layout`, which starts with a
         // `Prefix`.
         unsafe {
@@ -260,14 +259,14 @@ impl Heap {
             // SAFETY: This points at most to the end of the text.
             target = unsafe { target.add(part.len()) };
         }
-        if let Some(attributes) = attributes {
+        if root_shape.is_some() {
             // SAFETY: `layout` has room for the attributes at this offset, which is a
             // multiple of their alignment.
             unsafe {
                 object
                     .byte_add(attributes_offset(bytes))
                     .cast::<Attributes>()
-                    .write(attributes);
+                    .write(Attributes::new());
             }
         }
         // SAFETY: The object is complete, and the pointer may access all of it.
@@ -373,13 +372,13 @@ mod tests {
             assert_eq!(heap.type_of(value), type_id);
             assert_eq!(heap.shape(value), shape);
             let attribute = heap.alloc_str("attribute").unwrap();
-            let attributes = heap.attributes_mut(value).unwrap();
+            let (shape, attributes) = heap.attributes_mut(value).unwrap();
             assert!(ptr::from_ref(attributes).is_aligned());
-            attributes.push(ShapeId(401), attribute).unwrap();
+            attributes.push(attribute).unwrap();
+            *shape = ShapeId(401);
             for index in 1..6 {
-                attributes
-                    .push(ShapeId(401), Value::from_i32(index))
-                    .unwrap();
+                attributes.push(Value::from_i32(index)).unwrap();
+                *shape = ShapeId(401);
             }
 
             collect(&mut heap, iter::once(value));

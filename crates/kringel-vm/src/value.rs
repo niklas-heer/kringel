@@ -71,7 +71,9 @@ impl Value {
     pub const NONE: Self = Self(ptr::without_provenance_mut(1));
     pub const FALSE: Self = Self(ptr::without_provenance_mut(2));
     pub const TRUE: Self = Self(ptr::without_provenance_mut(3));
+    #[cfg_attr(not(test), expect(dead_code, reason = "Task 10 loads this constant"))]
     pub const ELLIPSIS: Self = Self(ptr::without_provenance_mut(4));
+    #[cfg_attr(not(test), expect(dead_code, reason = "Task 10 loads this constant"))]
     pub const NOT_IMPLEMENTED: Self = Self(ptr::without_provenance_mut(5));
 
     /// Returns `None` unless `value` is in `-2^47 ..= 2^47 - 1`.
@@ -154,7 +156,10 @@ impl Value {
     /// Whether this is a pointer to an object on the heap.
     #[inline]
     pub fn is_heap(self) -> bool {
-        (MIN_ALIGNMENT..=PAYLOAD).contains(&self.0.addr())
+        // Constants are 0..=5, floats start at tag 0x0002, and small ints use 0xFFFE.
+        // No valid `Value` has tag 0x0001, so checking the top 16 bits after subtracting 8
+        // separates heap pointers from every other value in one shift.
+        self.0.addr().wrapping_sub(MIN_ALIGNMENT) >> PAYLOAD_BITS == 0
     }
 
     /// Returns `None` if the address cannot be told apart from other values.
@@ -166,13 +171,20 @@ impl Value {
     /// heap's list before the value is used.
     #[inline]
     pub unsafe fn from_heap_pointer(pointer: *mut ()) -> Option<Self> {
-        let value = Self(pointer);
-        value.is_heap().then_some(value)
+        (MIN_ALIGNMENT..=PAYLOAD)
+            .contains(&pointer.addr())
+            .then_some(Self(pointer))
     }
 
     #[inline]
     pub fn as_heap_pointer(self) -> Option<*mut ()> {
         self.is_heap().then_some(self.0)
+    }
+
+    /// Returns the raw address bits without provenance.
+    #[inline]
+    pub(crate) fn raw_addr(self) -> usize {
+        self.0.addr()
     }
 }
 
@@ -325,5 +337,56 @@ mod tests {
     #[test]
     fn value_is_eight_bytes() {
         assert_eq!(size_of::<Value>(), 8);
+    }
+
+    /// Checks every 16-bit tag to prove `is_heap` matches the address range on all valid
+    /// values and `from_heap_pointer` rejects every non-heap address.
+    #[test]
+    fn is_heap_is_exact_for_all_tags() {
+        const BOUNDARIES: [usize; 7] = [0, 1, 5, 7, 8, PAYLOAD & !7, PAYLOAD];
+        for tag in 0_usize..=0xFFFF {
+            for payload in BOUNDARIES {
+                let address = (tag << PAYLOAD_BITS) | payload;
+                let pointer = ptr::without_provenance_mut(address);
+                // SAFETY: `from_heap_pointer` never dereferences the pointer, and the
+                // returned value is only inspected, never passed to a heap.
+                let accepted = unsafe { Value::from_heap_pointer(pointer) }.is_some();
+                let in_heap_range = (MIN_ALIGNMENT..=PAYLOAD).contains(&address);
+                assert_eq!(
+                    accepted, in_heap_range,
+                    "tag={tag:#06x} payload={payload:#x}"
+                );
+
+                // Tag 0x0001 with payload < 8 is outside every valid value representation.
+                let is_unused_gap = tag == 0x0001 && payload < MIN_ALIGNMENT;
+                if !is_unused_gap {
+                    assert_eq!(
+                        Value(pointer).is_heap(),
+                        in_heap_range,
+                        "tag={tag:#06x} payload={payload:#x}"
+                    );
+                }
+            }
+        }
+        // Check that no valid float, small int or constant ever hits the unused gap.
+        for constant in CONSTANTS {
+            assert!(!constant.is_heap());
+        }
+        for float in [
+            0.0,
+            -0.0,
+            f64::MIN_POSITIVE,
+            f64::MAX,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::NAN,
+        ] {
+            let value = Value::float(float);
+            assert!(!value.is_heap(), "{float}");
+            assert!(value.raw_addr() >= FLOAT_OFFSET);
+        }
+        for int in [SMALLEST, -1, 0, 1, LARGEST] {
+            assert!(!Value::small_int(int).unwrap().is_heap(), "{int}");
+        }
     }
 }
