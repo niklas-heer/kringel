@@ -3,7 +3,9 @@
 use std::ops::ControlFlow;
 
 use crate::error::{ErrorKind, Raised};
-use crate::heap::{Dict, DictPart, DictView, HeapType, IteratorState, MappingProxy, Set, TypeId};
+use crate::heap::{
+    Dict, DictPart, DictView, HeapType, IteratorObject, IteratorState, MappingProxy, Set, TypeId,
+};
 use crate::native::{Args, NativeSpec, Parameters};
 use crate::table::{Search, Table};
 use crate::types::iterators::{SIZE_CHANGED, to_u32, to_usize};
@@ -887,7 +889,7 @@ fn view_is_disjoint(vm: &mut Vm, view: Value, other: Value) -> Result<bool, Rais
     if view == other {
         return Ok(size == 0);
     }
-    let is_set = matches!(vm.type_of(other), TypeId::SET | TypeId::FROZEN_SET);
+    let is_set = vm.heap.get::<Set>(other).is_some();
     let is_larger = (is_set || is_set_view(vm, other)) && vm.len(other)? > size;
     let (small, large) = if is_larger {
         (view, other)
@@ -1081,33 +1083,41 @@ pub fn step(vm: &mut Vm, iterator: Value) -> Result<Option<Value>, Raised> {
     else {
         return step_back(vm, iterator);
     };
-    if len(vm, dict)? != to_usize(size) {
-        let state = IteratorState::Dict {
-            dict,
-            index,
-            size: SIZE_CHANGED,
-            remaining,
-            part,
-        };
-        iterators::set_state(vm, iterator, state)?;
-        return Err(changed("dictionary changed size during iteration"));
+    let table = &vm.object::<Dict>(dict)?.table;
+    if table.len() != to_usize(size) {
+        return Err(size_changed(vm, iterator));
     }
-    let Some(entry) = next_entry::<Dict>(vm, dict, to_usize(index))? else {
+    let found = table.next_index(to_usize(index));
+    let Some((found, (_, key, value))) = found.and_then(|index| Some((index, table.entry(index)?)))
+    else {
         return iterators::end(vm, iterator);
     };
-    let Some(remaining) = remaining.checked_sub(1) else {
+    let Some(still_expected) = remaining.checked_sub(1) else {
         iterators::end(vm, iterator)?;
         return Err(changed("dictionary keys changed during iteration"));
     };
-    let state = IteratorState::Dict {
-        dict,
-        index: to_u32(entry.next)?,
-        size,
-        remaining,
-        part,
-    };
-    iterators::set_state(vm, iterator, state)?;
-    part_of(vm, part, entry.key, entry.item).map(Some)
+    let next = to_u32(found)?.saturating_add(1);
+    // Writing only what changes is faster than a new state.
+    if let IteratorState::Dict {
+        index, remaining, ..
+    } = &mut vm.object_mut::<IteratorObject>(iterator)?.state
+    {
+        *index = next;
+        *remaining = still_expected;
+    }
+    part_of(vm, part, key, value).map(Some)
+}
+
+/// The error of an iterator whose dictionary has another size now. All later steps fail too.
+#[cold]
+fn size_changed(vm: &mut Vm, iterator: Value) -> Raised {
+    if let Some(IteratorObject {
+        state: IteratorState::Dict { size, .. } | IteratorState::DictReversed { size, .. },
+    }) = vm.heap.get_mut(iterator)
+    {
+        *size = SIZE_CHANGED;
+    }
+    changed("dictionary changed size during iteration")
 }
 
 /// Like [`step`], for `reversed`. This one does not count, because new keys come after its
@@ -1123,17 +1133,9 @@ fn step_back(vm: &mut Vm, iterator: Value) -> Result<Option<Value>, Raised> {
     else {
         return Ok(None);
     };
-    let state = |index, size, remaining| IteratorState::DictReversed {
-        dict,
-        index,
-        size,
-        remaining,
-        part,
-    };
     let table = &vm.object::<Dict>(dict)?.table;
     if table.len() != to_usize(size) {
-        iterators::set_state(vm, iterator, state(index, SIZE_CHANGED, remaining))?;
-        return Err(changed("dictionary changed size during iteration"));
+        return Err(size_changed(vm, iterator));
     }
     let previous = table.previous_index(to_usize(index));
     let Some((index, (_, key, item))) =
@@ -1141,7 +1143,13 @@ fn step_back(vm: &mut Vm, iterator: Value) -> Result<Option<Value>, Raised> {
     else {
         return iterators::end(vm, iterator);
     };
-    let state = state(to_u32(index)?, size, remaining.saturating_sub(1));
+    let state = IteratorState::DictReversed {
+        dict,
+        index: to_u32(index)?,
+        size,
+        remaining: remaining.saturating_sub(1),
+        part,
+    };
     iterators::set_state(vm, iterator, state)?;
     part_of(vm, part, key, item).map(Some)
 }

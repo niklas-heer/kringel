@@ -39,11 +39,7 @@ pub static TYPE: TypeSpec = TypeSpec {
         &methods::IOR,
         &methods::ISUB,
         &methods::IXOR,
-        &NativeSpec::new(
-            "__init__",
-            Parameters::positional(&["self", "iterable"]).optional(1),
-            init,
-        ),
+        &NativeSpec::new("__init__", Parameters::SELF.rest(), init),
         &COPY,
         &DIFFERENCE,
         &INTERSECTION,
@@ -136,7 +132,7 @@ pub static FROZEN_SET: TypeSpec = TypeSpec {
     ],
     new: Some(NativeSpec::new(
         "__new__",
-        Parameters::positional(&["cls", "iterable"]).optional(1),
+        Parameters::positional(&["cls"]).rest(),
         new_frozen,
     )),
     can_be_base: true,
@@ -506,11 +502,25 @@ fn pop(vm: &mut Vm, args: Args) -> Result<Value, Raised> {
     last.ok_or_else(|| Raised::new(ErrorKind::KeyError, "'pop from an empty set'"))
 }
 
+/// The argument of a constructor. The error has the name of the class, also for a subclass.
+/// Other built-in types name themselves there.
+fn only_argument(vm: &Vm, args: Args, class: TypeId) -> Result<Option<Value>, Raised> {
+    let count = args.rest_len();
+    if count > 1 {
+        let name = &vm.type_object(class).name;
+        return Err(Raised::type_error(format!(
+            "{name} expected at most 1 argument, got {count}"
+        )));
+    }
+    Ok(args.rest(vm, 0))
+}
+
 /// `set.__init__`, which drops the old items.
 fn init(vm: &mut Vm, args: Args) -> Result<Value, Raised> {
     let set = args.receiver(vm);
+    let iterable = only_argument(vm, args, vm.type_of(set))?;
     clear(vm, set)?;
-    if let Some(iterable) = args.get(vm, 1) {
+    if let Some(iterable) = iterable {
         update(vm, set, iterable)?;
     }
     Ok(Value::NONE)
@@ -519,7 +529,7 @@ fn init(vm: &mut Vm, args: Args) -> Result<Value, Raised> {
 /// `frozenset.__new__`
 fn new_frozen(vm: &mut Vm, args: Args) -> Result<Value, Raised> {
     let class = args.class(vm, TypeId::FROZEN_SET)?;
-    let iterable = args.get(vm, 1);
+    let iterable = only_argument(vm, args, class)?;
     if let Some(iterable) = iterable
         && class == TypeId::FROZEN_SET
         && vm.type_of(iterable) == TypeId::FROZEN_SET

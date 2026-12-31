@@ -8,6 +8,21 @@ set(1)
 # raises: TypeError
 set([1], [2])
 # ---
+# The error has the name of the subclass.
+# raises: TypeError
+class S(set):
+    pass
+
+
+S([1], [2])
+# ---
+# raises: TypeError
+class F(frozenset):
+    pass
+
+
+F([1], [2])
+# ---
 # raises: TypeError
 set(iterable=1)
 # ---

@@ -445,6 +445,14 @@ print({}.keys().isdisjoint({}.keys()), a.items().isdisjoint([(1, 3)]), a.items()
 k, e = a.keys(), {}.keys()
 print(k.isdisjoint(k), e.isdisjoint(e), k.isdisjoint({}))
 # ---
+# A larger set searches for the items of the view, so they need a hash.
+# raises: TypeError
+class S(set):
+    pass
+
+
+{1: [2]}.items().isdisjoint(S([1, 2]))
+# ---
 # raises: TypeError
 {}.keys().isdisjoint(1)
 # ---

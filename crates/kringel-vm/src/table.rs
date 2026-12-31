@@ -279,7 +279,12 @@ impl<V: Copy> Table<V> {
     /// does, use [`pop_last`](Self::pop_last).
     #[inline]
     pub fn next_index(&self, from: usize) -> Option<usize> {
-        let gaps = self.entries.get(from..)?.iter().position(Entry::is_live)?;
+        let entries = self.entries.get(from..)?;
+        // Most tables have no gaps.
+        if entries.first()?.is_live() {
+            return Some(from);
+        }
+        let gaps = entries.iter().position(Entry::is_live)?;
         Some(from + gaps)
     }
 
