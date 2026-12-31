@@ -1,0 +1,502 @@
+//! Checks the instructions for statements.
+//!
+//! `compile` also runs the verifier on every program here.
+
+#![allow(
+    clippy::panic,
+    clippy::unwrap_used,
+    clippy::indexing_slicing,
+    clippy::arithmetic_side_effects,
+    reason = "clippy.toml allows these in test functions, but not in their helpers"
+)]
+
+mod listing;
+
+use kringel_bytecode::Op;
+use listing::{assert_instructions, function, program};
+
+#[test]
+fn targets_are_assigned_from_left_to_right() {
+    assert_instructions(
+        "def f(a, b):\n a.x = b\n a[b] = 1",
+        "f",
+        &["SetAttr 0 1 x", "LoadInt 2 1", "SetItem 0 1 2"],
+    );
+    // The value is evaluated once and before the targets.
+    assert_instructions(
+        "def f(a, b):\n a().x = b.y[1] = c = a(1)",
+        "f",
+        &[
+            "Move 3 0",
+            "LoadInt 4 1",
+            "Call 3 3 1",
+            "Move 4 0",
+            "Call 4 4 0",
+            "SetAttr 4 3 x",
+            "GetAttr 4 1 y",
+            "LoadInt 5 1",
+            "SetItem 4 5 3",
+            "Move 2 3",
+        ],
+    );
+    // A target can change a local that is also the value.
+    assert_instructions(
+        "def f(a, b):\n a = b[a] = a",
+        "f",
+        &["Move 2 0", "Move 0 2", "SetItem 1 0 2"],
+    );
+    assert_instructions(
+        "def f(a, b):\n a = b.x = b",
+        "f",
+        &["Move 0 1", "SetAttr 1 1 x"],
+    );
+}
+
+#[test]
+fn a_sequence_is_unpacked_into_neighbouring_registers() {
+    assert_instructions(
+        "def f(a, b):\n a, b = b, a",
+        "f",
+        &[
+            "Move 2 1",
+            "Move 3 0",
+            "BuildTuple 2 2 2",
+            "Unpack 3 2 2",
+            "Move 0 3",
+            "Move 1 4",
+        ],
+    );
+    assert_instructions(
+        "x, [y, z] = w",
+        "<module>",
+        &[
+            "LoadGlobal 0 w",
+            "Unpack 1 0 2",
+            "StoreGlobal 1 x",
+            "Unpack 3 2 2",
+            "StoreGlobal 3 y",
+            "StoreGlobal 4 z",
+        ],
+    );
+    // The first number counts the targets before the star in steps of 256.
+    assert_instructions(
+        "def f(a):\n b, *c, d, e = a",
+        "f",
+        &[
+            "UnpackRest 5 0 258",
+            "Move 1 5",
+            "Move 2 6",
+            "Move 3 7",
+            "Move 4 8",
+        ],
+    );
+    assert_instructions(
+        "def f(a):\n [*a.x] = a",
+        "f",
+        &["UnpackRest 1 0 0", "SetAttr 0 1 x"],
+    );
+    assert_instructions("def f(a):\n () = a", "f", &["Unpack 1 0 0"]);
+}
+
+#[test]
+fn an_augmented_assignment_reads_its_target_first() {
+    assert_instructions("def f(a, b):\n a += b", "f", &["InPlaceAdd 0 0 1"]);
+    assert_instructions(
+        "x -= y",
+        "<module>",
+        &[
+            "LoadGlobal 0 x",
+            "LoadGlobal 1 y",
+            "InPlaceSub 0 0 1",
+            "StoreGlobal 0 x",
+        ],
+    );
+    // The right side can change the local.
+    assert_instructions(
+        "def f(a):\n a += (a := 1)",
+        "f",
+        &["Move 1 0", "LoadInt 0 1", "InPlaceAdd 0 1 0"],
+    );
+    assert_instructions(
+        "def f(a, b):\n a.x *= b",
+        "f",
+        &["GetAttr 2 0 x", "InPlaceMul 2 2 1", "SetAttr 0 2 x"],
+    );
+    assert_instructions(
+        "def f(a, b, c):\n a[b] /= c",
+        "f",
+        &["GetItem 3 0 1", "InPlaceTrueDiv 3 3 2", "SetItem 0 1 3"],
+    );
+    // The object and the index are evaluated once.
+    assert_instructions(
+        "def f(a):\n a()[a(1)] |= a(2)",
+        "f",
+        &[
+            "Move 1 0",
+            "Call 1 1 0",
+            "Move 2 0",
+            "LoadInt 3 1",
+            "Call 2 2 1",
+            "GetItem 3 1 2",
+            "Move 4 0",
+            "LoadInt 5 2",
+            "Call 4 4 1",
+            "InPlaceOr 3 3 4",
+            "SetItem 1 2 3",
+        ],
+    );
+    assert_instructions(
+        "def f(a, b):\n a[b] += (a := (b := 1))",
+        "f",
+        &[
+            "Move 2 0",
+            "Move 3 1",
+            "GetItem 4 2 3",
+            "LoadInt 0 1",
+            "Move 1 0",
+            "InPlaceAdd 4 4 0",
+            "SetItem 2 3 4",
+        ],
+    );
+}
+
+#[test]
+fn annotations_are_stored_in_modules_and_classes() {
+    // The annotation comes after the value.
+    assert_instructions(
+        "x: y = 1",
+        "<module>",
+        &[
+            "BuildDict 0 0 0",
+            "StoreGlobal 0 __annotations__",
+            "LoadInt 0 1",
+            "StoreGlobal 0 x",
+            "LoadGlobal 0 y",
+            "LoadGlobal 1 __annotations__",
+            "LoadConst 2 \"x\"",
+            "SetItem 1 2 0",
+        ],
+    );
+    assert_instructions(
+        "x: y",
+        "<module>",
+        &[
+            "BuildDict 0 0 0",
+            "StoreGlobal 0 __annotations__",
+            "LoadGlobal 0 y",
+            "LoadGlobal 1 __annotations__",
+            "LoadConst 2 \"x\"",
+            "SetItem 1 2 0",
+        ],
+    );
+    // Only simple names are stored.
+    assert_instructions(
+        "(x): y",
+        "<module>",
+        &[
+            "BuildDict 0 0 0",
+            "StoreGlobal 0 __annotations__",
+            "LoadGlobal 0 y",
+        ],
+    );
+    assert_instructions(
+        "x.y: z = 1",
+        "<module>",
+        &[
+            "BuildDict 0 0 0",
+            "StoreGlobal 0 __annotations__",
+            "LoadInt 0 1",
+            "LoadGlobal 1 x",
+            "SetAttr 1 0 y",
+            "LoadGlobal 0 z",
+        ],
+    );
+    // The parts of a target without a value are evaluated too.
+    assert_instructions(
+        "x[y]: z",
+        "<module>",
+        &[
+            "BuildDict 0 0 0",
+            "StoreGlobal 0 __annotations__",
+            "LoadGlobal 0 x",
+            "LoadGlobal 0 y",
+            "LoadGlobal 0 z",
+        ],
+    );
+    assert_instructions(
+        "class C:\n x: y",
+        "C",
+        &[
+            "LoadNamespace 1 __name__",
+            "JumpIfSet 1 1",
+            "LoadGlobal 1 __name__",
+            "StoreNamespace 1 __module__",
+            "LoadConst 1 \"C\"",
+            "StoreNamespace 1 __qualname__",
+            "LoadNamespace 1 __annotations__",
+            "JumpIfSet 1 2",
+            "BuildDict 1 1 0",
+            "StoreNamespace 1 __annotations__",
+            "LoadNamespace 1 y",
+            "JumpIfSet 1 1",
+            "LoadGlobal 1 y",
+            "LoadNamespace 2 __annotations__",
+            "JumpIfSet 2 1",
+            "LoadGlobal 2 __annotations__",
+            "LoadConst 3 \"x\"",
+            "SetItem 2 3 1",
+        ],
+    );
+    // A function evaluates no annotations of variables.
+    assert_instructions(
+        "def f(a):\n b: c = 1\n a.x: c\n a[b]: c\n return b",
+        "f",
+        &["LoadInt 1 1", "Return 1"],
+    );
+}
+
+#[test]
+fn each_kind_of_target_can_be_deleted() {
+    assert_instructions("def f(a):\n del a", "f", &["DeleteLocal 0"]);
+    assert_instructions("del x", "<module>", &["DeleteGlobal x"]);
+    assert_instructions(
+        "def f(a, b):\n del a.x, a[b]",
+        "f",
+        &["DeleteAttr 0 x", "DeleteItem 0 1 0"],
+    );
+    assert_instructions(
+        "def f(a, b):\n del (a, [b.x]), ()",
+        "f",
+        &["DeleteLocal 0", "DeleteAttr 1 x"],
+    );
+    assert_instructions(
+        "def f(a):\n del a[(a := 1)]",
+        "f",
+        &["Move 1 0", "LoadInt 0 1", "DeleteItem 1 0 0"],
+    );
+}
+
+#[test]
+fn an_assertion_creates_its_message_only_if_it_fails() {
+    assert_instructions(
+        "def f(a):\n assert a",
+        "f",
+        &["JumpIfTrue 0 1", "RaiseAssertion 0 0 0"],
+    );
+    assert_instructions(
+        "def f(a, b):\n assert a or b, a()",
+        "f",
+        &[
+            "JumpIfTrue 0 4",
+            "JumpIfTrue 1 3",
+            "Move 2 0",
+            "Call 2 2 0",
+            "RaiseAssertion 2 1 0",
+        ],
+    );
+}
+
+#[test]
+fn a_for_loop_keeps_its_iterator_in_a_register() {
+    assert_instructions(
+        "def f(a):\n for b in a:\n  a(b)",
+        "f",
+        &[
+            "GetIter 2 0",
+            "ForIter 1 2",
+            "Jump 4",
+            "Move 3 0",
+            "Move 4 1",
+            "Call 3 3 1",
+            "Jump -6",
+        ],
+    );
+    assert_instructions(
+        "for x in y: pass",
+        "<module>",
+        &[
+            "LoadGlobal 0 y",
+            "GetIter 0 0",
+            "ForIter 1 0",
+            "Jump 2",
+            "StoreGlobal 1 x",
+            "Jump -4",
+        ],
+    );
+    // The iterator has its own register, because the body can change `a`.
+    assert_instructions(
+        "def f(a):\n for a in a: pass\n return a",
+        "f",
+        &[
+            "GetIter 1 0",
+            "ForIter 0 1",
+            "Jump 1",
+            "Jump -3",
+            "Return 0",
+        ],
+    );
+}
+
+#[test]
+fn break_and_continue_leave_a_round_of_a_for_loop() {
+    // `break` skips the `else`.
+    assert_instructions(
+        "def f(a, b):\n for c in a:\n  if b: continue\n  if c: break\n  b()\n else:\n  a()\n return b",
+        "f",
+        &[
+            "GetIter 3 0",
+            "ForIter 2 3",
+            "Jump 7",
+            "JumpIfFalse 1 1",
+            "Jump -4",
+            "JumpIfFalse 2 1",
+            "Jump 5",
+            "Move 4 1",
+            "Call 4 4 0",
+            "Jump -9",
+            "Move 3 0",
+            "Call 3 3 0",
+            "Return 1",
+        ],
+    );
+    // A `break` in the `else` belongs to the loop outside.
+    assert_instructions(
+        "def f(a):\n for b in a:\n  for c in b: pass\n  else: break\n return a",
+        "f",
+        &[
+            "GetIter 3 0",
+            "ForIter 1 3",
+            "Jump 5",
+            "GetIter 4 1",
+            "ForIter 2 4",
+            "Jump 1",
+            "Jump -3",
+            "Jump 0",
+            "Return 0",
+        ],
+    );
+    assert_instructions(
+        "def f(a):\n for b in a: return b",
+        "f",
+        &["GetIter 2 0", "ForIter 1 2", "Jump 1", "Return 1"],
+    );
+}
+
+#[test]
+fn the_items_of_a_for_loop_can_go_to_any_target() {
+    assert_instructions(
+        "def f(a, b):\n for a.x in b: pass",
+        "f",
+        &[
+            "GetIter 2 1",
+            "ForIter 3 2",
+            "Jump 2",
+            "SetAttr 0 3 x",
+            "Jump -4",
+        ],
+    );
+    assert_instructions(
+        "def f(a, b):\n for a[b] in b: pass",
+        "f",
+        &[
+            "GetIter 2 1",
+            "ForIter 3 2",
+            "Jump 2",
+            "SetItem 0 1 3",
+            "Jump -4",
+        ],
+    );
+    assert_instructions(
+        "def f(a):\n for b, *c in a: pass",
+        "f",
+        &[
+            "GetIter 3 0",
+            "ForIter 4 3",
+            "Jump 4",
+            "UnpackRest 5 4 256",
+            "Move 1 5",
+            "Move 2 6",
+            "Jump -6",
+        ],
+    );
+}
+
+/// Counts the checks in the function `f`.
+fn checks(source: &str) -> usize {
+    let program = program(source);
+    let instructions = &function(&program, "f").instructions;
+    let checks = instructions.iter().filter(|next| next.op == Op::CheckLocal);
+    checks.count()
+}
+
+#[test]
+fn locals_are_checked_only_if_they_can_be_unset() {
+    for (body, expected) in [
+        // The loop variable stays unset if there are no items.
+        (" for x in a: pass\n return x", 1),
+        (" for x in a: print(x)", 0),
+        (" for x in a: pass\n else: return x", 1),
+        (" for x, y in a: print(x, y)\n print(x, y)", 2),
+        (" x = 1\n for x in a: pass\n return x", 0),
+        (" for y in a: x = 1\n return x", 1),
+        (" for y in a: pass\n else: x = 1\n return x", 0),
+        (" for y in a:\n  if y: break\n else: x = 1\n return x", 1),
+        (
+            " for y in a:\n  x = 1\n  if y: break\n else: x = 1\n return x",
+            0,
+        ),
+        (
+            " for y in a:\n  if y: continue\n  x = 1\n  print(x)\n return x",
+            1,
+        ),
+        // The second round can read what the first one deleted.
+        (" x = 1\n for y in a:\n  print(x)\n  del x", 1),
+        (" x = 1\n while a:\n  print(x)\n  if a: del x", 1),
+        // Deleting checks on its own.
+        (" x = 1\n del x\n return x", 1),
+        (" del x\n x = 1\n return x", 0),
+        (" x = 1\n if a: del x\n return x", 1),
+        (" x = 1\n for a.y in a: del x\n print(x)", 1),
+        // An assignment in an expression may not run.
+        (" print(x := 1)\n return x", 0),
+        (" a and (x := 1)\n return x", 1),
+        (" (x := a) and a\n return x", 0),
+        (" if a and (x := 1): return x", 0),
+        (" if a or (x := 1): return x", 1),
+        (" a < 1 < (x := 1)\n return x", 1),
+        (" a < (x := 1) < 1\n return x", 0),
+        (" a((x := 1) if a else 1)\n return x", 1),
+        (" while (x := a): print(x)\n return x", 0),
+        // The message runs only if the assertion fails.
+        (" assert a, (x := 1)\n return x", 1),
+        (" assert (x := a)\n return x", 0),
+        (" x += 1\n return x", 1),
+        (" x.y += x\n x = 1", 1),
+        (" x: int\n return x", 1),
+        (" x: int = 1\n return x", 0),
+        (" print(f'{x}{x}')\n x = 1", 1),
+    ] {
+        assert_eq!(checks(&format!("def f(a):\n{body}\n")), expected, "{body}");
+    }
+}
+
+#[test]
+fn each_part_of_a_statement_has_the_line_of_cpython() {
+    for (source, expected) in [
+        // The call has the line of the name of the method.
+        ("a = (b\n.c\n.d(\n1))", &[1, 2, 3, 4, 3, 1][..]),
+        ("a[\n1\n] = \\\nb", &[4, 1, 2, 1]),
+        ("a += (\n1\n+\n2)", &[1, 2, 4, 2, 1]),
+        ("a.b\\\n.c += (\n1)", &[1, 2, 3, 1, 2, 1]),
+        ("for a in (\nb): pass", &[2, 1, 2, 1]),
+        ("assert (\na), (\nb)", &[2, 3, 2, 1]),
+        ("x = [\n1,\na]", &[2, 3, 1]),
+    ] {
+        let program = program(source);
+        let lines = &program.functions[0].lines;
+        // The program itself returns in line 1.
+        let mut lines: Vec<_> = lines.iter().map(|entry| entry.line).collect();
+        lines.dedup();
+        assert_eq!(lines, expected, "{source}");
+    }
+}

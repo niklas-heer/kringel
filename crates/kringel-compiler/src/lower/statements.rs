@@ -1,19 +1,25 @@
 //! Statements, loops and assignment targets.
 
-use kringel_bytecode::{Instruction, Op};
-use ruff_python_ast::{Expr, Stmt, StmtAssign, StmtAugAssign, StmtIf, StmtWhile};
-use ruff_text_size::{Ranged, TextSize};
+use kringel_bytecode::{Constant, Instruction, Op};
+use ruff_python_ast::statement_visitor::{StatementVisitor, walk_stmt};
+use ruff_python_ast::{
+    Expr, Stmt, StmtAnnAssign, StmtAssert, StmtAssign, StmtAugAssign, StmtFor, StmtIf, StmtWhile,
+};
+use ruff_text_size::{Ranged, TextRange, TextSize};
 
-use super::expressions::arithmetic;
+use super::expressions::in_place;
 use super::{Label, Lowered, Lowering};
 use crate::CompileError;
-use crate::literals::{NONE, is_always_true, literal};
+use crate::literals::{Literal, NONE, is_always_true, literal};
+use crate::scope::ScopeKind;
 
 /// The limit of `CPython`.
 const MAX_NESTED_LOOPS: usize = 21;
 /// How many targets can be before or after one with a star. Both counts share an
 /// operand of [`Op::UnpackRest`].
 const MAX_TARGETS_BESIDE_STAR: usize = 255;
+/// The variable with the annotations of a module or class.
+const ANNOTATIONS: &str = "__annotations__";
 
 /// Where `break` and `continue` go.
 #[derive(Default)]
@@ -36,6 +42,12 @@ impl Lowering<'_> {
             Stmt::AugAssign(assign) => return self.augmented_assign(assign),
             Stmt::If(branch) => return self.if_statement(branch),
             Stmt::While(repeat) => return self.while_statement(repeat),
+            Stmt::For(repeat) if !repeat.is_async => return self.for_statement(repeat),
+            Stmt::AnnAssign(assign) => return self.annotated_assign(assign),
+            Stmt::Delete(delete) => {
+                return delete.targets.iter().try_for_each(|node| self.delete(node));
+            }
+            Stmt::Assert(assertion) => return self.assert(assertion),
             Stmt::FunctionDef(function) => return self.function(function),
             Stmt::ClassDef(class) => return self.class(class),
             Stmt::Return(node) => {
@@ -52,19 +64,15 @@ impl Lowering<'_> {
                     &mut inner.next_round
                 });
             }
-            // `scope.rs` has already used these.
+            // `scope` has already used these.
             Stmt::Global(_) | Stmt::Nonlocal(_) | Stmt::Pass(_) => return Ok(()),
-            Stmt::Delete(_) => "del",
             Stmt::TypeAlias(_) => "a type alias",
-            Stmt::AnnAssign(_) => "a type annotation",
-            Stmt::For(node) if node.is_async => "async for",
-            Stmt::For(_) => "for",
+            Stmt::For(_) => "async for",
             Stmt::With(node) if node.is_async => "async with",
             Stmt::With(_) => "with",
             Stmt::Match(_) => "match",
             Stmt::Raise(_) => "raise",
             Stmt::Try(_) => "try",
-            Stmt::Assert(_) => "assert",
             Stmt::Import(_) | Stmt::ImportFrom(_) => "import",
             Stmt::IpyEscapeCommand(_) => "an IPython command",
         };
@@ -72,7 +80,7 @@ impl Lowering<'_> {
     }
 
     /// Runs an expression without using its value.
-    fn discard(&mut self, expression: &Expr) -> Lowered {
+    pub fn discard(&mut self, expression: &Expr) -> Lowered {
         if literal(self.module.source, expression)?.is_some() {
             return Ok(());
         }
@@ -83,26 +91,26 @@ impl Lowering<'_> {
     }
 
     fn assign(&mut self, assign: &StmtAssign) -> Lowered {
-        let [target] = assign.targets.as_slice() else {
-            return Err(self.unsupported(assign, "an assignment with several targets"));
-        };
-        let name = self.target(target)?;
         let mark = self.body.next_register;
-        let value = if let Some(local) = self.local(name) {
+        if let [Expr::Name(name)] = assign.targets.as_slice()
+            && let Some(local) = self.local(&name.id)
+        {
             self.evaluate(&assign.value, local)?;
-            local
-        } else {
-            self.operand(&assign.value)?
-        };
+            return self.store_name(name.start(), &name.id, local);
+        }
+        let targets = range_of(&assign.targets);
+        let value = self.operand_before(&assign.value, targets)?;
+        for target in &assign.targets {
+            self.assign_target(target, value)?;
+        }
         self.body.next_register = mark;
-        self.store_name(target.start(), name, value)
+        Ok(())
     }
 
     /// Assigns the value in a register to a target.
     ///
     /// The register must not belong to a local that the target changes before it uses
     /// the value.
-    #[expect(dead_code, reason = "Tasks 7 and 8 use this")]
     pub fn assign_target(&mut self, target: &Expr, value: u16) -> Lowered {
         let position = target.start();
         let mark = self.body.next_register;
@@ -179,28 +187,197 @@ impl Lowering<'_> {
     }
 
     fn augmented_assign(&mut self, assign: &StmtAugAssign) -> Lowered {
-        let name = self.target(&assign.target)?;
-        let Some(op) = arithmetic(assign.op) else {
-            let feature = format!("the operator '{}='", assign.op);
-            return Err(self.unsupported(assign, &feature));
-        };
         let position = assign.start();
+        let op = in_place(assign.op);
+        let right = assign.value.range();
         let mark = self.body.next_register;
-        // Python reads the target before it runs the right side.
-        let old = self.read_name(assign.target.start(), name)?;
-        let value = self.operand(&assign.value)?;
+        // Python reads the target before it runs the right side, and evaluates its
+        // parts only once.
+        match &*assign.target {
+            Expr::Name(name) => {
+                let old = self.operand_before(&assign.target, right)?;
+                let value = self.operand(&assign.value)?;
+                let target = self.local(&name.id).unwrap_or(old);
+                self.emit(position, Instruction::abc(op, target, old, value))?;
+                self.store_name(position, &name.id, target)?;
+            }
+            Expr::Attribute(node) => {
+                let place = node.attr.start();
+                let object = self.operand_before(&node.value, right)?;
+                let old = self.push_register(place)?;
+                let site = self.site(place, &node.attr)?;
+                self.emit(place, Instruction::abc(Op::GetAttr, old, object, site))?;
+                let value = self.operand(&assign.value)?;
+                self.emit(position, Instruction::abc(op, old, old, value))?;
+                let site = self.site(place, &node.attr)?;
+                self.emit(place, Instruction::abc(Op::SetAttr, object, old, site))?;
+            }
+            Expr::Subscript(node) => {
+                let place = node.start();
+                let later = TextRange::new(node.slice.start(), right.end());
+                let object = self.operand_before(&node.value, later)?;
+                let index = self.operand_before(&node.slice, right)?;
+                let old = self.push_register(place)?;
+                self.emit(place, Instruction::abc(Op::GetItem, old, object, index))?;
+                let value = self.operand(&assign.value)?;
+                self.emit(position, Instruction::abc(op, old, old, value))?;
+                self.emit(place, Instruction::abc(Op::SetItem, object, index, old))?;
+            }
+            // The parser has already rejected everything else.
+            target => return Err(self.unsupported(target, "this assignment target")),
+        }
         self.body.next_register = mark;
-        // `old` is the register of the local, or a temporary copy.
-        self.emit(position, Instruction::abc(op, old, old, value))?;
-        self.store_name(position, name, old)
+        Ok(())
     }
 
-    /// Returns the name that an assignment changes.
-    fn target<'ast>(&self, target: &'ast Expr) -> Result<&'ast str, CompileError> {
-        let Expr::Name(name) = target else {
-            return Err(self.unsupported(target, "an assignment to anything but a name"));
+    fn annotated_assign(&mut self, assign: &StmtAnnAssign) -> Lowered {
+        let mark = self.body.next_register;
+        if let Some(value) = &assign.value {
+            if let Expr::Name(name) = &*assign.target
+                && let Some(local) = self.local(&name.id)
+            {
+                self.evaluate(value, local)?;
+                self.store_name(name.start(), &name.id, local)?;
+            } else {
+                let value = self.operand_before(value, assign.target.range())?;
+                self.assign_target(&assign.target, value)?;
+            }
+        } else {
+            self.discard_target(&assign.target)?;
+        }
+        self.body.next_register = mark;
+        // Python never evaluates the annotations of variables in a function.
+        if self.is_function() {
+            return Ok(());
+        }
+        match &*assign.target {
+            Expr::Name(name) if assign.simple => {
+                self.store_annotation(assign.start(), &name.id, &assign.annotation)
+            }
+            _ => self.discard(&assign.annotation),
+        }
+    }
+
+    /// Runs the parts of a target that has an annotation but gets no value.
+    fn discard_target(&mut self, target: &Expr) -> Lowered {
+        match target {
+            Expr::Attribute(node) => {
+                self.check_assignable(node.attr.start(), &node.attr)?;
+                self.discard(&node.value)
+            }
+            Expr::Subscript(node) => {
+                self.discard(&node.value)?;
+                self.discard_index(&node.slice)
+            }
+            Expr::Name(name) => self.check_assignable(name.start(), &name.id),
+            _ => Ok(()),
+        }
+    }
+
+    /// Runs the parts of an index without creating a tuple or slice, like `CPython`.
+    fn discard_index(&mut self, index: &Expr) -> Lowered {
+        match index {
+            Expr::Tuple(tuple) => {
+                let mut entries = tuple.elts.iter();
+                entries.try_for_each(|entry| self.discard_index(entry))
+            }
+            Expr::Slice(slice) => {
+                let mut parts = [&slice.lower, &slice.upper, &slice.step].into_iter();
+                parts.try_for_each(|part| part.as_ref().map_or(Ok(()), |part| self.discard(part)))
+            }
+            _ => self.discard(index),
+        }
+    }
+
+    fn store_annotation(&mut self, position: TextSize, name: &str, annotation: &Expr) -> Lowered {
+        if !self.body.has_annotations {
+            // Without this check, a class could change the annotations of its module.
+            let feature = "an annotation without '__annotations__'; this is a bug in Kringel; it";
+            return Err(self.module.source.unsupported(position, feature));
+        }
+        let mark = self.body.next_register;
+        let value = self.operand(annotation)?;
+        let annotations = self.push_register(position)?;
+        self.load_name(position, ANNOTATIONS, annotations)?;
+        let key = self.push_register(position)?;
+        let name = Constant::Str(self.mangle(name).into_owned());
+        self.load_literal(position, Literal::Large(name), key)?;
+        self.emit(
+            position,
+            Instruction::abc(Op::SetItem, annotations, key, value),
+        )?;
+        self.body.next_register = mark;
+        Ok(())
+    }
+
+    /// Creates `__annotations__` if a statement in the body of a module or class has an
+    /// annotation. Call this before the first statement, also before the doc string is
+    /// stored.
+    pub fn create_annotations(&mut self, position: TextSize, body: &[Stmt]) -> Lowered {
+        let mut finder = AnnotationFinder::default();
+        finder.visit_body(body);
+        if !finder.has_annotation {
+            return Ok(());
+        }
+        self.body.has_annotations = true;
+        let mark = self.body.next_register;
+        let annotations = self.push_register(position)?;
+        let mut end = Label::default();
+        if self.module.scopes.get(self.body.scope).kind == ScopeKind::Class {
+            // A metaclass can already have put it there.
+            let index = self.name_index(ANNOTATIONS);
+            self.emit_index(position, Op::LoadNamespace, annotations, index)?;
+            self.jump(position, Op::JumpIfSet, annotations, &mut end)?;
+        }
+        let instruction = Instruction::abc(Op::BuildDict, annotations, annotations, 0);
+        self.emit(position, instruction)?;
+        self.store_name(position, ANNOTATIONS, annotations)?;
+        self.bind(position, &mut end)?;
+        self.body.next_register = mark;
+        Ok(())
+    }
+
+    fn delete(&mut self, target: &Expr) -> Lowered {
+        let position = target.start();
+        let mark = self.body.next_register;
+        match target {
+            Expr::Name(name) => self.delete_name(position, &name.id)?,
+            Expr::Attribute(node) => {
+                let position = node.attr.start();
+                let object = self.operand(&node.value)?;
+                let index = self.name_index(&node.attr);
+                self.emit_index(position, Op::DeleteAttr, object, index)?;
+            }
+            Expr::Subscript(node) => {
+                let object = self.operand_before(&node.value, node.slice.range())?;
+                let index = self.operand(&node.slice)?;
+                self.emit(position, Instruction::abc(Op::DeleteItem, object, index, 0))?;
+            }
+            Expr::Tuple(tuple) => tuple.elts.iter().try_for_each(|node| self.delete(node))?,
+            Expr::List(list) => list.elts.iter().try_for_each(|node| self.delete(node))?,
+            // The parser has already rejected everything else.
+            _ => return Err(self.unsupported(target, "this target of 'del'")),
+        }
+        self.body.next_register = mark;
+        Ok(())
+    }
+
+    fn assert(&mut self, assertion: &StmtAssert) -> Lowered {
+        // CPython reports the line of the test.
+        let position = assertion.test.start();
+        let mark = self.body.next_register;
+        let mut end = Label::default();
+        self.jump_if(&assertion.test, true, &mut end)?;
+        let instruction = if let Some(message) = &assertion.msg {
+            let message = self.operand(message)?;
+            Instruction::abc(Op::RaiseAssertion, message, 1, 0)
+        } else {
+            Instruction::abc(Op::RaiseAssertion, 0, 0, 0)
         };
-        Ok(&name.id)
+        self.emit(position, instruction)?;
+        self.body.state = None;
+        self.body.next_register = mark;
+        self.bind(position, &mut end)
     }
 
     fn if_statement(&mut self, branch: &StmtIf) -> Lowered {
@@ -224,14 +401,12 @@ impl Lowering<'_> {
 
     fn while_statement(&mut self, repeat: &StmtWhile) -> Lowered {
         let position = repeat.start();
-        if self.body.loops.len() >= MAX_NESTED_LOOPS {
-            return Err(self.syntax(repeat, "too many statically nested blocks"));
-        }
+        self.check_loop_depth(repeat)?;
         let mut body = Label::default();
         let mut otherwise = Label::default();
         let mut inner = if is_always_true(&repeat.test) {
             self.bind_loop(repeat.range(), &mut body)?;
-            let mut inner = self.loop_body(repeat, body)?;
+            let mut inner = self.loop_body(&repeat.body, body)?;
             self.jump(position, Op::Jump, 0, &mut inner.next_round)?;
             inner
         } else {
@@ -239,7 +414,7 @@ impl Lowering<'_> {
             // only one jump.
             self.jump_if(&repeat.test, false, &mut otherwise)?;
             self.bind_loop(repeat.range(), &mut body)?;
-            let mut inner = self.loop_body(repeat, Label::default())?;
+            let mut inner = self.loop_body(&repeat.body, Label::default())?;
             self.bind(position, &mut inner.next_round)?;
             self.jump_if(&repeat.test, true, &mut body)?;
             inner
@@ -251,13 +426,72 @@ impl Lowering<'_> {
         self.bind(position, &mut inner.end)
     }
 
+    fn for_statement(&mut self, repeat: &StmtFor) -> Lowered {
+        self.check_loop_depth(repeat)?;
+        let position = repeat.iter.start();
+        let mark = self.body.next_register;
+        // The iterator keeps its register until the loop ends.
+        let iterator = self.iterator(&repeat.iter)?;
+        let mut start = Label::default();
+        let mut otherwise = Label::default();
+        self.bind_loop(repeat.range(), &mut start)?;
+        self.next_item(position, iterator, &repeat.target, &mut otherwise)?;
+
+        let mut inner = self.loop_body(&repeat.body, start)?;
+        self.jump(position, Op::Jump, 0, &mut inner.next_round)?;
+        self.body.next_register = mark;
+        self.bind(position, &mut otherwise)?;
+        // A `break` in here belongs to the loop around this one.
+        self.statements(&repeat.orelse)?;
+        self.bind(position, &mut inner.end)
+    }
+
+    /// Writes an iterator to the next register and takes it.
+    pub fn iterator(&mut self, iterable: &Expr) -> Result<u16, CompileError> {
+        let position = iterable.start();
+        let mark = self.body.next_register;
+        let value = self.operand(iterable)?;
+        self.body.next_register = mark;
+        let iterator = self.push_register(position)?;
+        self.emit(position, Instruction::abc(Op::GetIter, iterator, value, 0))?;
+        Ok(iterator)
+    }
+
+    /// Assigns the next item, or jumps if there is none.
+    pub fn next_item(
+        &mut self,
+        position: TextSize,
+        iterator: u16,
+        target: &Expr,
+        done: &mut Label,
+    ) -> Lowered {
+        let mark = self.body.next_register;
+        // The item can go straight to a local.
+        let name = target.as_name_expr();
+        let item = match name.and_then(|name| self.local(&name.id)) {
+            Some(local) => local,
+            None => self.push_register(position)?,
+        };
+        self.for_iter(position, iterator, item, done)?;
+        self.assign_target(target, item)?;
+        self.body.next_register = mark;
+        Ok(())
+    }
+
+    fn check_loop_depth(&self, repeat: &impl Ranged) -> Lowered {
+        if self.body.loops.len() >= MAX_NESTED_LOOPS {
+            return Err(self.syntax(repeat, "too many statically nested blocks"));
+        }
+        Ok(())
+    }
+
     /// Compiles the body of a loop and returns the labels that it used.
-    fn loop_body(&mut self, repeat: &StmtWhile, next_round: Label) -> Result<Loop, CompileError> {
+    fn loop_body(&mut self, body: &[Stmt], next_round: Label) -> Result<Loop, CompileError> {
         self.body.loops.push(Loop {
             end: Label::default(),
             next_round,
         });
-        self.statements(&repeat.body)?;
+        self.statements(body)?;
         Ok(self.body.loops.pop().unwrap_or_default())
     }
 
@@ -276,7 +510,7 @@ impl Lowering<'_> {
         Ok(())
     }
 
-    fn return_value(&mut self, position: TextSize, value: Option<&Expr>) -> Lowered {
+    pub fn return_value(&mut self, position: TextSize, value: Option<&Expr>) -> Lowered {
         // Both sides return on their own, which saves a jump.
         if let Some(Expr::If(choice)) = value {
             let mut otherwise = Label::default();
@@ -298,4 +532,27 @@ impl Lowering<'_> {
         self.body.state = None;
         Ok(())
     }
+}
+
+/// Looks for annotations of variables, but not in inner functions and classes.
+#[derive(Default)]
+struct AnnotationFinder {
+    has_annotation: bool,
+}
+
+impl StatementVisitor<'_> for AnnotationFinder {
+    fn visit_stmt(&mut self, statement: &Stmt) {
+        match statement {
+            Stmt::AnnAssign(_) => self.has_annotation = true,
+            Stmt::FunctionDef(_) | Stmt::ClassDef(_) => {}
+            _ => walk_stmt(self, statement),
+        }
+    }
+}
+
+/// Returns the range from the first node to the last one.
+fn range_of(nodes: &[Expr]) -> TextRange {
+    let start = nodes.first().map_or_else(TextSize::default, Ranged::start);
+    let end = nodes.last().map_or_else(TextSize::default, Ranged::end);
+    TextRange::new(start, end)
 }

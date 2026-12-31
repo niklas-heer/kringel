@@ -173,9 +173,9 @@ fn a_loop_takes_one_jump_in_each_round() {
             "LoadInt 3 0",
             "Eq 2 2 3",
             "JumpIfFalse 2 1",
-            "Add 0 0 1",
+            "InPlaceAdd 0 0 1",
             "LoadInt 2 1",
-            "Add 1 1 2",
+            "InPlaceAdd 1 1 2",
             "LoadInt 2 1000000",
             "Lt 2 1 2",
             "JumpIfTrue 2 -11",
@@ -352,13 +352,9 @@ fn programs_run_like_in_cpython() {
     assert_same_as_cpython(&[FIB, LOOP]);
 }
 
-/// The engine cannot tell `x += y` from `x = x + y`, so it names another operator.
 #[test]
 fn an_augmented_assignment_fails_in_the_line_where_it_starts() {
-    let sources = ["x = 1\nx += (\n '')", "x = 1\nx += \\\n ''"];
-    for (source, expected) in sources.iter().zip(cpython(&sources)) {
-        assert_eq!(kringel(source), expected.replace("for +=:", "for +:"));
-    }
+    assert_same_as_cpython(&["x = 1\nx += (\n '')", "x = 1\nx += \\\n ''"]);
 }
 
 const PROGRAMS: &[&str] = &[
@@ -683,86 +679,29 @@ fn unsupported_features_are_named() {
     for (source, line, feature) in [
         ("import os", 1, "import"),
         ("\nfrom os import path", 2, "import"),
-        (
-            "def f():\n def g(): pass",
-            2,
-            "a function inside a function",
-        ),
-        ("class A: pass", 1, "class"),
-        ("for x in y: pass", 1, "for"),
         ("try: pass\nexcept: pass", 1, "try"),
         ("with x: pass", 1, "with"),
         ("match x:\n case 1: pass", 1, "match"),
         ("raise x", 1, "raise"),
-        ("assert 1", 1, "assert"),
-        ("del x", 1, "del"),
         ("type X = 1", 1, "a type alias"),
-        ("x: int = 1", 1, "a type annotation"),
         ("async def f(): pass", 1, "async def"),
-        ("@x\ndef f(): pass", 1, "a decorator"),
         ("def f[T](): pass", 1, "a type parameter"),
-        ("def f(a=1): pass", 1, "a default value of a parameter"),
-        ("def f(a: 1): pass", 1, "a type annotation"),
-        ("def f() -> 1: pass", 1, "a type annotation"),
-        ("def f(a, /): pass", 1, "'/' in parameters"),
-        ("def f(*a): pass", 1, "'*' in parameters"),
-        ("def f(*, a): pass", 1, "'*' in parameters"),
-        ("def f(**a): pass", 1, "'**' in parameters"),
-        ("x = y = 1", 1, "an assignment with several targets"),
-        ("x, y = 1, 2", 1, "an assignment to anything but a name"),
-        ("x.y = 1", 1, "an assignment to anything but a name"),
-        ("x[0] += 1", 1, "an assignment to anything but a name"),
-        ("print(\n1.5)", 2, "a floating-point number"),
         ("1j", 1, "a complex number"),
-        ("-1.5", 1, "a floating-point number"),
-        ("1 / 2", 1, "the operator '/'"),
-        ("1 @ 2", 1, "the operator '@'"),
-        ("1 << 2", 1, "the operator '<<'"),
-        ("1 | 2", 1, "the operator '|'"),
-        ("x = 1\nx /= 2", 2, "the operator '/='"),
-        ("+x", 1, "the operator '+' before a value"),
-        ("~x", 1, "the operator '~' before a value"),
-        ("1 < 2 < 3", 1, "a comparison with several operators"),
-        ("1 is 2", 1, "the operator 'is'"),
-        ("1 not in 2", 1, "the operator 'not in'"),
-        ("f(\na=1)", 2, "a keyword argument"),
-        ("f(**a)", 1, "'**' before an argument"),
-        ("f(*a)", 1, "'*' before an expression"),
-        ("(x := 1)", 1, "the operator ':='"),
-        ("lambda: 1", 1, "lambda"),
-        ("{}", 1, "a dictionary"),
-        ("{1}", 1, "a set"),
-        ("[1]", 1, "a list"),
-        ("(1, 2)", 1, "a tuple"),
-        ("()", 1, "a tuple"),
-        ("[x for x in y]", 1, "a list comprehension"),
-        ("{x for x in y}", 1, "a set comprehension"),
-        ("{x: x for x in y}", 1, "a dictionary comprehension"),
+        ("x = (\n1,\n-1j)", 3, "a complex number"),
         ("(x for x in y)", 1, "a generator expression"),
         ("await x", 1, "await"),
         ("yield", 1, "yield"),
         ("yield from x", 1, "yield from"),
-        ("f'{x}'", 1, "an f-string"),
-        ("f'x' 'y'", 1, "an f-string"),
-        ("b'x'", 1, "a bytes literal"),
-        ("...", 1, "'...'"),
-        ("x.y", 1, "an attribute"),
-        ("x[0]", 1, "an index in square brackets"),
-        ("x[0:1]", 1, "an index in square brackets"),
         ("'\\ud800'", 1, "a string with a surrogate"),
         ("'a' '\\U0000dfff'", 1, "a string with a surrogate"),
+        ("f'\\ud800'", 1, "a string with a surrogate"),
+        ("f'{x:\\ud800}'", 1, "a string with a surrogate"),
         ("\nx = len('a')", 2, "the built-in name 'len'"),
         ("print(__file__)", 1, "the built-in name '__file__'"),
         ("print(__debug__)", 1, "the built-in name '__debug__'"),
         // Code that never runs is checked too.
-        ("def f():\n return\n 1 / 2", 3, "the operator '/'"),
+        ("def f():\n return\n 1j", 3, "a complex number"),
         ("def f():\n while 0: import os", 2, "import"),
-        // Names in a comprehension are not names of the function.
-        (
-            "def f():\n [x for x in 'a']\n global x",
-            2,
-            "a list comprehension",
-        ),
     ] {
         let error = error(source);
         assert_eq!(

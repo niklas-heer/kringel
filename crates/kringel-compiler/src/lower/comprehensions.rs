@@ -60,17 +60,6 @@ impl Lowering<'_> {
         self.emit(position, Instruction::abc(Op::Move, target, result, 0))
     }
 
-    /// Writes an iterator to the next register and takes it.
-    fn iterator(&mut self, iterable: &Expr) -> Result<u16, CompileError> {
-        let position = iterable.start();
-        let mark = self.body.next_register;
-        let value = self.operand(iterable)?;
-        self.body.next_register = mark;
-        let iterator = self.push_register(position)?;
-        self.emit(position, Instruction::abc(Op::GetIter, iterator, value, 0))?;
-        Ok(iterator)
-    }
-
     /// Gets the next item, assigns it and checks the conditions.
     fn start_round(
         &mut self,
@@ -81,15 +70,7 @@ impl Lowering<'_> {
         let position = generator.iter.start();
         let mut round = Round::default();
         self.bind_loop(comprehension.range(), &mut round.start)?;
-        let mark = self.body.next_register;
-        let name = generator.target.as_name_expr();
-        let item = match name.and_then(|name| self.local(&name.id)) {
-            Some(local) => local,
-            None => self.push_register(position)?,
-        };
-        self.for_iter(position, iterator, item, &mut round.end)?;
-        self.assign_target(&generator.target, item)?;
-        self.body.next_register = mark;
+        self.next_item(position, iterator, &generator.target, &mut round.end)?;
         for test in &generator.ifs {
             self.jump_if(test, false, &mut round.start)?;
         }

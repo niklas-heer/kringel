@@ -4,6 +4,7 @@
 //! functions follow. The registers after them are a stack of temporary values.
 
 mod classes;
+mod comprehensions;
 mod expressions;
 mod functions;
 mod statements;
@@ -20,7 +21,7 @@ use ruff_python_ast::visitor::{Visitor, walk_expr};
 use ruff_python_ast::{Expr, ExprContext, Stmt};
 use ruff_text_size::{Ranged, TextRange, TextSize};
 
-use crate::literals::NONE;
+use crate::literals::{Literal, NONE, special_constant};
 use crate::scope::{Place, Preparation, ScopeId, ScopeKind, Scopes, too_many_registers};
 use crate::{CompileError, CompileErrorKind, Source};
 use statements::Loop;
@@ -28,7 +29,9 @@ use statements::Loop;
 pub fn lower(source: &Source<'_>, body: &[Stmt]) -> Result<Program, CompileError> {
     let scopes = Scopes::new(source, body)?;
     let mut lowering = Lowering::new(source, &scopes, body);
+    lowering.create_annotations(TextSize::new(0), body)?;
     lowering.statements(body)?;
+    lowering.body.doc = functions::doc_string(body).map(|doc| doc.value.to_str().to_owned());
     let end = body.last().map_or(TextSize::new(0), Ranged::start);
     let main = lowering.finish_scope(end)?;
     let mut module = lowering.module;
@@ -141,6 +144,28 @@ impl Module<'_> {
         index
     }
 
+    /// Adds a value that is part of a constant tuple, or that has no instruction of
+    /// its own.
+    fn literal(&mut self, literal: Literal) -> Result<usize, TooManyConstants> {
+        let constant = match literal {
+            Literal::Special(value) => special_constant(value),
+            Literal::Small(value) => {
+                let sign = if value < 0 { "-" } else { "" };
+                Constant::Int(format!("{sign}{:x}", value.unsigned_abs()))
+            }
+            Literal::Large(constant) => constant,
+            Literal::Tuple(entries) => {
+                let mut indexes = Vec::with_capacity(entries.len());
+                for entry in entries {
+                    let index = self.literal(entry)?;
+                    indexes.push(u32::try_from(index).map_err(|_| TooManyConstants)?);
+                }
+                Constant::Tuple(indexes)
+            }
+        };
+        Ok(self.constant(constant))
+    }
+
     /// Without this check, the program would fail with a misleading `NameError`.
     fn check_built_ins(&self) -> Lowered {
         let is_missing = |missing: &&MissingBuiltIn| {
@@ -157,6 +182,9 @@ impl Module<'_> {
         })
     }
 }
+
+/// The index of a constant does not fit into 32 bits.
+struct TooManyConstants;
 
 /// A place in the instructions that jumps can go to.
 #[derive(Default)]
@@ -205,6 +233,8 @@ struct Body {
     state: State,
     /// The innermost loop comes last.
     loops: Vec<Loop>,
+    /// If [`Lowering::create_annotations`] has made sure that `__annotations__` exists.
+    has_annotations: bool,
 }
 
 /// Creates the instructions of a program.
@@ -344,13 +374,11 @@ impl<'source> Lowering<'source> {
     /// [`Lowering::leave_comprehension`].
     ///
     /// Call this after the first iterable, which belongs to the scope outside.
-    #[cfg_attr(not(test), expect(dead_code, reason = "Task 8 uses this"))]
     fn enter_comprehension(&mut self, position: TextSize, scope: ScopeId) -> Lowered {
         self.body.scope = scope;
         self.prepare(position, scope)
     }
 
-    #[cfg_attr(not(test), expect(dead_code, reason = "Task 8 uses this"))]
     fn leave_comprehension(&mut self) {
         self.body.scope = self.module.scopes.get(self.body.scope).parent;
     }
@@ -378,7 +406,6 @@ impl<'source> Lowering<'source> {
 
     /// Returns the registers with the cells for [`Op::SetClosure`], in the order of the
     /// free names of a function inside this one. Copy them to neighbouring registers.
-    #[expect(dead_code, reason = "Task 8 uses this")]
     fn closure(&self, scope: ScopeId) -> &'source [u16] {
         let scopes = self.module.scopes;
         &scopes.get(scope).closure
@@ -428,6 +455,14 @@ impl Lowering<'_> {
         // The number of registers must fit into 16 bits too.
         self.register(self.body.registers, position)?;
         Ok(register)
+    }
+
+    /// Adds a constant and returns its index.
+    fn constant(&mut self, position: TextSize, literal: Literal) -> Result<usize, CompileError> {
+        self.module.literal(literal).map_err(|TooManyConstants| {
+            let feature = "a program with more than 4,294,967,295 constants";
+            self.module.source.unsupported(position, feature)
+        })
     }
 
     /// Converts an index or a distance to an operand.
@@ -503,14 +538,15 @@ impl Lowering<'_> {
     /// Puts the label for the start of a loop after the last instruction. The range is
     /// the whole loop.
     fn bind_loop(&mut self, loop_range: TextRange, label: &mut Label) -> Lowered {
-        // A `del` in the loop can already have run in an earlier round. Only
-        // `Preparation::Unset` unsets a local too, and such a variable is read only
-        // after its comprehension has started again.
+        // A `del` in the loop can already have run in an earlier round. The only other
+        // thing that unsets a local is the start of a comprehension, and it does so
+        // before anything can read the variable.
         let scopes = self.module.scopes;
-        for (position, name) in &scopes.get(self.body.scope).deletions {
-            if loop_range.contains(*position)
-                && let Place::Local(local) = self.place(name)
-            {
+        let deletions = &scopes.get(self.body.scope).deletions;
+        let first = deletions.partition_point(|(position, _)| *position < loop_range.start());
+        let in_loop = deletions.iter().skip(first);
+        for (_, name) in in_loop.take_while(|(position, _)| *position < loop_range.end()) {
+            if let Place::Local(local) = self.place(name) {
                 self.body.set_assigned(local, false);
             }
         }
@@ -521,7 +557,6 @@ impl Lowering<'_> {
     /// register keeps its value, so it can be the one of a local.
     ///
     /// Bind the start of the loop before this, and assign the item after it.
-    #[expect(dead_code, reason = "Tasks 7 and 8 use this")]
     pub fn for_iter(
         &mut self,
         position: TextSize,
@@ -665,7 +700,6 @@ impl Lowering<'_> {
         }
     }
 
-    #[cfg_attr(not(test), expect(dead_code, reason = "Task 7 uses this"))]
     fn delete_name(&mut self, position: TextSize, name: &str) -> Lowered {
         if name == "__debug__" {
             let source = self.module.source;
@@ -692,7 +726,8 @@ impl Lowering<'_> {
     }
 
     /// Returns an error for the one name that looks normal but cannot be assigned.
-    /// Attributes and keywords of calls cannot have it either.
+    /// Attributes and keywords of calls cannot have it either. But like `CPython`, this
+    /// allows `x.__debug__ += 1` and `del x.__debug__`.
     fn check_assignable(&self, position: TextSize, name: &str) -> Lowered {
         if name == "__debug__" {
             let source = self.module.source;

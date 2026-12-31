@@ -778,7 +778,6 @@ const CORRECT_NAMES: &[&str] = &[
     "[1 for a[x] in y if (x := 1)]",
 ];
 
-/// Lowering does not support these yet, but the walk over the names reaches them.
 #[test]
 fn deeply_nested_scopes_fit_into_the_stack() {
     let mut blocks = String::new();
@@ -793,11 +792,9 @@ fn deeply_nested_scopes_fit_into_the_stack() {
     let indent = " ".repeat(99);
     let comprehensions = format!("{}a{}", "[".repeat(150), " for a in a]".repeat(150));
     let calls = format!("{}a{}", "f(lambda: ".repeat(190), ")".repeat(190));
-    for expression in [&"lambda: ".repeat(490), "", &comprehensions, &calls] {
-        let error = compile(&format!("{blocks}{indent}{expression}a\n"), "app.py").unwrap_err();
-        assert_ne!(
-            error.message, "expression is too deeply nested",
-            "{expression}"
-        );
+    let lambdas = format!("{}a", "lambda: ".repeat(490));
+    for expression in [&lambdas, "a", &comprehensions, &calls] {
+        let result = compile(&format!("{blocks}{indent}{expression}\n"), "app.py");
+        assert_eq!(result.err(), None, "{expression}");
     }
 }
