@@ -5,6 +5,7 @@
     reason = "register positions are far below the limits of usize"
 )]
 
+use crate::builtins;
 use crate::error::Raised;
 use crate::heap::{Instance, NativeFunction, NativeKind, StaticMethod, Type, TypeId};
 use crate::native::{Args, Keywords, NativeSpec, Parameters};
@@ -67,6 +68,7 @@ pub static OBJECT: TypeSpec = TypeSpec {
         &attribute::GET_ATTRIBUTE_OF_OBJECT,
         &attribute::SET_ATTRIBUTE_OF_OBJECT,
         &attribute::DELETE_ATTRIBUTE_OF_OBJECT,
+        &NativeSpec::new("__dir__", Parameters::SELF, builtins::dir_of_object),
     ],
     class_methods: &[NativeSpec::new(
         "__init_subclass__",
@@ -88,7 +90,7 @@ pub static OBJECT: TypeSpec = TypeSpec {
         }),
     )],
     can_be_base: true,
-    missing: "__dir__ __doc__ __getstate__ __reduce__ __reduce_ex__ __sizeof__ \
+    missing: "__doc__ __getstate__ __reduce__ __reduce_ex__ __sizeof__ \
               __subclasshook__",
     ..TypeSpec::built_in(TypeId::OBJECT)
 };
@@ -106,6 +108,23 @@ pub static TYPE: TypeSpec = TypeSpec {
     )],
     methods: &[
         &methods::REPR,
+        &NativeSpec::new("__dir__", Parameters::SELF, builtins::dir_of_class),
+        &NativeSpec::new(
+            "__instancecheck__",
+            Parameters::positional(&["self", "instance"]),
+            |vm, args| {
+                let (class, object) = (args.receiver(vm), args.required(vm, 1));
+                builtins::has_class(vm, object, class).map(Value::bool)
+            },
+        ),
+        &NativeSpec::new(
+            "__subclasscheck__",
+            Parameters::positional(&["self", "subclass"]),
+            |vm, args| {
+                let (class, derived) = (args.receiver(vm), args.required(vm, 1));
+                builtins::has_base(vm, derived, class).map(Value::bool)
+            },
+        ),
         &attribute::GET_ATTRIBUTE,
         &attribute::SET_ATTRIBUTE,
         &attribute::DELETE_ATTRIBUTE,
@@ -225,8 +244,8 @@ pub static TYPE: TypeSpec = TypeSpec {
         ),
     ],
     can_be_base: true,
-    missing: "__basicsize__ __dictoffset__ __flags__ __instancecheck__ \
-              __itemsize__ __or__ __ror__ __subclasscheck__ __text_signature__ __type_params__ \
+    missing: "__basicsize__ __dictoffset__ __flags__ \
+              __itemsize__ __or__ __ror__ __text_signature__ __type_params__ \
               __weakrefoffset__",
     ..TypeSpec::built_in(TypeId::TYPE)
 };
@@ -304,20 +323,6 @@ fn class_tuple(vm: &Vm, classes: &[TypeId]) -> Result<Value, Raised> {
     let classes = classes.iter().map(|&id| vm.type_value(id));
     vm.heap.alloc_tuple(&classes.collect::<Vec<_>>())
 }
-
-/// The constructor of a type that programs cannot create objects of yet.
-pub const NEW_LATER: NativeSpec = NativeSpec::new(
-    "__new__",
-    Parameters::positional(&["cls"]).rest().extra_keywords(),
-    |vm, args| {
-        let class = args.class(vm, TypeId::OBJECT)?;
-        let layout = vm.type_object(class).layout;
-        let name = &vm.type_object(layout).name;
-        Err(Raised::not_supported(&format!(
-            "creating a '{name}' object"
-        )))
-    },
-);
 
 /// Creating objects.
 impl Vm {
@@ -586,11 +591,17 @@ pub fn address(value: Value) -> usize {
 
 /// `format` of an object without a rule of its own.
 pub fn default_format(vm: &mut Vm, value: Value, spec: Value) -> Result<Value, Raised> {
-    let is_empty = vm
-        .heap
-        .str(spec)
-        .is_none_or(|spec| spec.as_str().is_empty());
-    if is_empty {
+    let Some(text) = vm.heap.str(spec) else {
+        let given = if spec == Value::NONE {
+            "None"
+        } else {
+            vm.type_name(spec)
+        };
+        return Err(Raised::type_error(format!(
+            "__format__() argument must be str, not {given}"
+        )));
+    };
+    if text.as_str().is_empty() {
         return vm.str(value);
     }
     let name = vm.type_name(value);

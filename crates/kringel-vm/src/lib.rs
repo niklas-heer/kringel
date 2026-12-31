@@ -49,8 +49,8 @@ use vm::{Options, Vm};
 ///
 /// Programs in one engine see the same global names. There is one limit: Kringel
 /// does not have all built-in functions yet, and the compiler rejects a program
-/// that reads a missing one, such as `max`, without assigning it. So a program
-/// cannot read a `max` that only an earlier program defined.
+/// that reads a missing one, such as `open`, without assigning it. So a program
+/// cannot read an `open` that only an earlier program defined.
 ///
 /// Several engines share nothing. An engine can move to another thread, but only one thread can use it
 /// at a time.

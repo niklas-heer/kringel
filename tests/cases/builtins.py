@@ -1270,3 +1270,84 @@ b"abc".endswith("a", 1, 2, 3)
 # ---
 # raises: TypeError
 (1,)[1.5]
+# ---
+class M(type):
+    def __instancecheck__(cls, value):
+        print("instance", cls.__name__)
+        return super().__instancecheck__(value)
+
+    def __subclasscheck__(cls, derived):
+        print("subclass", cls.__name__)
+        return super().__subclasscheck__(derived)
+
+
+class C(metaclass=M):
+    pass
+
+
+class D(C):
+    pass
+
+
+print(isinstance(1, C), isinstance(D(), C), isinstance(C(), C))
+print(issubclass(D, C), issubclass(C, D), issubclass(C, C))
+print(type.__instancecheck__(int, True), int.__instancecheck__("a"))
+print(type.__subclasscheck__(int, bool), int.__subclasscheck__(str))
+print(type.__instancecheck__)
+# ---
+# raises: TypeError
+type.__instancecheck__(1, 1)
+# ---
+# raises: TypeError
+type.__subclasscheck__(int, 1)
+# ---
+class C:
+    def __dir__(self):
+        return [*super().__dir__(), "added"]
+
+
+print("added" in dir(C()), "__init__" in dir(C()), "added" in dir(C))
+names = object.__dir__(C)
+print(type(names), "mro" in names, "mro" in type.__dir__(C))
+print("real" in object.__dir__(1), "real" in int.__dir__(1))
+# ---
+# raises: TypeError
+type.__dir__(1)
+# ---
+# raises: TypeError
+object().__dir__(1)
+# ---
+# raises: TypeError
+object().__format__(None)
+# ---
+# raises: TypeError
+object.__format__(1, [])
+# ---
+# raises: TypeError
+(1).__format__(5)
+# ---
+class C:
+    b = 1
+    a = 2
+    print(vars())
+    print(dir())
+    vars()["c"] = 3
+    print(c)
+    d = [len(x) for x in ("a", "bc")]
+    print(sorted(vars()))
+
+    def f(self):
+        pass
+
+
+print(C.c, C.d)
+
+
+class Meta(type):
+    @classmethod
+    def __prepare__(cls, name, bases):
+        return {"z": 1}
+
+
+class D(metaclass=Meta):
+    print(sorted(vars()), dir())

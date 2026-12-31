@@ -554,9 +554,8 @@ pub fn is_slot_wrapper(class: TypeId, name: &str) -> bool {
         "__contains__" => !matches!(class, TypeId::DICT | TypeId::SET | TypeId::FROZEN_SET),
         "__reversed__" | "__sizeof__" | "__format__" | "__round__" | "__trunc__" | "__floor__"
         | "__ceil__" | "__getnewargs__" | "__dir__" | "__reduce__" | "__reduce_ex__"
-        | "__getstate__" | "__bytes__" | "__subclasses__" | "__set_name__" | "__length_hint__" => {
-            false
-        }
+        | "__getstate__" | "__bytes__" | "__subclasses__" | "__set_name__" | "__length_hint__"
+        | "__instancecheck__" | "__subclasscheck__" => false,
         _ => true,
     }
 }

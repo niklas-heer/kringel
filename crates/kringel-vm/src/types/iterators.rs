@@ -3,15 +3,11 @@
 use crate::error::{ErrorKind, Raised};
 use crate::heap::{IteratorObject, IteratorState, TypeId};
 use crate::native::{Args, Keywords, NativeCode, NativeSpec, Parameters};
-use crate::types::class::NEW_LATER;
 use crate::types::{
     Operator, Special, TypeSpec, bytes, dict, is_missing, list, methods, range, set, str, tuple,
 };
 use crate::value::Value;
 use crate::vm::Vm;
-
-// Nothing needs this constructor any more. It can go together with this line.
-const _: NativeSpec = NEW_LATER;
 
 const METHODS: &[&NativeSpec] = &[&methods::ITER, &methods::NEXT];
 

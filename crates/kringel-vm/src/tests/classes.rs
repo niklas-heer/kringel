@@ -369,9 +369,10 @@ fn built_in_types_fill_lazily_and_preserve_identity_order_and_subclasses() {
             .contains(&TypeId::LIST)
     );
     assert_eq!(vm.type_object(TypeId::INT).subclasses, vec![TypeId::BOOL]);
+    // Each built-in function is an object, and most of them need one more for their name.
     let startup_objects = vm.heap.live_objects();
     assert!(
-        startup_objects < 80,
+        startup_objects < 120,
         "expected lazy startup, got {startup_objects} live objects"
     );
 

@@ -934,17 +934,26 @@ fn ord(vm: &mut Vm, args: Args) -> Result<Value, Raised> {
 /// `dir(object)`, the sorted names of all attributes.
 fn dir(vm: &mut Vm, args: Args) -> Result<Value, Raised> {
     let Some(object) = args.get(vm, 0) else {
-        return Err(Raised::not_supported("'dir' without an argument"));
+        let namespace = running_namespace(vm, "'dir' without an argument")?;
+        let names = vm.list_from(namespace)?;
+        return sort(vm, names, None, false);
     };
     let names = vm.call_special(object, Special::Dir, &[])?.into_option();
-    let names = if let Some(names) = names {
-        names
-    } else {
-        let is_class = vm.heap.get::<Type>(object).is_some();
-        attribute_names(vm, object, is_class)?
-    };
+    let names = names.ok_or_else(|| Raised::type_error("object does not provide __dir__"))?;
     let names = vm.with_roots(&[names], |vm| vm.list_from(names))?;
     sort(vm, names, None, false)
+}
+
+/// `object.__dir__`
+pub fn dir_of_object(vm: &mut Vm, args: Args) -> Result<Value, Raised> {
+    let names = attribute_names(vm, args.receiver(vm), false)?;
+    vm.list_from(names)
+}
+
+/// `type.__dir__`
+pub fn dir_of_class(vm: &mut Vm, args: Args) -> Result<Value, Raised> {
+    let names = attribute_names(vm, args.receiver(vm), true)?;
+    vm.list_from(names)
 }
 
 /// Returns a dictionary with the names of the attributes as keys. `type` finds the names in
@@ -986,10 +995,17 @@ fn attribute_names(vm: &mut Vm, object: Value, is_class: bool) -> Result<Value, 
     Ok(names)
 }
 
+/// The variables of a class body. Functions and modules have no dictionary for them yet, and
+/// `locals` will need the same one.
+fn running_namespace(vm: &Vm, feature: &str) -> Result<Value, Raised> {
+    let namespace = vm.interpreter.running_namespace();
+    namespace.ok_or_else(|| Raised::not_supported(feature))
+}
+
 /// `vars(object)`
 fn vars(vm: &mut Vm, args: Args) -> Result<Value, Raised> {
     let Some(object) = args.get(vm, 0) else {
-        return Err(Raised::not_supported("'vars' without an argument"));
+        return running_namespace(vm, "'vars' without an argument");
     };
     let name = vm.intern("__dict__");
     let attributes = vm.find_attr(object, name)?;
