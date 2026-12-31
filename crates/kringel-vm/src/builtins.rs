@@ -5,7 +5,7 @@ use std::{io, mem};
 use crate::error::{ErrorKind, Raised};
 use crate::heap::{Bytes, Dict, IteratorState, List, Set, Str, Type, TypeId};
 use crate::native::{Args, NativeSpec, Parameters};
-use crate::types::{Special, list};
+use crate::types::list;
 use crate::value::Value;
 use crate::vm::Vm;
 
@@ -217,12 +217,5 @@ fn is_instance(vm: &mut Vm, object: Value, class: Value) -> Result<bool, Raised>
 }
 
 fn is_callable(vm: &Vm, value: Value) -> bool {
-    match vm.type_of(value) {
-        TypeId::FUNCTION
-        | TypeId::BUILT_IN_FUNCTION
-        | TypeId::METHOD_DESCRIPTOR
-        | TypeId::BOUND_METHOD
-        | TypeId::STATIC_METHOD => true,
-        _ => vm.special(value, Special::Call) != Value::UNSET,
-    }
+    vm.type_object(vm.type_of(value)).flags.has_call()
 }

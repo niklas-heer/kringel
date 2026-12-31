@@ -1234,3 +1234,219 @@ fn the_shared_conversions_work_on_every_number() {
     }
     assert!(vm.call(index, &[float]).is_err());
 }
+
+#[test]
+fn class_epoch_tracks_cache_invalidating_changes() {
+    let (mut vm, _) = new_vm(false);
+    assert_eq!(vm.class_epoch(), 1);
+    let total = vm.intern("total");
+    let helper = vm.intern("helper");
+    let missing = vm.intern("missing");
+    let counter = class(&mut vm, "Counter", TypeId::OBJECT, &[("total", int(0))]);
+    assert_eq!(vm.class_epoch(), 1);
+
+    // Updating plain class data (`Counter.total += 1`) must keep all caches.
+    vm.set_class_attribute(counter, total, int(1)).unwrap();
+    assert_eq!(vm.class_epoch(), 1);
+    vm.set_class_attribute(counter, total, text(&vm, "one"))
+        .unwrap();
+    assert_eq!(vm.class_epoch(), 1);
+
+    // Adding a new class attribute bumps the epoch.
+    vm.set_class_attribute(counter, helper, int(0)).unwrap();
+    let e2 = vm.class_epoch();
+    assert!(e2 > 1);
+
+    // Removing a missing attribute does not bump; removing an existing one does.
+    assert_eq!(vm.remove_class_attribute(counter, missing), None);
+    assert_eq!(vm.class_epoch(), e2);
+    assert_eq!(vm.remove_class_attribute(counter, helper), Some(int(0)));
+    let e3 = vm.class_epoch();
+    assert!(e3 > e2);
+
+    // Replacing data with a Python function, built-in function, method descriptor or
+    // descriptor bumps, and replacing that back with plain data bumps too.
+    let py_fn = vm.heap.alloc(crate::heap::Function {
+        code: crate::interpreter::CodeId::for_tests(),
+        defaults: Value::UNSET,
+        keyword_defaults: Value::UNSET,
+        closure: Box::new([]),
+        details: None,
+    });
+    let builtin_fn = function(&vm, native!("f", ANY, |_, _| Ok(Value::NONE)));
+    let desc_method = method(&vm, native!("m", ANY, |_, _| Ok(Value::NONE)));
+    let prop = vm.heap.alloc(crate::heap::Property {
+        getter: Value::UNSET,
+        setter: Value::UNSET,
+        deleter: Value::UNSET,
+        doc: Value::UNSET,
+    });
+    let get_fn = method(&vm, native!("__get__", ANY, |_, _| Ok(Value::NONE)));
+    let set_fn = method(&vm, native!("__set__", ANY, |_, _| Ok(Value::NONE)));
+    let del_fn = method(&vm, native!("__delete__", ANY, |_, _| Ok(Value::NONE)));
+    let getter_class = class(&mut vm, "GetDesc", TypeId::OBJECT, &[("__get__", get_fn)]);
+    let setter_class = class(&mut vm, "SetDesc", TypeId::OBJECT, &[("__set__", set_fn)]);
+    let deleter_class = class(
+        &mut vm,
+        "DelDesc",
+        TypeId::OBJECT,
+        &[("__delete__", del_fn)],
+    );
+    let getter = instance(&vm, getter_class);
+    let setter = instance(&vm, setter_class);
+    let deleter = instance(&vm, deleter_class);
+    let mut epoch = vm.class_epoch();
+    assert_eq!(epoch, e3);
+
+    for candidate in [
+        py_fn,
+        builtin_fn,
+        desc_method,
+        prop,
+        getter,
+        setter,
+        deleter,
+    ] {
+        vm.set_class_attribute(counter, total, candidate).unwrap();
+        assert!(vm.class_epoch() > epoch);
+        epoch = vm.class_epoch();
+        vm.set_class_attribute(counter, total, int(4)).unwrap();
+        assert!(vm.class_epoch() > epoch);
+        epoch = vm.class_epoch();
+    }
+
+    // Mutating a special method on an existing class bumps the epoch.
+    vm.set_class_attribute(counter, Special::Hash.symbol(), Value::NONE)
+        .unwrap();
+    assert!(vm.class_epoch() > epoch);
+}
+
+#[test]
+fn type_flags_for_built_in_types() {
+    let (vm, _) = new_vm(false);
+    let object_flags = vm.type_object(TypeId::OBJECT).flags;
+    assert!(object_flags.has_default_new());
+    assert!(object_flags.has_default_init());
+    assert!(object_flags.is_hashable());
+    assert!(!object_flags.has_call());
+    assert!(!object_flags.has_get_descriptor());
+    assert!(!object_flags.is_data_descriptor());
+
+    let list_flags = vm.type_object(TypeId::LIST).flags;
+    assert!(!list_flags.has_default_new());
+    assert!(!list_flags.is_hashable());
+    assert!(!list_flags.has_call());
+
+    let prop_flags = vm.type_object(TypeId::PROPERTY).flags;
+    assert!(prop_flags.has_get_descriptor());
+    assert!(prop_flags.is_data_descriptor());
+    assert!(!prop_flags.has_call());
+
+    for id in [
+        TypeId::FUNCTION,
+        TypeId::METHOD_DESCRIPTOR,
+        TypeId::STATIC_METHOD,
+    ] {
+        let flags = vm.type_object(id).flags;
+        assert!(flags.has_get_descriptor(), "{id:?}");
+        assert!(!flags.is_data_descriptor(), "{id:?}");
+        assert!(flags.has_call(), "{id:?}");
+    }
+    assert!(
+        vm.type_object(TypeId::CLASS_METHOD)
+            .flags
+            .has_get_descriptor()
+    );
+    assert!(!vm.type_object(TypeId::CLASS_METHOD).flags.has_call());
+    assert!(
+        !vm.type_object(TypeId::BUILT_IN_FUNCTION)
+            .flags
+            .has_get_descriptor()
+    );
+    assert!(vm.type_object(TypeId::BUILT_IN_FUNCTION).flags.has_call());
+    assert!(
+        !vm.type_object(TypeId::BOUND_METHOD)
+            .flags
+            .has_get_descriptor()
+    );
+    assert!(vm.type_object(TypeId::BOUND_METHOD).flags.has_call());
+    assert!(vm.type_object(TypeId::TYPE).flags.has_call());
+
+    for raw in 0..u16::try_from(TypeId::BUILT_IN_COUNT).unwrap() {
+        let id = TypeId(raw);
+        assert_eq!(
+            vm.type_object(id).flags,
+            vm.types.compute_flags(id),
+            "built-in flags mismatch for {id:?}"
+        );
+    }
+}
+
+#[test]
+fn type_flags_track_user_class_changes() {
+    use crate::types::TypeFlags;
+
+    let (mut vm, _) = new_vm(false);
+    let base = class(&mut vm, "Base", TypeId::OBJECT, &[]);
+    let child = class(&mut vm, "Child", base, &[]);
+    let base_flags = vm.type_object(base).flags;
+    assert!(base_flags.has_default_new());
+    assert!(base_flags.has_default_init());
+    assert!(base_flags.is_hashable());
+    assert!(!base_flags.has_custom_getattribute());
+    assert!(!base_flags.has_getattr());
+    assert!(!base_flags.has_custom_setattr());
+    assert!(!base_flags.has_custom_delattr());
+    assert!(
+        !base_flags.intersects(
+            TypeFlags::IS_DATA_DESCRIPTOR
+                .union(TypeFlags::HAS_GET_DESCRIPTOR)
+                .union(TypeFlags::HAS_CALL)
+        )
+    );
+
+    let stub = method(&vm, native!("stub", ANY, |_, _| Ok(Value::NONE)));
+    for (special, flag) in [
+        (Special::GetAttribute, TypeFlags::HAS_CUSTOM_GETATTRIBUTE),
+        (Special::GetAttr, TypeFlags::HAS_GETATTR),
+        (Special::SetAttr, TypeFlags::HAS_CUSTOM_SETATTR),
+        (Special::DelAttr, TypeFlags::HAS_CUSTOM_DELATTR),
+        (Special::Get, TypeFlags::HAS_GET_DESCRIPTOR),
+        (Special::Set, TypeFlags::IS_DATA_DESCRIPTOR),
+        (Special::Delete, TypeFlags::IS_DATA_DESCRIPTOR),
+        (Special::Call, TypeFlags::HAS_CALL),
+    ] {
+        vm.set_class_attribute(base, special.symbol(), stub)
+            .unwrap();
+        assert!(vm.type_object(base).flags.contains(flag), "{special:?}");
+        assert!(vm.type_object(child).flags.contains(flag), "{special:?}");
+        vm.remove_class_attribute(base, special.symbol()).unwrap();
+        assert!(!vm.type_object(base).flags.contains(flag), "{special:?}");
+        assert!(!vm.type_object(child).flags.contains(flag), "{special:?}");
+    }
+
+    // Overriding `__new__`, `__init__` or disabling `__hash__` updates flags on subclasses.
+    vm.set_class_attribute(base, Special::New.symbol(), stub)
+        .unwrap();
+    vm.set_class_attribute(base, Special::Init.symbol(), stub)
+        .unwrap();
+    vm.set_class_attribute(base, Special::Hash.symbol(), Value::NONE)
+        .unwrap();
+    let child_flags = vm.type_object(child).flags;
+    assert!(!child_flags.has_default_new());
+    assert!(!vm.type_object(child).has_default_new);
+    assert!(!child_flags.has_default_init());
+    assert!(!child_flags.is_hashable());
+
+    vm.remove_class_attribute(base, Special::New.symbol())
+        .unwrap();
+    vm.remove_class_attribute(base, Special::Init.symbol())
+        .unwrap();
+    vm.remove_class_attribute(base, Special::Hash.symbol())
+        .unwrap();
+    let child_flags = vm.type_object(child).flags;
+    assert!(child_flags.has_default_new());
+    assert!(vm.type_object(child).has_default_new);
+    assert!(child_flags.has_default_init());
+    assert!(child_flags.is_hashable());
+}

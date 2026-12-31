@@ -516,7 +516,7 @@ impl Vm {
                 }),
             // `CPython` asks the dictionary behind it.
             TypeId::MAPPING_PROXY => Err(Raised::type_error("unhashable type: 'dict'")),
-            _ if self.special_of(id, Special::Hash) == Value::NONE => Err(self.unhashable(value)),
+            _ if !self.type_object(id).flags.is_hashable() => Err(self.unhashable(value)),
             _ => Ok(identity_hash(value)),
         }
     }

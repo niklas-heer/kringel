@@ -492,6 +492,43 @@ fn a_type_without_a_shape_of_its_own_is_never_cached() {
 }
 
 #[test]
+fn classes_functions_and_super_always_have_in_table_shape() {
+    let (heap, _) = new_heap();
+    let plain_type = heap.alloc(Type { id: TypeId::INT });
+    let meta_type = heap.alloc_subclass(Type { id: TypeId::INT }, CLASS.0, CLASS.1);
+    let plain_function = heap.alloc(Function {
+        code: crate::interpreter::CodeId::for_tests(),
+        defaults: Value::UNSET,
+        keyword_defaults: Value::UNSET,
+        closure: Box::new([]),
+        details: None,
+    });
+    let plain_super = heap.alloc(Super {
+        class: TypeId::INT,
+        object_type: TypeId::BOOL,
+        object: Value::TRUE,
+    });
+    let sub_super = heap.alloc_subclass(
+        Super {
+            class: TypeId::INT,
+            object_type: TypeId::BOOL,
+            object: Value::TRUE,
+        },
+        CLASS.0,
+        CLASS.1,
+    );
+    for value in [
+        plain_type,
+        meta_type,
+        plain_function,
+        plain_super,
+        sub_super,
+    ] {
+        assert_eq!(heap.shape(value), ShapeId::IN_TABLE);
+    }
+}
+
+#[test]
 fn collect_keeps_roots_and_frees_the_rest() {
     let (mut heap, _) = new_heap();
     let strings: Vec<Value> = (0..100)

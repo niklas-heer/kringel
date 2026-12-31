@@ -704,8 +704,13 @@ impl Heap {
             assert_type_matches_kind(type_id, T::KIND);
         }
         let bytes = size_of::<Object<T>>().saturating_add(object.owned_bytes());
+        let shape = if has_uncacheable_shape(T::KIND) {
+            ShapeId::IN_TABLE
+        } else {
+            ShapeId::of_type(type_id)
+        };
         let meta = HeaderMeta {
-            shape: ShapeId::of_type(type_id),
+            shape,
             type_id,
             kind: T::KIND,
             flags: 0,
@@ -739,8 +744,13 @@ impl Heap {
             assert!(size_of::<ObjectWithAttributes<T>>().is_multiple_of(MIN_ALIGNMENT));
         };
         let bytes = size_of::<ObjectWithAttributes<T>>().saturating_add(object.owned_bytes());
+        let shape = if has_uncacheable_shape(T::KIND) {
+            ShapeId::IN_TABLE
+        } else {
+            root_shape
+        };
         let meta = HeaderMeta {
-            shape: root_shape,
+            shape,
             type_id,
             kind: T::KIND,
             flags: HAS_ATTRIBUTES,
@@ -1147,15 +1157,10 @@ impl Heap {
     /// Returns the shape of any value. Values with the same shape have the same type and
     /// the same attribute at each position.
     ///
-    /// A cache must know the exceptions:
-    ///
-    /// - [`ShapeId::IN_TABLE`] says nothing about a value.
-    /// - A class ([`Type`]) keeps its attributes in the table of types.
-    /// - A [`Function`] keeps those that a program has set in
-    ///   [`FunctionDetails::attributes`].
-    /// - The attributes of a [`Super`] come from its object and its classes.
-    ///
-    /// For the last three, the shape only tells the type of the value itself.
+    /// [`ShapeId::IN_TABLE`] says nothing about a value, so a cache must never match it.
+    /// Classes ([`Type`]), [`Function`]s and [`Super`]s always receive [`ShapeId::IN_TABLE`]
+    /// at allocation time, including subclasses, because their attributes come from the type
+    /// table, [`FunctionDetails::attributes`], or the wrapped object and classes.
     #[inline]
     pub fn shape(&self, value: Value) -> ShapeId {
         if let Some(object) = value.as_heap_pointer() {
@@ -1287,6 +1292,12 @@ impl Heap {
             unsafe { free_object(object) };
         }
     }
+}
+
+/// Whether objects of `kind` store attributes outside [`Header::shape`] and must always
+/// carry [`ShapeId::IN_TABLE`].
+const fn has_uncacheable_shape(kind: Kind) -> bool {
+    matches!(kind, Kind::Type | Kind::Function | Kind::Super)
 }
 
 /// The type of a value that is not on the heap.

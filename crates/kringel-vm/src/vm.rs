@@ -610,6 +610,12 @@ impl Vm {
         self.types.get(id)
     }
 
+    /// Monotonic counter that changes when class mutations can invalidate attribute caches.
+    #[inline]
+    pub const fn class_epoch(&self) -> u64 {
+        self.types.class_epoch()
+    }
+
     pub fn type_name(&self, value: Value) -> &str {
         &self.type_object(self.type_of(value)).name
     }
