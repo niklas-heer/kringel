@@ -4,7 +4,11 @@
 //!
 //! - `0xFFFE`: a small integer in the low 48 bits.
 //! - `0x0000`: a pointer to an object on the heap, or one of the constants.
-//! - `0x0002` to `0xFFFC`: reserved for floats. Nothing creates these yet.
+//! - `0x0002` to `0xFFF2`: a float. Its bits are moved up by `0x0002 << 48`, so that
+//!   0.0 does not look like a pointer.
+//!
+//! A NaN can have any of 2^53 bit patterns, and some would reach the tags of other
+//! values. So all of them become the same one first.
 //!
 //! No value has the tag `0xFFFF`, see [`Value::shifted_small_ints`].
 
@@ -27,6 +31,10 @@ use std::ptr;
 const PAYLOAD_BITS: u32 = 48;
 const PAYLOAD: usize = (1 << PAYLOAD_BITS) - 1;
 const SMALL_INT_TAG: usize = 0xFFFE;
+/// The difference between the bits of a float and those of its value.
+const FLOAT_OFFSET: usize = 0x0002 << PAYLOAD_BITS;
+/// The bits of the only NaN: positive, quiet and without a payload.
+const NAN_BITS: u64 = 0x7FF8 << PAYLOAD_BITS;
 /// Moves the payload to the top of 64 bits and drops the tag.
 const TAG_BITS: u32 = usize::BITS - PAYLOAD_BITS;
 
@@ -112,6 +120,30 @@ impl Value {
         Some(((bits << TAG_BITS) as i64) >> TAG_BITS)
     }
 
+    /// Every float fits. All NaNs become the same value, so `is` cannot tell two of
+    /// them apart. This is a known difference to `CPython`.
+    #[cfg_attr(not(test), expect(dead_code, reason = "float operators will use this"))]
+    #[inline]
+    pub const fn float(value: f64) -> Self {
+        let bits = if value.is_nan() {
+            NAN_BITS
+        } else {
+            value.to_bits()
+        };
+        Self(ptr::without_provenance_mut(bits as usize + FLOAT_OFFSET))
+    }
+
+    #[cfg_attr(not(test), expect(dead_code, reason = "float operators will use this"))]
+    #[inline]
+    pub fn as_float(self) -> Option<f64> {
+        // One comparison covers both ends of the range.
+        let bits = self.0.addr().wrapping_sub(FLOAT_OFFSET);
+        if bits >= (SMALL_INT_TAG << PAYLOAD_BITS) - FLOAT_OFFSET {
+            return None;
+        }
+        Some(f64::from_bits(bits as u64))
+    }
+
     #[inline]
     pub const fn bool(value: bool) -> Self {
         if value { Self::TRUE } else { Self::FALSE }
@@ -176,19 +208,96 @@ mod tests {
         assert_eq!((left, right), (SMALLEST << 16, LARGEST << 16));
         assert_eq!(Value::from_shifted_small_int(left), small);
         assert_eq!(Value::from_shifted_small_int(right), other);
-        for constant in [Value::UNSET, Value::NONE, Value::FALSE, Value::TRUE] {
+        for constant in CONSTANTS {
             assert_eq!(small.shifted_small_ints(constant), None);
             assert_eq!(constant.shifted_small_ints(small), None);
+        }
+    }
+
+    const CONSTANTS: [Value; 4] = [
+        Value::UNSET,
+        Value::NONE,
+        Value::FALSE,
+        Value::TRUE,
+    ];
+
+    #[test]
+    fn floats_keep_every_bit() {
+        let mut floats = vec![
+            0.0,
+            -0.0,
+            1.5,
+            -1.5,
+            f64::MAX,
+            f64::MIN,
+            f64::MIN_POSITIVE,
+            f64::from_bits(1),
+            f64::from_bits(1 | 1 << 63),
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+        ];
+        // Each bit of the exponent and the fraction, with both signs.
+        for bit in 0..63 {
+            floats.push(f64::from_bits(1 << bit));
+            floats.push(f64::from_bits(1 << bit | 1 << 63));
+        }
+        for float in floats {
+            let value = Value::float(float);
+            let bits = value.as_float().map(f64::to_bits);
+            assert_eq!(bits, Some(float.to_bits()), "{float}");
+            assert_only_a_float(value);
+        }
+    }
+
+    #[test]
+    fn every_nan_is_the_same_value() {
+        let nan = Value::float(f64::NAN);
+        assert!(nan.as_float().unwrap().is_nan());
+        assert_only_a_float(nan);
+        let exponent: u64 = 0x7FF << 52;
+        let all_payloads = (0..52).map(|bit| 1 << bit).chain([(1 << 52) - 1]);
+        for payload in all_payloads {
+            for sign in [0, 1 << 63] {
+                let float = f64::from_bits(sign | exponent | payload);
+                assert!(float.is_nan());
+                assert_eq!(Value::float(float), nan, "{:#x}", float.to_bits());
+            }
+        }
+    }
+
+    fn assert_only_a_float(value: Value) {
+        assert!(!value.is_heap());
+        assert_eq!(value.as_small_int(), None);
+        assert!(!CONSTANTS.contains(&value));
+        let int = Value::small_int(-1).unwrap();
+        assert_eq!(value.shifted_small_ints(int), None);
+        assert_eq!(int.shifted_small_ints(value), None);
+        assert_eq!(value.shifted_small_ints(value), None);
+    }
+
+    #[test]
+    fn other_values_are_not_floats() {
+        for int in [0, 1, -1, SMALLEST, LARGEST] {
+            assert_eq!(Value::small_int(int).unwrap().as_float(), None);
+        }
+        for constant in CONSTANTS {
+            assert_eq!(constant.as_float(), None);
+        }
+        // The highest and the lowest address that an object can have.
+        for address in [PAYLOAD & !7, MIN_ALIGNMENT] {
+            let pointer = Value(ptr::without_provenance_mut(address));
+            assert!(pointer.is_heap());
+            assert_eq!(pointer.as_float(), None);
         }
     }
 
     #[test]
     fn constants_are_distinct() {
         let values = [
+            Value::UNSET,
             Value::NONE,
             Value::FALSE,
             Value::TRUE,
-            Value::UNSET,
             Value::small_int(0).unwrap(),
             Value::small_int(1).unwrap(),
         ];
@@ -196,7 +305,7 @@ mod tests {
             assert!(!value.is_heap());
             assert!(!values[..index].contains(value), "value {index} repeats");
         }
-        for constant in &values[..4] {
+        for constant in &CONSTANTS {
             assert_eq!(constant.as_small_int(), None);
         }
     }
