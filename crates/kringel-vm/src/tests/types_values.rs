@@ -620,8 +620,14 @@ fn a_repeated_sequence_has_a_limit() {
 fn a_nested_text_needs_little_memory() {
     let (mut vm, _) = new_vm(false);
     let depth = if cfg!(miri) { 4 } else { 14 };
-    let kinds: [fn(&mut Vm, Value) -> Value; 4] = [
+    let kinds: [fn(&mut Vm, Value) -> Value; 5] = [
         |vm, item| list(vm, vec![item, item]),
+        // A subclass that inherits `__repr__`. Every level has a class of its own.
+        |vm, item| {
+            let class = class(vm, "L", TypeId::LIST, &[]);
+            let (items, is_sorting) = (vec![item, item], false);
+            vm.alloc_as(List { items, is_sorting }, class)
+        },
         |vm, item| vm.heap.alloc_tuple(&[item, item]).unwrap(),
         |vm, item| {
             let table = dict::new(vm);

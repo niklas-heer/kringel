@@ -63,6 +63,26 @@ class Pair(tuple):
 
 print(Items([1]), Table({1: 2}), Pair([1, 2]))
 # ---
+# The same inside of other collections, also with itself inside and with its own `__repr__`.
+class Items(list):
+    pass
+
+
+class Named(Items):
+    def __repr__(self):
+        return f"Named{list.__repr__(self)}"
+
+
+class Word(str):
+    pass
+
+
+items = Items([1, Word("a")])
+print([items], {1: items}, (Items(),), Items([items, Named([items])]))
+items[0] = items
+items[1] = Named([items])
+print(items, [items])
+# ---
 # The class can have its own `__repr__`, also inside of a list.
 class Point:
     def __repr__(self):

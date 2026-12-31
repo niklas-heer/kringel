@@ -10,8 +10,8 @@ use crate::heap::{IteratorState, Str, TypeId};
 use crate::native::{NativeSpec, Parameters};
 use crate::types::slice::Sequence;
 use crate::types::{
-    Comparison, Operator, TypeSpec, bool, bytes, dict, float, int, iterators, list, methods, none,
-    range, set, slice, tuple,
+    Comparison, Operator, Special, TypeSpec, bool, bytes, dict, float, int, is_built_in, iterators,
+    list, methods, none, range, set, slice, tuple,
 };
 use crate::value::Value;
 use crate::vm::Vm;
@@ -105,7 +105,15 @@ impl TextBuilder {
     /// would leave a string on the heap, and all of them stay until the outermost `repr`
     /// ends.
     pub fn push_repr(&mut self, vm: &mut Vm, value: Value) -> Result<(), Raised> {
-        vm.without_collection(|vm| match vm.type_of(value) {
+        let mut id = vm.type_of(value);
+        if !is_built_in(id) {
+            // A class that inherits `__repr__` from its built-in base writes the same text.
+            let base = vm.type_object(id).layout;
+            if vm.special_of(id, Special::Repr) == vm.special_of(base, Special::Repr) {
+                id = base;
+            }
+        }
+        vm.without_collection(|vm| match id {
             TypeId::NONE | TypeId::ELLIPSIS | TypeId::NOT_IMPLEMENTED => {
                 none::write_repr(vm, self, value)
             }
