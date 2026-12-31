@@ -38,20 +38,21 @@ fn last_match(text: &str, part: &str) -> Option<usize> {
 }
 
 /// How often a text contains a part, without overlaps.
-fn count_matches(text: &str, part: &str) -> usize {
-    match *part.as_bytes() {
+fn count_matches(vm: &Vm, text: &str, part: &str) -> Result<usize, Raised> {
+    Ok(match *part.as_bytes() {
         [] => text.chars().count().saturating_add(1),
         [byte] => text.bytes().filter(|&other| other == byte).count(),
         _ => {
             let mut count = 0_usize;
             let mut rest = text;
             while let Some((_, after)) = cut(rest, part, first_match(rest, part)) {
+                vm.check_stop()?;
                 count = count.saturating_add(1);
                 rest = after;
             }
             count
         }
-    }
+    })
 }
 
 /// The text before and after a match.
@@ -115,7 +116,7 @@ fn search(vm: &mut Vm, args: Args, name: &str, what: Search) -> Result<Option<us
     let offset = match what {
         Search::First => first_match(text, part),
         Search::Last => last_match(text, part),
-        Search::Count => return Ok(Some(count_matches(text, part))),
+        Search::Count => return count_matches(vm, text, part).map(Some),
     };
     Ok(offset.map(|offset| {
         let before = if whole.is_ascii() {
@@ -176,6 +177,7 @@ pub fn has_affix(vm: &mut Vm, args: Args, name: &str, at_end: bool) -> Result<Va
         )));
     };
     for &affix in affixes {
+        vm.check_stop()?;
         let Some(affix) = vm.heap.str(affix) else {
             let given = vm.type_name(affix);
             return Err(Raised::type_error(format!(
@@ -204,6 +206,68 @@ pub fn remove_affix(vm: &mut Vm, args: Args, name: &str, at_end: bool) -> Result
     part_of(vm, value, rest.unwrap_or(text))
 }
 
+/// The characters that `strip` removes.
+enum CharSet<'a> {
+    /// For a few characters, a search is faster than a table.
+    Short(&'a str),
+    Long {
+        /// One bit for each ASCII character.
+        ascii: u128,
+        /// One bit for each other character. Empty if the set has only ASCII.
+        others: Vec<u64>,
+    },
+}
+
+impl<'a> CharSet<'a> {
+    const SHORT: usize = 16;
+
+    fn new(vm: &Vm, set: &'a str) -> Result<Self, Raised> {
+        /// The number of all characters, in groups of 64.
+        const GROUPS: usize = 0x11_0000 / 64;
+        if set.len() <= Self::SHORT {
+            return Ok(Self::Short(set));
+        }
+        let mut ascii = 0_u128;
+        let mut others: Vec<u64> = Vec::new();
+        for character in set.chars() {
+            vm.check_stop()?;
+            if let Some(bit) = 1_u128.checked_shl(character.into()) {
+                ascii |= bit;
+                continue;
+            }
+            if others.is_empty() {
+                vm.reserve(GROUPS.saturating_mul(size_of::<u64>()))?;
+                others = vec![0; GROUPS];
+            }
+            let (group, bit) = Self::place(character);
+            if let Some(group) = others.get_mut(group) {
+                *group |= bit;
+            }
+        }
+        Ok(Self::Long { ascii, others })
+    }
+
+    /// The group and the bit of a character.
+    fn place(character: char) -> (usize, u64) {
+        let number = u32::from(character);
+        let group = usize::try_from(number / 64).unwrap_or(usize::MAX);
+        (group, 1_u64.wrapping_shl(number))
+    }
+
+    fn contains(&self, character: char) -> bool {
+        match self {
+            Self::Short(set) => set.contains(character),
+            Self::Long { ascii, .. } if character.is_ascii() => {
+                ascii.wrapping_shr(character.into()) & 1 == 1
+            }
+            Self::Long { others, .. } => {
+                let (group, bit) = Self::place(character);
+                others.get(group).is_some_and(|group| group & bit != 0)
+            }
+        }
+    }
+}
+
 /// `strip`, `lstrip` and `rstrip`
 pub fn strip(
     vm: &mut Vm,
@@ -215,7 +279,7 @@ pub fn strip(
     let set = match args.get(vm, 1) {
         None | Some(Value::NONE) => None,
         Some(set) => match vm.heap.str(set) {
-            Some(set) => Some(set.as_str()),
+            Some(set) => Some(CharSet::new(vm, set.as_str())?),
             None => {
                 return Err(Raised::type_error(format!(
                     "{name} arg must be None or str"
@@ -223,11 +287,14 @@ pub fn strip(
             }
         },
     };
+    // A closure cannot return the request to stop. So it ends the search, and the check after
+    // it returns the request.
     let is_removed = |character: char| {
-        set.map_or_else(
-            || characters::is_space(character),
-            |set| set.contains(character),
-        )
+        vm.check_stop().is_ok()
+            && set.as_ref().map_or_else(
+                || characters::is_space(character),
+                |set| set.contains(character),
+            )
     };
     let mut text = read(vm, value)?.as_str();
     if at_start {
@@ -236,6 +303,7 @@ pub fn strip(
     if at_end {
         text = text.trim_end_matches(is_removed);
     }
+    vm.check_stop()?;
     part_of(vm, value, text)
 }
 
@@ -258,12 +326,13 @@ pub fn partition(vm: &mut Vm, args: Args, from_end: bool) -> Result<Value, Raise
     let parts = if let Some((before, after)) = cut(text, part, at) {
         [
             part_of(vm, value, before)?,
-            unchanged(vm, separator)?,
+            // Like `value` below, this is the object itself, also if its class is a subclass
+            // of `str`.
+            separator,
             part_of(vm, value, after)?,
         ]
     } else {
         let empty = vm.heap.alloc_str_ascii("")?;
-        // This is the object itself, also if its class is a subclass of `str`.
         if from_end {
             [empty, empty, value]
         } else {
@@ -290,6 +359,15 @@ fn make_room(vm: &Vm, items: &mut Vec<Value>, more: usize) -> Result<(), Raised>
     result.map_err(|_| Raised::memory_error())
 }
 
+/// How many bytes `CPython` uses for each character of a text.
+fn character_size(text: &str) -> u8 {
+    match text.chars().max().map_or(0, u32::from) {
+        0..0x100 => 1,
+        0x100..0x1_0000 => 2,
+        _ => 4,
+    }
+}
+
 /// `split` and `rsplit`
 pub fn split(vm: &mut Vm, args: Args, from_end: bool) -> Result<Value, Raised> {
     let limit = match args.get(vm, 2) {
@@ -310,12 +388,25 @@ pub fn split(vm: &mut Vm, args: Args, from_end: bool) -> Result<Value, Raised> {
     };
     let mut rest = read(vm, value)?.as_str();
     let mut items = Vec::new();
+    if let Some(separator) = separator
+        && vm.type_of(value) != TypeId::STR
+        && (character_size(rest) < character_size(separator)
+            || rest.chars().count() < separator.chars().count())
+    {
+        // `CPython` sees at once that there is no match, and does not copy the text. A program
+        // notices this only by its class.
+        push_item(vm, &mut items, value)?;
+        return Ok(list::new(vm, items));
+    }
     if let Some(separator) = separator.filter(|separator| separator.len() == 1) {
         // Counting is cheap here, and the list gets no unused memory.
-        let count = count_matches(rest, separator).min(limit).saturating_add(1);
+        let count = count_matches(vm, rest, separator)?
+            .min(limit)
+            .saturating_add(1);
         make_room(vm, &mut items, count)?;
     }
     loop {
+        vm.check_stop()?;
         let is_last = items.len() >= limit;
         let parts = if let Some(separator) = separator {
             let at = match (is_last, from_end) {
@@ -373,6 +464,7 @@ pub fn split_lines(vm: &mut Vm, args: Args) -> Result<Value, Raised> {
     let mut rest = read(vm, value)?.as_str();
     let mut items = Vec::new();
     while !rest.is_empty() {
+        vm.check_stop()?;
         let end = rest.find(ends_line).unwrap_or(rest.len());
         let (line, others) = rest.split_at_checked(end).unwrap_or((rest, ""));
         let end_length = if others.starts_with("\r\n") {
@@ -416,6 +508,7 @@ fn join_items(vm: &Vm, separator: Value, items: Value) -> Result<Value, Raised> 
     let mut bytes = separator.as_str().len().saturating_mul(gaps);
     let mut chars = separator.char_len().saturating_mul(gaps);
     for (index, &item) in items.iter().enumerate() {
+        vm.check_stop()?;
         let Some(text) = vm.heap.str(item) else {
             let given = vm.type_name(item);
             return Err(Raised::type_error(format!(
@@ -432,6 +525,7 @@ fn join_items(vm: &Vm, separator: Value, items: Value) -> Result<Value, Raised> 
     }
     build(vm, bytes, chars, &mut |target| {
         for (index, &item) in items.iter().enumerate() {
+            vm.check_stop()?;
             if index > 0 {
                 write(target, separator.as_str())?;
             }
@@ -458,7 +552,7 @@ pub fn replace(vm: &mut Vm, args: Args) -> Result<Value, Raised> {
     };
     let (whole, old, new) = (read(vm, value)?, read(vm, old)?, read(vm, new)?);
     let (text, old_text, new_text) = (whole.as_str(), old.as_str(), new.as_str());
-    let count = count_matches(text, old_text).min(limit);
+    let count = count_matches(vm, text, old_text)?.min(limit);
     if count == 0 {
         return unchanged(vm, value);
     }
@@ -472,6 +566,7 @@ pub fn replace(vm: &mut Vm, args: Args) -> Result<Value, Raised> {
     build(vm, bytes, chars, &mut |target| {
         let mut rest = text;
         for _ in 0..count {
+            vm.check_stop()?;
             if old_text.is_empty() {
                 write(target, new_text)?;
                 // After the last character, this adds nothing more.

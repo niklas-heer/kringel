@@ -270,6 +270,18 @@ fn unchanged(vm: &Vm, value: Value) -> Result<Value, Raised> {
     vm.heap.alloc_str_with_chars(text.as_str(), text.char_len())
 }
 
+/// Returns the text if it is an instance of a subclass and not empty.
+///
+/// If the result of `%` or `format` is one whole string, `CPython` returns that string and does
+/// not copy it. A program can see this only by its class.
+fn own_class(vm: &Vm, text: Value) -> Option<Value> {
+    let is_empty = vm
+        .heap
+        .str(text)
+        .is_none_or(|text| text.as_str().is_empty());
+    (vm.type_of(text) != TypeId::STR && !is_empty).then_some(text)
+}
+
 /// Creates a string from a part of the text of `whole`.
 fn part_of(vm: &Vm, whole: Value, part: &str) -> Result<Value, Raised> {
     let text = read(vm, whole)?;
@@ -326,7 +338,12 @@ fn write(target: &mut StrWriter<'_>, text: &str) -> Result<(), Raised> {
 }
 
 /// Writes the same text many times.
-fn write_repeated(target: &mut StrWriter<'_>, text: &str, count: usize) -> Result<(), Raised> {
+fn write_repeated(
+    vm: &Vm,
+    target: &mut StrWriter<'_>,
+    text: &str,
+    count: usize,
+) -> Result<(), Raised> {
     /// Copying a few long pieces is much faster than many short ones.
     const CHUNK: usize = 1024;
     let per_chunk = CHUNK.checked_div(text.len()).unwrap_or(0).min(count);
@@ -334,11 +351,13 @@ fn write_repeated(target: &mut StrWriter<'_>, text: &str, count: usize) -> Resul
     if per_chunk > 1 {
         let chunk = text.repeat(per_chunk);
         while let Some(next) = rest.checked_sub(per_chunk) {
+            vm.check_stop()?;
             write(target, &chunk)?;
             rest = next;
         }
     }
     for _ in 0..rest {
+        vm.check_stop()?;
         write(target, text)?;
     }
     Ok(())
@@ -476,11 +495,18 @@ impl TextBuilder {
     }
 
     pub fn push_repeated(&mut self, vm: &Vm, character: char, count: usize) -> Result<(), Raised> {
+        /// The number of characters between two checks for a request to stop.
+        const PART: usize = 0x1_0000;
         let bytes = count.saturating_mul(character.len_utf8());
         vm.reserve(self.0.len().saturating_add(bytes))?;
         let result = self.0.try_reserve(bytes);
         result.map_err(|_| Raised::memory_error())?;
-        push_repeated(&mut self.0, character, count);
+        let mut rest = count;
+        while rest > 0 {
+            vm.check_stop()?;
+            push_repeated(&mut self.0, character, rest.min(PART));
+            rest = rest.saturating_sub(PART);
+        }
         Ok(())
     }
 
@@ -489,21 +515,32 @@ impl TextBuilder {
     }
 
     /// Adds `format(value, spec)`. No collection happens inside.
-    pub fn push_format(&mut self, vm: &mut Vm, value: Value, spec: &str) -> Result<(), Raised> {
+    ///
+    /// Returns the added text if it is an instance of a subclass, see [`own_class`].
+    pub fn push_format(
+        &mut self,
+        vm: &mut Vm,
+        value: Value,
+        spec: &str,
+    ) -> Result<Option<Value>, Raised> {
         let id = vm.type_of(value);
         if spec.is_empty() && is_built_in(id) {
             if let Some(number) = value.as_small_int() {
-                return self.push_int(vm, number);
+                self.push_int(vm, number)?;
+                return Ok(None);
             }
             // For all other built-in types, `str` is `repr`.
             if id != TypeId::STR {
-                return self.push_repr(vm, value);
+                self.push_repr(vm, value)?;
+                return Ok(None);
             }
-            return self.push(vm, read(vm, value)?.as_str());
+            self.push(vm, read(vm, value)?.as_str())?;
+            return Ok(None);
         }
         let spec = vm.heap.alloc_str(spec)?;
         let text = vm.format(value, spec)?;
-        self.push(vm, read(vm, text)?.as_str())
+        self.push(vm, read(vm, text)?.as_str())?;
+        Ok(own_class(vm, text))
     }
 
     /// Adds `repr(value)`. No collection happens inside.
@@ -672,7 +709,7 @@ fn repeat(vm: &Vm, value: Value, count: isize) -> Result<Value, Raised> {
         vm,
         text.len().saturating_mul(count),
         chars.saturating_mul(count),
-        &mut |target| write_repeated(target, text, count),
+        &mut |target| write_repeated(vm, target, text, count),
     )
 }
 
@@ -681,7 +718,14 @@ pub fn format(vm: &mut Vm, value: Value, spec: Value) -> Result<Value, Raised> {
         return Ok(text);
     }
     let spec = FormatSpec::parse(read(vm, spec)?.as_str())?;
-    let text = format_str(read(vm, value)?.as_str(), &spec, vm.type_name(value))?;
+    let whole = read(vm, value)?;
+    let text = format_str(whole.as_str(), &spec, vm.type_name(value))?;
+    let length = whole.char_len();
+    let is_whole = spec.width.is_none_or(|width| width <= length)
+        && spec.precision.is_none_or(|precision| precision >= length);
+    if is_whole && let Some(value) = own_class(vm, value) {
+        return Ok(value);
+    }
     vm.heap.alloc_str(&text)
 }
 
@@ -695,8 +739,13 @@ pub fn write_repr(vm: &mut Vm, result: &mut TextBuilder, value: Value) -> Result
     result.push_char(vm, quote)?;
     // Most text has nothing to escape, so this copies long pieces at once.
     let mut start = 0_usize;
+    let mut next_check = 0_usize;
     let mut escape = String::new();
     for (index, character) in text.char_indices() {
+        if index >= next_check {
+            vm.check_stop()?;
+            next_check = index.saturating_add(4096);
+        }
         if write_escape(&mut escape, character, quote) {
             result.push(vm, text.get(start..index).unwrap_or_default())?;
             result.push(vm, &escape)?;
@@ -719,7 +768,6 @@ pub fn choose_quote(text: &[u8]) -> char {
 
 /// Writes a character as an escape, or returns `false` if it stands for itself.
 fn write_escape(target: &mut String, character: char, quote: char) -> bool {
-    let number = u32::from(character);
     // Writing to a string cannot fail.
     let _ = match character {
         '\n' => target.write_str("\\n"),
@@ -729,13 +777,23 @@ fn write_escape(target: &mut String, character: char, quote: char) -> bool {
         _ if character == quote => write!(target, "\\{character}"),
         ' '..='~' => return false,
         _ if characters::is_printable(character) => return false,
-        _ => match number {
-            0..0x100 => write!(target, "\\x{number:02x}"),
-            0x100..0x1_0000 => write!(target, "\\u{number:04x}"),
-            _ => write!(target, "\\U{number:08x}"),
-        },
+        _ => {
+            write_number(target, character);
+            return true;
+        }
     };
     true
+}
+
+/// Writes a character as `\x`, `\u` or `\U` with its number.
+fn write_number(target: &mut String, character: char) {
+    let number = u32::from(character);
+    // Writing to a string cannot fail.
+    let _ = match number {
+        0..0x100 => write!(target, "\\x{number:02x}"),
+        0x100..0x1_0000 => write!(target, "\\u{number:04x}"),
+        _ => write!(target, "\\U{number:08x}"),
+    };
 }
 
 pub fn contains(vm: &mut Vm, text: Value, part: Value) -> Result<bool, Raised> {
@@ -786,6 +844,7 @@ fn get_slice(vm: &mut Vm, value: Value, key: Value) -> Result<Value, Raised> {
     if whole.is_ascii() {
         // This reads only the characters that it needs.
         for position in indices.positions() {
+            vm.check_stop()?;
             let byte = text.as_bytes().get(position).copied().unwrap_or_default();
             result.push_char(vm, char::from(byte))?;
         }
@@ -795,12 +854,14 @@ fn get_slice(vm: &mut Vm, value: Value, key: Value) -> Result<Value, Raised> {
     if indices.step > 0 {
         let rest = text.get(byte_offset(whole, first)..).unwrap_or_default();
         for character in rest.chars().step_by(step).take(indices.count) {
+            vm.check_stop()?;
             result.push_char(vm, character)?;
         }
     } else {
         let end = byte_offset(whole, first.saturating_add(1));
         let rest = text.get(..end).unwrap_or_default();
         for character in rest.chars().rev().step_by(step).take(indices.count) {
+            vm.check_stop()?;
             result.push_char(vm, character)?;
         }
     }

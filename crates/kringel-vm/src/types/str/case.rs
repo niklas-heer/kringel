@@ -51,6 +51,7 @@ pub fn change_case(vm: &mut Vm, args: Args, case: Case) -> Result<Value, Raised>
     let mut is_first = true;
     let mut is_in_word = false;
     for character in text.chars() {
+        vm.check_stop()?;
         let sigma = sigmas.next(character);
         let change = match case {
             Case::Upper => Change::Upper,

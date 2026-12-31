@@ -310,3 +310,116 @@ fn surrogates_are_not_supported() {
     let error = vm.binary(Operator::Mod, format, int(0xD800)).unwrap_err();
     assert!(error.is(ErrorKind::NotImplementedError));
 }
+
+thread_local! {
+    /// What [`stop_first`] calls.
+    static METHOD: std::cell::Cell<Option<&'static NativeSpec>> = const { std::cell::Cell::new(None) };
+}
+
+/// Requests a stop like another thread would, and then runs a method.
+fn stop_first(vm: &mut Vm, args: Args) -> Result<Value, Raised> {
+    vm.interrupt().request_stop();
+    (METHOD.get().unwrap().code)(vm, args)
+}
+
+/// Calls a method of `str`. The request to stop comes after the last check of `Vm::call`, so
+/// only the loops of the method can see it.
+fn call_and_stop(vm: &mut Vm, name: &str, arguments: &[Value]) -> Result<Value, Raised> {
+    let mut specs = crate::types::str::TYPE.methods.iter();
+    let spec: &'static NativeSpec = specs.find(|spec| spec.name == name).unwrap();
+    METHOD.set(Some(spec));
+    let parameters = spec.parameters;
+    let wrapper = Box::leak(Box::new(NativeSpec::new("stop", parameters, stop_first)));
+    let wrapper = method(vm, wrapper);
+    let result = vm.call(wrapper, arguments);
+    assert!(vm.take_stop_request(), "{name}");
+    result
+}
+
+/// The work of these loops grows with more than one length, or each step is slow.
+#[test]
+fn a_request_to_stop_ends_every_long_loop() {
+    let (mut vm, _) = new_vm(false);
+    let new = |part: &str| text(&vm, &part.repeat(3000));
+    let (letters, wide) = (new("ab"), new("é"));
+    let (lines, tabs, spaces) = (new("a\n"), new("a\t"), new("a "));
+    let (percent, fields) = (new("%%"), new("{0}"));
+    let small = |part: &str| text(&vm, part);
+    let (a, b, ab, x, empty) = (small("a"), small("b"), small("ab"), small("x"), small(""));
+    let items = list(&vm, vec![a; 3000]);
+    let affixes = vm.heap.alloc_tuple(&vec![x; 3000]).unwrap();
+    let calls: &[(&str, &[Value])] = &[
+        ("count", &[letters, ab]),
+        ("strip", &[letters, ab]),
+        ("lstrip", &[letters, ab]),
+        ("rstrip", &[letters, ab]),
+        ("strip", &[spaces]),
+        ("strip", &[x, letters]),
+        ("strip", &[x, wide]),
+        ("split", &[letters, a]),
+        ("split", &[letters, ab]),
+        ("split", &[spaces]),
+        ("rsplit", &[letters, a]),
+        ("rsplit", &[letters, ab]),
+        ("rsplit", &[spaces]),
+        ("splitlines", &[lines]),
+        ("join", &[ab, items]),
+        ("replace", &[letters, a, x]),
+        ("replace", &[letters, ab, x]),
+        ("replace", &[letters, empty, x]),
+        ("startswith", &[letters, affixes]),
+        ("endswith", &[letters, affixes]),
+        ("lower", &[wide]),
+        ("upper", &[wide]),
+        ("title", &[letters]),
+        ("swapcase", &[letters]),
+        ("capitalize", &[wide]),
+        ("expandtabs", &[tabs]),
+        ("center", &[a, int(5000)]),
+        ("ljust", &[a, int(5000)]),
+        ("rjust", &[a, int(5000)]),
+        ("zfill", &[a, int(5000)]),
+        ("format", &[fields, a]),
+        ("__repr__", &[wide]),
+    ];
+    for (index, &(name, arguments)) in calls.iter().enumerate() {
+        let result = call_and_stop(&mut vm, name, arguments);
+        assert_eq!(result, Err(Raised::Stopped), "{name}, call {index}");
+    }
+
+    let every_second = slice::new(&vm, Value::NONE, Value::NONE, int(2));
+    let backwards = slice::new(&vm, Value::NONE, Value::NONE, int(-1));
+    let nothing = vm.heap.alloc_tuple(&[]).unwrap();
+    let padded = text(&vm, "%5000s");
+    vm.interrupt().request_stop();
+    let results = [
+        crate::types::str::binary(&mut vm, Operator::Mul, b, int(5000)).map(drop),
+        crate::types::str::binary(&mut vm, Operator::Mod, percent, nothing).map(drop),
+        crate::types::str::binary(&mut vm, Operator::Mod, padded, a).map(drop),
+        crate::types::str::get_item(&mut vm, letters, every_second).map(drop),
+        crate::types::str::get_item(&mut vm, letters, backwards).map(drop),
+        crate::types::str::get_item(&mut vm, wide, every_second).map(drop),
+        crate::types::str::get_item(&mut vm, wide, backwards).map(drop),
+    ];
+    for (index, result) in results.into_iter().enumerate() {
+        assert_eq!(result, Err(Raised::Stopped), "{index}");
+    }
+    assert!(vm.take_stop_request());
+    assert_at_rest(&vm);
+}
+
+/// The time must not grow with both lengths. This took minutes before.
+#[test]
+#[cfg_attr(miri, ignore = "too slow for Miri")]
+fn strip_with_a_long_set_is_fast() {
+    let (mut vm, _) = new_vm(false);
+    for (letter, other) in [("a", "b"), ("é", "中"), ("a", "中")] {
+        let long = text(&vm, &letter.repeat(400_000));
+        let set = text(&vm, &(other.repeat(400_000) + letter));
+        let start = std::time::Instant::now();
+        let result = call(&mut vm, long, "strip", &[set]).unwrap();
+        assert_eq!(vm.heap.str(result).unwrap().as_str(), "");
+        let seconds = start.elapsed().as_secs();
+        assert!(seconds < 5, "{letter}: {seconds} seconds");
+    }
+}

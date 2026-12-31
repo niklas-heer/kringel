@@ -54,9 +54,9 @@ fn fill_around(
     let bytes = text.len().saturating_add(fill.len().saturating_mul(count));
     let chars = whole.char_len().saturating_add(count);
     build(vm, bytes, chars, &mut |target| {
-        write_repeated(target, fill, left)?;
+        write_repeated(vm, target, fill, left)?;
         write(target, text)?;
-        write_repeated(target, fill, right)
+        write_repeated(vm, target, fill, right)
     })
 }
 
@@ -78,7 +78,7 @@ pub fn fill_with_zeros(vm: &mut Vm, args: Args) -> Result<Value, Raised> {
         whole.char_len().saturating_add(zeros),
         &mut |target| {
             write(target, sign)?;
-            write_repeated(target, "0", zeros)?;
+            write_repeated(vm, target, "0", zeros)?;
             write(target, digits)
         },
     )
@@ -107,7 +107,7 @@ pub fn expand_tabs(vm: &mut Vm, args: Args) -> Result<Value, Raised> {
     }
     // The first round only finds the size of the result.
     let (mut spaces, mut tabs) = (0_usize, 0_usize);
-    each_tab(text, size, &mut |_, count| {
+    each_tab(vm, text, size, &mut |_, count| {
         spaces = spaces.saturating_add(count.unwrap_or(0));
         tabs = tabs.saturating_add(usize::from(count.is_some()));
         Ok(())
@@ -115,9 +115,9 @@ pub fn expand_tabs(vm: &mut Vm, args: Args) -> Result<Value, Raised> {
     let new_length = |old: usize| old.saturating_sub(tabs).saturating_add(spaces);
     let (bytes, chars) = (new_length(text.len()), new_length(whole.char_len()));
     build(vm, bytes, chars, &mut |target| {
-        each_tab(text, size, &mut |piece, count| {
+        each_tab(vm, text, size, &mut |piece, count| {
             write(target, piece)?;
-            write_repeated(target, " ", count.unwrap_or(0))
+            write_repeated(vm, target, " ", count.unwrap_or(0))
         })
     })
 }
@@ -127,10 +127,11 @@ pub fn expand_tabs(vm: &mut Vm, args: Args) -> Result<Value, Raised> {
 type AddPiece<'a> = dyn FnMut(&str, Option<usize>) -> Result<(), Raised> + 'a;
 
 /// Calls `add` for each piece of a text between tabs.
-fn each_tab(text: &str, size: usize, add: &mut AddPiece<'_>) -> Result<(), Raised> {
+fn each_tab(vm: &Vm, text: &str, size: usize, add: &mut AddPiece<'_>) -> Result<(), Raised> {
     let mut column = 0_usize;
     let mut rest = text;
     while let Some((piece, others)) = rest.split_once('\t') {
+        vm.check_stop()?;
         // A new line starts at the first column again.
         let line_start = piece.rfind(['\n', '\r']).map(|at| at.saturating_add(1));
         let line = piece.get(line_start.unwrap_or(0)..).unwrap_or_default();

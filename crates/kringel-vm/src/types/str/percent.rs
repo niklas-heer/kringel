@@ -8,7 +8,7 @@ use crate::format::{
     parse_percent,
 };
 use crate::types::int::IntRef;
-use crate::types::str::{TextBuilder, copy_text, index_argument, read, too_large};
+use crate::types::str::{TextBuilder, copy_text, index_argument, own_class, read, too_large};
 use crate::types::{Special, is_built_in};
 use crate::value::Value;
 use crate::vm::Vm;
@@ -16,12 +16,20 @@ use crate::vm::Vm;
 /// `template % value`
 pub fn format(vm: &mut Vm, template: Value, value: Value) -> Result<Value, Raised> {
     // The values can run any code, so this cannot borrow the text.
-    let template = copy_text(vm, read(vm, template)?.as_str())?;
+    let whole = template;
+    let template = copy_text(vm, read(vm, whole)?.as_str())?;
     let mut arguments = Arguments::new(vm, value);
     let mut result = TextBuilder::new();
     for part in parse_percent(&template) {
+        vm.check_stop()?;
+        arguments.whole = None;
         match part {
-            PercentPart::Text(text) => result.push(vm, text)?,
+            PercentPart::Text(text) => {
+                if text.len() == template.len() {
+                    arguments.whole = own_class(vm, whole);
+                }
+                result.push(vm, text)?;
+            }
             PercentPart::Value(part) => push_value(vm, &mut result, part, &mut arguments)?,
         }
     }
@@ -30,7 +38,7 @@ pub fn format(vm: &mut Vm, template: Value, value: Value) -> Result<Value, Raise
             "not all arguments converted during string formatting",
         ));
     }
-    result.finish(vm)
+    arguments.whole.map_or_else(|| result.finish(vm), Ok)
 }
 
 /// The values on the right side of the operator.
@@ -44,6 +52,8 @@ struct Arguments {
     is_tuple: bool,
     next: usize,
     count: usize,
+    /// The result, if it is one whole string of a subclass of `str`.
+    whole: Option<Value>,
 }
 
 impl Arguments {
@@ -57,6 +67,7 @@ impl Arguments {
             is_tuple: tuple.is_some(),
             next: 0,
             count: tuple.map_or(1, <[Value]>::len),
+            whole: None,
         }
     }
 
@@ -136,16 +147,24 @@ fn push_value(
     let kind = part.kind.unwrap_or('s');
     let shown = match kind {
         's' | 'r' | 'a' => {
-            if width == 0 && precision.is_none() && kind == 's' {
-                return push_plain(vm, result, value);
+            if width == 0 && precision.is_none() && kind == 's' && is_built_in(vm.type_of(value)) {
+                // For these types, this is the same. It needs no new string.
+                return result.push_format(vm, value, "").map(drop);
             }
-            let text = match kind {
+            let shown = match kind {
                 's' => vm.str(value)?,
                 'r' => vm.repr(value)?,
                 _ => vm.ascii(value)?,
             };
-            let text = read(vm, text)?.as_str();
+            let text = read(vm, shown)?.as_str();
             let end = precision.and_then(|precision| text.char_indices().nth(precision));
+            if result.as_str().is_empty()
+                && end.is_none()
+                && flags.sign.is_none()
+                && width <= read(vm, shown)?.char_len()
+            {
+                arguments.whole = own_class(vm, shown);
+            }
             let end = end.map_or(text.len(), |(end, _)| end);
             return push_padded(
                 vm,
@@ -180,16 +199,6 @@ fn push_value(
         }
     };
     push_padded(vm, result, &shown, width, flags.left)
-}
-
-/// Adds `str(value)`.
-fn push_plain(vm: &mut Vm, result: &mut TextBuilder, value: Value) -> Result<(), Raised> {
-    if is_built_in(vm.type_of(value)) {
-        // For these types, this is the same.
-        return result.push_format(vm, value, "");
-    }
-    let text = vm.str(value)?;
-    result.push(vm, read(vm, text)?.as_str())
 }
 
 /// Adds a text with spaces up to the width.
@@ -290,6 +299,11 @@ fn show_integer(
     width: usize,
     precision: Option<usize>,
 ) -> Result<String, Raised> {
+    /// `INT_MAX - 3`, like in `CPython`.
+    const MAX_PRECISION: usize = 0x7FFF_FFFC;
+    if precision.is_some_and(|precision| precision > MAX_PRECISION) {
+        return Err(Raised::new(ErrorKind::OverflowError, "precision too large"));
+    }
     let kind = if matches!(kind, 'i' | 'u') { 'd' } else { kind };
     let has_sign = flags.sign.is_some() || number.sign() == num_bigint::Sign::Minus;
     let has_prefix = flags.alternate && kind != 'd';

@@ -21,10 +21,11 @@ pub fn format(vm: &mut Vm, args: Args) -> Result<Value, Raised> {
         args,
         numbering: Numbering::Unknown,
         next: 0,
+        whole: None,
     };
     let mut result = TextBuilder::new();
     expand(vm, &template, &mut values, MAX_DEPTH, &mut result)?;
-    result.finish(vm)
+    values.whole.map_or_else(|| result.finish(vm), Ok)
 }
 
 /// Whether the fields have numbers. A template cannot have both.
@@ -41,6 +42,8 @@ struct Values {
     numbering: Numbering,
     /// The position of the next field without a number.
     next: usize,
+    /// The result, if it is one whole string of a subclass of `str`.
+    whole: Option<Value>,
 }
 
 /// `{name!conversion:spec}`
@@ -63,6 +66,8 @@ fn expand(
     };
     let mut rest = template;
     while let Some(at) = rest.find(['{', '}']) {
+        vm.check_stop()?;
+        values.whole = None;
         let (text, markup) = rest.split_at_checked(at).unwrap_or((rest, ""));
         result.push(vm, text)?;
         let is_open = markup.starts_with('{');
@@ -85,13 +90,15 @@ fn expand(
         if let Some(conversion) = field.conversion {
             value = convert(vm, value, conversion)?;
         }
-        if field.spec.contains('{') {
+        let is_first = result.as_str().is_empty();
+        let shown = if field.spec.contains('{') {
             let mut spec = TextBuilder::new();
             expand(vm, field.spec, values, inner_depth, &mut spec)?;
-            result.push_format(vm, value, spec.as_str())?;
+            result.push_format(vm, value, spec.as_str())?
         } else {
-            result.push_format(vm, value, field.spec)?;
-        }
+            result.push_format(vm, value, field.spec)?
+        };
+        values.whole = shown.filter(|_| is_first && rest.is_empty());
     }
     result.push(vm, rest)
 }

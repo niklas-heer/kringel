@@ -7,7 +7,7 @@ use crate::types::str::encoding::{decode, encode};
 use crate::types::testing::cpython;
 
 const ENCODINGS: [&str; 3] = ["utf-8", "ascii", "latin-1"];
-const HANDLERS: [&str; 3] = ["strict", "ignore", "replace"];
+const HANDLERS: [&str; 4] = ["strict", "ignore", "replace", "backslashreplace"];
 
 /// A literal with only ASCII characters.
 fn literal(text: &str) -> String {
@@ -185,7 +185,6 @@ fn wrong_names_have_the_errors_of_cpython() {
     assert_eq!(decode(&vm, b"\xff", None, Some("bar")), unknown());
     assert_eq!(encode(&vm, "é", Some("ascii"), Some("bar")), unknown());
     for errors in [
-        "backslashreplace",
         "namereplace",
         "surrogateescape",
         "surrogatepass",

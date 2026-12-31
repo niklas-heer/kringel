@@ -678,3 +678,35 @@ word = Word("Ab")
 print(type(word.strip()), type(word.replace("x", "y")), type(word.ljust(1)), type(word.center(9)), type(word * 1))
 print(word.upper(), word.partition("x"), type(word.partition("x")[0]), word.split(), type(word.split()[0]))
 print(type(word.expandtabs()), type(word.zfill(1)), type(word.removeprefix("x")), type(word[0:]), type(word.format()))
+# ---
+# `partition` returns the separator itself, also if its class is a subclass of `str`.
+class Word(str):
+    pass
+
+
+comma = Word(",")
+for text in ("a,b,c", "é,", Word("a,b")):
+    first, last = text.partition(comma), text.rpartition(comma)
+    print(first, last, [type(part) for part in first + last], first[1] is comma, last[1] is comma)
+print("a".partition(comma), [type(part) for part in "a".partition(comma)])
+# `split` returns the text itself if the separator is longer or has larger characters.
+for text in ("", "a", "ab", "é", "éa", "中", "中b", "\U0001f600"):
+    for separator in ("b", "ab", "bbb", "é", "中", "\U0001f600"):
+        parts = Word(text).split(separator) + Word(text).rsplit(separator, 0)
+        print(parts, [type(part) for part in parts])
+print([type(part) for part in "a,b".split(comma)], type("a".join([comma, comma])), type("a,b".replace(comma, comma)))
+# ---
+# `strip` with long sets of characters.
+letters = "abcdefghijklmnopqrstuvwxyz"
+for others in ("", "é", "中\U0001f600", "\x7f\x80\u07ff\uffff\U0010ffff"):
+    characters = letters + others
+    for text in ("", "a", "abcXcba", "X", "éaXaé", "中\U0001f600X\U0001f600", "\x7fX\x80", "\u07ffX\uffff", "\U0010ffffX", "ABC", "éé"):
+        print("%a" % text.strip(characters), "%a" % text.lstrip(characters), "%a" % text.rstrip(characters))
+print("aXb".strip("ab" * 50000), len(("a" * 50000).strip("b" * 50000 + "a")), len(("é" * 50000).strip("中" * 50000 + "é")))
+# ---
+# The error handler `backslashreplace`.
+for text in ("", "a", "aé", "中\U0001f600b", "\x80\xff\u0100"):
+    print(text.encode("ascii", "backslashreplace"), text.encode("latin-1", "backslashreplace"), text.encode("utf-8", "backslashreplace"))
+print(len(("\U0001f600" * 5000).encode("ascii", "backslashreplace")))
+for data in (b"", b"a", b"a\xffb", b"\xe4\xb8", b"\xe4\xb8\xadz\xc3", b"\xf0\x9f\x98\x80\x80"):
+    print("%a" % (str(data, "utf-8", "backslashreplace")), "%a" % (str(data, "ascii", "backslashreplace")), "%a" % (str(data, "latin-1", "backslashreplace")))

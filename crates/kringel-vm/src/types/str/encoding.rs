@@ -7,7 +7,7 @@ use std::str::from_utf8;
 
 use crate::error::{ErrorKind, Raised};
 use crate::heap::Bytes;
-use crate::types::str::TextBuilder;
+use crate::types::str::{TextBuilder, write_number};
 use crate::value::Value;
 use crate::vm::Vm;
 
@@ -24,6 +24,7 @@ enum Handler {
     Strict,
     Ignore,
     Replace,
+    Backslash,
 }
 
 /// `text.encode(encoding, errors)`. `None` stands for a missing argument.
@@ -58,6 +59,17 @@ pub fn encode(
         match find_handler(errors)? {
             Handler::Ignore => {}
             Handler::Replace => data.push(b'?'),
+            Handler::Backslash => {
+                let mut escape = String::new();
+                write_number(&mut escape, character);
+                // This can be longer than the character was. The rest of the text needs room too.
+                let rest = text.len().saturating_sub(position);
+                let more = rest.saturating_add(escape.len());
+                vm.reserve(data.len().saturating_add(more))?;
+                let result = data.try_reserve(more);
+                result.map_err(|_| Raised::memory_error())?;
+                data.extend_from_slice(escape.as_bytes());
+            }
             Handler::Strict => {
                 let wrong = text.chars().skip(position);
                 let count = wrong.take_while(|&next| to_byte(next).is_none()).count();
@@ -103,8 +115,9 @@ pub fn decode(
             vm.check_stop()?;
             match handler {
                 _ if byte.is_ascii() => text.push_char(vm, char::from(byte))?,
-                Handler::Ignore => {}
-                Handler::Replace => text.push_char(vm, char::REPLACEMENT_CHARACTER)?,
+                Handler::Ignore | Handler::Replace | Handler::Backslash => {
+                    push_replacement(vm, &mut text, handler, &[byte])?;
+                }
                 Handler::Strict => {
                     let reason = "ordinal not in range(128)";
                     return Err(cannot_decode("ascii", &[byte], position, reason));
@@ -131,11 +144,29 @@ pub fn decode(
     for chunk in data.utf8_chunks() {
         vm.check_stop()?;
         text.push(vm, chunk.valid())?;
-        if handler == Handler::Replace && !chunk.invalid().is_empty() {
-            text.push_char(vm, char::REPLACEMENT_CHARACTER)?;
+        if !chunk.invalid().is_empty() {
+            push_replacement(vm, &mut text, handler, chunk.invalid())?;
         }
     }
     text.finish(vm)
+}
+
+/// Adds what stands for bytes that are no character.
+fn push_replacement(
+    vm: &Vm,
+    text: &mut TextBuilder,
+    handler: Handler,
+    wrong: &[u8],
+) -> Result<(), Raised> {
+    match handler {
+        Handler::Strict | Handler::Ignore => Ok(()),
+        Handler::Replace => text.push_char(vm, char::REPLACEMENT_CHARACTER),
+        Handler::Backslash => wrong.iter().try_for_each(|&byte| {
+            let mut escape = String::new();
+            write_number(&mut escape, char::from(byte));
+            text.push(vm, &escape)
+        }),
+    }
 }
 
 /// `CPython` passes these names on as C strings.
@@ -264,9 +295,9 @@ fn find_handler(name: Option<&str>) -> Result<Handler, Raised> {
         None | Some("strict") => Ok(Handler::Strict),
         Some("ignore") => Ok(Handler::Ignore),
         Some("replace") => Ok(Handler::Replace),
+        Some("backslashreplace") => Ok(Handler::Backslash),
         Some(
-            name @ ("backslashreplace" | "namereplace" | "surrogateescape" | "surrogatepass"
-            | "xmlcharrefreplace"),
+            name @ ("namereplace" | "surrogateescape" | "surrogatepass" | "xmlcharrefreplace"),
         ) => Err(Raised::not_supported(&format!(
             "the error handler '{name}'"
         ))),
@@ -288,12 +319,8 @@ fn cannot_encode(encoding: Encoding, character: char, position: usize, count: us
         let last = position.saturating_add(count).saturating_sub(1);
         format!("characters in position {position}-{last}")
     } else {
-        let number = u32::from(character);
-        let escape = match number {
-            0..0x100 => format!("\\x{number:02x}"),
-            0x100..0x1_0000 => format!("\\u{number:04x}"),
-            _ => format!("\\U{number:08x}"),
-        };
+        let mut escape = String::new();
+        write_number(&mut escape, character);
         format!("character '{escape}' in position {position}")
     };
     Raised::new(

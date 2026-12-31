@@ -624,6 +624,64 @@ print("%*y" % ("a", 1))
 # raises: ValueError
 print("%.99999999999y" % ())
 # ---
+# A result that is one whole string is the string itself, also if its class is a subclass.
+class Word(str):
+    pass
+
+
+class Shown:
+    def __init__(self, text):
+        self.text = text
+
+    def __str__(self):
+        return self.text
+
+    def __repr__(self):
+        return self.text
+
+    def __format__(self, spec):
+        return self.text
+
+
+word = Word("abc")
+print(type(word % ()), word % () is word, word % {} is word, type(Word("") % ()), type(Word("a%%") % ()), type(Word("%s") % 1))
+shown, nothing = Shown(word), Shown(Word(""))
+for template in ("%s", "%r", "%a", "%2s", "%3s", "%4s", "%-4s", "%.3s", "%.2s", "%.9s", "%+s", "% s", "%#s", "%05s", " %s", "%s ", "%%%s", "%s%%", "%ls"):
+    print(template, type(template % shown), type(template % word), type(template % nothing), template % shown)
+# CPython turns a template with a tuple behind it into an f-string, so these are variables.
+template = "%s%s"
+for values in (("", shown), (shown, ""), (nothing, shown), (shown, nothing), ("", "")):
+    print(type(template % values), template % values)
+print(type("%(a)s" % {"a": shown}))
+for template in ("{}", "{!s}", "{!r}", "{:5}", " {}", "{} ", "{{{}", "{}}}", "{0}", "{:{}}"):
+    print(template, type(template.format(shown, 1)), type(template.format(nothing, 1)), type(template.format(word, 1)))
+print(type("{}{}".format("", shown)), type("{}{}".format(shown, "")), type("{}{}".format(nothing, shown)))
+print(type("{:{}}".format(shown, shown)), type("{:{}}".format("a", Shown(Word("5")))))
+# ---
+# The precision of an integer has a limit.
+# raises: OverflowError
+print("%.2147483645d" % 1)
+# ---
+# The precision of an integer has a limit.
+# raises: OverflowError
+print("%.2147483647x" % 1)
+# ---
+# The precision of an integer has a limit.
+# raises: OverflowError
+print("%.*o" % (2147483645, 1))
+# ---
+# The precision of an integer has a limit.
+# raises: TypeError
+print("%.2147483645d" % "a")
+# ---
+# The precision of an integer has a limit.
+# raises: TypeError
+print("%.2147483645x" % 1.5)
+# ---
+# The precision of an integer has a limit.
+# raises: OverflowError
+print("%.*d" % (2147483648, 1))
+# ---
 # The width in `%` is limited by the memory.
 # raises: MemoryError
 print("%4611686018427387904d" % 3)
