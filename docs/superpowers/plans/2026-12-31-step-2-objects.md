@@ -10,7 +10,7 @@
 
 **Spec:** [Kringel prototype design](../specs/2026-12-31-kringel-prototype-design.md)
 
-**Status:** revised after a review by two Neon reviewers, who scored the first version 6/10 and 5/10. Their findings are part of the tasks below.
+**Status:** revised after a review by two Neon reviewers, who scored the first version 6/10 and 5/10, and the second one 8.5/10 and 7/10. Their findings are part of the tasks below.
 
 ## Scope
 
@@ -109,7 +109,7 @@ Tasks in one row can run at the same time, each in its own checkout. A row start
 |---|---|
 | 1 | 1 (instruction set), 3 (number formatting), 4 (hash table), 5 (measurements and CI) |
 | 2 | 2 (memory layout), 6 (compiler: names) |
-| 3 | 9 (types and built-in code), 7 (compiler: statements and expressions), 8 (compiler: functions and classes) |
+| 3 | 9 (types and built-in code), 7 (compiler: statements and expressions), then 8 (compiler: functions and classes) |
 | 4 | 10 (instructions, calls and plain classes) |
 | 5 | 11 (sequences), 12 (dictionaries and sets), 13 (text), 14 (numbers and bytes), 15 (full classes) |
 | 6 | 16 (built-in functions) |
@@ -285,7 +285,7 @@ pub fn parse_percent(format: &str) -> Result<Vec<PercentPart<'_>>, Raised>;
 ```
 
 - [ ] **Step 1: Write failing tests** that compare with one CPython process, as `random_arithmetic_matches_cpython` does: all combinations of 12 alignments and signs, 6 widths, 5 precisions and the kinds `b c d e E f F g G n o s x X %` for 20 numbers, plus 3,000 random floats for `repr`, `.3f`, `e` and `g`. Include invalid specifications, such as `format(1, ',s')`. Do not send huge widths to CPython, because it hangs.
-- [ ] **Step 2: Implement.** Rust's `{:e}` gives the shortest digits for `repr`, and `{:.*}` rounds correctly. A width or precision above 4 GiB, or an allocation that fails, raises `MemoryError`.
+- [ ] **Step 2: Implement.** Rust's `{:e}` gives the shortest digits for `repr`, and `{:.*}` rounds correctly. An output above 4 GiB, counted in bytes, or an allocation that fails, raises `MemoryError`. A fill character can have four bytes.
 - [ ] **Step 3: Run** `mise run check`. Expected: pass, and the new tests take under five seconds.
 - [ ] **Step 4: Commit** `feat(vm): format numbers like Python`.
 
@@ -303,7 +303,7 @@ impl<V: Copy> Table<V> {
     pub fn len(&self) -> usize;
     pub fn try_reserve(&mut self, more: usize) -> Result<(), TryReserveError>;
     pub fn candidate(&self, hash: i64, search: &mut Search) -> Option<(usize, Value)>;  // next entry with this hash
-    pub fn insert_new(&mut self, hash: i64, key: Value, value: V);   // the caller knows that the key is new
+    pub fn insert_new(&mut self, hash: i64, key: Value, value: V) -> Result<(), TryReserveError>;   // the key must be new
     pub fn entry(&self, index: usize) -> Option<(i64, Value, V)>;    // None for a removed entry
     pub fn set(&mut self, index: usize, value: V);
     pub fn remove(&mut self, index: usize) -> Option<(Value, V)>;
@@ -348,6 +348,8 @@ impl Lowering {
     fn delete_name(&mut self, position, name: &str) -> Lowered;
     fn name_index(&mut self, name: &str) -> usize;      // Program::names
     fn site(&mut self, name: &str) -> Result<u16, CompileError>;
+    fn function(&mut self, ...);  fn lambda(&mut self, ...);  fn class(&mut self, ...);  fn comprehension(&mut self, ...);
+                                                        // empty here, called from statements.rs and expressions.rs
     fn enter_scope(&mut self, scope: ScopeId, ...);  fn leave_scope(&mut self) -> usize;   // the function's index
 }
 ```
@@ -357,6 +359,7 @@ impl Lowering {
 - A comprehension in a class body does not see the names of the class. Only its first iterable does.
 - A function inside a class that mentions `super` or `__class__` captures `__class__`.
 - Names such as `__x` are mangled in a class whose name has a character other than `_`. Keyword names in calls are not mangled.
+- `:=` in a comprehension of a class body is a `SyntaxError`.
 - `del x` in a loop makes `x` possibly unset at the start of the loop, so a read there needs `CheckLocal`.
 
 - [ ] **Step 1: Write failing tests** for the table: 25 small programs, one per rule and per combination of nested function, class, comprehension, `global` and `nonlocal`, and each `SyntaxError` about them with CPython's message and line.
@@ -392,7 +395,7 @@ impl Lowering {
 **Files:** `lower/{functions,classes}.rs`, `crates/kringel-compiler/tests/{functions,classes}.rs`, `tests/unsupported/`
 
 **Interfaces:**
-- Consumes: Tasks 1 and 6. One line per statement and expression kind in `statements.rs` and `expressions.rs` calls into these files.
+- Consumes: Tasks 1 and 6. Task 6 already calls the functions of these files, so `statements.rs` and `expressions.rs` stay as they are.
 - Produces: bytecode for nested functions, closures, `lambda`, defaults, all parameter kinds, annotations, decorators, class statements and list, set and dictionary comprehensions.
 
 **Rules:**
@@ -448,7 +451,7 @@ impl Vm {
     pub fn call_special(&mut self, value: Value, method: Special, arguments: &[Value]) -> Result<Option<Value>, Raised>;
     pub fn fold(&mut self, iterable: Value, state: Value,
                 step: fn(&mut Vm, Value, Value) -> Result<ControlFlow<Value, Value>, Raised>) -> Result<Value, Raised>;
-    pub fn root(&mut self, value: Value) -> usize;              // roots.truncate(old length) ends it
+    pub fn with_roots<R>(&mut self, values: &[Value], body: impl FnOnce(&mut Vm) -> Result<R, Raised>) -> Result<R, Raised>;
     pub fn maybe_collect(&mut self);                            // for long loops whose values are all roots
     pub fn with_stack<R>(&mut self, body: impl FnOnce(&mut Vm) -> Result<R, Raised>) -> Result<R, Raised>;
                                                                 // RecursionError if the Rust stack is nearly used up
@@ -496,8 +499,9 @@ pub enum Raised { Error { kind: ErrorKind, message: String }, Stopped }   // ste
 **Rules for memory:**
 - **Arguments** stay in the caller's registers if they fit without rearranging. Otherwise binding writes them above all frames. `stack_end` covers these registers too, so that no new frame overwrites them and a collection finds them.
 - **`no_collection`** is a counter in `Vm`. `call`, `call_keywords`, `call_special` and every function in `protocol.rs` raise it while they run, whether the callee is Python or Rust. So does `fold` while it runs `step`. A collection happens only at zero, in the main loop or in `fold` between two steps. `Engine::run` sets it to zero at the start.
-- **The main loop** calls special methods through functions of its own that do not raise the counter, because all its values are in registers. After every such call it reads its register pointer again, because the stack may have moved.
-- **`fold`** keeps the iterator, the state and the item in registers of its own. After it, use only its result, your arguments and values from `root`.
+- **The main loop** calls special methods through functions of its own that do not raise the counter. This is allowed only for an instruction that makes one call and keeps every value in registers. An instruction with several steps, such as `In` over an iterator, `FormatValue`, `Unpack`, `UnpackRest`, `MakeClass` and dictionary access with keys that have their own `__eq__`, raises the counter or makes every value a root. After every such call it reads its register pointer again, because the stack may have moved.
+- **Roots** from `with_roots` end with it, also after an error. `Engine::run` starts with none.
+- **`fold`** keeps the iterator, the state and the item in registers of its own. After it, use only its result, your arguments and values from `with_roots`.
 - **`step`** is a plain function pointer, so it cannot capture other values.
 - **The Rust stack** has a budget of 1 MB, measured from where `Engine::run` started. Every nested main loop and every built-in function that calls itself runs in `with_stack`. Miri has no real stack addresses, so `with_stack` counts there and allows a depth of 50.
 
@@ -533,12 +537,13 @@ pub enum Raised { Error { kind: ErrorKind, message: String }, Stopped }   // ste
 
 **Rules:**
 - The main loop itself handles: loads, moves and jumps. Two small integers, two floats, or one of each for `+ - * / // %`, their in-place forms and comparisons. `ForIter` over ranges, lists and tuples. `GetItem` and `SetItem` for exact lists and tuples with a small integer, and for exact dictionaries with a string or small integer. Calls of simple Python functions, of built-in functions, and of classes with `has_default_new`. Everything else is in `#[inline(never)]` functions.
+- So that the tasks of row 5 can test alone, this task adds a simple version of what they all need: `repr` of every built-in type, `hash` of numbers and strings, `sorted` and `list.append`, and the constructors without arguments, also for subclasses. Tasks 11 to 14 replace them in their own files.
 - This task also implements stepping through every built-in iterator: ranges, lists, tuples, strings, bytes, dictionaries and their views, sets, and `__getitem__`. Tasks 11 to 14 need it for their cases.
 - `/` with a zero on the right leaves the fast path, also for `0.0` and `-0.0`.
-- `__init__` and `__call__` run in ordinary frames without a nested main loop. The new instance waits in the register below the frame, so `self = 1` inside `__init__` does not matter. A result other than `None` raises `TypeError: __init__() should return None, not 'int'`.
+- `__init__` and `__call__` run in ordinary frames without a nested main loop. The frame of `__init__` starts at the register of the class, which then holds the new instance as `self`. A copy waits in one extra register after the frame's last one, so `self = 1` inside `__init__` does not matter. A flag tells the frame that this register exists, and the frame's end counts it. A result other than `None` raises `TypeError: __init__() should return None, not 'int'`.
 - The engine checks at runtime that `SetClosure` gives the right number of cells, that a cell register holds a cell and that a class body still has its namespace. A damaged file leads to an error.
 
-- [ ] **Step 1: Write failing cases:** each kind of parameter, each error message of a wrong call (missing, too many, unexpected, repeated, positional-only by keyword), `def f(a, /, **kw)` called with `a` twice, closures that share a variable, `nonlocal`, an unset free variable, defaults that are shared between calls, `f(*a, **b)` with any iterable and mapping, a decorator with arguments, keyword calls whose result goes to the last register, comprehensions with captured variables inside a loop, in-place operators on lists that two names share, classes with inheritance, and each special method on a small class.
+- [ ] **Step 1: Write failing cases:** each kind of parameter, each error message of a wrong call (missing, too many, unexpected, repeated, positional-only by keyword), `def f(a, /, **kw)` called with `a` twice, closures that share a variable, `nonlocal`, an unset free variable, defaults that are shared between calls, `f(*a, **b)` with any iterable and mapping, a decorator with arguments, keyword calls whose result goes to the last register, comprehensions with captured variables inside a loop, in-place operators on an object with `__iadd__` that two names share, classes with inheritance, and each special method on a small class.
 - [ ] **Step 2: Write failing engine tests** with damaged programs for each runtime check, and a memory test: a `__call__` that creates 200,000 lists stays under 10 MB.
 - [ ] **Step 3: Implement.**
 - [ ] **Step 4: Run** all checks. Expected: pass. `fib` and `loop` need at most 5% more instructions than in step 1.
@@ -556,7 +561,7 @@ pub enum Raised { Error { kind: ErrorKind, message: String }, Stopped }   // ste
 - `sort` uses Rust's sort only for lists of small integers or of strings. Everything else uses a stable merge sort in this file that accepts any answers. Items and keys are roots, and `sort` calls `maybe_collect` between two keys and between two comparisons.
 - The list is empty while it is sorted. If a callback changes it, even back to empty, the end raises `ValueError: list modified during sort`. After an error, the list has all its items again.
 
-- [ ] **Step 1: Write failing cases** for a normal, an edge and an error use of every method and operator, for `xs.sort(key=sum)` on nested lists, for iteration through `__getitem__`, and for Review Focus 1, 2, 3 and 5.
+- [ ] **Step 1: Write failing cases** for a normal, an edge and an error use of every method and operator, for `xs += ys` on a list that two names share, for `xs.sort(key=tuple)` on nested lists, for a key function that is written in Rust and uses `fold`, for iteration through `__getitem__`, and for Review Focus 1, 2, 3 and 5.
 - [ ] **Step 2: Implement.**
 - [ ] **Step 3: Run** all checks. Expected: pass.
 - [ ] **Step 4: Commit** in at least two parts.
@@ -625,19 +630,19 @@ pub enum Raised { Error { kind: ErrorKind, message: String }, Stopped }   // ste
 
 **Rules for caches:**
 - A cache entry belongs to one instruction and holds the shape, the class epoch and the result: a position in the instance, a function from the class, or a change from one shape to the next. It never holds class data that is not a function. Exact built-in types have shapes too, so `items.append` is cached.
-- The class epoch is a `u64` for the engine. It changes when a class attribute is added or removed, or when the old or the new value is a function or has `__get__`, `__set__` or `__delete__`. So `Counter.total += 1` keeps all caches.
+- The class epoch is a `u64` for the engine. It changes when a class attribute is added or removed, or when the old or the new value is a Python or built-in function or has `__get__`, `__set__` or `__delete__`. So `Counter.total += 1` keeps all caches.
 - The collector does not look at caches. An entry with an old epoch is never used.
 
 **Rules for behaviour:**
-- `type.__new__` takes `__classcell__` out of the namespace and fills it, then calls `__set_name__` in order, then `__init_subclass__`.
+- `type.__new__` takes `__classcell__` out of the namespace and fills it, then calls `__set_name__` in order, then `__init_subclass__`. If a metaclass drops `__classcell__`, `MakeClass` raises `RuntimeError`.
 - `super()` without arguments reads the caller's frame: `__class__` from its free names, and its first positional parameter, also if that is in a cell. It raises `RuntimeError: super(): no arguments` and `super(): arg[0] deleted` like CPython.
 - A metaclass may be any callable. `type.__call__` skips `__init__` if `__new__` returned something else.
 - A data descriptor without `__get__` gives way to the instance attribute when reading.
-- `__slots__` may be one string and may contain `__dict__`. A subclass without `__slots__` has a `__dict__`.
+- `__slots__` may be one string and may contain `__dict__`. A subclass without `__slots__` has a `__dict__`. Private names in it are mangled at runtime. Two bases with slots of their own raise `TypeError: multiple bases have instance lay-out conflict`.
 - `cls.__dict__`, `x.__dict__` and `vars(x)` return a live view that rejects changes with a clear error.
 - Changing `__bases__` or `__class__` raises `NotImplementedError`.
 
-- [ ] **Step 1: Write failing cases:** the class programs in `evidence/features.py`, the method resolution order of a diamond and of an impossible hierarchy, each descriptor kind against an instance attribute, `super` in nested functions, class methods and `__init_subclass__`, a class attribute that changes after an instruction has cached it, a method that is replaced on the class, on a base class and on an instance, also after `del x.a`, and each rule above.
+- [ ] **Step 1: Write failing cases:** the class programs in `evidence/features.py`, the method resolution order of a diamond and of an impossible hierarchy, each descriptor kind against an instance attribute, subclasses of built-in types with only what row 4 provides, `super` in nested functions, class methods and `__init_subclass__`, a class attribute that changes after an instruction has cached it, a method that is replaced on the class, on a base class and on an instance, also after `del x.a`, and each rule above.
 - [ ] **Step 2: Implement.**
 - [ ] **Step 3: Run** all checks. Expected: pass. `methods` needs at most 60% of PocketPy's instructions.
 - [ ] **Step 4: Commit** in at least three parts.
