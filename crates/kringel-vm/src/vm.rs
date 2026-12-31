@@ -14,8 +14,11 @@
 //!
 //! [`Vm::call`], [`Vm::call_keywords`], [`Vm::call_special`] and every function in
 //! `protocol.rs` forbid collections while they run. So built-in code can hold any values
-//! while it calls those. Only `maybe_collect` and `fold` need care. After them, use only
-//! these values:
+//! while it calls those.
+//!
+//! Only `maybe_collect` and `fold` need care, and also a Rust function that uses one of
+//! them, such as `Vm::list_from`, when you call it directly. Such a function says so in its
+//! documentation. After these, use only the following values:
 //!
 //! - the arguments, read again with [`Args::get`](crate::native::Args::get),
 //! - the values given to [`Vm::with_roots`], inside its body,

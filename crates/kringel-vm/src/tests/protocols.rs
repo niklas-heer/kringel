@@ -99,6 +99,7 @@ fn length() {
     );
     let index = returns(&mut vm, "__index__", int(3));
     let huge = vm.int(u64::MAX);
+    let huge_index = returns(&mut vm, "__index__", huge);
     for (result, expected) in [
         (int(4), "4".to_owned()),
         (Value::TRUE, "1".to_owned()),
@@ -113,6 +114,10 @@ fn length() {
         ),
         (
             huge,
+            "OverflowError: cannot fit 'int' into an index-sized integer".to_owned(),
+        ),
+        (
+            huge_index,
             "OverflowError: cannot fit 'int' into an index-sized integer".to_owned(),
         ),
     ] {
@@ -381,6 +386,26 @@ fn an_object_can_contain_itself() {
     assert_at_rest(&vm);
 }
 
+/// `C.f = classmethod(C.f)`, again and again, makes each method the function of the next.
+#[test]
+fn deeply_nested_methods_raise_an_error() {
+    let (mut vm, _) = new_vm(false);
+    let code = native!("f", ANY, |_, _| Ok(Value::NONE));
+    let mut nested = function(&vm, code);
+    for _ in 0..if cfg!(miri) { 100 } else { 200_000 } {
+        nested = vm.bound_method(nested, Value::NONE);
+    }
+    let is_recursion = |result: Result<(), Raised>| {
+        assert!(result.unwrap_err().is(ErrorKind::RecursionError));
+    };
+    is_recursion(vm.hash(nested).map(drop));
+    is_recursion(vm.call(nested, &[]).map(drop));
+    assert!(vm.repr(nested).is_ok());
+    let same = vm.compare(Comparison::Eq, nested, nested);
+    assert_eq!(same, Ok(Value::TRUE));
+    assert_at_rest(&vm);
+}
+
 /// Special methods that call themselves through the operation.
 #[test]
 fn endless_recursion_in_a_special_method_raises_an_error() {
@@ -570,6 +595,115 @@ fn operators_ask_both_operands_in_the_order_of_python() {
     assert_eq!(output.take(), "A.__eq__ B.__eq__ ");
     assert_eq!(vm.compare(Comparison::Eq, a, a), Ok(Value::TRUE));
     assert_eq!(output.take(), "A.__eq__ A.__eq__ ");
+}
+
+/// `[1] + x` asks `x.__radd__` before the list, because `CPython` tries numbers first. The
+/// expected orders come from running the same classes in `CPython` 3.12.
+#[test]
+fn sequences_come_after_the_methods_of_numbers() {
+    use Operator::{Add, Mul};
+
+    let (mut vm, output) = new_vm(true);
+    let logs = logging!("__radd__", "__rmul__");
+    let answers = [
+        native!("__radd__", ANY, |_, _| Ok(int(7))),
+        native!("__rmul__", ANY, |_, _| Ok(int(7))),
+        native!("__index__", ANY, |_, _| Ok(int(2))),
+    ]
+    .map(|code| (code.name, method(&vm, code)));
+    let answering = class(&mut vm, "X", TypeId::OBJECT, &answers);
+    let count = class(&mut vm, "I", TypeId::INT, &answers);
+    let logging = logging_class(&mut vm, "L", TypeId::OBJECT, &logs);
+    let plain_list = class(&mut vm, "S", TypeId::LIST, &[]);
+    let [x, logging] = [answering, logging].map(|class| instance(&vm, class));
+    let count = vm.alloc_as(BigInt::from(2), count);
+    let bytes = vm.heap.alloc(crate::heap::Bytes {
+        data: Box::default(),
+    });
+    let sequences = [
+        list(&vm, vec![int(1)]),
+        vm.heap.alloc_tuple(&[int(1)]).unwrap(),
+        text(&vm, "a"),
+        bytes,
+    ];
+    for left in sequences {
+        for (op, right) in [(Add, x), (Mul, x), (Add, count), (Mul, count)] {
+            assert_eq!(vm.binary(op, left, right), Ok(int(7)));
+            assert_eq!(vm.in_place(op, left, right), Ok(int(7)));
+        }
+        for (op, expected) in [(Add, "L.__radd__ "), (Mul, "L.__rmul__ ")] {
+            assert!(vm.binary(op, left, logging).is_err());
+            assert_eq!(output.take(), expected);
+            assert!(vm.in_place(op, left, logging).is_err());
+            assert_eq!(output.take(), expected);
+        }
+    }
+    let is_sorting = false;
+    let items = vec![int(1)];
+    let sub = vm.alloc_as(List { items, is_sorting }, plain_list);
+    assert_eq!(vm.binary(Add, sub, x), Ok(int(7)));
+    assert_eq!(vm.binary(Mul, sub, x), Ok(int(7)));
+    assert_eq!(vm.in_place(Mul, sub, x), Ok(int(7)));
+}
+
+/// A subclass of a sequence with its own method takes part like a number.
+#[test]
+fn a_sequence_with_its_own_operator_goes_first() {
+    let (mut vm, output) = new_vm(true);
+    let own = logging_class(&mut vm, "S", TypeId::LIST, &logging!("__add__", "__mul__"));
+    let other = logging_class(
+        &mut vm,
+        "L",
+        TypeId::OBJECT,
+        &logging!("__radd__", "__rmul__"),
+    );
+    let is_sorting = false;
+    let items = Vec::new();
+    let left = vm.alloc_as(List { items, is_sorting }, own);
+    let right = instance(&vm, other);
+    for (op, symbol, expected) in [
+        (Operator::Add, "+", "S.__add__ L.__radd__ "),
+        (Operator::Mul, "*", "S.__mul__ L.__rmul__ "),
+    ] {
+        let message = format!("unsupported operand type(s) for {symbol}: 'S' and 'L'");
+        let result = vm.binary(op, left, right);
+        assert_eq!(show(&mut vm, result), type_error(&message));
+        assert_eq!(output.take(), expected);
+    }
+}
+
+/// After a class of a program, `*=` names both types, and `*` only one.
+#[test]
+fn the_messages_of_repeating_name_the_right_type() {
+    let (mut vm, _) = new_vm(true);
+    let items = text(&vm, "a");
+    let plain = object(&mut vm, &[]);
+    let no_count = "can't multiply sequence by non-int of type 'C'";
+    let result = vm.binary(Operator::Mul, plain, items);
+    assert_eq!(show(&mut vm, result), type_error(no_count));
+    let result = vm.in_place(Operator::Mul, items, plain);
+    assert_eq!(show(&mut vm, result), type_error(no_count));
+    let result = vm.in_place(Operator::Mul, plain, items);
+    let expected = "unsupported operand type(s) for *=: 'C' and 'str'";
+    assert_eq!(show(&mut vm, result), type_error(expected));
+}
+
+/// `n` in `'a' * n`
+#[test]
+fn a_repeat_count_is_any_kind_of_integer() {
+    let (mut vm, _) = new_vm(true);
+    let index = native!("__index__", ANY, |_, _| Ok(int(3)));
+    let index = method(&vm, index);
+    let index = object(&mut vm, &[("__index__", index)]);
+    let plain = object(&mut vm, &[]);
+    assert_eq!(vm.repeat_count(index), Ok(Some(3)));
+    assert_eq!(vm.repeat_count(Value::TRUE), Ok(Some(1)));
+    assert_eq!(vm.repeat_count(int(-2)), Ok(Some(-2)));
+    assert_eq!(vm.repeat_count(plain), Ok(None));
+    assert_eq!(vm.repeat_count(Value::float(1.0)), Ok(None));
+    let big = vm.big_int(BigInt::from(1_u128 << 70));
+    let error = vm.repeat_count(big).unwrap_err();
+    assert!(error.is(ErrorKind::OverflowError));
 }
 
 #[test]
@@ -773,6 +907,70 @@ fn the_table_of_special_methods_follows_the_classes() {
     assert_eq!(vm.remove_class_attribute(middle, name), None);
     vm.remove_class_attribute(base, name).unwrap();
     assert!(vm.len(object).is_err());
+}
+
+/// Creates a class with several bases, and `mro` as the order in which they are searched.
+fn derived(vm: &mut Vm, bases: &[TypeId], mro: &[TypeId]) -> TypeId {
+    let new = NewClass {
+        name: "D".to_owned(),
+        bases: bases.to_vec(),
+        mro: mro.to_vec(),
+        metaclass: TypeId::TYPE,
+        attributes: NameTable::new(),
+    };
+    vm.add_class(new).unwrap()
+}
+
+/// A change can matter to a subclass even if the class in between looks the same before
+/// and after it.
+#[test]
+fn a_change_of_a_class_reaches_subclasses_with_several_bases() {
+    let (mut vm, _) = new_vm(true);
+    let [one, two] = [
+        native!("__len__", ANY, |_, _| Ok(int(1))),
+        native!("__len__", ANY, |_, _| Ok(int(2))),
+    ]
+    .map(|code| method(&vm, code));
+    let top = class(&mut vm, "A", TypeId::OBJECT, &[("__len__", one)]);
+    let left = class(&mut vm, "X", top, &[]);
+    let right = class(&mut vm, "Y", top, &[("__len__", two)]);
+    let object = TypeId::OBJECT;
+    let direct = derived(&mut vm, &[left, right], &[left, right, top, object]);
+    let below = class(&mut vm, "M", left, &[]);
+    let indirect = derived(&mut vm, &[below, right], &[below, left, right, top, object]);
+    let objects = [direct, indirect].map(|class| instance(&vm, class));
+    let name = Special::Len.symbol();
+    let lengths = |vm: &mut Vm| objects.map(|object| vm.len(object).unwrap());
+    assert_eq!(lengths(&mut vm), [2, 2]);
+    vm.set_class_attribute(left, name, one).unwrap();
+    assert_eq!(lengths(&mut vm), [1, 1]);
+    vm.remove_class_attribute(left, name).unwrap();
+    assert_eq!(lengths(&mut vm), [2, 2]);
+    // An own entry of a class in between hides the change.
+    vm.set_class_attribute(below, name, two).unwrap();
+    vm.set_class_attribute(left, name, one).unwrap();
+    assert_eq!(lengths(&mut vm), [1, 2]);
+}
+
+/// Every level doubles the number of ways from the first class to the last one.
+#[test]
+fn a_change_visits_each_subclass_once() {
+    let (mut vm, _) = new_vm(false);
+    let top = class(&mut vm, "A", TypeId::OBJECT, &[]);
+    let mut last = top;
+    for _ in 0..if cfg!(miri) { 12 } else { 60 } {
+        let mro = vm.type_object(last).mro.clone();
+        let left = derived(&mut vm, &[last], &mro);
+        let right = derived(&mut vm, &[last], &mro);
+        let both = [&[left, right], &*mro].concat();
+        last = derived(&mut vm, &[left, right], &both);
+    }
+    let code = native!("__len__", ANY, |_, _| Ok(int(1)));
+    let code = method(&vm, code);
+    let name = Special::Len.symbol();
+    vm.set_class_attribute(top, name, code).unwrap();
+    let object = instance(&vm, last);
+    assert_eq!(vm.len(object), Ok(1));
 }
 
 /// The numbers of the names must be those of the methods, also for a `None` entry.

@@ -710,7 +710,10 @@ impl Vm {
         self.find_specials(spec.id);
     }
 
-    /// Creates a class. `class.rs` computes the order of its bases.
+    /// Creates a class.
+    ///
+    /// `class.mro` is the order in which Python searches the bases, without the new class.
+    /// This does not check it. `class.rs` computes it for a `class` statement.
     pub fn add_class(&mut self, class: NewClass) -> Result<TypeId, Raised> {
         let id = TypeId::from_index(self.types.0.len())?;
         let mut layouts = class.mro.iter().map(|&base| self.types.get(base).layout);
@@ -778,8 +781,8 @@ impl Vm {
         self.find_special(id, Special::New);
     }
 
-    /// Looks up a special method again. Returns whether it has changed.
-    fn find_special(&mut self, id: TypeId, special: Special) -> bool {
+    /// Looks up a special method again.
+    fn find_special(&mut self, id: TypeId, special: Special) {
         let value = self.types.lookup(id, special.symbol());
         let mut value = value.unwrap_or(Value::UNSET);
         let default_new = self.types.lookup(TypeId::OBJECT, Special::New.symbol());
@@ -789,17 +792,14 @@ impl Vm {
             value = Value::UNSET;
         }
         let Some(object) = self.types.get_mut(id) else {
-            return false;
+            return;
         };
-        let Some(entry) = object.specials.get_mut(special.index()) else {
-            return false;
-        };
-        let has_changed = *entry != value;
-        *entry = value;
+        if let Some(entry) = object.specials.get_mut(special.index()) {
+            *entry = value;
+        }
         if special == Special::New {
             object.has_default_new = is_default_new && value != Value::UNSET;
         }
-        has_changed
     }
 
     /// Updates the tables of a class and of its subclasses.
@@ -807,13 +807,26 @@ impl Vm {
         let Some(special) = Special::from_symbol(name) else {
             return;
         };
-        let mut classes = vec![id];
+        self.find_special(id, special);
+        if self.types.get(id).subclasses.is_empty() {
+            return;
+        }
+        // A class can have several bases, so there can be many ways to the same subclass.
+        let mut is_known = vec![false; self.types.0.len()];
+        let mut classes = self.types.get(id).subclasses.clone();
         while let Some(id) = classes.pop() {
-            // If nothing changed here, nothing changes below, because a subclass searches
-            // the same classes in the same order.
-            if self.find_special(id, special) {
-                classes.extend(&self.types.get(id).subclasses);
+            let Some(is_known) = is_known.get_mut(index_of(id)) else {
+                continue;
+            };
+            let object = self.types.get(id);
+            // A class with its own entry hides the change from its subclasses. A class whose
+            // entry stays the same does not: with several bases, a subclass can have found
+            // another entry in between.
+            if std::mem::replace(is_known, true) || object.attributes.get(name).is_some() {
+                continue;
             }
+            classes.extend(&object.subclasses);
+            self.find_special(id, special);
         }
     }
 

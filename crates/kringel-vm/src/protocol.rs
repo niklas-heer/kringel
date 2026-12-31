@@ -170,7 +170,7 @@ impl Vm {
         }
         match self.as_int(length) {
             Some(IntRef::Small(length)) => Ok(usize::try_from(length).ok()),
-            _ => Err(self.too_large(result, ErrorKind::OverflowError)),
+            _ => Err(self.too_large(length, ErrorKind::OverflowError)),
         }
     }
 
@@ -459,8 +459,9 @@ impl Vm {
             TypeId::STR => Ok(str::hash(self, value)),
             TypeId::BYTES => bytes::hash(self, value),
             TypeId::RANGE => range::hash(self, value),
-            TypeId::BOUND_METHOD => function::hash_method(self, value),
-            // These hash their items, which can be collections too.
+            // These hash what they hold, which can hold the next one. A method can even have
+            // another method as its function.
+            TypeId::BOUND_METHOD => self.with_stack(|vm| function::hash_method(vm, value)),
             TypeId::TUPLE => self.with_stack(|vm| tuple::hash(vm, value)),
             TypeId::SLICE => self.with_stack(|vm| slice::hash(vm, value)),
             TypeId::FROZEN_SET => self.with_stack(|vm| set::hash(vm, value)),
@@ -801,7 +802,12 @@ impl Vm {
         right: Value,
     ) -> Result<Value, Raised> {
         let id = self.type_of(left);
-        let (_, _, in_place) = op.methods();
+        let (method, reflected, in_place) = op.methods();
+        let right_goes_first =
+            !is_built_in(self.type_of(right)) && self.changes_after_numbers(id, op);
+        if right_goes_first && let Some(answer) = self.attempt(right, reflected, left)? {
+            return Ok(answer);
+        }
         let answer = if is_built_in(id) {
             self.built_in_in_place(id, op, left, right)?
         } else {
@@ -810,7 +816,46 @@ impl Vm {
         if let Some(answer) = answer {
             return Ok(answer);
         }
-        self.binary_or_error(op, left, right, op.in_place_symbol())
+        let symbol = op.in_place_symbol();
+        if right_goes_first {
+            let answer = self.attempt(left, method, right)?;
+            return answer.ok_or_else(|| self.unsupported_operands(op, left, right, symbol));
+        }
+        self.binary_or_error(op, left, right, symbol)
+    }
+
+    /// Whether `left op= right` asks `right` before it changes `left`, see
+    /// [`Vm::is_sequence_operator`]. In `CPython`, `+=` of a subclass is an exception.
+    fn changes_after_numbers(&self, left: TypeId, op: Operator) -> bool {
+        let (_, _, in_place) = op.methods();
+        let class = self.type_object(left);
+        self.is_sequence_operator(left, op)
+            && (is_built_in(left)
+                || op == Operator::Mul
+                    && class.special(in_place) == self.type_object(class.layout).special(in_place))
+    }
+
+    /// Whether this type does `+` or `*` as a sequence and not as a number.
+    ///
+    /// `CPython` asks both operands for a number first. So in `[1] + x`, the method
+    /// `x.__radd__` comes before the list. A class that replaces one of the methods of its
+    /// sequence counts as a number.
+    fn is_sequence_operator(&self, id: TypeId, op: Operator) -> bool {
+        if !matches!(op, Operator::Add | Operator::Mul) {
+            return false;
+        }
+        let class = self.type_object(id);
+        let is_sequence = matches!(
+            class.layout,
+            TypeId::STR | TypeId::BYTES | TypeId::LIST | TypeId::TUPLE
+        );
+        if !is_sequence || is_built_in(id) {
+            return is_sequence;
+        }
+        let sequence = self.type_object(class.layout);
+        let (method, reflected, _) = op.methods();
+        class.special(method) == sequence.special(method)
+            && class.special(reflected) == sequence.special(reflected)
     }
 
     fn binary_or_error(
@@ -889,8 +934,9 @@ impl Vm {
             return self.attempt(left, method, right);
         }
         let inherited = self.type_object(left_type).special(reflected);
-        let right_goes_first = self.is_subclass(right_type, left_type)
-            && self.type_object(right_type).special(reflected) != inherited;
+        let right_goes_first = self.is_sequence_operator(left_type, op)
+            || self.is_subclass(right_type, left_type)
+                && self.type_object(right_type).special(reflected) != inherited;
         if right_goes_first && let Some(answer) = self.attempt(right, reflected, left)? {
             return Ok(Some(answer));
         }
@@ -913,13 +959,12 @@ impl Vm {
         symbol: &str,
     ) -> Raised {
         let sequence = |value| {
-            let id = self.layout_of(value);
-            matches!(
-                id,
-                TypeId::STR | TypeId::BYTES | TypeId::LIST | TypeId::TUPLE
-            )
-            .then_some(id)
+            let id = self.type_of(value);
+            self.is_sequence_operator(id, op)
+                .then(|| self.type_object(id).layout)
         };
+        // For `*=`, `CPython` does not get to the right operand after a class of a program.
+        let ends_at_left = !is_built_in(self.type_of(left)) && symbol == op.in_place_symbol();
         let left_name = self.type_name(left);
         let right_name = self.type_name(right);
         Raised::type_error(match (op, sequence(left), sequence(right)) {
@@ -933,7 +978,7 @@ impl Vm {
             (Operator::Mul, Some(_), _) => {
                 format!("can't multiply sequence by non-int of type '{right_name}'")
             }
-            (Operator::Mul, None, Some(_)) => {
+            (Operator::Mul, None, Some(_)) if !ends_at_left => {
                 format!("can't multiply sequence by non-int of type '{left_name}'")
             }
             _ => format!(
@@ -1143,6 +1188,15 @@ impl Vm {
         number
             .and_then(|number| isize::try_from(number).ok())
             .ok_or_else(|| self.too_large(value, error))
+    }
+
+    /// Reads `n` for `'a' * n`. Returns `None` if the value is not a kind of integer, so
+    /// that the type can answer `NotImplemented`.
+    pub fn repeat_count(&mut self, value: Value) -> Result<Option<isize>, Raised> {
+        if self.as_int(value).is_none() && self.special(value, Special::Index) == Value::UNSET {
+            return Ok(None);
+        }
+        self.index_or(value, ErrorKind::OverflowError).map(Some)
     }
 
     #[cold]
