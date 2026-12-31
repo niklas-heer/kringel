@@ -15,6 +15,7 @@
 )]
 
 mod attributes;
+mod builtins;
 mod caches;
 mod call_frames;
 mod calls;

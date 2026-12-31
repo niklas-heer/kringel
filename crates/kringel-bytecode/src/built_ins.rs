@@ -92,49 +92,25 @@ const MISSING_BUILT_INS: &[&str] = &[
     "__loader__",
     "__package__",
     "__spec__",
-    "abs",
     "aiter",
-    "all",
     "anext",
-    "any",
-    "ascii",
-    "bin",
     "breakpoint",
     "bytearray",
-    "chr",
     "compile",
     "complex",
     "copyright",
     "credits",
-    "delattr",
-    "dir",
-    "divmod",
     "eval",
     "exec",
     "exit",
-    "format",
-    "getattr",
     "globals",
-    "hasattr",
     "help",
-    "hex",
-    "id",
     "input",
-    "issubclass",
     "license",
     "locals",
-    "max",
     "memoryview",
-    "min",
-    "oct",
     "open",
-    "ord",
-    "pow",
     "quit",
-    "round",
-    "setattr",
-    "sum",
-    "vars",
 ];
 
 #[cfg(test)]
@@ -156,9 +132,11 @@ import builtins
 names = set(dir(builtins)) | set(globals()) | {'__file__', '__cached__'}
 here = '''
     None True False __doc__ __name__ builtins
-    Ellipsis NotImplemented bool bytes callable classmethod dict enumerate filter float
-    frozenset hash int isinstance iter len list map next object print property range repr
-    reversed set slice sorted staticmethod str super tuple type zip
+    Ellipsis NotImplemented abs all any ascii bin bool bytes callable chr classmethod
+    delattr dict dir divmod enumerate filter float format frozenset getattr hasattr hash hex
+    id int isinstance issubclass iter len list map max min next object oct ord pow print
+    property range repr reversed round set setattr slice sorted staticmethod str sum super
+    tuple type vars zip
 '''
 print(*sorted(names - set(here.split())))
 ";

@@ -2,13 +2,16 @@
 
 use crate::error::{ErrorKind, Raised};
 use crate::heap::{IteratorObject, IteratorState, TypeId};
-use crate::native::{Args, NativeSpec, Parameters};
+use crate::native::{Args, Keywords, NativeCode, NativeSpec, Parameters};
 use crate::types::class::NEW_LATER;
 use crate::types::{
-    Special, TypeSpec, bytes, dict, is_missing, list, methods, range, set, str, tuple,
+    Operator, Special, TypeSpec, bytes, dict, is_missing, list, methods, range, set, str, tuple,
 };
 use crate::value::Value;
 use crate::vm::Vm;
+
+// Nothing needs this constructor any more. It can go together with this line.
+const _: NativeSpec = NEW_LATER;
 
 const METHODS: &[&NativeSpec] = &[&methods::ITER, &methods::NEXT];
 
@@ -26,9 +29,15 @@ const fn iterator(id: TypeId, missing: &'static str) -> TypeSpec {
 }
 
 /// An iterator that programs create by calling its type.
-const fn named_iterator(id: TypeId, missing: &'static str) -> TypeSpec {
+const fn named_iterator(
+    id: TypeId,
+    missing: &'static str,
+    parameters: Parameters,
+    new: NativeCode,
+) -> TypeSpec {
     TypeSpec {
-        new: Some(NEW_LATER),
+        new: Some(NativeSpec::new("__new__", parameters, new)),
+        can_be_base: true,
         ..iterator(id, missing)
     }
 }
@@ -53,19 +62,33 @@ pub static SET_ITERATOR: TypeSpec = iterator(TypeId::SET_ITERATOR, HINT);
 pub static SEQUENCE_ITERATOR: TypeSpec = iterator(TypeId::SEQUENCE_ITERATOR, HINT_AND_STATE);
 pub static CALLABLE_ITERATOR: TypeSpec = iterator(TypeId::CALLABLE_ITERATOR, "");
 
-pub static REVERSED: TypeSpec = TypeSpec {
-    new: Some(NativeSpec::new(
-        "__new__",
-        Parameters::positional(&["cls", "sequence"]).positional_only(2),
-        new_reversed,
-    )),
-    can_be_base: true,
-    ..iterator(TypeId::REVERSED, HINT_AND_STATE)
-};
-pub static ENUMERATE: TypeSpec = named_iterator(TypeId::ENUMERATE, "__class_getitem__");
-pub static ZIP: TypeSpec = named_iterator(TypeId::ZIP, "__setstate__");
-pub static MAP: TypeSpec = named_iterator(TypeId::MAP, "");
-pub static FILTER: TypeSpec = named_iterator(TypeId::FILTER, "");
+const CLASS: Parameters = Parameters::positional(&["cls"]);
+
+pub static REVERSED: TypeSpec = named_iterator(
+    TypeId::REVERSED,
+    HINT_AND_STATE,
+    Parameters::positional(&["cls", "sequence"]),
+    new_reversed,
+);
+pub static ENUMERATE: TypeSpec = named_iterator(
+    TypeId::ENUMERATE,
+    "__class_getitem__",
+    CLASS.rest().extra_keywords(),
+    new_enumerate,
+);
+pub static ZIP: TypeSpec = named_iterator(
+    TypeId::ZIP,
+    "__setstate__",
+    CLASS.rest().keyword_only(&["strict"]),
+    new_zip,
+);
+pub static MAP: TypeSpec = named_iterator(TypeId::MAP, "", CLASS.rest(), new_map);
+pub static FILTER: TypeSpec = named_iterator(
+    TypeId::FILTER,
+    "",
+    Parameters::positional(&["cls", "function", "iterable"]),
+    new_filter,
+);
 
 /// Whether a type has [`IteratorObject`] as its Rust type.
 #[inline]
@@ -98,7 +121,18 @@ pub fn next(vm: &mut Vm, iterator: Value) -> Result<Option<Value>, Raised> {
         IteratorState::SequenceReversed { object, index } => {
             next_in_reverse(vm, iterator, object, index)
         }
-        _ => Err(Raised::not_supported("this iterator")),
+        IteratorState::Callable { function, .. } => call_again(vm, iterator, function),
+        IteratorState::Enumerate {
+            iterator: inner, ..
+        } => count_next(vm, iterator, inner),
+        IteratorState::Zip { .. } => {
+            next_of_all(vm, iterator, |vm, _, items| vm.heap.alloc_tuple(items))
+        }
+        IteratorState::Map { .. } => next_of_all(vm, iterator, call_for_items),
+        IteratorState::Filter {
+            function,
+            iterator: inner,
+        } => next_accepted(vm, function, inner),
     }
 }
 
@@ -220,5 +254,243 @@ fn next_in_sequence(
             end(vm, iterator)
         }
         Err(raised) => Err(raised),
+    }
+}
+
+/// `iter(function, sentinel)`, which calls the function until it returns the sentinel.
+fn call_again(vm: &mut Vm, iterator: Value, function: Value) -> Result<Option<Value>, Raised> {
+    let item = match vm.call_values(function, None, &[], Keywords::None) {
+        Ok(item) => item,
+        Err(raised) if raised.is(ErrorKind::StopIteration) => return end(vm, iterator),
+        Err(raised) => return Err(raised),
+    };
+    // The function can have ended this iterator itself.
+    let &IteratorState::Callable { sentinel, .. } = state(vm, iterator)? else {
+        return Ok(None);
+    };
+    if vm.equal(sentinel, item)? {
+        return end(vm, iterator);
+    }
+    Ok(Some(item))
+}
+
+/// `enumerate(iterable, start=0)`
+fn new_enumerate(vm: &mut Vm, args: Args) -> Result<Value, Raised> {
+    let class = args.class(vm, TypeId::ENUMERATE)?;
+    let keywords = args
+        .extra_keywords(vm)
+        .map_or(Keywords::None, Keywords::Dict);
+    let (mut iterable, mut start) = (args.rest(vm, 0), args.rest(vm, 1));
+    let given = args.rest_len();
+    let count = given.saturating_add(keywords.len(vm));
+    if given == 0 && (count == 0 || count > 2) {
+        let message = "enumerate() missing required argument 'iterable'";
+        return Err(Raised::type_error(message));
+    }
+    if count > 2 {
+        return Err(Raised::type_error(format!(
+            "enumerate() takes at most 2 arguments ({count} given)"
+        )));
+    }
+    let mut index = 0;
+    while let Some((name, value, next)) = keywords.next(vm, index) {
+        index = next;
+        let name = vm.heap.str(name).map_or("", |name| name.as_str());
+        match name {
+            "iterable" if given == 0 => iterable = Some(value),
+            // `CPython` looks for `iterable` first.
+            "start" if count == 2 => start = Some(value),
+            _ => {
+                return Err(Raised::type_error(format!(
+                    "'{name}' is an invalid keyword argument for enumerate()"
+                )));
+            }
+        }
+    }
+    let count = match start {
+        Some(start) => vm.index(start)?,
+        None => Value::from_i32(0),
+    };
+    let iterator = vm.iter(iterable.unwrap_or(Value::NONE))?;
+    let state = IteratorState::Enumerate { iterator, count };
+    Ok(vm.alloc_as(IteratorObject { state }, class))
+}
+
+fn count_next(vm: &mut Vm, iterator: Value, inner: Value) -> Result<Option<Value>, Raised> {
+    let Some(item) = vm.next_in_registers(inner)?.into_option() else {
+        return Ok(None);
+    };
+    // No collection happens from here on, so the item is safe.
+    let &IteratorState::Enumerate { count, .. } = state(vm, iterator)? else {
+        return Ok(None);
+    };
+    let next = match count.as_small_int() {
+        Some(number) => vm.int(number.saturating_add(1)),
+        None => vm.binary(Operator::Add, count, Value::from_i32(1))?,
+    };
+    if let IteratorState::Enumerate { count, .. } =
+        &mut vm.object_mut::<IteratorObject>(iterator)?.state
+    {
+        *count = next;
+    }
+    vm.heap.alloc_tuple(&[count, item]).map(Some)
+}
+
+/// `zip(*iterables, strict=False)`
+fn new_zip(vm: &mut Vm, args: Args) -> Result<Value, Raised> {
+    let class = args.class(vm, TypeId::ZIP)?;
+    let is_strict = match args.get(vm, 1) {
+        Some(is_strict) => vm.truth(is_strict)?,
+        None => false,
+    };
+    let iterators = iterators_from(vm, args, 0)?;
+    let state = IteratorState::Zip {
+        iterators,
+        is_strict,
+    };
+    Ok(vm.alloc_as(IteratorObject { state }, class))
+}
+
+/// `map(function, *iterables)`
+fn new_map(vm: &mut Vm, args: Args) -> Result<Value, Raised> {
+    let class = args.class(vm, TypeId::MAP)?;
+    let function = args.rest(vm, 0).filter(|_| args.rest_len() > 1);
+    let function =
+        function.ok_or_else(|| Raised::type_error("map() must have at least two arguments."))?;
+    let iterators = iterators_from(vm, args, 1)?;
+    let state = IteratorState::Map {
+        function,
+        iterators,
+    };
+    Ok(vm.alloc_as(IteratorObject { state }, class))
+}
+
+/// An iterator for each additional argument from `first` on.
+fn iterators_from(vm: &mut Vm, args: Args, first: usize) -> Result<Box<[Value]>, Raised> {
+    let mut iterators = list::vec_for(vm, args.rest_len().saturating_sub(first))?;
+    for index in first..args.rest_len() {
+        vm.check_stop()?;
+        let iterable = args.rest(vm, index).unwrap_or(Value::NONE);
+        iterators.push(vm.iter(iterable)?);
+    }
+    Ok(iterators.into_boxed_slice())
+}
+
+/// The iterators inside of a `zip` or a `map`.
+fn inner_iterators(vm: &Vm, iterator: Value) -> Result<&[Value], Raised> {
+    Ok(match state(vm, iterator)? {
+        IteratorState::Zip { iterators, .. } | IteratorState::Map { iterators, .. } => iterators,
+        _ => &[],
+    })
+}
+
+/// What a `zip` or a `map` makes of one item of each iterator.
+type Finish = fn(&mut Vm, Value, &[Value]) -> Result<Value, Raised>;
+
+/// Gets one item of each iterator inside of a `zip` or a `map`.
+fn next_of_all(vm: &mut Vm, iterator: Value, finish: Finish) -> Result<Option<Value>, Raised> {
+    let count = inner_iterators(vm, iterator)?.len();
+    // Most programs need no more, and this saves getting memory for each step.
+    let mut few = [Value::NONE; 4];
+    let mut many = Vec::new();
+    if count > few.len() {
+        many.resize(count, Value::NONE);
+    }
+    let items = few.get_mut(..count).unwrap_or(&mut many);
+    if count == 0 {
+        return Ok(None);
+    }
+    for (index, item) in items.iter_mut().enumerate() {
+        // `next` allows no collection, so the items before this one are safe.
+        let Some(next) = next_inside(vm, iterator, index)? else {
+            check_lengths(vm, iterator, index)?;
+            return Ok(None);
+        };
+        *item = next;
+    }
+    finish(vm, iterator, items).map(Some)
+}
+
+fn next_inside(vm: &mut Vm, iterator: Value, index: usize) -> Result<Option<Value>, Raised> {
+    vm.check_stop()?;
+    match inner_iterators(vm, iterator)?.get(index) {
+        Some(&inner) => vm.next(inner),
+        None => Ok(None),
+    }
+}
+
+/// With `strict=True`, all iterators inside of a `zip` must end at the same time. The one at
+/// `ended` is the first that has.
+#[cold]
+fn check_lengths(vm: &mut Vm, iterator: Value, ended: usize) -> Result<(), Raised> {
+    let &IteratorState::Zip {
+        is_strict: true, ..
+    } = state(vm, iterator)?
+    else {
+        return Ok(());
+    };
+    let wrong = |index: usize, word: &str| {
+        let before = match index {
+            1 => " 1".to_owned(),
+            _ => format!("s 1-{index}"),
+        };
+        Raised::value_error(format!(
+            "zip() argument {} is {word} than argument{before}",
+            index.saturating_add(1)
+        ))
+    };
+    if ended > 0 {
+        return Err(wrong(ended, "shorter"));
+    }
+    for index in 1..inner_iterators(vm, iterator)?.len() {
+        if next_inside(vm, iterator, index)?.is_some() {
+            return Err(wrong(index, "longer"));
+        }
+    }
+    Ok(())
+}
+
+fn call_for_items(vm: &mut Vm, iterator: Value, items: &[Value]) -> Result<Value, Raised> {
+    let &IteratorState::Map { function, .. } = state(vm, iterator)? else {
+        return Ok(Value::NONE);
+    };
+    // This puts the items into registers, so the function can run with collections.
+    vm.call_values(function, None, items, Keywords::None)
+}
+
+/// `filter(function, iterable)`
+fn new_filter(vm: &mut Vm, args: Args) -> Result<Value, Raised> {
+    let class = args.class(vm, TypeId::FILTER)?;
+    let iterator = vm.iter(args.required(vm, 2))?;
+    let function = args.required(vm, 1);
+    let function = if function == vm.type_value(TypeId::BOOL) {
+        Value::NONE
+    } else {
+        function
+    };
+    let state = IteratorState::Filter { function, iterator };
+    Ok(vm.alloc_as(IteratorObject { state }, class))
+}
+
+/// The next item that the function of a `filter` accepts. Without one, the item itself must
+/// be true.
+fn next_accepted(vm: &mut Vm, function: Value, inner: Value) -> Result<Option<Value>, Raised> {
+    loop {
+        vm.check_stop()?;
+        vm.maybe_collect();
+        let Some(item) = vm.next_in_registers(inner)?.into_option() else {
+            return Ok(None);
+        };
+        let is_accepted = if function == Value::NONE {
+            vm.truth(item)?
+        } else {
+            vm.with_roots(&[item], |vm| {
+                let answer = vm.call_values(function, None, &[item], Keywords::None)?;
+                vm.truth(answer)
+            })?
+        };
+        if is_accepted {
+            return Ok(Some(item));
+        }
     }
 }

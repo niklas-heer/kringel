@@ -260,6 +260,13 @@ impl Args {
         Ok(class.id)
     }
 
+    /// Whether the call used keywords and the function has parameters that need them.
+    /// Without them, [`Args::get`] returns `None` for all these parameters.
+    #[inline]
+    pub const fn has_keyword_only(self) -> bool {
+        self.keyword_only() > 0
+    }
+
     /// The register of the first argument.
     #[inline]
     pub const fn start(self) -> usize {
