@@ -293,11 +293,24 @@ impl Kind {
     }
 }
 
+#[allow(
+    clippy::as_conversions,
+    clippy::cast_possible_truncation,
+    reason = "BUILT_IN_COUNT is checked to fit in u16"
+)]
+const BUILT_IN_COUNT_U16: u16 = {
+    assert!(TypeId::BUILT_IN_COUNT <= u16::MAX as usize);
+    TypeId::BUILT_IN_COUNT as u16
+};
+
 /// Returns whether a `TypeId` is allowed for an object of `kind`.
 ///
 /// User-defined classes (`id >= BUILT_IN_COUNT`) may subclass any heap kind. Built-in
 /// type ids may only be paired with their own kind, which keeps exact-type lookups sound.
 const fn type_matches_kind(type_id: TypeId, kind: Kind) -> bool {
+    if type_id.0 >= BUILT_IN_COUNT_U16 {
+        return true;
+    }
     let expected = match type_id {
         TypeId::INT => Some(Kind::BigInt),
         TypeId::FLOAT => Some(Kind::Float),
@@ -342,23 +355,34 @@ const fn type_matches_kind(type_id: TypeId, kind: Kind) -> bool {
         TypeId::STATIC_METHOD => Some(Kind::StaticMethod),
         TypeId::SUPER => Some(Kind::Super),
         TypeId::MAPPING_PROXY => Some(Kind::MappingProxy),
-        #[cfg(test)]
-        TypeId(200) => Some(Kind::Probe),
         _ => None,
     };
     if let Some(expected) = expected {
         return kind_eq(expected, kind);
     }
-    #[allow(
-        clippy::as_conversions,
-        clippy::cast_possible_truncation,
-        reason = "BUILT_IN_COUNT is checked to fit in u16"
-    )]
-    let built_in_count = {
-        const { assert!(TypeId::BUILT_IN_COUNT <= u16::MAX as usize) };
-        TypeId::BUILT_IN_COUNT as u16
-    };
-    type_id.0 >= built_in_count
+    false
+}
+
+#[cold]
+#[inline(never)]
+fn assert_type_matches_kind(type_id: TypeId, kind: Kind) {
+    assert!(
+        type_matches_kind(type_id, kind),
+        "built-in type id does not match object kind"
+    );
+}
+
+/// Packs `(shape, type_id, kind, flags)` into one register for [`Heap::alloc_raw`].
+#[inline]
+#[allow(
+    clippy::as_conversions,
+    reason = "widening fixed-size header fields into one u64 register"
+)]
+const fn pack_header_meta(shape: ShapeId, type_id: TypeId, kind: Kind, flags: u8) -> u64 {
+    (shape.0 as u64)
+        | ((type_id.0 as u64) << 32)
+        | ((kind as u8 as u64) << 48)
+        | ((flags as u64) << 56)
 }
 
 #[allow(clippy::as_conversions, reason = "enum comparison in const fn")]
@@ -675,20 +699,17 @@ impl Heap {
             assert!(align_of::<Object<T>>() == MIN_ALIGNMENT);
             assert!(size_of::<Object<T>>() > 0);
             assert!(size_of::<Object<T>>().is_multiple_of(MIN_ALIGNMENT));
+            assert!(type_matches_kind(T::TYPE, T::KIND));
         };
-        let owned = object.owned_bytes();
+        if type_id != T::TYPE {
+            assert_type_matches_kind(type_id, T::KIND);
+        }
+        let bytes = size_of::<Object<T>>().saturating_add(object.owned_bytes());
+        let meta = pack_header_meta(ShapeId::of_type(type_id), type_id, T::KIND, 0);
         // SAFETY: `size_of::<Object<T>>()` satisfies the layout preconditions of
-        // `alloc_raw`, and `data` is initialized below before returning `value`.
-        let (value, memory) = unsafe {
-            self.alloc_raw(
-                size_of::<Object<T>>(),
-                owned,
-                type_id,
-                ShapeId::of_type(type_id),
-                T::KIND,
-                0,
-            )
-        };
+        // `alloc_raw`, `meta` was built by `pack_header_meta` with a validated `type_id`,
+        // and `data` is initialized below before returning `value`.
+        let (value, memory) = unsafe { self.alloc_raw(size_of::<Object<T>>(), bytes, meta) };
         // SAFETY: `memory` has room for `Object<T>` and `data` is uninitialized.
         unsafe { ptr::write(&raw mut (*memory.cast::<Object<T>>()).data, object) };
         value
@@ -713,20 +734,14 @@ impl Heap {
             );
             assert!(size_of::<ObjectWithAttributes<T>>().is_multiple_of(MIN_ALIGNMENT));
         };
-        let owned = object.owned_bytes();
+        let bytes = size_of::<ObjectWithAttributes<T>>().saturating_add(object.owned_bytes());
+        let meta = pack_header_meta(root_shape, type_id, T::KIND, HAS_ATTRIBUTES);
         // SAFETY: `size_of::<ObjectWithAttributes<T>>()` satisfies the layout
-        // preconditions of `alloc_raw` (including room for trailing `Attributes`), and
-        // `data` is initialized below before returning `value`.
-        let (value, memory) = unsafe {
-            self.alloc_raw(
-                size_of::<ObjectWithAttributes<T>>(),
-                owned,
-                type_id,
-                root_shape,
-                T::KIND,
-                HAS_ATTRIBUTES,
-            )
-        };
+        // preconditions of `alloc_raw` (including room for trailing `Attributes`), `meta`
+        // was built by `pack_header_meta`, `alloc_raw` validates `type_id` when
+        // `HAS_ATTRIBUTES` is set, and `data` is initialized below before returning.
+        let (value, memory) =
+            unsafe { self.alloc_raw(size_of::<ObjectWithAttributes<T>>(), bytes, meta) };
         // SAFETY: `ObjectWithAttributes<T>` starts with `Object<T>`, and `data` is
         // uninitialized.
         unsafe { ptr::write(&raw mut (*memory.cast::<Object<T>>()).data, object) };
@@ -743,24 +758,31 @@ impl Heap {
     ///
     /// # Safety
     ///
-    /// `size` must be non-zero, a multiple of [`MIN_ALIGNMENT`], at most `isize::MAX`,
-    /// and at least `size_of::<Header>() + size_of::<Attributes>()` when `HAS_ATTRIBUTES`
-    /// is set in `flags`. The caller must initialize the object's payload before
-    /// returning `value` or triggering a collection.
+    /// - `size` must be non-zero, a multiple of [`MIN_ALIGNMENT`], at most `isize::MAX`,
+    ///   and at least `size_of::<Header>() + size_of::<Attributes>()` when `HAS_ATTRIBUTES`
+    ///   is set in `meta`.
+    /// - `meta` must come from [`pack_header_meta`]. When `HAS_ATTRIBUTES` is not set,
+    ///   the caller must have validated `type_matches_kind(type_id, kind)` (rule 6).
+    /// - The caller must initialize the object's payload before returning `value` or
+    ///   triggering a collection.
     #[inline(never)]
-    unsafe fn alloc_raw(
-        &self,
-        size: usize,
-        owned_bytes: usize,
-        type_id: TypeId,
-        shape: ShapeId,
-        kind: Kind,
-        flags: u8,
-    ) -> (Value, *mut Header) {
-        assert!(
-            type_matches_kind(type_id, kind),
-            "built-in type id does not match object kind"
+    unsafe fn alloc_raw(&self, size: usize, bytes: usize, meta: u64) -> (Value, *mut Header) {
+        #[allow(
+            clippy::as_conversions,
+            clippy::cast_possible_truncation,
+            reason = "unpacking fields packed by `pack_header_meta`"
+        )]
+        let (shape, type_id, kind_byte, flags) = (
+            ShapeId(meta as u32),
+            TypeId((meta >> 32) as u16),
+            (meta >> 48) as u8,
+            (meta >> 56) as u8,
         );
+        // SAFETY: `pack_header_meta` stored a valid `Kind` (`#[repr(u8)]`) in bits 48..56.
+        let kind: Kind = unsafe { std::mem::transmute(kind_byte) };
+        if flags & HAS_ATTRIBUTES != 0 && type_id.0 < BUILT_IN_COUNT_U16 {
+            assert_type_matches_kind(type_id, kind);
+        }
         // SAFETY: The caller guarantees `size` is a valid non-zero multiple of
         // `MIN_ALIGNMENT`.
         let layout = unsafe { Layout::from_size_align_unchecked(size, MIN_ALIGNMENT) };
@@ -795,7 +817,7 @@ impl Heap {
         // SAFETY: The header (and attributes if flagged) are initialized; the caller
         // initializes the payload before returning `value` to any code that can read or
         // collect it.
-        let value = unsafe { self.add_object(memory, size.saturating_add(owned_bytes)) };
+        let value = unsafe { self.add_object(memory, bytes) };
         let Some(value) = value else {
             // SAFETY: `memory` came from `alloc` with `layout` and did not join the list.
             // Freshly initialized `Attributes` owns no heap memory.

@@ -29,6 +29,7 @@ use std::ptr;
 
 /// The number of bits below the tag.
 const PAYLOAD_BITS: u32 = 48;
+#[cfg(test)]
 const PAYLOAD: usize = (1 << PAYLOAD_BITS) - 1;
 const SMALL_INT_TAG: usize = 0xFFFE;
 /// The difference between the bits of a float and those of its value.
@@ -171,9 +172,8 @@ impl Value {
     /// heap's list before the value is used.
     #[inline]
     pub unsafe fn from_heap_pointer(pointer: *mut ()) -> Option<Self> {
-        (MIN_ALIGNMENT..=PAYLOAD)
-            .contains(&pointer.addr())
-            .then_some(Self(pointer))
+        let addr = pointer.addr();
+        (addr >= MIN_ALIGNMENT && addr >> PAYLOAD_BITS == 0).then_some(Self(pointer))
     }
 
     #[inline]

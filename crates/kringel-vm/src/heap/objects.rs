@@ -684,12 +684,13 @@ impl Attributes {
     #[inline]
     pub fn push(&mut self, value: Value) -> Result<usize, Raised> {
         let index = self.len();
-        let growth = if let Some(slot) = self.inline.get_mut(index) {
+        if let Some(slot) = self.inline.get_mut(index) {
             *slot = value;
-            0
-        } else {
-            self.push_overflow(value)?
-        };
+            // `index < INLINE`, so `self.len + 1` fits in `u32`.
+            self.len = self.len.wrapping_add(1);
+            return Ok(0);
+        }
+        let growth = self.push_overflow(value)?;
         self.len = self.len.saturating_add(1);
         Ok(growth)
     }
