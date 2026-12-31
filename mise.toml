@@ -1,0 +1,24 @@
+[tools]
+# Keep Rust aligned with rust-toolchain.toml for direct Cargo users.
+rust = { version = "1.100.1", profile = "minimal", components = ["clippy", "rustfmt"] }
+python = "3.12.14"
+
+[tasks.check]
+description = "Check formatting, lints and tests"
+run = [
+  "cargo fmt --all --check",
+  "cargo clippy --locked --workspace --all-targets -- -D warnings",
+  "cargo test --locked --workspace",
+]
+
+[tasks.miri]
+description = "Run the tests under Miri, Rust's checker for invalid memory use"
+run = "cargo +nightly-2026-09-06 miri test --locked -p kringel-bytecode"
+
+[tasks.clean-debug]
+description = "Remove debug build output"
+run = "cargo clean --profile dev"
+
+[tasks.clean]
+description = "Remove all build output"
+run = "cargo clean"
