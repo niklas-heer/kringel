@@ -1,0 +1,15 @@
+[package]
+name="erp"
+version="0.1.0"
+edition="2024"
+[dependencies]
+rustpython-vm={git="https://github.com/RustPython/RustPython",tag="2026-12-28-main-114",default-features=false,features=["compiler","gc","stdio"]}
+[patch.crates-io]
+parking_lot_core={git="https://github.com/youknowone/parking_lot",branch="rustpython"}
+[workspace]
+[profile.release]
+opt-level="z"
+lto="fat"
+codegen-units=1
+panic="abort"
+strip=true

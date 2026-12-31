@@ -1,0 +1,15 @@
+# Needs a Monty checkout at commit 14ddf4b in ../monty.
+[package]
+name="emo"
+version="0.1.0"
+edition="2024"
+[dependencies]
+monty={path="../monty/crates/monty"}
+monty-types={path="../monty/crates/monty-types"}
+[workspace]
+[profile.release]
+opt-level="z"
+lto="fat"
+codegen-units=1
+panic="abort"
+strip=true
