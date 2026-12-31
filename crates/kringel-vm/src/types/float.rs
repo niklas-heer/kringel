@@ -233,8 +233,8 @@ pub fn binary(vm: &mut Vm, op: Operator, left: Value, right: Value) -> Result<Ma
             }));
         }
         Operator::TrueDiv => left / right,
-        Operator::FloorDiv => floor_divide(left, right).0,
-        _ => floor_divide(left, right).1,
+        Operator::FloorDiv => floor_quotient(left, right),
+        _ => modulo(left, right),
     };
     Ok(MaybeValue::some(Value::float(result)))
 }
@@ -244,23 +244,37 @@ fn division_by_zero(message: &str) -> Raised {
     Raised::new(ErrorKind::ZeroDivisionError, message)
 }
 
-/// The quotient, rounded down, and the remainder with the sign of `right`. These are the
-/// steps of `CPython`, so that the last bit is the same.
-fn floor_divide(left: f64, right: f64) -> (f64, f64) {
-    let mut remainder = left % right;
+/// `left // right`. The divisor must not be 0. These are the steps of `CPython`, so that the
+/// last bit is the same. The main loop calls this too.
+#[inline]
+pub fn floor_quotient(left: f64, right: f64) -> f64 {
+    let remainder = left % right;
     let mut quotient = (left - remainder) / right;
-    if remainder == 0.0 {
-        remainder = 0.0_f64.copysign(right);
-    } else if (right < 0.0) != (remainder < 0.0) {
-        remainder += right;
+    if remainder != 0.0 && (right < 0.0) != (remainder < 0.0) {
         quotient -= 1.0;
     }
     if quotient == 0.0 {
-        return (0.0_f64.copysign(left / right), remainder);
+        return 0.0_f64.copysign(left / right);
     }
     let floor = quotient.floor();
-    let is_too_low = quotient - floor > 0.5;
-    (if is_too_low { floor + 1.0 } else { floor }, remainder)
+    if quotient - floor > 0.5 {
+        floor + 1.0
+    } else {
+        floor
+    }
+}
+
+/// `left % right`, which has the sign of `right`. The rules are those of [`floor_quotient`].
+#[inline]
+pub fn modulo(left: f64, right: f64) -> f64 {
+    let remainder = left % right;
+    if remainder == 0.0 {
+        0.0_f64.copysign(right)
+    } else if (right < 0.0) != (remainder < 0.0) {
+        remainder + right
+    } else {
+        remainder
+    }
 }
 
 /// `divmod(left, right)`
@@ -271,7 +285,7 @@ fn divmod(vm: &Vm, left: Value, right: Value) -> Result<Value, Raised> {
     if right == 0.0 {
         return Err(division_by_zero("float divmod()"));
     }
-    let (quotient, remainder) = floor_divide(left, right);
+    let (quotient, remainder) = (floor_quotient(left, right), modulo(left, right));
     vm.heap
         .alloc_tuple(&[Value::float(quotient), Value::float(remainder)])
 }
