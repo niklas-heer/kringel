@@ -381,3 +381,102 @@ print(x)
 # `-` does not accept a list.
 # raises: TypeError
 -[]
+# ---
+# `*=` calls a `__mul__` of the class before the list changes itself.
+class Items(list):
+    def __mul__(self, other):
+        print("Items.__mul__", other)
+        return "own result"
+
+
+x = Items([1])
+x *= 2
+print(x)
+# ---
+# If `__mul__` has no answer, `*=` asks the right operand.
+class Items(list):
+    def __mul__(self, other):
+        print("Items.__mul__")
+        return NotImplemented
+
+
+class Factor:
+    def __rmul__(self, other):
+        print("Factor.__rmul__")
+        return "own result"
+
+
+x = Items([1])
+x *= Factor()
+print(x)
+# ---
+# A `list` can still change itself with `*=` after its class had no answer.
+# raises: TypeError
+class Items(list):
+    def __mul__(self, other):
+        print("Items.__mul__")
+        return NotImplemented
+
+
+x = Items([1])
+x *= (1,)
+# ---
+# Without `__imul__`, a class with only `__rmul__` creates a new list.
+# waits for: calculating with a 'list'
+class Items(list):
+    def __rmul__(self, other):
+        return "not called"
+
+
+x = Items([1])
+x *= 2
+print(x, type(x))
+# ---
+# The left sequence is repeated, even if both are also integers.
+# waits for: calculating with a 'str'
+class Text(str):
+    def __index__(self):
+        print("Text.__index__")
+        return 2
+
+
+class Pair(tuple):
+    def __index__(self):
+        print("Pair.__index__")
+        return 3
+
+
+print(Text("a") * Pair((1,)))
+# ---
+# A `list` with its own `__radd__` still has the `+` of a list.
+# raises: TypeError
+class Items(list):
+    def __radd__(self, other):
+        return "not called"
+
+
+Items() + 5
+# ---
+# That `+` raises its error before the right operand is asked.
+# raises: TypeError
+class Items(list):
+    def __radd__(self, other):
+        return "not called"
+
+
+class Other:
+    def __radd__(self, other):
+        return "not called"
+
+
+Items() + Other()
+# ---
+# After a class of a program, `*=` does not try the sequence on the right.
+# raises: TypeError
+class Count:
+    def __index__(self):
+        return 2
+
+
+x = Count()
+x *= [1]

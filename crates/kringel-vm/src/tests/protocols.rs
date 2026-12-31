@@ -386,6 +386,17 @@ fn an_object_can_contain_itself() {
     assert_at_rest(&vm);
 }
 
+/// `CPython` asks the dictionary behind the proxy.
+#[test]
+fn a_mapping_proxy_has_no_hash() {
+    let (mut vm, _) = new_vm(true);
+    let object = vm.type_object(TypeId::INT).value;
+    let proxy = vm.heap.alloc(crate::heap::MappingProxy { object });
+    let result = vm.hash(proxy);
+    let result = as_value(&vm, result);
+    assert_eq!(show(&mut vm, result), type_error("unhashable type: 'dict'"));
+}
+
 /// `C.f = classmethod(C.f)`, again and again, makes each method the function of the next.
 #[test]
 fn deeply_nested_methods_raise_an_error() {

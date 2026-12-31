@@ -514,6 +514,8 @@ impl Vm {
                     TypeId::SLICE => slice::hash(vm, value),
                     _ => set::hash(vm, value),
                 }),
+            // `CPython` asks the dictionary behind it.
+            TypeId::MAPPING_PROXY => Err(Raised::type_error("unhashable type: 'dict'")),
             _ if self.type_object(id).special(Special::Hash) == Value::NONE => {
                 Err(self.unhashable(value))
             }
@@ -868,6 +870,14 @@ impl Vm {
     }
 }
 
+/// The types that do `+` and `*` as sequences.
+const fn is_sequence(layout: TypeId) -> bool {
+    matches!(
+        layout,
+        TypeId::STR | TypeId::BYTES | TypeId::LIST | TypeId::TUPLE
+    )
+}
+
 /// Operators.
 impl Vm {
     pub fn binary_in_registers(
@@ -886,37 +896,48 @@ impl Vm {
         right: Value,
     ) -> Result<Value, Raised> {
         let id = self.type_of(left);
-        let (method, reflected, in_place) = op.methods();
-        let right_goes_first =
-            !is_built_in(self.type_of(right)) && self.changes_after_numbers(id, op);
-        if right_goes_first && let Some(answer) = self.attempt(right, reflected, left)? {
-            return Ok(answer);
-        }
-        let answer = if is_built_in(id) {
-            self.built_in_in_place(id, op, left, right)?
-        } else {
-            self.attempt(left, in_place, right)?
-        };
-        if let Some(answer) = answer {
-            return Ok(answer);
-        }
         let symbol = op.in_place_symbol();
-        if right_goes_first {
-            let answer = self.attempt(left, method, right)?;
-            return answer.ok_or_else(|| self.unsupported_operands(op, left, right, symbol));
+        let are_built_in = is_built_in(id) && is_built_in(self.type_of(right));
+        if are_built_in || !self.changes_after_numbers(id, op) {
+            let answer = if is_built_in(id) {
+                self.built_in_in_place(id, op, left, right)?
+            } else {
+                let (_, _, in_place) = op.methods();
+                self.attempt(left, in_place, right)?
+            };
+            if let Some(answer) = answer {
+                return Ok(answer);
+            }
+            return self.binary_or_error(op, left, right, symbol);
         }
-        self.binary_or_error(op, left, right, symbol)
+        if let Some(answer) = self.binary_as_numbers(op, left, right)? {
+            return Ok(answer);
+        }
+        let layout = self.layout_of(left);
+        if let Some(answer) = self.built_in_in_place(layout, op, left, right)? {
+            return Ok(answer);
+        }
+        // A list can still change itself if its class has replaced only `*`.
+        if op == Operator::Mul && layout == TypeId::LIST {
+            return Err(self.no_repeat_count(right));
+        }
+        self.binary_as_sequence(op, left, right, symbol)
     }
 
-    /// Whether `left op= right` asks `right` before it changes `left`, see
-    /// [`Vm::is_sequence_operator`]. In `CPython`, `+=` of a subclass is an exception.
+    /// Whether `left op= right` tries `left op right` with the methods of numbers before a
+    /// sequence changes itself, see [`Vm::is_sequence_operator`]. In `CPython`, `+=` of a
+    /// subclass is an exception.
     fn changes_after_numbers(&self, left: TypeId, op: Operator) -> bool {
         let (_, _, in_place) = op.methods();
         let class = self.type_object(left);
-        self.is_sequence_operator(left, op)
-            && (is_built_in(left)
-                || op == Operator::Mul
-                    && class.special(in_place) == self.type_object(class.layout).special(in_place))
+        match op {
+            Operator::Add => left == TypeId::LIST,
+            Operator::Mul => {
+                is_sequence(class.layout)
+                    && class.special(in_place) == self.type_object(class.layout).special(in_place)
+            }
+            _ => false,
+        }
     }
 
     /// Whether this type does `+` or `*` as a sequence and not as a number.
@@ -929,12 +950,8 @@ impl Vm {
             return false;
         }
         let class = self.type_object(id);
-        let is_sequence = matches!(
-            class.layout,
-            TypeId::STR | TypeId::BYTES | TypeId::LIST | TypeId::TUPLE
-        );
-        if !is_sequence || is_built_in(id) {
-            return is_sequence;
+        if !is_sequence(class.layout) || is_built_in(id) {
+            return is_sequence(class.layout);
         }
         let sequence = self.type_object(class.layout);
         let (method, reflected, _) = op.methods();
@@ -951,16 +968,68 @@ impl Vm {
     ) -> Result<Value, Raised> {
         let left_type = self.type_of(left);
         let right_type = self.type_of(right);
-        let answer = if is_built_in(left_type) && is_built_in(right_type) {
-            let mut answer = self.built_in_binary(left_type, op, left, right)?;
-            if answer.is_none() && left_type != right_type {
-                answer = self.built_in_binary(right_type, op, left, right)?;
+        if !is_built_in(left_type) || !is_built_in(right_type) {
+            if let Some(answer) = self.binary_as_numbers(op, left, right)? {
+                return Ok(answer);
             }
-            answer
-        } else {
-            self.binary_with_methods(op, left, right)?
+            return self.binary_as_sequence(op, left, right, symbol);
+        }
+        let mut answer = self.built_in_binary(left_type, op, left, right)?;
+        if answer.is_none() && left_type != right_type {
+            answer = self.built_in_binary(right_type, op, left, right)?;
+        }
+        answer.ok_or_else(|| self.unsupported_operands(op, left, right, symbol))
+    }
+
+    /// The second step for `+` and `*`, after [`Vm::binary_as_numbers`]. Only one operand
+    /// gets the chance to be the sequence.
+    fn binary_as_sequence(
+        &mut self,
+        op: Operator,
+        left: Value,
+        right: Value,
+        symbol: &str,
+    ) -> Result<Value, Raised> {
+        let answer = match self.sequence_operand(op, left, right, symbol) {
+            Some(sequence) if op == Operator::Mul => {
+                let number = if sequence == left { right } else { left };
+                self.repeat(sequence, number)?
+            }
+            Some(sequence) => {
+                let layout = self.layout_of(sequence);
+                self.built_in_binary(layout, op, left, right)?
+            }
+            None => None,
         };
         answer.ok_or_else(|| self.unsupported_operands(op, left, right, symbol))
+    }
+
+    /// `sequence * number`, or `None` if `number` is not a kind of integer. The number can
+    /// be a sequence too, so this does not leave it to the type to find out which is which.
+    fn repeat(&mut self, sequence: Value, number: Value) -> Result<Option<Value>, Raised> {
+        let Some(count) = self.repeat_count(number)? else {
+            return Ok(None);
+        };
+        let count = self.int(count);
+        let layout = self.layout_of(sequence);
+        self.built_in_binary(layout, Operator::Mul, sequence, count)
+    }
+
+    /// The operand that does `op` as a sequence.
+    fn sequence_operand(
+        &self,
+        op: Operator,
+        left: Value,
+        right: Value,
+        symbol: &str,
+    ) -> Option<Value> {
+        let is_sequence = |value| self.is_sequence_operator(self.type_of(value), op);
+        if is_sequence(left) {
+            return Some(left);
+        }
+        // For `*=`, `CPython` does not get to the right operand after a class of a program.
+        let ends_at_left = !is_built_in(self.type_of(left)) && symbol == op.in_place_symbol();
+        (op == Operator::Mul && !ends_at_left && is_sequence(right)).then_some(right)
     }
 
     /// Evaluates an operator if one of the operands has this type, and the type knows
@@ -1004,8 +1073,9 @@ impl Vm {
         }
     }
 
+    /// Asks both operands in the order of Python, except for those that are only sequences.
     #[inline(never)]
-    fn binary_with_methods(
+    fn binary_as_numbers(
         &mut self,
         op: Operator,
         left: Value,
@@ -1014,23 +1084,51 @@ impl Vm {
         let (method, reflected, _) = op.methods();
         let left_type = self.type_of(left);
         let right_type = self.type_of(right);
-        if left_type == right_type {
-            return self.attempt(left, method, right);
-        }
+        let left_is_number = !self.is_sequence_operator(left_type, op);
+        let right_is_number = left_type != right_type && !self.is_sequence_operator(right_type, op);
         let inherited = self.type_object(left_type).special(reflected);
-        let right_goes_first = self.is_sequence_operator(left_type, op)
-            || self.is_subclass(right_type, left_type)
-                && self.type_object(right_type).special(reflected) != inherited;
-        if right_goes_first && let Some(answer) = self.attempt(right, reflected, left)? {
+        let right_goes_first = right_is_number
+            && self.is_subclass(right_type, left_type)
+            && self.type_object(right_type).special(reflected) != inherited;
+        if right_goes_first && let Some(answer) = self.attempt_as_number(right, reflected, left)? {
             return Ok(Some(answer));
         }
-        if let Some(answer) = self.attempt(left, method, right)? {
+        if left_is_number && let Some(answer) = self.attempt_as_number(left, method, right)? {
             return Ok(Some(answer));
         }
-        if right_goes_first {
+        if right_goes_first || !right_is_number {
             return Ok(None);
         }
-        self.attempt(right, reflected, left)
+        self.attempt_as_number(right, reflected, left)
+    }
+
+    /// Like [`Vm::attempt`], but a method that a class has from its sequence raises an error
+    /// instead of returning `NotImplemented`.
+    fn attempt_as_number(
+        &mut self,
+        value: Value,
+        method: Special,
+        argument: Value,
+    ) -> Result<Option<Value>, Raised> {
+        let class = self.type_object(self.type_of(value));
+        let entry = class.special(method);
+        let is_inherited = is_sequence(class.layout)
+            && entry != Value::UNSET
+            && entry == self.type_object(class.layout).special(method);
+        if is_inherited && matches!(method, Special::Mul | Special::RMul) {
+            let answer = self.repeat(value, argument)?;
+            return answer.map(Some).ok_or_else(|| {
+                let name = self.type_name(argument);
+                Raised::type_error(format!(
+                    "'{name}' object cannot be interpreted as an integer"
+                ))
+            });
+        }
+        let answer = self.attempt(value, method, argument)?;
+        if answer.is_none() && is_inherited && method == Special::Add {
+            return Err(self.no_concatenation(value, argument));
+        }
+        Ok(answer)
     }
 
     #[cold]
@@ -1042,33 +1140,40 @@ impl Vm {
         right: Value,
         symbol: &str,
     ) -> Raised {
-        let sequence = |value| {
-            let id = self.type_of(value);
-            self.is_sequence_operator(id, op)
-                .then(|| self.type_object(id).layout)
-        };
-        // For `*=`, `CPython` does not get to the right operand after a class of a program.
-        let ends_at_left = !is_built_in(self.type_of(left)) && symbol == op.in_place_symbol();
-        let left_name = self.type_name(left);
-        let right_name = self.type_name(right);
-        Raised::type_error(match (op, sequence(left), sequence(right)) {
-            (Operator::Add, Some(TypeId::BYTES), _) => {
-                format!("can't concat {right_name} to {left_name}")
+        match self.sequence_operand(op, left, right, symbol) {
+            Some(_) if op == Operator::Add => self.no_concatenation(left, right),
+            Some(sequence) if sequence == left => self.no_repeat_count(right),
+            Some(_) => self.no_repeat_count(left),
+            None => {
+                let left = self.type_name(left);
+                let right = self.type_name(right);
+                Raised::type_error(format!(
+                    "unsupported operand type(s) for {symbol}: '{left}' and '{right}'"
+                ))
             }
-            (Operator::Add, Some(id), _) => {
-                let name = &self.type_object(id).name;
-                format!("can only concatenate {name} (not \"{right_name}\") to {name}")
-            }
-            (Operator::Mul, Some(_), _) => {
-                format!("can't multiply sequence by non-int of type '{right_name}'")
-            }
-            (Operator::Mul, None, Some(_)) if !ends_at_left => {
-                format!("can't multiply sequence by non-int of type '{left_name}'")
-            }
-            _ => format!(
-                "unsupported operand type(s) for {symbol}: '{left_name}' and '{right_name}'"
-            ),
-        })
+        }
+    }
+
+    #[cold]
+    fn no_concatenation(&self, left: Value, right: Value) -> Raised {
+        let name = self.type_name(right);
+        let layout = self.layout_of(left);
+        if layout == TypeId::BYTES {
+            let left = self.type_name(left);
+            return Raised::type_error(format!("can't concat {name} to {left}"));
+        }
+        let sequence = &self.type_object(layout).name;
+        Raised::type_error(format!(
+            "can only concatenate {sequence} (not \"{name}\") to {sequence}"
+        ))
+    }
+
+    #[cold]
+    fn no_repeat_count(&self, value: Value) -> Raised {
+        let name = self.type_name(value);
+        Raised::type_error(format!(
+            "can't multiply sequence by non-int of type '{name}'"
+        ))
     }
 
     pub fn unary_in_registers(&mut self, op: UnaryOperator, value: Value) -> Result<Value, Raised> {
