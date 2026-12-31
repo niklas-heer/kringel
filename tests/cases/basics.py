@@ -376,10 +376,8 @@ print(x)
 # ---
 # `~` needs an integer.
 # raises: TypeError
-# waits for: the instruction Invert
 ~None
 # ---
 # `-` does not accept a list.
 # raises: TypeError
-# waits for: the instruction BuildList
 -[]

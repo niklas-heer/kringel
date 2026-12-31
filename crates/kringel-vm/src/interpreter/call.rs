@@ -13,10 +13,11 @@ use std::ptr;
 
 use kringel_bytecode::Instruction;
 
-use super::{Code, CodeId, Frame, FrameKind, Interpreter, PausedFrame, SavedFrame};
+use super::arguments::Given;
+use super::{Code, Frame, FrameKind, Interpreter, PausedFrame, SavedFrame};
 use crate::error::Raised;
-use crate::heap::{BoundMethod, Function, NativeFunction, StaticMethod, Type, TypeId};
-use crate::native::Keywords;
+use crate::heap::{BoundMethod, Function, NativeFunction, NativeKind, StaticMethod, Type, TypeId};
+use crate::native::{Keywords, NativeSpec};
 use crate::types::Special;
 use crate::types::attribute::Binding;
 use crate::value::Value;
@@ -35,7 +36,8 @@ impl Frame {
 
     /// The position after the last register.
     pub(super) fn end(&self) -> usize {
-        self.base + usize::from(self.code().registers)
+        let end = self.base + usize::from(self.code().registers);
+        end + usize::from(self.kind == FrameKind::Init)
     }
 }
 
@@ -73,7 +75,7 @@ impl Interpreter {
         self.frames.len()
     }
 
-    fn make_room(&mut self, end: usize) {
+    pub(super) fn make_room(&mut self, end: usize) {
         if end > self.stack.len() {
             self.grow_stack(end);
         }
@@ -284,9 +286,13 @@ impl Vm {
             // these call each other without an end.
             return self.with_stack(|vm| vm.call_native(function, kind, start, count, keywords));
         }
-        if let Some(function) = self.heap.get::<Function>(callee) {
-            let code = function.code;
-            return self.call_function(code, start, count, keywords);
+        if self.heap.get::<Function>(callee).is_some() {
+            let given = Given {
+                start,
+                count,
+                keywords,
+            };
+            return self.call_function(callee, given);
         }
         // From here on, one call can lead to the next without a frame. A class whose
         // `__call__` is one of its own instances would never end.
@@ -337,85 +343,215 @@ impl Vm {
     }
 
     /// Runs a Python function in a main loop of its own.
-    fn call_function(
-        &mut self,
-        id: CodeId,
-        start: usize,
-        count: usize,
-        keywords: Keywords,
-    ) -> Result<Value, Raised> {
-        if !keywords.is_empty(self) {
-            return Err(Raised::not_supported(
-                "calling a Python function with keywords",
-            ));
-        }
-        let Some(code) = self.interpreter.code(id) else {
-            // By the rule of `CodeId`, this cannot happen.
-            return Err(Raised::unset());
-        };
-        if usize::from(code.parameters) != count {
-            return Err(wrong_argument_count(code, count));
-        }
-        if self.interpreter.depth() >= self.recursion_limit() {
-            return Err(Raised::recursion_error());
-        }
-        let (next, code) = (code.instructions.as_ptr(), ptr::from_ref::<Code>(code));
+    fn call_function(&mut self, function: Value, given: Given) -> Result<Value, Raised> {
         self.with_stack(|vm| {
             let end = vm.interpreter.stack_end();
-            let base = if start + count == end {
-                start
-            } else {
-                // Other registers follow the arguments, so the frame needs a copy.
-                vm.interpreter.make_room(end + count);
-                for index in 0..count {
-                    let value = vm.interpreter.register(start + index);
-                    vm.interpreter.set_register(end + index, value);
-                }
-                end
-            };
+            // If other registers follow the arguments, the frame needs a copy.
+            let is_last = given.start + given.count == end && given.keywords.is_empty(vm);
+            let base = if is_last { given.start } else { end };
             let depth = vm.interpreter.depth();
-            vm.interpreter.push_entry_frame(next, code, base, count);
+            vm.push_function(function, given, base, 0, FrameKind::Entry)?;
             let result = vm.execute();
             // A request to stop leaves the frames there.
             vm.interpreter.frames.truncate(depth);
             result
         })
     }
+
+    /// Adds a frame for a Python function. See [`Vm::bind_arguments`] about `base`.
+    fn push_function(
+        &mut self,
+        function: Value,
+        given: Given,
+        base: usize,
+        result: u16,
+        kind: FrameKind,
+    ) -> Result<(), Raised> {
+        let id = self.object::<Function>(function)?.code;
+        // By the rule of `CodeId`, the code is always there.
+        let code = ptr::from_ref::<Code>(self.interpreter.code(id).ok_or_else(Raised::unset)?);
+        // SAFETY: By rule 2 the code lives as long as the engine and does not move.
+        let known = unsafe { &*code };
+        self.bind_arguments(function, known, given, base)?;
+        if self.interpreter.depth() >= self.recursion_limit() {
+            return Err(Raised::recursion_error());
+        }
+        self.interpreter.frames.push(Frame {
+            next: known.instructions.as_ptr(),
+            code,
+            base,
+            result,
+            kind,
+        });
+        Ok(())
+    }
 }
 
-#[cold]
-#[inline(never)]
-pub(super) fn wrong_argument_count(code: &Code, given: usize) -> Raised {
-    let name = &code.name;
-    let parameters = usize::from(code.parameters);
-    let message = if given > parameters {
-        let plural = if parameters == 1 { "" } else { "s" };
-        let verb = if given == 1 { "was" } else { "were" };
-        format!("{name}() takes {parameters} positional argument{plural} but {given} {verb} given")
-    } else {
-        let missing: Vec<String> = code
-            .locals
-            .iter()
-            .take(parameters)
-            .skip(given)
-            .map(|local| format!("'{local}'"))
-            .collect();
-        let plural = if missing.len() == 1 { "" } else { "s" };
-        format!(
-            "{name}() missing {} required positional argument{plural}: {}",
-            missing.len(),
-            join_names(&missing)
-        )
-    };
-    Raised::type_error(message)
-}
+/// Calls from the main loop that need more than a frame.
+impl Vm {
+    /// Calls any value from the running function. The register before the first argument
+    /// is free for the call.
+    ///
+    /// Returns [`Value::UNSET`] if there is a new frame now. The main loop goes on with it,
+    /// and the result goes to the register `result` later. Otherwise the call is over, and
+    /// this returns its result.
+    #[inline(never)]
+    pub(super) fn begin_call(
+        &mut self,
+        callee: Value,
+        given: Given,
+        result: u16,
+    ) -> Result<Value, Raised> {
+        self.check_arguments(given)?;
+        let mut callee = callee;
+        let mut given = given;
+        let mut first = Value::UNSET;
+        if let Some(method) = self.heap.get::<BoundMethod>(callee) {
+            (callee, first) = (method.function, method.receiver);
+        } else if self.heap.get::<Function>(callee).is_none() {
+            let call = self.special(callee, Special::Call);
+            if let Some(class) = self.heap.get::<Type>(callee)
+                && call == self.type_object(TypeId::TYPE).special(Special::Call)
+            {
+                return self.begin_instance(class.id, given, result);
+            }
+            if self.heap.get::<Function>(call).is_some() {
+                (callee, first) = (call, callee);
+            }
+        }
+        if first != Value::UNSET {
+            given.start -= 1;
+            given.count += 1;
+            self.interpreter.set_register(given.start, first);
+        }
+        if self.heap.get::<Function>(callee).is_some() {
+            self.begin_function(callee, given, result, FrameKind::Call)?;
+            return Ok(Value::UNSET);
+        }
+        self.call_with(callee, given.start, given.count, given.keywords)
+    }
 
-/// Writes a list like `'a'`, `'a' and 'b'` or `'a', 'b', and 'c'`.
-fn join_names(names: &[String]) -> String {
-    match names {
-        [] => String::new(),
-        [name] => name.clone(),
-        [first, second] => format!("{first} and {second}"),
-        [first @ .., last] => format!("{}, and {last}", first.join(", ")),
+    /// Adds a frame to the running function.
+    fn begin_function(
+        &mut self,
+        function: Value,
+        given: Given,
+        result: u16,
+        kind: FrameKind,
+    ) -> Result<(), Raised> {
+        let base = if given.keywords.is_empty(self) {
+            given.start
+        } else {
+            // The arguments of a call with `*` are above the running frame.
+            let end = self.interpreter.frames.last().map_or(0, Frame::end);
+            end.max(self.interpreter.reserved_end)
+        };
+        self.push_function(function, given, base, result, kind)
+    }
+
+    /// Creates an object and starts its `__init__`.
+    fn begin_instance(&mut self, id: TypeId, given: Given, result: u16) -> Result<Value, Raised> {
+        let Given {
+            start,
+            count,
+            keywords,
+        } = given;
+        let position = start - 1;
+        let (object, needs_init) = self.create(id, position, count, keywords)?;
+        if !needs_init {
+            return Ok(object);
+        }
+        let init = self.special(object, Special::Init);
+        if self.heap.get::<Function>(init).is_none() {
+            return self.initialize(object, position, count, keywords);
+        }
+        self.interpreter.set_register(position, object);
+        let given = Given {
+            start: position,
+            count: count + 1,
+            keywords,
+        };
+        self.begin_function(init, given, result, FrameKind::Init)?;
+        if let Some(frame) = self.interpreter.frames.last() {
+            let end = frame.end();
+            self.interpreter.make_room(end);
+            self.interpreter.set_register(end - 1, object);
+        }
+        Ok(Value::UNSET)
+    }
+
+    /// Calls any value with the items of a tuple and of a dictionary, or without the
+    /// dictionary if it is unset. The rest is like in [`Vm::begin_call`].
+    pub(super) fn begin_spread_call(
+        &mut self,
+        callee: Value,
+        arguments: Value,
+        keywords: Value,
+        result: u16,
+    ) -> Result<Value, Raised> {
+        let count = self.tuple(arguments).map_or(0, <[Value]>::len);
+        // The register before the arguments must be there for `begin_call`.
+        let first = self.interpreter.frames.last().map_or(0, Frame::end);
+        let start = first + 1;
+        let end = start + count;
+        self.interpreter.make_room(end);
+        self.interpreter.set_register(first, Value::UNSET);
+        for index in 0..count {
+            let items = self.tuple(arguments);
+            let item = items.and_then(|items| items.get(index)).copied();
+            let item = item.unwrap_or(Value::UNSET);
+            self.interpreter.set_register(start + index, item);
+        }
+        let given = Given {
+            start,
+            count,
+            keywords: if keywords == Value::UNSET {
+                Keywords::None
+            } else {
+                Keywords::Dict(keywords)
+            },
+        };
+        // A built-in function can use registers of its own, and they come after these. A
+        // new frame does not need this any more, because it is above them.
+        let outer = std::mem::replace(&mut self.interpreter.reserved_end, end);
+        let value = self.begin_call(callee, given, result);
+        self.interpreter.reserved_end = outer;
+        value
+    }
+
+    /// Calls a built-in function with the `count` registers of the running function from
+    /// `first` on.
+    ///
+    /// This does not measure the stack. A built-in function that can lead to another one
+    /// does it on the way there, see [`Vm::call_with`] and `protocol.rs`.
+    #[inline(never)]
+    pub(super) fn call_built_in(
+        &mut self,
+        function: &'static NativeSpec,
+        kind: NativeKind,
+        first: usize,
+        count: usize,
+    ) -> Result<Value, Raised> {
+        let start = self.interpreter.base() + first;
+        self.check_registers(start, start + count)?;
+        self.call_native(function, kind, start, count, Keywords::None)
+    }
+
+    /// Only a damaged file passes a register without a value.
+    fn check_arguments(&self, given: Given) -> Result<(), Raised> {
+        let end = match given.keywords {
+            Keywords::Named { names, first } => first + self.tuple(names).map_or(0, <[Value]>::len),
+            Keywords::None | Keywords::Dict(_) => given.start + given.count,
+        };
+        self.check_registers(given.start, end)
+    }
+
+    #[inline]
+    fn check_registers(&self, start: usize, end: usize) -> Result<(), Raised> {
+        let arguments = self.interpreter.stack.get(start..end);
+        if arguments.is_none_or(|arguments| arguments.contains(&Value::UNSET)) {
+            return Err(Raised::unset());
+        }
+        Ok(())
     }
 }

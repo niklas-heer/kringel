@@ -10,8 +10,8 @@
 //!    of the engine. So an operand that an instruction uses is a register of its
 //!    function or an entry of a table, a jump stays inside the function, and a function
 //!    ends with a jump or a return.
-//! 2. The tables `codes`, `constants` and `globals` never get shorter, and no
-//!    entry of `codes` is dropped before the engine. No program loads while
+//! 2. The tables `codes`, `constants` and `globals` never get shorter, `is_own` is as long
+//!    as `globals`, and no entry of `codes` is dropped before the engine. No program loads while
 //!    another one runs, so the tables do not move either.
 //! 3. The registers of every frame are inside `stack`, and all of `stack` is
 //!    initialized. Only [`Interpreter::grow_stack`] moves the stack. Built-in code can do
@@ -26,9 +26,13 @@
 //! Everything that built-in code can reach here is safe to call. The fields are private,
 //! so only the files in this folder can break a rule.
 
+mod arguments;
 mod call;
 mod collect;
+mod instructions;
+mod items;
 mod load;
+mod numbers;
 mod run;
 #[cfg(test)]
 mod tests;
@@ -44,6 +48,7 @@ use kringel_bytecode::{Instruction, LineEntry};
 pub use load::CodeId;
 
 use crate::types::NameTable;
+use crate::types::shape::Symbol;
 use crate::value::Value;
 #[cfg(doc)]
 use crate::vm::Vm;
@@ -55,14 +60,39 @@ const FIRST_STACK_SIZE: usize = 1024;
 struct Code {
     name: String,
     qualified_name: String,
-    /// The docstring, or `None`.
+    /// A string or `None`.
     doc: Value,
     file: Arc<str>,
-    parameters: u16,
+    /// A call with exactly this many arguments and no keywords needs no work except for
+    /// the frame. [`Code::NEVER_PLAIN`] if there is no such number.
+    plain_count: u32,
+    positional_only: u16,
+    /// Includes the positional-only parameters.
+    positional: u16,
+    keyword_only: u16,
+    has_rest: bool,
+    has_keywords: bool,
     registers: u16,
+    /// The parameters come first: positional ones, keyword-only ones, `*args`, `**kwargs`.
     locals: Vec<String>,
+    /// The cells of the closure are in the registers from here on.
+    first_free: u16,
+    free: Vec<String>,
+    sites: Vec<Site>,
     instructions: Vec<Instruction>,
     lines: Vec<LineEntry>,
+}
+
+impl Code {
+    /// No call has this many arguments, because an operand has 16 bits.
+    const NEVER_PLAIN: u32 = u32::MAX;
+}
+
+/// What one instruction that reads or changes an attribute knows about it.
+///
+/// There is one for each such instruction, so a cache can be here.
+struct Site {
+    name: Symbol,
 }
 
 /// What a frame does when it ends.
@@ -71,6 +101,10 @@ struct Code {
 enum FrameKind {
     /// The main loop goes on with the caller.
     Call,
+    /// Like `Call`, for the `__init__` of a new object. The object is in one more register
+    /// after those of the function, because `__init__` can assign to `self`. It is the
+    /// result of the call.
+    Init,
     /// [`Vm::execute`] returns.
     Entry,
 }
@@ -119,9 +153,13 @@ pub struct Interpreter {
     codes: Vec<Box<Code>>,
     /// The constants of all loaded programs.
     constants: Vec<Value>,
+    /// The value that each global has now: its own one, the built-in one, or
+    /// [`Value::UNSET`].
     globals: Vec<Value>,
-    /// The value of each global while it is unset, or [`Value::UNSET`]. The positions are
-    /// those in `globals`, which has only what every access needs.
+    /// Whether the program has assigned the global.
+    is_own: Vec<bool>,
+    /// The name of each global, and its value while the program has not assigned it. The
+    /// positions are those in `globals`, which has only what every access needs.
     built_ins: NameTable,
 }
 
@@ -135,6 +173,7 @@ impl Interpreter {
             codes: Vec::new(),
             constants: Vec::new(),
             globals: Vec::new(),
+            is_own: Vec::new(),
             built_ins: NameTable::new(),
         }
     }

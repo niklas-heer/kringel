@@ -893,79 +893,6 @@ fn a_panic_in_the_output_leaves_no_frames() {
     }
 }
 
-/// A compiled file can contain these before the engine can run them.
-#[test]
-fn new_instructions_are_not_supported_yet() {
-    let first = Op::ALL.iter().position(|&op| op == Op::DeleteGlobal);
-    for &op in Op::ALL.iter().skip(first.unwrap()) {
-        // These need a tuple constant, which the engine rejects while loading.
-        if matches!(op, Op::CallKeywords | Op::KeywordNames) {
-            continue;
-        }
-        // These already work.
-        if matches!(
-            op,
-            Op::InPlaceAdd
-                | Op::InPlaceSub
-                | Op::InPlaceMul
-                | Op::InPlaceFloorDiv
-                | Op::InPlaceMod
-                | Op::InPlacePow
-        ) {
-            continue;
-        }
-        let mut body = vec![abc(op, 1, 0, 0)];
-        if op == Op::ForIter {
-            body.push(wide(Op::Jump, 0, 0));
-        }
-        body.push(abc(Op::Return, 0, 0, 0));
-        // With one parameter, this can be a class body too.
-        let mut function = function("f", 1, &["a", "b"], 3, body);
-        function.sites = vec![0];
-        let main = vec![
-            wide(Op::MakeFunction, 0, 1),
-            wide(Op::LoadInt, 1, 1),
-            abc(Op::Call, 0, 0, 1),
-            abc(Op::Return, 0, 0, 0),
-        ];
-        let program = Program {
-            file_name: "app.py".to_owned(),
-            globals: vec!["x".to_owned()],
-            names: vec!["x".to_owned()],
-            constants: vec![],
-            functions: vec![module(2, main), function],
-        };
-        assert_raises(
-            &program.verify().unwrap(),
-            ErrorKind::NotImplementedError,
-            &format!("the instruction {op:?} is not supported yet"),
-        );
-    }
-}
-
-#[test]
-fn new_constants_are_not_supported_yet() {
-    for (constant, name) in [
-        (Constant::Ellipsis, "the constant '...'"),
-        (Constant::Bytes(vec![0xff]), "a bytes constant"),
-        (Constant::Float(0), "a float constant"),
-        (Constant::Tuple(vec![]), "a tuple constant"),
-    ] {
-        assert_raises(
-            &print_after(vec![], 0, vec![constant]),
-            ErrorKind::NotImplementedError,
-            &format!("{name} is not supported yet"),
-        );
-    }
-    for value in [3, 4] {
-        assert_raises(
-            &print_after(vec![wide(Op::LoadSpecial, 1, value)], 1, vec![]),
-            ErrorKind::NotImplementedError,
-            "this special value is not supported yet",
-        );
-    }
-}
-
 #[test]
 fn simple_constants_are_loaded() {
     let load = (0..3)
@@ -975,33 +902,187 @@ fn simple_constants_are_loaded() {
     assert_prints(&print_after(load, 3, constants), "None False True\n");
 }
 
-/// Without these errors, a call would silently ignore a part of the function.
+/// The registers of the function in `every_instruction_survives_every_operand`: one value of
+/// each kind that an instruction treats in its own way. The last registers stay unset.
+fn one_of_each_kind() -> Vec<Instruction> {
+    vec![
+        wide(Op::LoadInt, 1, 1),
+        wide(Op::LoadConst, 2, 0),
+        wide(Op::LoadConst, 3, 1),
+        abc(Op::BuildList, 4, 1, 2),
+        abc(Op::BuildDict, 5, 2, 1),
+        abc(Op::BuildSet, 6, 1, 1),
+        wide(Op::MakeFunction, 7, 2),
+        abc(Op::MakeCell, 8, 0, 0),
+        // It has a list of its own, because a list that takes in its own iterator never ends.
+        abc(Op::BuildList, 9, 1, 2),
+        abc(Op::GetIter, 9, 9, 0),
+        wide(Op::LoadGlobal, 10, 1),
+    ]
+}
+
+/// A damaged file can pass anything to an instruction, as long as the numbers in it are
+/// inside their tables. Each instruction then works or raises a Python error.
 #[test]
-fn special_parameters_and_free_names_are_not_supported_yet() {
-    type Edit = fn(&mut Function);
-    let edits: [(Edit, &str); 4] = [
-        (|function| function.keyword_only = 1, "special parameters"),
-        (|function| function.has_rest = true, "special parameters"),
-        (
-            |function| function.has_keywords = true,
-            "special parameters",
-        ),
-        (
-            |function| {
-                function.first_free = 1;
-                function.free = vec!["outer".to_owned()];
-            },
-            "free names",
-        ),
-    ];
-    for (edit, name) in edits {
-        let mut special = function("f", 0, &["a"], 2, vec![abc(Op::Return, 0, 0, 0)]);
-        edit(&mut special);
-        let main = module(1, vec![abc(Op::Return, 0, 0, 0)]);
-        assert_raises(
-            &program(&[], vec![], vec![main, special]),
-            ErrorKind::NotImplementedError,
-            &format!("a function with {name} is not supported yet"),
+fn every_instruction_survives_every_operand() {
+    const REGISTERS: u16 = 13;
+    let operands = || (0..REGISTERS).step_by(if cfg!(miri) { 6 } else { 1 });
+    let mut runs = 0_u32;
+    for &op in Op::ALL {
+        let (mut engine, output) = engine();
+        for (a, b, c) in operands()
+            .flat_map(|a| operands().map(move |b| (a, b)))
+            .flat_map(|(a, b)| operands().map(move |c| (a, b, c)))
+        {
+            // If `b` is no register, then `c` is a part of a number. Only 0 is in range.
+            let mut body = one_of_each_kind();
+            body.push(abc(op, a, b, c));
+            match op {
+                Op::ForIter => body.push(wide(Op::Jump, 0, 0)),
+                Op::CallKeywords => body.push(wide(Op::KeywordNames, 0, 2)),
+                _ => {}
+            }
+            body.push(abc(Op::Return, a, 0, 0));
+            // With one parameter, this can be a class body too.
+            let mut damaged = function("f", 1, &["a", "b"], REGISTERS, body);
+            damaged.sites = vec![0];
+            let inner = function("g", 1, &["x"], 1, vec![abc(Op::Return, 0, 0, 0)]);
+            for namespace in [Op::LoadInt, Op::BuildDict] {
+                let argument = match namespace {
+                    Op::LoadInt => wide(namespace, 1, 5),
+                    _ => abc(namespace, 1, 0, 0),
+                };
+                let main = vec![
+                    wide(Op::MakeFunction, 0, 1),
+                    argument,
+                    abc(Op::Call, 0, 0, 1),
+                    abc(Op::Return, 0, 0, 0),
+                ];
+                let constants = vec![
+                    text("k"),
+                    Constant::Tuple(vec![0, 0]),
+                    Constant::Tuple(vec![0]),
+                ];
+                let program = Program {
+                    file_name: "app.py".to_owned(),
+                    globals: vec!["x".to_owned(), "print".to_owned()],
+                    names: vec!["k".to_owned()],
+                    constants,
+                    functions: vec![module(2, main), damaged.clone(), inner.clone()],
+                };
+                let Ok(program) = program.verify() else {
+                    break;
+                };
+                let result = engine.run(&program);
+                assert!(matches!(result, Ok(()) | Err(RunError::Python(_))));
+                output.take();
+                runs += 1;
+                if !matches!(
+                    op,
+                    Op::LoadNamespace | Op::StoreNamespace | Op::DeleteNamespace
+                ) {
+                    break;
+                }
+            }
+        }
+    }
+    assert!(runs > if cfg!(miri) { 300 } else { 50_000 }, "{runs}");
+}
+
+/// These numbers do not fit together only in a damaged file.
+#[test]
+fn wrong_parts_of_functions_and_classes_raise_errors() {
+    let free = |instructions| {
+        let mut inner = function("f", 0, &[], 2, vec![abc(Op::LoadCell, 0, 1, 0)]);
+        inner.instructions.push(abc(Op::Return, 0, 0, 0));
+        inner.first_free = 1;
+        inner.free = vec!["outer".to_owned()];
+        let mut body = vec![
+            wide(Op::MakeFunction, 0, 1),
+            wide(Op::LoadInt, 1, 1),
+            abc(Op::MakeCell, 2, 0, 0),
+            abc(Op::MakeCell, 3, 0, 0),
+        ];
+        body.extend::<Vec<_>>(instructions);
+        body.extend([abc(Op::Call, 0, 0, 0), abc(Op::Return, 0, 0, 0)]);
+        program(&[], vec![], vec![module(5, body), inner])
+    };
+    let type_error = |program: &VerifiedProgram, message| {
+        assert_raises(program, ErrorKind::TypeError, message);
+    };
+    type_error(&free(vec![]), "f() needs 1 cells, but it has 0");
+    type_error(
+        &free(vec![abc(Op::SetClosure, 0, 2, 2)]),
+        "the program gives 2 cells to a function that needs 1",
+    );
+    type_error(
+        &free(vec![abc(Op::SetClosure, 0, 1, 1)]),
+        "the program needs a cell here, not 'int'",
+    );
+    type_error(
+        &free(vec![abc(Op::SetClosure, 0, 4, 1)]),
+        "a value of type 'unset' cannot be used",
+    );
+    assert_raises(
+        &free(vec![abc(Op::SetClosure, 0, 2, 1)]),
+        ErrorKind::NameError,
+        "cannot access free variable 'outer' where it is not associated with a value in \
+         enclosing scope",
+    );
+}
+
+/// The file format has all bits of a float, but only some of them can be a value.
+#[test]
+fn any_bits_can_be_a_float_constant() {
+    for bits in [
+        0,
+        1 << 63,
+        u64::MAX,
+        0x7ff8 << 48,
+        0xfffc << 48,
+        0x7ff0 << 48,
+    ] {
+        let load = vec![wide(Op::LoadConst, 0, 0), abc(Op::Eq, 1, 0, 0)];
+        let is_equal = !f64::from_bits(bits).is_nan();
+        assert_prints(
+            &print_after(load, 1, vec![Constant::Float(bits)]),
+            if is_equal { "True\n" } else { "False\n" },
         );
     }
+}
+
+/// Written out, this constant has two to the power of 60 items.
+#[test]
+fn tuple_constants_share_their_items() {
+    let mut constants = vec![Constant::Tuple(vec![])];
+    constants.extend((0..60).map(|index| Constant::Tuple(vec![index, index])));
+    let load = vec![
+        wide(Op::LoadConst, 1, 60),
+        abc(Op::Unpack, 1, 1, 2),
+        abc(Op::Is, 2, 1, 2),
+        abc(Op::Move, 1, 2, 0),
+    ];
+    assert_prints(&print_after(load, 2, constants), "True True\n");
+}
+
+/// `CPython` rejects the same name twice, but the file format does not. The first one gets
+/// the keyword.
+#[test]
+fn parameters_with_the_same_name_do_no_harm() {
+    let body = vec![abc(Op::BuildTuple, 0, 0, 2), abc(Op::Return, 0, 0, 0)];
+    let twice = function("f", 2, &["a", "a"], 2, body);
+    let main = vec![
+        wide(Op::MakeFunction, 0, 1),
+        wide(Op::LoadInt, 1, 1),
+        wide(Op::LoadInt, 2, 2),
+        abc(Op::CallKeywords, 0, 0, 2),
+        wide(Op::KeywordNames, 0, 1),
+        abc(Op::Return, 0, 0, 0),
+    ];
+    let names = vec![text("a"), Constant::Tuple(vec![0, 0])];
+    assert_raises(
+        &program(&[], names, vec![module(3, main), twice]),
+        ErrorKind::TypeError,
+        "f() got multiple values for argument 'a'",
+    );
 }

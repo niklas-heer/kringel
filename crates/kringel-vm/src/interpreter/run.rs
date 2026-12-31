@@ -12,17 +12,18 @@
               and no index in a linked instruction is negative"
 )]
 
-use std::sync::Arc;
+use std::ptr;
 
 use kringel_bytecode::{Instruction, Op, VerifiedProgram, is_missing_built_in};
 
-use super::call::wrong_argument_count;
-use super::{Code, CodeId, Frame, FrameKind};
+use super::arguments::Given;
+use super::items::check_set;
+use super::{Code, Frame, FrameKind, numbers};
 use crate::error::{ErrorKind, Raised, RunError, TraceEntry};
-use crate::heap::Function;
+use crate::heap::{CellObject, Function, Instance, NativeFunction, Type};
 use crate::int::small;
 use crate::native::Keywords;
-use crate::types::{Comparison, Operator, UnaryOperator};
+use crate::types::{Comparison, Operator, Special, UnaryOperator};
 use crate::value::Value;
 use crate::vm::Vm;
 
@@ -87,6 +88,13 @@ impl Vm {
 }
 
 /// The main loop.
+///
+/// It keeps few values alive, so that all of them stay in processor registers. The rules:
+///
+/// - An arm that ends with a value gives it to the shared code after the `match`, which
+///   stores it in `r[a]`. All others end with `continue`.
+/// - Everything that is rare or long is in a function that is not inlined.
+/// - No arm formats text or takes the address of a local variable.
 impl Vm {
     /// Runs until the innermost entry frame returns, and returns its result.
     ///
@@ -102,29 +110,47 @@ impl Vm {
     // the code around it. That makes calls slower.
     #[inline(never)]
     pub fn execute(&mut self) -> Result<Value, Raised> {
-        let interrupt = Arc::clone(self.interrupt());
         let globals = self.interpreter.globals.as_mut_ptr();
         let Some(frame) = self.interpreter.frames.last() else {
             return Ok(Value::NONE);
         };
         let mut next = frame.next;
         // After every call to code that can run a program, the stack may have moved, and
-        // this must be set again. The macros below that name such code do it.
+        // this must be set again.
         let mut registers = self.registers();
 
+        // The current instruction, which is the one before `next`. Do not use it after a
+        // change of `next`.
+        macro_rules! instruction {
+            () => {
+                // SAFETY: The loop has just moved `next` from this instruction.
+                unsafe { *next.sub(1) }
+            };
+        }
+        // One operand of it. Each arm reads its own ones. If the loop did that for all of
+        // them, every instruction would pay for operands that it does not use.
+        macro_rules! operand {
+            (value) => {
+                instruction!().value()
+            };
+            ($name:ident) => {
+                instruction!().$name
+            };
+        }
         // Reads a register that the current instruction uses.
         macro_rules! get {
-            ($register:expr) => {
+            ($register:expr) => {{
+                let register = usize::from($register);
                 // SAFETY: The register belongs to the current frame by rule 1, and
                 // rule 3 covers its memory.
-                unsafe { *registers.add(usize::from($register)) }
-            };
+                unsafe { *registers.add(register) }
+            }};
         }
         macro_rules! set {
             ($register:expr, $value:expr) => {{
-                let value = $value;
+                let (register, value) = (usize::from($register), $value);
                 // SAFETY: As in `get`.
-                unsafe { *registers.add(usize::from($register)) = value }
+                unsafe { *registers.add(register) = value }
             }};
         }
         // Leaves the loop if the result is an error.
@@ -138,246 +164,352 @@ impl Vm {
         }
         macro_rules! handle_interrupts {
             () => {
-                if interrupt.is_any_requested() && self.handle_interrupts(next) {
+                if self.interrupt().is_any_requested() && self.handle_interrupts(next) {
                     return Err(Raised::Stopped);
                 }
             };
         }
         macro_rules! jump {
-            ($instruction:expr) => {{
-                let distance = $instruction.value();
+            () => {{
+                let distance = operand!(value);
                 // SAFETY: The target is an instruction of this function by rule 1.
                 next = unsafe { next.offset(distance as isize) };
                 if distance < 0 {
                     handle_interrupts!();
                 }
+                continue;
             }};
         }
-        // Calls a function that can run a program. Its operands must be in registers.
-        macro_rules! call_out {
-            ($result:expr) => {{
-                let result = check!($result);
-                registers = self.registers();
-                result
-            }};
-        }
-        macro_rules! operator {
-            ($instruction:expr, $fast:expr, $slow:expr) => {{
-                let left = get!($instruction.b);
-                let right = get!($instruction.c);
-                let result = match $fast(left, right) {
-                    Some(result) => result,
-                    None => call_out!($slow(self, left, right)),
-                };
-                set!($instruction.a, result);
+        // Ends an arm: with the result of the short way, or with the long one.
+        macro_rules! or_slow {
+            ($fast:expr, $slow:expr) => {{
+                if let Some(value) = $fast {
+                    set!(operand!(a), value);
+                    continue;
+                }
+                $slow
             }};
         }
         macro_rules! arithmetic {
-            ($instruction:expr, $op:ident, $fast:expr) => {
-                operator!($instruction, $fast, |vm: &mut Self, left, right| vm
-                    .slow_binary(Operator::$op, left, right))
-            };
-        }
-        macro_rules! in_place {
-            ($instruction:expr, $op:ident, $fast:expr) => {
-                operator!($instruction, $fast, |vm: &mut Self, left, right| vm
-                    .slow_in_place(Operator::$op, left, right))
-            };
+            ($small:path, $float:path) => {{
+                let (left, right) = (get!(operand!(b)), get!(operand!(c)));
+                if let Some(value) = $small(left, right) {
+                    set!(operand!(a), value);
+                    continue;
+                }
+                or_slow!($float(left, right), self.slow_operator(instruction!()))
+            }};
         }
         macro_rules! comparison {
-            ($instruction:expr, $op:ident, $test:path) => {
-                operator!(
-                    $instruction,
-                    |left, right| small::compare(left, right, $test),
-                    |vm: &mut Self, left, right| vm.slow_compare(Comparison::$op, left, right)
+            ($small:path, $float:path) => {{
+                let (left, right) = (get!(operand!(b)), get!(operand!(c)));
+                if let Some(value) = small::compare(left, right, $small) {
+                    set!(operand!(a), value);
+                    continue;
+                }
+                or_slow!(
+                    numbers::compare(left, right, $float),
+                    self.slow_comparison(instruction!())
                 )
-            };
+            }};
         }
         macro_rules! truth {
             ($register:expr) => {
                 match get!($register) {
                     Value::TRUE => true,
-                    Value::FALSE => false,
-                    value => call_out!(self.truth_in_registers(value)),
+                    Value::FALSE | Value::NONE => false,
+                    value => {
+                        // A bare `bool` would travel through memory.
+                        let truth = check!(self.slow_truth(value));
+                        registers = self.registers();
+                        truth == Value::TRUE
+                    }
                 }
             };
+        }
+        // Adds the frame for a function whose parameters are just the `count` registers from
+        // `start` on, and goes on there.
+        macro_rules! enter {
+            ($code:expr, $start:expr, $count:expr, $kind:expr, $result:expr) => {{
+                let code: *const Code = $code;
+                // This reads all operands before `next` changes.
+                let (start, count, result): (usize, usize, u16) = ($start, $count, $result);
+                // SAFETY: The code lives as long as the engine by rule 2.
+                let code = unsafe { &*code };
+                // SAFETY: By rule 1 the last argument is a register, or the callee if there
+                // are no arguments. So this points at most to the end of the registers.
+                let arguments = unsafe { registers.add(start) };
+                // SAFETY: The arguments are registers as above.
+                if (0..count).any(|index| unsafe { *arguments.add(index) } == Value::UNSET) {
+                    break Raised::unset();
+                }
+                if self.interpreter.frames.len() >= self.recursion_limit() {
+                    break Raised::recursion_error();
+                }
+                let Some(caller) = self.interpreter.frames.last_mut() else {
+                    // This cannot happen, because a frame is running.
+                    return Ok(Value::NONE);
+                };
+                caller.next = next;
+                let base = caller.base + start;
+                let extra = usize::from($kind == FrameKind::Init);
+                let end = base + usize::from(code.registers) + extra;
+                if end > self.interpreter.stack.len() {
+                    self.interpreter.grow_stack(end);
+                }
+                // The stack may have moved.
+                // SAFETY: The registers of the new frame are inside the stack now, which
+                // rule 3 requires.
+                registers = unsafe { self.interpreter.stack.as_mut_ptr().add(base) };
+                for index in count..usize::from(code.registers) {
+                    // A normal write becomes a call to `bzero`, which takes longer than
+                    // setting the few registers that most functions have.
+                    // SAFETY: As in `set`.
+                    unsafe { registers.add(index).write_volatile(Value::UNSET) };
+                }
+                next = code.instructions.as_ptr();
+                self.interpreter.frames.push(Frame {
+                    next,
+                    code,
+                    base,
+                    result,
+                    kind: $kind,
+                });
+            }};
+        }
+        // Handles what `Vm::begin_call` and the others like it return.
+        macro_rules! begin {
+            ($register:expr, $call:expr) => {{
+                self.set_next(next);
+                let result = check!($call);
+                registers = self.registers();
+                if result == Value::UNSET {
+                    let frame = self.interpreter.frames.last();
+                    next = frame.map_or(next, |frame| frame.next);
+                } else {
+                    set!($register, result);
+                }
+                handle_interrupts!();
+                continue;
+            }};
         }
 
         let raised = loop {
             // SAFETY: `next` points to an instruction. That is true at the start by
             // rule 5, and rule 1 keeps it true after a jump and after any other
-            // instruction, because the last one is a jump or a return.
-            let instruction = unsafe { *next };
-            // SAFETY: This points at most to the end of the instructions.
+            // instruction, because the last one is a jump or a return. So the result
+            // points at most to the end of the instructions.
             next = unsafe { next.add(1) };
-            let Instruction { op, a, b, c } = instruction;
-            match op {
+            let result = match instruction!().op {
                 Op::LoadConst => {
-                    let index = instruction.value() as usize;
+                    let index = operand!(value) as usize;
                     // SAFETY: The constant exists by rule 1.
-                    set!(a, unsafe {
+                    set!(operand!(a), unsafe {
                         *self.interpreter.constants.get_unchecked(index)
                     });
+                    continue;
                 }
-                Op::LoadInt => set!(a, Value::from_i32(instruction.value())),
-                Op::LoadSpecial => set!(
-                    a,
-                    match instruction.value() {
-                        0 => Value::NONE,
-                        1 => Value::FALSE,
-                        2 => Value::TRUE,
-                        _ => break Raised::not_supported("this special value"),
-                    }
-                ),
+                Op::LoadInt => {
+                    set!(operand!(a), Value::from_i32(operand!(value)));
+                    continue;
+                }
+                Op::LoadSpecial => {
+                    set!(
+                        operand!(a),
+                        match operand!(value) {
+                            0 => Value::NONE,
+                            1 => Value::FALSE,
+                            2 => Value::TRUE,
+                            3 => Value::ELLIPSIS,
+                            _ => Value::NOT_IMPLEMENTED,
+                        }
+                    );
+                    continue;
+                }
                 Op::Move => {
-                    let value = get!(b);
+                    let value = get!(operand!(b));
                     if value == Value::UNSET {
                         break Raised::unset();
                     }
-                    set!(a, value);
+                    set!(operand!(a), value);
+                    continue;
                 }
                 Op::LoadGlobal => {
-                    let slot = instruction.value() as usize;
+                    let slot = operand!(value) as usize;
                     // SAFETY: The global exists by rule 1, and `globals` does not
                     // move while a program runs.
-                    let mut value = unsafe { *globals.add(slot) };
+                    let value = unsafe { *globals.add(slot) };
                     if value == Value::UNSET {
-                        value = check!(self.built_in(slot));
+                        break self.missing_global(slot);
                     }
-                    set!(a, value);
+                    set!(operand!(a), value);
+                    continue;
                 }
                 Op::StoreGlobal => {
-                    let value = get!(a);
+                    let value = get!(operand!(a));
                     if value == Value::UNSET {
                         break Raised::unset();
                     }
-                    // SAFETY: As for `LoadGlobal`.
-                    unsafe { *globals.add(instruction.value() as usize) = value };
+                    let slot = operand!(value) as usize;
+                    // SAFETY: As for `LoadGlobal`. `is_own` is as long as `globals`.
+                    unsafe {
+                        *globals.add(slot) = value;
+                        *self.interpreter.is_own.get_unchecked_mut(slot) = true;
+                    }
+                    continue;
                 }
                 Op::CheckLocal => {
-                    if get!(a) == Value::UNSET {
-                        break self.unbound_local(a);
+                    if get!(operand!(a)) == Value::UNSET {
+                        break self.unbound_local(operand!(a));
                     }
+                    continue;
                 }
-                Op::Add => arithmetic!(instruction, Add, small::add),
-                Op::Sub => arithmetic!(instruction, Sub, small::sub),
-                Op::Mul => arithmetic!(instruction, Mul, small::mul),
-                Op::FloorDiv => arithmetic!(instruction, FloorDiv, small::floor_div),
-                Op::Mod => arithmetic!(instruction, Mod, small::modulo),
-                Op::Pow => arithmetic!(instruction, Pow, small::pow),
-                Op::InPlaceAdd => in_place!(instruction, Add, small::add),
-                Op::InPlaceSub => in_place!(instruction, Sub, small::sub),
-                Op::InPlaceMul => in_place!(instruction, Mul, small::mul),
-                Op::InPlaceFloorDiv => in_place!(instruction, FloorDiv, small::floor_div),
-                Op::InPlaceMod => in_place!(instruction, Mod, small::modulo),
-                Op::InPlacePow => in_place!(instruction, Pow, small::pow),
-                Op::Eq => comparison!(instruction, Eq, i64::eq),
-                Op::Ne => comparison!(instruction, Ne, i64::ne),
-                Op::Lt => comparison!(instruction, Lt, i64::lt),
-                Op::Le => comparison!(instruction, Le, i64::le),
-                Op::Gt => comparison!(instruction, Gt, i64::gt),
-                Op::Ge => comparison!(instruction, Ge, i64::ge),
-                Op::Neg => {
-                    let value = get!(b);
-                    let result = if let Some(result) = small::negate(value) {
-                        result
-                    } else {
-                        call_out!(self.slow_unary(UnaryOperator::Neg, value))
-                    };
-                    set!(a, result);
+                Op::Add | Op::InPlaceAdd => arithmetic!(small::add, numbers::add),
+                Op::Sub | Op::InPlaceSub => arithmetic!(small::sub, numbers::sub),
+                Op::Mul | Op::InPlaceMul => arithmetic!(small::mul, numbers::mul),
+                Op::TrueDiv | Op::InPlaceTrueDiv => {
+                    let (left, right) = (get!(operand!(b)), get!(operand!(c)));
+                    or_slow!(
+                        numbers::true_div(left, right),
+                        self.slow_operator(instruction!())
+                    )
                 }
+                Op::FloorDiv | Op::InPlaceFloorDiv => {
+                    arithmetic!(small::floor_div, numbers::floor_div)
+                }
+                Op::Mod | Op::InPlaceMod => {
+                    arithmetic!(small::modulo, numbers::modulo)
+                }
+                Op::Pow
+                | Op::InPlacePow
+                | Op::MatMul
+                | Op::LShift
+                | Op::RShift
+                | Op::And
+                | Op::Or
+                | Op::Xor
+                | Op::InPlaceMatMul
+                | Op::InPlaceLShift
+                | Op::InPlaceRShift
+                | Op::InPlaceAnd
+                | Op::InPlaceOr
+                | Op::InPlaceXor => self.slow_operator(instruction!()),
+                Op::Eq => comparison!(i64::eq, f64::eq),
+                Op::Ne => comparison!(i64::ne, f64::ne),
+                Op::Lt => comparison!(i64::lt, f64::lt),
+                Op::Le => comparison!(i64::le, f64::le),
+                Op::Gt => comparison!(i64::gt, f64::gt),
+                Op::Ge => comparison!(i64::ge, f64::ge),
+                Op::Is => {
+                    let is_same = get!(operand!(b)) == get!(operand!(c));
+                    set!(operand!(a), Value::bool(is_same));
+                    continue;
+                }
+                Op::IsNot => {
+                    let is_same = get!(operand!(b)) == get!(operand!(c));
+                    set!(operand!(a), Value::bool(!is_same));
+                    continue;
+                }
+                Op::In | Op::NotIn => self.membership(instruction!()),
+                Op::Neg => or_slow!(
+                    small::negate(get!(operand!(b))),
+                    self.slow_unary(instruction!())
+                ),
+                Op::Pos | Op::Invert => self.slow_unary(instruction!()),
                 Op::Not => {
-                    let truth = truth!(b);
-                    set!(a, Value::bool(!truth));
+                    let truth = truth!(operand!(b));
+                    set!(operand!(a), Value::bool(!truth));
+                    continue;
                 }
-                Op::Jump => jump!(instruction),
+                Op::Jump => jump!(),
                 Op::JumpIfFalse => {
-                    if !truth!(a) {
-                        jump!(instruction);
+                    if !truth!(operand!(a)) {
+                        jump!();
                     }
+                    continue;
                 }
                 Op::JumpIfTrue => {
-                    if truth!(a) {
-                        jump!(instruction);
+                    if truth!(operand!(a)) {
+                        jump!();
                     }
+                    continue;
                 }
-                Op::MakeFunction => {
-                    let function = Function {
-                        code: CodeId(instruction.value() as u32),
-                        defaults: Value::UNSET,
-                        keyword_defaults: Value::UNSET,
-                        closure: Box::default(),
-                        details: None,
-                    };
-                    set!(a, self.heap.alloc(function));
+                Op::JumpIfSet => {
+                    if get!(operand!(a)) != Value::UNSET {
+                        jump!();
+                    }
+                    continue;
                 }
                 Op::Call => {
-                    let target = get!(b);
-                    let count = usize::from(c);
-                    let Some(function) = self.heap.get_exact::<Function>(target) else {
-                        self.set_next(next);
-                        let result = call_out!(self.call_other_callee(b, count));
-                        set!(a, result);
+                    let callee = get!(operand!(b));
+                    let first = usize::from(operand!(b)) + 1;
+                    let count = usize::from(operand!(c));
+                    if let Some(code) = self.plain_code(callee, count) {
+                        enter!(code, first, count, FrameKind::Call, operand!(a));
                         handle_interrupts!();
                         continue;
-                    };
-                    let index = function.code.0 as usize;
-                    // SAFETY: The code exists by rule 1, see `CodeId`.
-                    let code: *const Code =
-                        &raw const **unsafe { self.interpreter.codes.get_unchecked(index) };
-                    // SAFETY: The code lives as long as the engine by rule 2.
-                    let code = unsafe { &*code };
-                    if code.parameters != c {
-                        break wrong_argument_count(code, count);
                     }
-                    // SAFETY: By rule 1 the last argument is a register, or the
-                    // callee if there are no arguments. So this points at most to
-                    // the end of the registers.
-                    let arguments = unsafe { registers.add(usize::from(b) + 1) };
-                    // SAFETY: The arguments are registers as above.
-                    if (0..count).any(|index| unsafe { *arguments.add(index) } == Value::UNSET) {
-                        break Raised::unset();
+                    if let Some(function) = self.heap.get::<NativeFunction>(callee) {
+                        let (function, kind) = (function.function, function.kind);
+                        let value = check!(self.call_built_in(function, kind, first, count));
+                        registers = self.registers();
+                        set!(operand!(a), value);
+                        handle_interrupts!();
+                        continue;
                     }
-                    if self.interpreter.frames.len() >= self.recursion_limit() {
-                        break Raised::recursion_error();
-                    }
-                    let Some(caller) = self.interpreter.frames.last_mut() else {
-                        // This cannot happen, because a frame is running.
-                        return Ok(Value::NONE);
-                    };
-                    caller.next = next;
-                    let base = caller.base + usize::from(b) + 1;
-                    let end = base + usize::from(code.registers);
-                    if end > self.interpreter.stack.len() {
-                        self.interpreter.grow_stack(end);
-                    }
-                    // The stack may have moved.
-                    // SAFETY: The registers of the new frame are inside the stack
-                    // now, which rule 3 requires.
-                    registers = unsafe { self.interpreter.stack.as_mut_ptr().add(base) };
-                    for index in code.parameters..code.registers {
-                        // A normal write becomes a call to `bzero`, which takes
-                        // longer than setting the few registers that most
-                        // functions have.
-                        // SAFETY: As in `set`.
-                        unsafe {
-                            registers
-                                .add(usize::from(index))
-                                .write_volatile(Value::UNSET);
+                    let class = self.new_instance(callee, first, count);
+                    if class != Value::UNSET {
+                        // The new object is the first argument now, instead of the class.
+                        let init = self.special(class, Special::Init);
+                        if let Some(code) = self.plain_code(init, count + 1) {
+                            enter!(code, first - 1, count + 1, FrameKind::Init, operand!(a));
+                            // SAFETY: `enter` has made room for this register, which comes
+                            // after those of the function.
+                            unsafe { *registers.add(usize::from((*code).registers)) = class };
                         }
+                        handle_interrupts!();
+                        continue;
                     }
-                    next = code.instructions.as_ptr();
-                    self.interpreter.frames.push(Frame {
-                        next,
-                        code,
-                        base,
-                        result: a,
-                        kind: FrameKind::Call,
-                    });
-                    handle_interrupts!();
+                    begin!(
+                        operand!(a),
+                        self.begin_local_call(callee, first, count, operand!(a))
+                    )
                 }
+                Op::CallMethod => {
+                    let callee = get!(operand!(b));
+                    // A method takes its object as the first argument.
+                    let is_method = usize::from(get!(operand!(b) + 1) != Value::UNSET);
+                    let first = usize::from(operand!(b)) + 2 - is_method;
+                    let count = usize::from(operand!(c)) + is_method;
+                    if let Some(code) = self.plain_code(callee, count) {
+                        enter!(code, first, count, FrameKind::Call, operand!(a));
+                        handle_interrupts!();
+                        continue;
+                    }
+                    if let Some(function) = self.heap.get::<NativeFunction>(callee) {
+                        let (function, kind) = (function.function, function.kind);
+                        let value = check!(self.call_built_in(function, kind, first, count));
+                        registers = self.registers();
+                        set!(operand!(a), value);
+                        handle_interrupts!();
+                        continue;
+                    }
+                    begin!(
+                        operand!(a),
+                        self.begin_local_call(callee, first, count, operand!(a))
+                    )
+                }
+                Op::CallKeywords => {
+                    let call = instruction!();
+                    // SAFETY: `Op::KeywordNames` follows by rule 1, and it is not the last
+                    // instruction, so `next` stays inside the function.
+                    next = unsafe { next.add(1) };
+                    let names = operand!(value) as usize;
+                    begin!(call.a, self.begin_keyword_call(call, names))
+                }
+                Op::CallSpread => begin!(operand!(a), self.begin_spread(instruction!())),
                 Op::Return => {
-                    let value = get!(a);
+                    let value = get!(operand!(a));
                     if value == Value::UNSET {
                         break Raised::unset();
                     }
@@ -385,9 +517,9 @@ impl Vm {
                         // This cannot happen, because a frame is running.
                         return Ok(value);
                     };
-                    let FrameKind::Call = frame.kind else {
+                    if frame.kind == FrameKind::Entry {
                         return Ok(value);
-                    };
+                    }
                     let Some(caller) = self.interpreter.frames.last() else {
                         // This cannot happen, because a call needs a caller.
                         return Ok(value);
@@ -395,12 +527,114 @@ impl Vm {
                     next = caller.next;
                     // SAFETY: The position is inside the stack by rule 3.
                     registers = unsafe { self.interpreter.stack.as_mut_ptr().add(caller.base) };
+                    if frame.kind == FrameKind::Init {
+                        if value != Value::NONE {
+                            break self.wrong_init_result(value);
+                        }
+                        let position = Self::object_of(frame.code, frame.base);
+                        set!(frame.result, self.interpreter.register(position));
+                        continue;
+                    }
                     // The register belongs to the call that created the frame, so it is
                     // one of the caller.
                     set!(frame.result, value);
+                    continue;
                 }
-                _ => break Raised::not_supported(&format!("the instruction {op:?}")),
-            }
+                Op::GetIter => self.get_iter(get!(operand!(b))),
+                Op::ForIter => {
+                    let iterator = get!(operand!(b));
+                    let item = if let Some(item) = self.next_known(iterator) {
+                        item
+                    } else {
+                        let item = check!(self.next_other(iterator));
+                        registers = self.registers();
+                        if item == Value::UNSET {
+                            // The next instruction leaves the loop.
+                            continue;
+                        }
+                        item
+                    };
+                    set!(operand!(a), item);
+                    // SAFETY: A jump follows by rule 1, and it is not the last instruction.
+                    next = unsafe { next.add(1) };
+                    continue;
+                }
+                Op::GetItem => {
+                    let (object, key) = (get!(operand!(b)), get!(operand!(c)));
+                    or_slow!(self.list_item(object, key), self.other_item(object, key))
+                }
+                Op::SetItem => {
+                    let (object, key) = (get!(operand!(a)), get!(operand!(b)));
+                    let value = get!(operand!(c));
+                    if self.set_list_item(object, key, value) {
+                        continue;
+                    }
+                    self.set_other_item(object, key, value)
+                }
+                Op::GetAttr => self.load_attribute(get!(operand!(b)), operand!(c)),
+                Op::SetAttr => {
+                    self.store_attribute(get!(operand!(a)), get!(operand!(b)), operand!(c))
+                }
+                Op::LoadCell => {
+                    let cell = self.heap.get::<CellObject>(get!(operand!(b)));
+                    let value = cell.map_or(Value::UNSET, |cell| cell.value);
+                    if value == Value::UNSET {
+                        break self.no_cell_value(operand!(b));
+                    }
+                    set!(operand!(a), value);
+                    continue;
+                }
+                Op::StoreCell => {
+                    let value = get!(operand!(b));
+                    match self.heap.get_mut::<CellObject>(get!(operand!(a))) {
+                        Some(cell) if value != Value::UNSET => cell.value = value,
+                        _ => break self.no_store(instruction!()),
+                    }
+                    continue;
+                }
+                Op::BuildList | Op::BuildTuple | Op::BuildSlice => self.build(instruction!()),
+                // `Op::CallKeywords` has read it.
+                Op::KeywordNames => continue,
+                // These are rare, or they do so much that the way to them does not matter.
+                Op::DeleteLocal
+                | Op::DeleteGlobal
+                | Op::MakeFunction
+                | Op::MakeCell
+                | Op::DeleteCell
+                | Op::LoadMethod
+                | Op::DeleteItem
+                | Op::DeleteAttr
+                | Op::Unpack
+                | Op::UnpackRest
+                | Op::BuildSet
+                | Op::BuildDict
+                | Op::BuildString
+                | Op::ListAppend
+                | Op::SetAdd
+                | Op::DictSet
+                | Op::ListExtend
+                | Op::SetUpdate
+                | Op::DictUpdate
+                | Op::KeywordsUpdate
+                | Op::ListToTuple
+                | Op::FormatValue
+                | Op::SetDefaults
+                | Op::SetKeywordDefaults
+                | Op::SetAnnotations
+                | Op::SetClosure
+                | Op::MakeClass
+                | Op::LoadNamespace
+                | Op::StoreNamespace
+                | Op::DeleteNamespace
+                | Op::RaiseAssertion => {
+                    check!(self.execute_other(instruction!()));
+                    registers = self.registers();
+                    continue;
+                }
+            };
+            let value = check!(result);
+            registers = self.registers();
+            set!(operand!(a), value);
         };
         Err(self.unwind(raised, next))
     }
@@ -436,76 +670,216 @@ impl Vm {
         raised
     }
 
-    /// Evaluates an operator that has no fast path for these operands.
-    #[cold]
+    /// Evaluates an operator with two operands that has no short way for these.
     #[inline(never)]
-    fn slow_binary(&mut self, op: Operator, left: Value, right: Value) -> Result<Value, Raised> {
-        check_set(left)?;
-        check_set(right)?;
+    fn slow_operator(&mut self, instruction: Instruction) -> Result<Value, Raised> {
+        let (left, right) = self.operands(instruction)?;
+        let op = match instruction.op {
+            Op::Add | Op::InPlaceAdd => Operator::Add,
+            Op::Sub | Op::InPlaceSub => Operator::Sub,
+            Op::Mul | Op::InPlaceMul => Operator::Mul,
+            Op::TrueDiv | Op::InPlaceTrueDiv => Operator::TrueDiv,
+            Op::FloorDiv | Op::InPlaceFloorDiv => Operator::FloorDiv,
+            Op::Mod | Op::InPlaceMod => Operator::Mod,
+            Op::Pow | Op::InPlacePow => {
+                if let Some(result) = small::pow(left, right) {
+                    return Ok(result);
+                }
+                Operator::Pow
+            }
+            Op::MatMul | Op::InPlaceMatMul => Operator::MatMul,
+            Op::LShift | Op::InPlaceLShift => Operator::LShift,
+            Op::RShift | Op::InPlaceRShift => Operator::RShift,
+            Op::And | Op::InPlaceAnd => Operator::And,
+            Op::Or | Op::InPlaceOr => Operator::Or,
+            _ => Operator::Xor,
+        };
+        let is_in_place = matches!(
+            instruction.op,
+            Op::InPlaceAdd
+                | Op::InPlaceSub
+                | Op::InPlaceMul
+                | Op::InPlaceTrueDiv
+                | Op::InPlaceFloorDiv
+                | Op::InPlaceMod
+                | Op::InPlacePow
+                | Op::InPlaceMatMul
+                | Op::InPlaceLShift
+                | Op::InPlaceRShift
+                | Op::InPlaceAnd
+                | Op::InPlaceOr
+                | Op::InPlaceXor
+        );
+        if is_in_place {
+            return self.in_place_in_registers(op, left, right);
+        }
         self.binary_in_registers(op, left, right)
     }
 
-    /// Like [`Vm::slow_binary`], for `+=` and the others.
-    #[cold]
     #[inline(never)]
-    fn slow_in_place(&mut self, op: Operator, left: Value, right: Value) -> Result<Value, Raised> {
-        check_set(left)?;
-        check_set(right)?;
-        self.in_place_in_registers(op, left, right)
-    }
-
-    /// Like [`Vm::slow_binary`]. `==` would give a result for unset registers.
-    #[cold]
-    #[inline(never)]
-    fn slow_compare(&mut self, op: Comparison, left: Value, right: Value) -> Result<Value, Raised> {
-        check_set(left)?;
-        check_set(right)?;
+    fn slow_comparison(&mut self, instruction: Instruction) -> Result<Value, Raised> {
+        let (left, right) = self.operands(instruction)?;
+        let op = match instruction.op {
+            Op::Eq => Comparison::Eq,
+            Op::Ne => Comparison::Ne,
+            Op::Lt => Comparison::Lt,
+            Op::Le => Comparison::Le,
+            Op::Gt => Comparison::Gt,
+            _ => Comparison::Ge,
+        };
         self.compare_in_registers(op, left, right)
     }
 
-    #[cold]
+    /// `in` and `not in`
     #[inline(never)]
-    fn slow_unary(&mut self, op: UnaryOperator, value: Value) -> Result<Value, Raised> {
+    fn membership(&mut self, instruction: Instruction) -> Result<Value, Raised> {
+        let (item, container) = self.operands(instruction)?;
+        let is_there = self.contains(container, item)?;
+        Ok(Value::bool(is_there == (instruction.op == Op::In)))
+    }
+
+    #[inline(never)]
+    fn slow_unary(&mut self, instruction: Instruction) -> Result<Value, Raised> {
+        let value = self.interpreter.local(instruction.b);
+        let op = match instruction.op {
+            Op::Neg => UnaryOperator::Neg,
+            Op::Pos => UnaryOperator::Pos,
+            _ => UnaryOperator::Invert,
+        };
         self.unary_in_registers(op, value)
     }
 
-    /// Calls the value in register `callee` with the `count` registers after it, if it
-    /// is not a Python function.
     #[inline(never)]
-    fn call_other_callee(&mut self, callee: u16, count: usize) -> Result<Value, Raised> {
-        let base = self.interpreter.frames.last().map_or(0, |frame| frame.base);
-        let position = base + usize::from(callee);
-        for index in 1..=count {
-            check_set(self.interpreter.register(position + index))?;
-        }
-        self.call_registers(position, count, Keywords::None)
+    fn slow_truth(&mut self, value: Value) -> Result<Value, Raised> {
+        self.truth_in_registers(value).map(Value::bool)
     }
 
-    /// Returns the built-in value of a global that is unset.
+    /// Returns the registers `b` and `c`. `==` would give a result for unset ones.
+    fn operands(&self, instruction: Instruction) -> Result<(Value, Value), Raised> {
+        let left = self.interpreter.local(instruction.b);
+        let right = self.interpreter.local(instruction.c);
+        check_set(left)?;
+        check_set(right)?;
+        Ok((left, right))
+    }
+
+    /// Returns the code of a Python function if a call with `count` arguments needs
+    /// nothing but a frame.
+    #[inline]
+    fn plain_code(&self, callee: Value, count: usize) -> Option<*const Code> {
+        let function = self.heap.get_exact::<Function>(callee)?;
+        let index = function.code.0 as usize;
+        // SAFETY: The code exists by rule 1, see `CodeId`.
+        let code: &Code = unsafe { self.interpreter.codes.get_unchecked(index) };
+        (code.plain_count as usize == count).then_some(ptr::from_ref(code))
+    }
+
+    /// Creates an object if `callee` is a class that needs only that and a frame for its
+    /// `__init__`. The object takes the place of the class, before the arguments.
+    ///
+    /// Returns [`Value::UNSET`] for everything else.
     #[inline(never)]
-    fn built_in(&self, slot: usize) -> Result<Value, Raised> {
-        let global = self.interpreter.built_ins.entry(slot);
-        let name = match global {
-            Some((_, value)) if value != Value::UNSET => return Ok(value),
-            Some((name, _)) => self.symbol_name(name),
-            None => "",
+    fn new_instance(&mut self, callee: Value, first: usize, count: usize) -> Value {
+        let Some(id) = self.heap.get_exact::<Type>(callee).map(|class| class.id) else {
+            return Value::UNSET;
         };
-        if is_missing_built_in(name) {
-            // CPython would find it, so a `NameError` would be wrong.
-            return Err(Raised::new(
-                ErrorKind::NotImplementedError,
-                format!("the built-in name '{name}' is not supported yet"),
-            ));
+        let class = self.type_object(id);
+        let init = class.special(Special::Init);
+        if !class.has_default_new || self.plain_code(init, count + 1).is_none() {
+            return Value::UNSET;
         }
-        Err(Raised::new(
-            ErrorKind::NameError,
-            format!("name '{name}' is not defined"),
-        ))
+        let object = self.alloc_as(Instance {}, id);
+        let position = self.interpreter.base() + first - 1;
+        self.interpreter.set_register(position, object);
+        object
+    }
+
+    /// Calls any value with the `count` registers of the running function from `first` on.
+    /// See [`Vm::begin_call`] about the result.
+    #[inline(never)]
+    fn begin_local_call(
+        &mut self,
+        callee: Value,
+        first: usize,
+        count: usize,
+        result: u16,
+    ) -> Result<Value, Raised> {
+        let start = self.interpreter.base() + first;
+        let keywords = Keywords::None;
+        let given = Given {
+            start,
+            count,
+            keywords,
+        };
+        self.begin_call(callee, given, result)
+    }
+
+    /// `CallKeywords`. `constant` is the position of the tuple with the names.
+    #[inline(never)]
+    fn begin_keyword_call(&mut self, call: Instruction, constant: usize) -> Result<Value, Raised> {
+        let position = self.interpreter.base() + usize::from(call.b);
+        let callee = self.interpreter.register(position);
+        let names = self.interpreter.constants.get(constant);
+        let names = names.copied().unwrap_or(Value::UNSET);
+        let keyword_count = self.tuple(names).map_or(0, <[Value]>::len);
+        // Loading has checked that there are not more names than arguments.
+        let count = usize::from(call.c).saturating_sub(keyword_count);
+        let start = position + 1;
+        let first = start + count;
+        let given = Given {
+            start,
+            count,
+            keywords: Keywords::Named { names, first },
+        };
+        self.begin_call(callee, given, call.a)
+    }
+
+    /// The position of the object for a frame of the kind [`FrameKind::Init`].
+    #[inline(never)]
+    fn object_of(code: *const Code, base: usize) -> usize {
+        // SAFETY: The code lives as long as the engine by rule 2.
+        base + usize::from(unsafe { &*code }.registers)
     }
 
     #[cold]
     #[inline(never)]
-    fn unbound_local(&self, local: u16) -> Raised {
+    fn wrong_init_result(&self, value: Value) -> Raised {
+        let name = self.type_name(value);
+        Raised::type_error(format!("__init__() should return None, not '{name}'"))
+    }
+
+    /// The error for `StoreCell` in a damaged file.
+    #[cold]
+    #[inline(never)]
+    fn no_store(&self, instruction: Instruction) -> Raised {
+        if self.interpreter.local(instruction.b) == Value::UNSET {
+            return Raised::unset();
+        }
+        self.no_cell_value(instruction.a)
+    }
+
+    /// The error for a global that has no value, not even a built-in one.
+    #[cold]
+    #[inline(never)]
+    fn missing_global(&self, slot: usize) -> Raised {
+        let name = self.interpreter.built_ins.entry(slot);
+        let name = name.map_or("", |(name, _)| self.symbol_name(name));
+        if is_missing_built_in(name) {
+            // CPython would find it, so a `NameError` would be wrong.
+            return Raised::new(
+                ErrorKind::NotImplementedError,
+                format!("the built-in name '{name}' is not supported yet"),
+            );
+        }
+        Raised::new(
+            ErrorKind::NameError,
+            format!("name '{name}' is not defined"),
+        )
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(super) fn unbound_local(&self, local: u16) -> Raised {
         let code = self.interpreter.frames.last().map(Frame::code);
         let name = code
             .and_then(|code| code.locals.get(usize::from(local)))
@@ -517,11 +891,4 @@ impl Vm {
             ),
         )
     }
-}
-
-fn check_set(value: Value) -> Result<(), Raised> {
-    if value == Value::UNSET {
-        return Err(Raised::unset());
-    }
-    Ok(())
 }

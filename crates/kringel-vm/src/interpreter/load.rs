@@ -7,10 +7,11 @@
 
 use std::sync::Arc;
 
-use kringel_bytecode::{Constant, Instruction, Op, VerifiedProgram};
+use kringel_bytecode::{Constant, Function, Instruction, Op, VerifiedProgram};
 
-use super::{Code, Interpreter};
+use super::{Code, Interpreter, Site};
 use crate::error::{ErrorKind, Raised};
+use crate::heap::Bytes;
 use crate::int::parse_int;
 use crate::types::shape::Symbol;
 use crate::value::Value;
@@ -59,20 +60,31 @@ impl Interpreter {
 
     fn add_global(&mut self, name: Symbol, built_in: Value) -> Result<usize, Raised> {
         self.built_ins.set(name, built_in)?;
-        self.globals.push(Value::UNSET);
+        self.is_own.push(false);
+        self.globals.push(built_in);
         Ok(self.globals.len() - 1)
     }
 
     /// Sets the value that a global has while the program does not assign it.
     pub fn set_built_in(&mut self, name: Symbol, value: Value) -> Result<(), Raised> {
-        self.global_slot(name)?;
-        self.built_ins.set(name, value)
+        let slot = self.global_slot(name)?;
+        self.built_ins.set(name, value)?;
+        if self.is_own.get(slot) == Some(&false)
+            && let Some(global) = self.globals.get_mut(slot)
+        {
+            *global = value;
+        }
+        Ok(())
     }
 
+    /// Assigns a global like a program does.
     pub fn set_global(&mut self, name: Symbol, value: Value) -> Result<(), Raised> {
         let slot = self.global_slot(name)?;
-        if let Some(global) = self.globals.get_mut(slot) {
+        if let (Some(global), Some(is_own)) =
+            (self.globals.get_mut(slot), self.is_own.get_mut(slot))
+        {
             *global = value;
+            *is_own = true;
         }
         Ok(())
     }
@@ -98,54 +110,20 @@ impl Vm {
             let name = self.intern(name);
             globals.push(self.interpreter.global_slot(name)?);
         }
+        let names: Vec<Symbol> = program.names.iter().map(|name| self.intern(name)).collect();
         let tables = Tables {
             first_constant: self.interpreter.constants.len(),
             first_code: self.interpreter.codes.len(),
             globals,
+            names,
         };
         for constant in &program.constants {
-            let value = match constant {
-                Constant::None => Value::NONE,
-                Constant::False => Value::FALSE,
-                Constant::True => Value::TRUE,
-                Constant::Str(text) => self.heap.alloc_str(text)?,
-                Constant::Int(digits) => parse_int(&self.heap, digits),
-                Constant::Ellipsis => return Err(Raised::not_supported("the constant '...'")),
-                Constant::Bytes(_) => return Err(Raised::not_supported("a bytes constant")),
-                Constant::Float(_) => return Err(Raised::not_supported("a float constant")),
-                Constant::Tuple(_) => return Err(Raised::not_supported("a tuple constant")),
-            };
+            let value = self.load_constant(constant, tables.first_constant)?;
             self.interpreter.constants.push(value);
         }
         let file: Arc<str> = program.file_name.as_str().into();
         for function in &program.functions {
-            // A call would ignore these.
-            if function.keyword_only > 0 || function.has_rest || function.has_keywords {
-                return Err(Raised::not_supported("a function with special parameters"));
-            }
-            if !function.free.is_empty() {
-                return Err(Raised::not_supported("a function with free names"));
-            }
-            let doc = match &function.doc {
-                Some(doc) => self.heap.alloc_str(doc)?,
-                None => Value::NONE,
-            };
-            // This keeps the text alive. No instruction refers to it.
-            self.interpreter.constants.push(doc);
-            let instructions = function.instructions.iter();
-            let code = Code {
-                name: function.name.clone(),
-                qualified_name: function.qualified_name.clone(),
-                doc,
-                file: Arc::clone(&file),
-                parameters: function.positional,
-                registers: function.registers,
-                locals: function.locals.clone(),
-                instructions: instructions
-                    .map(|&instruction| tables.link(instruction))
-                    .collect::<Result<_, _>>()?,
-                lines: function.lines.clone(),
-            };
+            let code = self.load_function(function, &tables, &file)?;
             self.interpreter.codes.push(Box::new(code));
         }
         let doc = program
@@ -160,6 +138,84 @@ impl Vm {
         self.interpreter.set_global(name, doc)?;
         Ok(tables.first_code)
     }
+
+    /// Creates the value of a constant. The earlier constants of the program are already
+    /// in the table, from `first` on.
+    fn load_constant(&self, constant: &Constant, first: usize) -> Result<Value, Raised> {
+        Ok(match constant {
+            Constant::None => Value::NONE,
+            Constant::False => Value::FALSE,
+            Constant::True => Value::TRUE,
+            Constant::Ellipsis => Value::ELLIPSIS,
+            Constant::Str(text) => self.heap.alloc_str(text)?,
+            Constant::Bytes(bytes) => {
+                self.reserve(bytes.len())?;
+                let data = bytes.as_slice().into();
+                self.heap.alloc(Bytes { data })
+            }
+            Constant::Int(digits) => parse_int(&self.heap, digits),
+            // This also turns every NaN into the only one that a value can have.
+            Constant::Float(bits) => Value::float(f64::from_bits(*bits)),
+            // The entries are objects already. So a program with small constants stays
+            // small, even if its tuples contain each other many times.
+            Constant::Tuple(entries) => {
+                let entry = |&entry: &u32| {
+                    let index = first + usize::try_from(entry).ok()?;
+                    self.interpreter.constants.get(index).copied()
+                };
+                let items: Option<Vec<Value>> = entries.iter().map(entry).collect();
+                self.heap.alloc_tuple(&items.ok_or_else(Raised::unset)?)?
+            }
+        })
+    }
+
+    fn load_function(
+        &mut self,
+        function: &Function,
+        tables: &Tables,
+        file: &Arc<str>,
+    ) -> Result<Code, Raised> {
+        let doc = match &function.doc {
+            Some(doc) => self.heap.alloc_str(doc)?,
+            None => Value::NONE,
+        };
+        // This keeps the text alive. No instruction refers to it.
+        self.interpreter.constants.push(doc);
+        let is_plain = function.keyword_only == 0
+            && !function.has_rest
+            && !function.has_keywords
+            && function.free.is_empty();
+        let instructions = function.instructions.iter();
+        let sites = function.sites.iter();
+        Ok(Code {
+            name: function.name.clone(),
+            qualified_name: function.qualified_name.clone(),
+            doc,
+            file: Arc::clone(file),
+            plain_count: if is_plain {
+                function.positional.into()
+            } else {
+                Code::NEVER_PLAIN
+            },
+            positional_only: function.positional_only,
+            positional: function.positional,
+            keyword_only: function.keyword_only,
+            has_rest: function.has_rest,
+            has_keywords: function.has_keywords,
+            registers: function.registers,
+            locals: function.locals.clone(),
+            first_free: function.first_free,
+            free: function.free.clone(),
+            sites: sites
+                .map(|&name| tables.name(name).map(|name| Site { name }))
+                .collect::<Option<_>>()
+                .ok_or_else(too_many_programs)?,
+            instructions: instructions
+                .map(|&instruction| tables.link(instruction))
+                .collect::<Result<_, _>>()?,
+            lines: function.lines.clone(),
+        })
+    }
 }
 
 /// Where the contents of one program are in the tables of the engine.
@@ -167,9 +223,15 @@ struct Tables {
     first_constant: usize,
     first_code: usize,
     globals: Vec<usize>,
+    /// The numbers of the names of attributes and of variables in class bodies.
+    names: Vec<Symbol>,
 }
 
 impl Tables {
+    fn name(&self, index: u32) -> Option<Symbol> {
+        self.names.get(usize::try_from(index).ok()?).copied()
+    }
+
     /// Changes an index into a table of the program to one of the engine.
     #[allow(
         clippy::too_many_lines,
@@ -275,10 +337,10 @@ impl Tables {
             | Op::MakeClass
             | Op::JumpIfSet
             | Op::RaiseAssertion => return Ok(instruction),
-            // The engine has no table for these names yet. The main loop rejects
-            // the instructions, so nothing uses the index.
             Op::DeleteAttr | Op::LoadNamespace | Op::StoreNamespace | Op::DeleteNamespace => {
-                return Ok(instruction);
+                index()
+                    .and_then(|index| self.names.get(index))
+                    .and_then(|name| usize::try_from(name.0).ok())
             }
         };
         index
