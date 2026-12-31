@@ -7,7 +7,7 @@
 
 use super::{Code, Interpreter};
 use crate::error::Raised;
-use crate::heap::{Dict, Function};
+use crate::heap::{Dict, Function, TypeId};
 use crate::native::Keywords;
 use crate::table::Table;
 use crate::value::Value;
@@ -92,7 +92,13 @@ impl Vm {
         }
         self.copy_cells(function, code, base)?;
         if !keywords.is_empty(self) {
-            self.bind_keywords(function, code, keywords, base, dict)?;
+            // A keyword can have an `__eq__` and a `__hash__` of its own. The frame is not
+            // there yet, so without this they would use the same registers.
+            let outer = self.interpreter.reserved_end;
+            self.interpreter.reserved_end = outer.max(end);
+            let bound = self.bind_keywords(function, code, keywords, base, dict);
+            self.interpreter.reserved_end = outer;
+            bound?;
         }
         if count > positional && !code.has_rest {
             return Err(self.too_many_arguments(function, code, count, base));
@@ -143,7 +149,11 @@ impl Vm {
             let Some(text) = self.heap.str(name) else {
                 return Err(Raised::type_error("keywords must be strings"));
             };
-            let parameter = by_name.iter().position(|known| known == text.as_str());
+            let parameter = if self.type_of(name) == TypeId::STR {
+                by_name.iter().position(|known| known == text.as_str())
+            } else {
+                self.find_equal(by_name, name)?
+            };
             let Some(parameter) = parameter else {
                 if dict == Value::UNSET {
                     return Err(self.unexpected_keyword(function, code, keywords, name));
@@ -153,8 +163,8 @@ impl Vm {
             };
             let position = base + only + parameter;
             if self.interpreter.register(position) != Value::UNSET {
+                let name = self.keyword_text(name)?;
                 let function = self.function_name(function);
-                let name = text.as_str();
                 return Err(Raised::type_error(format!(
                     "{function}() got multiple values for argument '{name}'"
                 )));
@@ -162,6 +172,26 @@ impl Vm {
             self.interpreter.set_register(position, value);
         }
         Ok(())
+    }
+
+    /// Finds the parameter that a keyword of a subclass of `str` is equal to.
+    #[cold]
+    #[inline(never)]
+    fn find_equal(&mut self, names: &[String], keyword: Value) -> Result<Option<usize>, Raised> {
+        for (index, name) in names.iter().enumerate() {
+            let name = self.heap.alloc_str(name)?;
+            if self.equal(keyword, name)? {
+                return Ok(Some(index));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Returns `str(keyword)`, which a subclass can change, for a message.
+    fn keyword_text(&mut self, keyword: Value) -> Result<String, Raised> {
+        let text = self.str(keyword)?;
+        let text = self.heap.str(text);
+        Ok(text.map_or_else(String::new, |text| text.as_str().to_owned()))
     }
 
     /// Gives default values to the positional parameters from `taken` on.
@@ -275,8 +305,11 @@ impl Vm {
         let defaults = defaults.and_then(|defaults| self.tuple(defaults));
         let defaults = defaults.map_or(0, <[Value]>::len);
         let (expected, is_plural) = if defaults > 0 {
-            let minimum = maximum.saturating_sub(defaults);
-            (format!("from {minimum} to {maximum}"), true)
+            // A program can assign more default values than there are parameters. `CPython`
+            // shows a negative number then.
+            let sign = if defaults > maximum { "-" } else { "" };
+            let minimum = maximum.abs_diff(defaults);
+            (format!("from {sign}{minimum} to {maximum}"), true)
         } else {
             (maximum.to_string(), maximum != 1)
         };
@@ -309,37 +342,55 @@ impl Vm {
     #[cold]
     #[inline(never)]
     fn unexpected_keyword(
-        &self,
+        &mut self,
         function: Value,
         code: &Code,
         keywords: Keywords,
         name: Value,
     ) -> Raised {
-        let function = self.function_name(function);
-        let is_given = |parameter: &&String| {
+        let wrong = match self.positional_keywords(code, keywords) {
+            Ok(wrong) => wrong,
+            Err(raised) => return raised,
+        };
+        if !wrong.is_empty() {
+            let function = self.function_name(function);
+            return Raised::type_error(format!(
+                "{function}() got some positional-only arguments passed as keyword \
+                 arguments: '{}'",
+                wrong.join(", ")
+            ));
+        }
+        match self.keyword_text(name) {
+            Ok(name) => {
+                let function = self.function_name(function);
+                Raised::type_error(format!(
+                    "{function}() got an unexpected keyword argument '{name}'"
+                ))
+            }
+            Err(raised) => raised,
+        }
+    }
+
+    /// Returns the keywords that name a parameter that takes only positional arguments.
+    fn positional_keywords(
+        &mut self,
+        code: &Code,
+        keywords: Keywords,
+    ) -> Result<Vec<String>, Raised> {
+        let mut wrong = Vec::new();
+        let only = usize::from(code.positional_only);
+        for parameter in code.locals.get(..only).unwrap_or_default() {
             let mut index = 0;
             while let Some((name, _, next)) = keywords.next(self, index) {
                 index = next;
-                let text = self.heap.str(name);
-                if text.is_some_and(|text| text.as_str() == parameter.as_str()) {
-                    return true;
+                let parameter = self.heap.alloc_str(parameter)?;
+                if self.equal(name, parameter)? {
+                    let text = self.heap.str(name).map_or("", |text| text.as_str());
+                    wrong.push(text.to_owned());
                 }
             }
-            false
-        };
-        let only = code.locals.iter().take(code.positional_only.into());
-        let wrong: Vec<&str> = only.filter(is_given).map(String::as_str).collect();
-        if !wrong.is_empty() {
-            let names = wrong.join(", ");
-            return Raised::type_error(format!(
-                "{function}() got some positional-only arguments passed as keyword \
-                 arguments: '{names}'"
-            ));
         }
-        let name = self.heap.str(name).map_or("", |name| name.as_str());
-        Raised::type_error(format!(
-            "{function}() got an unexpected keyword argument '{name}'"
-        ))
+        Ok(wrong)
     }
 }
 
