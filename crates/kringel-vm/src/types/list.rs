@@ -354,7 +354,7 @@ impl Vm {
         key: Option<Value>,
         reverse: bool,
     ) -> Result<Vec<Value>, Raised> {
-        if key.is_none() && sort_items(self, &mut items, reverse) {
+        if key.is_none() && sort_items(&mut items, reverse) {
             return Ok(items);
         }
         let items = new(self, items);
@@ -375,7 +375,7 @@ fn sort(vm: &mut Vm, args: Args) -> Result<Value, Raised> {
         return Ok(Value::NONE);
     }
     let mut all = mem::take(&mut object.items);
-    if key.is_none() && sort_items(vm, &mut all, reverse) {
+    if key.is_none() && sort_items(&mut all, reverse) {
         vm.object_mut::<List>(list)?.items = all;
         return Ok(Value::NONE);
     }
@@ -431,12 +431,13 @@ fn sort_pairs(
     let (keys, all) = (items(vm, keys), items(vm, hidden));
     let mut pairs: Vec<Pair> = vec_with(all.len())?;
     pairs.extend(keys.iter().copied().zip(all.iter().copied()));
-    if !sort_known(vm, &mut pairs, reverse, |&(key, _)| key) {
+    if pairs.len() >= 2 {
+        let less = pair_comparator(vm, &pairs);
         // Equal items must keep their order after the second change of direction.
         if reverse {
             pairs.reverse();
         }
-        merge_sort(vm, &mut pairs)?;
+        merge_sort(vm, &mut pairs, less)?;
         if reverse {
             pairs.reverse();
         }
@@ -446,37 +447,57 @@ fn sort_pairs(
     Ok(sorted)
 }
 
-/// [`sort_known`] without keys. As a function of its own, it is only once in the program.
-fn sort_items(vm: &Vm, items: &mut [Value], reverse: bool) -> bool {
-    sort_known(vm, items, reverse, |&item| item)
-}
-
-/// Sorts entries whose keys are all small integers, or all exact strings. No program can
-/// change how these compare, so Rust can sort them. Returns `false` for other keys.
-fn sort_known<T: Copy>(
-    vm: &Vm,
-    entries: &mut [T],
-    reverse: bool,
-    key: impl Fn(&T) -> Value,
-) -> bool {
-    let number = |entry: &T| key(entry).as_small_int();
-    let text = |entry: &T| vm.heap.str_exact(key(entry)).map(Str::as_str);
-    let are_numbers = entries.iter().all(|entry| number(entry).is_some());
-    if !are_numbers && !entries.iter().all(|entry| text(entry).is_some()) {
-        return entries.len() < 2;
+/// Sorts items that are all small integers using Rust's sort. Returns `false` for other
+/// items, so only one copy of the standard sort is compiled into the binary.
+fn sort_items(items: &mut [Value], reverse: bool) -> bool {
+    if items.len() < 2 {
+        return true;
+    }
+    if !items.iter().all(|item| item.as_small_int().is_some()) {
+        return false;
     }
     if reverse {
-        entries.reverse();
+        items.reverse();
     }
-    if are_numbers {
-        entries.sort_by_key(|entry| number(entry).unwrap_or_default());
-    } else {
-        entries.sort_by(|left, right| text(left).cmp(&text(right)));
-    }
+    items.sort_by_key(|item| item.as_small_int().unwrap_or_default());
     if reverse {
-        entries.reverse();
+        items.reverse();
     }
     true
+}
+
+type PairLess = fn(&mut Vm, Pair, Pair) -> Result<bool, Raised>;
+
+/// Chooses a comparison function for `merge_sort` without monomorphizing it.
+fn pair_comparator(vm: &Vm, pairs: &[Pair]) -> PairLess {
+    if pairs.iter().all(|&(key, _)| key.as_small_int().is_some()) {
+        return is_less_small_int;
+    }
+    if pairs
+        .iter()
+        .all(|&(key, _)| vm.heap.str_exact(key).is_some())
+    {
+        return is_less_exact_str;
+    }
+    is_less
+}
+
+#[allow(
+    clippy::unnecessary_wraps,
+    reason = "matches PairLess so merge_sort is compiled once"
+)]
+fn is_less_small_int(_vm: &mut Vm, left: Pair, right: Pair) -> Result<bool, Raised> {
+    Ok(left.0.as_small_int() < right.0.as_small_int())
+}
+
+#[allow(
+    clippy::unnecessary_wraps,
+    reason = "matches PairLess so merge_sort is compiled once"
+)]
+fn is_less_exact_str(vm: &mut Vm, left: Pair, right: Pair) -> Result<bool, Raised> {
+    let left = vm.heap.str_exact(left.0).map(Str::as_str);
+    let right = vm.heap.str_exact(right.0).map(Str::as_str);
+    Ok(left < right)
 }
 
 /// Whether the key of `left` is smaller. A collection can happen before the comparison.
@@ -499,16 +520,17 @@ fn pair_at(pairs: &[Pair], index: usize) -> Pair {
 /// comparisons when it merges two runs.
 ///
 /// After an error, `pairs` can have some pairs twice and miss others.
-fn merge_sort(vm: &mut Vm, pairs: &mut [Pair]) -> Result<(), Raised> {
+fn merge_sort(vm: &mut Vm, pairs: &mut [Pair], less: PairLess) -> Result<(), Raised> {
     let min_run = min_run(pairs.len());
     let mut spare = Vec::new();
     let mut runs: Vec<Range<usize>> = Vec::new();
     let mut start = 0;
     while start < pairs.len() {
-        let mut end = find_run(vm, pairs, start)?;
+        vm.check_stop()?;
+        let mut end = find_run(vm, pairs, start, less)?;
         let goal = start.saturating_add(min_run).min(pairs.len());
         if end < goal {
-            extend_run(vm, pairs, start, end..goal)?;
+            extend_run(vm, pairs, start, end..goal, less)?;
             end = goal;
         }
         runs.push(start..end);
@@ -519,8 +541,9 @@ fn merge_sort(vm: &mut Vm, pairs: &mut [Pair]) -> Result<(), Raised> {
         while let [.., left, right] = runs.as_slice()
             && (is_last || left.len() / 2 < right.len())
         {
+            vm.check_stop()?;
             let (left, right) = (left.clone(), right.clone());
-            merge(vm, pairs, left.start..right.end, left.end, &mut spare)?;
+            merge(vm, pairs, left.start..right.end, left.end, &mut spare, less)?;
             runs.truncate(runs.len().saturating_sub(2));
             runs.push(left.start..right.end);
         }
@@ -545,7 +568,12 @@ const fn min_run(mut count: usize) -> usize {
 
 /// Returns the end of the sorted run that starts at `start`. Turns a run around if each
 /// item is smaller than the one before it.
-fn find_run(vm: &mut Vm, pairs: &mut [Pair], start: usize) -> Result<usize, Raised> {
+fn find_run(
+    vm: &mut Vm,
+    pairs: &mut [Pair],
+    start: usize,
+    less: PairLess,
+) -> Result<usize, Raised> {
     let mut last = start;
     let mut is_descending = None;
     loop {
@@ -553,7 +581,7 @@ fn find_run(vm: &mut Vm, pairs: &mut [Pair], start: usize) -> Result<usize, Rais
         if next >= pairs.len() {
             break;
         }
-        let is_smaller = is_less(vm, pair_at(pairs, next), pair_at(pairs, last))?;
+        let is_smaller = less(vm, pair_at(pairs, next), pair_at(pairs, last))?;
         if *is_descending.get_or_insert(is_smaller) != is_smaller {
             break;
         }
@@ -574,13 +602,14 @@ fn extend_run(
     pairs: &mut [Pair],
     start: usize,
     more: Range<usize>,
+    less: PairLess,
 ) -> Result<(), Raised> {
     for next in more {
         let pair = pair_at(pairs, next);
         let (mut low, mut high) = (start, next);
         while low < high {
             let middle = low.midpoint(high);
-            if is_less(vm, pair, pair_at(pairs, middle))? {
+            if less(vm, pair, pair_at(pairs, middle))? {
                 high = middle;
             } else {
                 low = middle.saturating_add(1);
@@ -600,9 +629,10 @@ fn merge(
     range: Range<usize>,
     middle: usize,
     spare: &mut Vec<Pair>,
+    less: PairLess,
 ) -> Result<(), Raised> {
     let last = middle.saturating_sub(1);
-    if !is_less(vm, pair_at(pairs, middle), pair_at(pairs, last))? {
+    if !less(vm, pair_at(pairs, middle), pair_at(pairs, last))? {
         // They are in order already.
         return Ok(());
     }
@@ -617,7 +647,7 @@ fn merge(
             // The rest of the second run is in its place.
             break;
         };
-        let takes_right = right < range.end && is_less(vm, pair_at(pairs, right), left_pair)?;
+        let takes_right = right < range.end && less(vm, pair_at(pairs, right), left_pair)?;
         let pair = if takes_right {
             let pair = pair_at(pairs, right);
             right = right.saturating_add(1);
