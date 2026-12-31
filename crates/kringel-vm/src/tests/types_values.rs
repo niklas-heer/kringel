@@ -287,11 +287,8 @@ fn text_length_and_truth_match_cpython() {
         }
         let truth = vm.truth(value).map(Value::bool);
         cases.push((format!("bool({python})"), truth));
-        // A range with this many items has no `len()`, and the message comes from C.
-        if !python.contains(&format!(", {LARGE}, ")) {
-            let length = vm.len(value).map(|length| vm.int(length));
-            cases.push((format!("len({python})"), length));
-        }
+        let length = vm.len(value).map(|length| vm.int(length));
+        cases.push((format!("len({python})"), length));
     }
     let missing = compare_with_cpython(&mut vm, cases);
     assert_eq!(missing, BTreeSet::new());

@@ -118,8 +118,17 @@ pub fn is_nonempty(vm: &Vm, range: Value) -> Result<bool, Raised> {
 
 pub fn len(vm: &mut Vm, value: Value) -> Result<usize, Raised> {
     let length = vm.object::<Range>(value)?.length;
-    let length = vm.index_or(length, ErrorKind::OverflowError)?;
-    Ok(usize::try_from(length).unwrap_or(0))
+    let length = match vm.as_int(length) {
+        Some(IntRef::Small(length)) => isize::try_from(length).ok(),
+        _ => None,
+    };
+    let length = length.and_then(|length| usize::try_from(length).ok());
+    length.ok_or_else(|| {
+        Raised::new(
+            ErrorKind::OverflowError,
+            "Python int too large to convert to C ssize_t",
+        )
+    })
 }
 
 /// Ranges have no order.
