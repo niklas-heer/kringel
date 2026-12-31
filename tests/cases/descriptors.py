@@ -629,3 +629,87 @@ type.__dict__["__mro__"].__set__(int, 6)
 # ---
 print(list.append.__objclass__, list.append.__name__, list.append.__qualname__)
 print(type.__dict__["__name__"].__get__(int), type(type.__dict__["__mro__"]).__name__)
+# ---
+# The class changes while the docstring of the function is computed.
+class D:
+    def __get__(self, o, t): return self.n
+class W:
+    @property
+    def __doc__(self):
+        CM.__doc__ = None
+        a = [str(i) * 4 for i in range(100)]
+        return self.nope
+class CM(classmethod):
+    __doc__ = D()
+CM.__dict__['__doc__'].n = 'abc'
+print(CM(W()).__doc__)
+# ---
+# The static method gets another function while its docstring is computed.
+class W:
+    def __init__(self): self.count = 0
+    @property
+    def __doc__(self):
+        if O:
+            O[0].__init__(len)
+            x = [str(i) * 9 for i in range(50)]
+        return self.nope
+    def __getattr__(self, name):
+        x = [str(i) * 9 for i in range(50)]
+        return type(self).__name__ + name
+O = []
+m = staticmethod(W())
+O.append(m)
+print(m.__doc__)
+# ---
+# raises: AttributeError
+# The old property gets another name while the new one is created.
+class P(property):
+    def __init__(self, *a):
+        super().__init__(*a)
+        if O[0] is not None:
+            O[0].__set_name__(int, 'other')
+            x = [str(i) * 9 for i in range(100)]
+O = [None]
+p = P(lambda s: 1)
+def nm(n): p.__set_name__(int, 'x' * n + str(n))
+nm(40)
+def z(a, b, c, d, e): return [a, b, c, d, e]
+z(1, 2, 3, 4, 5)
+O[0] = p
+class C: pass
+def change(): C.q = p.setter(None)
+change()
+O[0] = None
+x = [str(i) * 9 for i in range(100)]
+C().q = 3
+# ---
+p = property(lambda s: 1, doc='d')
+print(p.__doc__, property.__dict__['__doc__'])
+# ---
+# waits for: deleting '__doc__' of a property
+p = property(len)
+del p.__doc__
+print(p.__doc__)
+# ---
+# waits for: changing '__module__' of a built-in function
+len.__module__ = 5
+print(len.__module__)
+# ---
+# waits for: deleting '__module__' of a builtin_function_or_method
+del len.__module__
+print(len.__module__)
+# ---
+# waits for: a new attribute of a 'staticmethod' object
+m = staticmethod(len)
+m.foo = 3
+print(m.foo)
+# ---
+# waits for: a new attribute of a 'classmethod' object
+m = classmethod(len)
+m.foo = 3
+print(m.foo)
+# ---
+class CM(classmethod): pass
+m = CM(len)
+m.foo = 3
+print(m.foo)

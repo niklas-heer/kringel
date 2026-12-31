@@ -1,6 +1,7 @@
 //! Types and creating objects. The messages come from `CPython` 3.12.
 
 use super::*;
+use crate::native::Keywords;
 use crate::types::{PropertySpec, Special, TypeSpec, methods};
 
 fn type_error(message: &str) -> String {
@@ -411,4 +412,52 @@ fn built_in_types_fill_lazily_and_preserve_identity_order_and_subclasses() {
         .collect();
     assert_eq!(&names[..expected_prefix.len()], expected_prefix.as_slice());
     assert_eq!(names.last().map(String::as_str), Some("__hash__"));
+}
+
+/// The body of a class can delete `__classcell__`. Then only the interpreter knows its value.
+#[test]
+fn the_cell_of_a_class_body_stays_alive() {
+    let (mut vm, _) = new_vm(true);
+    let cell = text(&vm, "a text of its own");
+    vm.interpreter.replace_class_cell(cell);
+    vm.collect();
+    let cell = vm.interpreter.replace_class_cell(Value::UNSET);
+    assert_eq!(show(&mut vm, Ok(cell)), "'a text of its own'");
+}
+
+/// Renames the property in the global `old`, and allows a collection like a Python function.
+fn rename_old(vm: &mut Vm, _: Args) -> Result<Value, Raised> {
+    let old = vm.intern("old");
+    let old = vm.interpreter.global(old);
+    let name = text(vm, "the new name");
+    vm.name_property(old, name)?;
+    vm.maybe_collect();
+    Ok(Value::NONE)
+}
+
+/// `property.setter` creates a new object, and its `__init__` can change the old one.
+#[test]
+fn a_changed_property_gets_the_name_that_the_old_one_has_afterwards() {
+    let (mut vm, _) = new_vm(true);
+    let init = method(&vm, native!("__init__", ANY, rename_old));
+    let id = class(&mut vm, "P", TypeId::PROPERTY, &[("__init__", init)]);
+    let new = vm.intern("__new__");
+    let new = vm.get_attr(vm.type_value(id), new).unwrap();
+    let old = vm.call(new, &[vm.type_value(id)]).unwrap();
+    let name = text(&vm, "the old name");
+    vm.name_property(old, name).unwrap();
+    let global = vm.intern("old");
+    vm.interpreter.set_global(global, old).unwrap();
+    let setter = vm.intern("setter");
+    let setter = vm.get_attr(old, setter).unwrap();
+    let changed = vm
+        .call_values(setter, None, &[Value::NONE], Keywords::None)
+        .unwrap();
+    let object = text(&vm, "x");
+    let result = vm.read_property(changed, object);
+    assert_eq!(
+        show(&mut vm, result),
+        "AttributeError: property 'the new name' of 'str' object has no getter"
+    );
+    assert_at_rest(&vm);
 }

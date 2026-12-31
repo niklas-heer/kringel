@@ -95,21 +95,24 @@ pub static PROPERTY: TypeSpec = TypeSpec {
         PropertySpec::member("fdel", |vm, args| {
             Ok(or_none(vm.object::<Property>(args.receiver(vm))?.deleter))
         }),
-        PropertySpec::new(
-            "__doc__",
-            |vm, args| {
-                let property = vm.object::<Property>(args.receiver(vm))?;
-                match (property.doc, property.getter) {
-                    (Value::UNSET, getter) => doc_of(vm, getter),
-                    (doc, _) => Ok(doc),
-                }
-            },
-            Some(|vm, args| {
-                let (property, doc) = (args.receiver(vm), args.required(vm, 1));
-                vm.object_mut::<Property>(property)?.doc = doc;
-                Ok(Value::NONE)
-            }),
-        ),
+        PropertySpec {
+            is_member: true,
+            ..PropertySpec::new(
+                "__doc__",
+                |vm, args| {
+                    let property = vm.object::<Property>(args.receiver(vm))?;
+                    match (property.doc, property.getter) {
+                        (Value::UNSET, getter) => doc_of(vm, getter),
+                        (doc, _) => Ok(doc),
+                    }
+                },
+                Some(|vm, args| {
+                    let (property, doc) = (args.receiver(vm), args.required(vm, 1));
+                    vm.object_mut::<Property>(property)?.doc = doc;
+                    Ok(Value::NONE)
+                }),
+            )
+        },
     ],
     can_be_base: true,
     missing: "__isabstractmethod__",
@@ -285,7 +288,6 @@ fn init_property(vm: &mut Vm, args: Args) -> Result<Value, Raised> {
 fn changed_property(vm: &mut Vm, args: Args, changed: [Option<Value>; 3]) -> Result<Value, Raised> {
     let old = args.receiver(vm);
     let property = vm.object::<Property>(old)?;
-    let name = property.name;
     let known = [property.getter, property.setter, property.deleter];
     let [getter, setter, deleter] = [0, 1, 2].map(|index: usize| {
         let known = known.get(index).copied().unwrap_or(Value::UNSET);
@@ -299,6 +301,8 @@ fn changed_property(vm: &mut Vm, args: Args, changed: [Option<Value>; 3]) -> Res
     let arguments = [getter, setter, deleter, or_none(property.doc)];
     let class = vm.type_value(vm.type_of(old));
     let new = vm.call_values(class, None, &arguments, Keywords::None)?;
+    // `__init__` of a subclass can have changed the name.
+    let name = vm.object::<Property>(old)?.name;
     if let Some(new) = vm.heap.get_mut::<Property>(new) {
         new.name = name;
     }
@@ -486,8 +490,18 @@ impl Vm {
     #[cold]
     fn no_member_change(&self, class: TypeId, spec: &PropertySpec, is_set: bool) -> Raised {
         let name = spec.name;
-        if class == TypeId::FUNCTION && !is_set {
-            return Raised::not_supported(&format!("deleting '{name}' of a function"));
+        let is_deletable = matches!(
+            (class, name),
+            (TypeId::FUNCTION, _)
+                | (TypeId::PROPERTY, "__doc__")
+                | (
+                    TypeId::BUILT_IN_FUNCTION | TypeId::BUILT_IN_METHOD,
+                    "__module__"
+                )
+        );
+        if is_deletable && !is_set {
+            let class = &self.type_object(class).name;
+            return Raised::not_supported(&format!("deleting '{name}' of a {class}"));
         }
         if name == "__class__" {
             return Raised::type_error("can't delete __class__ attribute");

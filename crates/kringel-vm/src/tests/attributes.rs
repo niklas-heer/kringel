@@ -158,7 +158,9 @@ fn descriptors_of_a_program() {
     let result = vm.get_attr(class, reading_name);
     assert_eq!(show(&mut vm, result), "'C NoneType type'");
     for name in names {
-        vm.set_own_attribute(object, name, int(1)).unwrap();
+        vm.heap
+            .set_attr(object, &mut vm.shapes, name, int(1))
+            .unwrap();
     }
     // Only a descriptor that can also change the attribute wins over the instance.
     assert_eq!(vm.get_attr(object, reading_name), Ok(int(1)));
@@ -229,4 +231,33 @@ fn wrong_attributes_raise_the_errors_of_cpython() {
     assert_eq!(vm.get_attr(class, foo), Ok(int(1)));
     vm.delete_attr(class, foo).unwrap();
     assert_eq!(vm.find_attr(class, foo), Ok(None));
+}
+
+/// Replaces the docstring of the class in the global `class`, and allows a collection like a
+/// Python function. Raises `AttributeError`.
+fn replace_doc(vm: &mut Vm, _: Args) -> Result<Value, Raised> {
+    let [class, doc] = ["class", "__doc__"].map(|name| vm.intern(name));
+    let class = vm.interpreter.global(class);
+    let new = text(vm, "the new text");
+    vm.set_attr(class, doc, new)?;
+    vm.maybe_collect();
+    Err(Raised::attribute_error("nope"))
+}
+
+/// A static method asks its function for the docstring first, and that can run any code.
+#[test]
+fn a_docstring_can_change_while_it_is_read() {
+    let (mut vm, _) = new_vm(true);
+    let get = method(&vm, native!("__getattribute__", ANY, replace_doc));
+    let function = object(&mut vm, &[("__getattribute__", get)]);
+    let old = text(&vm, "the old text");
+    let id = class(&mut vm, "S", TypeId::STATIC_METHOD, &[("__doc__", old)]);
+    let class = vm.type_value(id);
+    let global = vm.intern("class");
+    vm.interpreter.set_global(global, class).unwrap();
+    let doc = vm.intern("__doc__");
+    let method = vm.call(class, &[function]).unwrap();
+    let result = vm.with_roots(&[method], |vm| vm.get_attr_in_registers(method, doc));
+    assert_eq!(show(&mut vm, result), "'the new text'");
+    assert_at_rest(&vm);
 }

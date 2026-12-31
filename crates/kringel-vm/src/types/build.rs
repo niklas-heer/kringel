@@ -47,8 +47,7 @@ impl Vm {
             };
             let namespace = vm.prepare(metaclass, known, name, bases, keywords)?;
             vm.interpreter.set_register(namespace_at, namespace);
-            let cell = vm.run_class_body(body, namespace)?;
-            vm.interpreter.set_register(cell_at, cell);
+            let cell = vm.run_class_body(body, namespace, cell_at)?;
             if bases != original {
                 let key = vm.heap.alloc_str("__orig_bases__")?;
                 vm.set_item(namespace, key, original)?;
@@ -64,11 +63,19 @@ impl Vm {
     }
 
     /// Runs the body of a class and returns the cell for `__class__`, or an unset value if no
-    /// function in it uses that name.
-    fn run_class_body(&mut self, body: Value, namespace: Value) -> Result<Value, Raised> {
+    /// function in it uses that name. The register at `cell_at` keeps the cell alive.
+    fn run_class_body(
+        &mut self,
+        body: Value,
+        namespace: Value,
+        cell_at: usize,
+    ) -> Result<Value, Raised> {
         let outer = self.interpreter.replace_class_cell(Value::UNSET);
+        // The class around this one can lose its cell while the body runs.
+        self.interpreter.set_register(cell_at, outer);
         let result = self.call_values(body, None, &[namespace], Keywords::None);
         let cell = self.interpreter.replace_class_cell(outer);
+        self.interpreter.set_register(cell_at, cell);
         result.map(|_| cell)
     }
 
@@ -340,10 +347,11 @@ impl Vm {
                 "type name must not contain null characters",
             ));
         }
-        // Some entries belong to one class, so they need its number before it is there.
-        let id = self.types.next_id()?;
         let additions = self.additions(&name, base, &bases, namespace)?;
         let mut entries = self.entries_from(namespace)?;
+        // Some entries belong to one class, so they need its number before it is there. The
+        // iterator of `__slots__` can create classes, so this must come after it.
+        let id = self.types.next_id()?;
         let attributes = &mut entries.attributes;
         for &slot in &additions.slots {
             let descriptor = self.slot(id, slot);
@@ -369,6 +377,12 @@ impl Vm {
         }
         let mro = self.resolution_order(&bases)?;
         let known = self.type_object(base).instances;
+        if self.types.next_id()? != id {
+            return Err(Raised::new(
+                ErrorKind::RuntimeError,
+                "another class appeared while this one was created",
+            ));
+        }
         self.add_class(NewClass {
             name,
             bases,

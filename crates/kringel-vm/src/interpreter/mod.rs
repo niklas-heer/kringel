@@ -239,8 +239,7 @@ impl Interpreter {
         }
     }
 
-    /// Replaces what [`Interpreter::class_cell`] holds. It is no root, so take the cell out
-    /// before anything else runs.
+    /// Replaces what [`Interpreter::class_cell`] holds. The old value is no root any more.
     pub const fn replace_class_cell(&mut self, cell: Value) -> Value {
         std::mem::replace(&mut self.class_cell, cell)
     }
@@ -251,6 +250,7 @@ impl Interpreter {
         self.frames.clear();
         self.new_objects.clear();
         self.reserved_end = 0;
+        self.class_cell = Value::UNSET;
     }
 
     /// The position after all registers that are in use.
@@ -303,6 +303,7 @@ impl Interpreter {
             .chain(&self.new_objects)
             .chain(&self.constants)
             .chain(&self.globals)
+            .chain([&self.class_cell])
             .copied()
             .chain(self.built_ins.iter().map(|(_, value)| value))
     }

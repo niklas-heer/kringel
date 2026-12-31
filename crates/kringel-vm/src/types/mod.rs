@@ -1272,8 +1272,9 @@ impl TypeTable {
         let has_default_new = if is_built_in(id) {
             id == TypeId::OBJECT
         } else {
+            // A class with other parts can have `object.__new__` too, but that fails.
             let new = self.special(id, Special::New);
-            new == default_new && new != Value::UNSET
+            layout == TypeId::OBJECT && new == default_new && new != Value::UNSET
         };
         let has_default_init =
             default_init != Value::UNSET && self.special(id, Special::Init) == default_init;

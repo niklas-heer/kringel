@@ -180,6 +180,12 @@ const OWNER: PropertySpec = PropertySpec::member("__objclass__", |vm, args| {
 
 const RECEIVER: PropertySpec = PropertySpec::new("__self__", receiver, None);
 
+fn change_module(_vm: &mut Vm, _args: Args) -> Result<Value, Raised> {
+    Err(Raised::not_supported(
+        "changing '__module__' of a built-in function",
+    ))
+}
+
 pub static BUILT_IN_FUNCTION: TypeSpec = TypeSpec {
     methods: &[&methods::REPR, &CALL],
     properties: &[
@@ -194,7 +200,7 @@ pub static BUILT_IN_FUNCTION: TypeSpec = TypeSpec {
                     _ => Ok(Value::NONE),
                 }
             },
-            None,
+            Some(change_module),
         ),
     ],
     missing: "__self__ __text_signature__",
@@ -209,7 +215,11 @@ pub static BUILT_IN_METHOD: TypeSpec = TypeSpec {
         RECEIVER,
         NAME,
         QUALIFIED_NAME,
-        PropertySpec::new("__module__", |_vm, _args| Ok(Value::NONE), None),
+        PropertySpec::new(
+            "__module__",
+            |_vm, _args| Ok(Value::NONE),
+            Some(change_module),
+        ),
     ],
     ..TypeSpec::built_in(TypeId::BUILT_IN_METHOD)
 };

@@ -475,6 +475,9 @@ const fn no_order(_vm: &mut Vm, _args: Args) -> Result<Value, Raised> {
 fn new_object(vm: &mut Vm, args: Args) -> Result<Value, Raised> {
     let id = args.class(vm, TypeId::OBJECT)?;
     let class = vm.type_object(id);
+    if class.layout != TypeId::OBJECT {
+        return Err(vm.wrong_new(id));
+    }
     if has_more_arguments(vm, args) {
         if !class.flags.has_default_new() {
             return Err(Raised::type_error(
@@ -486,13 +489,25 @@ fn new_object(vm: &mut Vm, args: Args) -> Result<Value, Raised> {
             return Err(Raised::type_error(format!("{name}() takes no arguments")));
         }
     }
-    if class.layout != TypeId::OBJECT {
-        let (name, layout) = (&class.name, &vm.type_object(class.layout).name);
-        return Err(Raised::type_error(format!(
-            "object.__new__({name}) is not safe, use {layout}.__new__()"
-        )));
-    }
     Ok(vm.alloc_as(Instance {}, id))
+}
+
+impl Vm {
+    /// The error of `object.__new__` for a class with other parts than `object`. It names the
+    /// nearest class whose `__new__` is not written in Python.
+    #[cold]
+    fn wrong_new(&self, id: TypeId) -> Raised {
+        let layout = self.type_object(id).layout;
+        let new = self.special_of(layout, Special::New);
+        let mut nearest = id;
+        while nearest != layout && self.special_of(nearest, Special::New) != new {
+            nearest = self.type_object(nearest).base;
+        }
+        let (name, nearest) = (&self.type_object(id).name, &self.type_object(nearest).name);
+        Raised::type_error(format!(
+            "object.__new__({name}) is not safe, use {nearest}.__new__()"
+        ))
+    }
 }
 
 /// `object.__init__(self)`

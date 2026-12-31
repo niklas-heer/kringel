@@ -662,3 +662,75 @@ class A:
     __hash__ = object.__hash__
 a = A()
 print(a == a, a == 1, hash(a) == object.__hash__(a), {a: 1}[a])
+# ---
+# Nothing in the namespace holds the cell any more, but the engine still knows it.
+class A:
+    __classcell__ = [1, 2]
+    del __classcell__
+    x = [str(i) * 3 for i in range(50)]
+    y = [str(i) * 3 for i in range(50)]
+print(A.x[7], A.y[8])
+# ---
+# The namespace can lose the cell of the class around this one while its body runs.
+class A:
+    __classcell__ = [1, 2]
+    del __classcell__
+    class B:
+        x = [str(i) * 3 for i in range(50)]
+    y = [str(i) * 3 for i in range(50)]
+print(A.B.x[7], A.y[8])
+# ---
+# The iterator of `__slots__` creates a class first.
+class It:
+    def __iter__(self):
+        class Inner(int): pass
+        return iter(['a'])
+class C:
+    __slots__ = It()
+print(C.__name__)
+# ---
+# The iterator of `__slots__` creates a class first.
+class It:
+    def __iter__(self):
+        class Inner(int): pass
+        print(Inner.__name__)
+        return iter(['a', '__dict__'])
+class C:
+    __slots__ = It()
+c = C()
+c.a = 1
+c.b = 2
+print(C.__name__, C.a, c.a, c.b, c.__dict__['b'], C.__mro__)
+# ---
+class M(type):
+    def __prepare__(name, bases):
+        class Helper: pass
+        return {}
+class C(metaclass=M):
+    __slots__ = 'a',
+print(C.__name__, C.a)
+# ---
+# raises: RuntimeError
+class A:
+    def f(self):
+        class B:
+            y = __class__
+            x = super()
+A().f()
+# ---
+# raises: RuntimeError
+class A:
+    x = super
+    def g(self): return self.x()
+A().g()
+# ---
+# raises: RuntimeError
+class A:
+  def f(self):
+    class B:
+      x = super()
+A().f()
+# ---
+# raises: RuntimeError
+class A:
+    x = super()

@@ -80,11 +80,11 @@ impl Interpreter {
     }
 
     /// What `super()` needs to know about the innermost function. Returns `None` if it has no
-    /// first parameter.
+    /// first parameter. The namespace of a class body is none that a program knows.
     pub fn running_method(&self) -> Option<RunningMethod> {
         let frame = self.frames.last()?;
         let code = frame.code();
-        if code.positional == 0 {
+        if code.positional == 0 || code.locals.first().is_some_and(|name| name == ".namespace") {
             return None;
         }
         // The function starts with an instruction for each parameter that needs a cell. It

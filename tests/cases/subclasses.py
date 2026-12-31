@@ -355,3 +355,71 @@ class A:
     f = C(lambda cls: cls.__name__)
     g = S(lambda: "static")
 print(A.f(), A().f(), A.g(), A.__dict__["g"](5), A.__dict__["f"].tag)
+# ---
+# raises: TypeError
+# `object.__new__` in a class with the parts of another type.
+class A(list):
+    def __new__(cls): return list.__new__(cls)
+class B(A):
+    __new__ = object.__new__
+    def __init__(self): pass
+b = B()
+print(b)
+# ---
+# raises: TypeError
+class A(tuple):
+    def __new__(cls): return tuple.__new__(cls)
+class B(A):
+    __new__ = object.__new__
+B()
+# ---
+# raises: TypeError
+class A(int):
+    def __new__(cls): return int.__new__(cls)
+class B(A):
+    __new__ = object.__new__
+B()
+# ---
+# raises: TypeError
+class A(str):
+    def __new__(cls): return str.__new__(cls)
+class B(A):
+    __new__ = object.__new__
+B()
+# ---
+# raises: TypeError
+class A(dict):
+    def __new__(cls): return dict.__new__(cls)
+class B(A):
+    __new__ = object.__new__
+B()
+# ---
+# raises: TypeError
+class A(type):
+    def __new__(cls): return type.__new__(cls, 'x', (), {})
+class B(A):
+    __new__ = object.__new__
+B()
+# ---
+# raises: TypeError
+class A(list):
+    def __new__(cls): return list.__new__(cls)
+class B(A):
+    __new__ = object.__new__
+B(1)
+# ---
+# raises: TypeError
+class A(list):
+    def __new__(cls): return list.__new__(cls)
+class B(A): pass
+B.__new__ = object.__new__
+B()
+# ---
+# raises: TypeError
+class L(list): pass
+object.__new__(L)
+# ---
+# raises: TypeError
+class E(float): __slots__ = "a",
+class F(E): pass
+object.__new__(F)

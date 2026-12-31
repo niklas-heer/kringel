@@ -58,24 +58,6 @@ impl Vm {
                 && self.type_object(self.type_of(object)).instances.has_dict
     }
 
-    /// Returns `false` if the object cannot have attributes of its own.
-    pub fn set_own_attribute(
-        &mut self,
-        object: Value,
-        name: Symbol,
-        value: Value,
-    ) -> Result<bool, Raised> {
-        if self.type_of(object) == TypeId::FUNCTION {
-            return self
-                .set_function_attribute(object, name, value)
-                .map(|()| true);
-        }
-        if !self.has_own_attributes(object) {
-            return Ok(false);
-        }
-        self.heap.set_attr(object, &mut self.shapes, name, value)
-    }
-
     /// Returns the old value, or `None` if the object does not have the attribute.
     pub fn remove_own_attribute(
         &mut self,
@@ -175,7 +157,7 @@ impl Vm {
         object: Value,
         name: Symbol,
         owner: TypeId,
-        from_type: MaybeValue,
+        mut from_type: MaybeValue,
     ) -> Result<MaybeValue, Raised> {
         let wrapped = self.wrapped_function(object);
         if wrapped != Value::UNSET
@@ -183,12 +165,17 @@ impl Vm {
                 self.symbol_name(name),
                 "__name__" | "__qualname__" | "__doc__" | "__module__" | "__annotations__"
             )
-            && let Some(value) = self
-                .with_stack(|vm| vm.find_attr_in_registers(wrapped, name))?
-                .into_option()
         {
-            // `CPython` copies these from the function when it creates the class method.
-            return Ok(MaybeValue::some(value));
+            // `CPython` copies these from the function when it creates the class method. The
+            // method can lose its function while this runs.
+            let found = self.with_roots(&[wrapped], |vm| {
+                vm.with_stack(|vm| vm.find_attr_in_registers(wrapped, name))
+            })?;
+            if found.is_some() {
+                return Ok(found);
+            }
+            // The program can have changed the class, and then the old value can be gone.
+            from_type = self.lookup_type(owner, name)?;
         }
         if let Some(attribute) = from_type.into_option() {
             return self.bind(attribute, object, owner).map(MaybeValue::some);
@@ -433,8 +420,13 @@ impl Vm {
             self.check_class_attribute(name)?;
             return self.set_class_attribute(class, name, value);
         }
-        self.check_own_name(owner, name, Some(value))?;
-        if self.set_own_attribute(object, name, value)? {
+        if owner == TypeId::FUNCTION {
+            self.check_function_name(name, Some(value))?;
+            return self.set_function_attribute(object, name, value);
+        }
+        if self.type_object(owner).instances.has_dict
+            && self.heap.set_attr(object, &mut self.shapes, name, value)?
+        {
             return Ok(());
         }
         Err(self.no_change(object, name, attribute.is_some()))
@@ -465,7 +457,9 @@ impl Vm {
         {
             return self.write_descriptor(attribute, object, None);
         }
-        self.check_own_name(owner, name, None)?;
+        if owner == TypeId::FUNCTION {
+            self.check_function_name(name, None)?;
+        }
         let is_removed = match class {
             Some(class) => self.remove_class_attribute(class, name).is_some(),
             None => self.remove_own_attribute(object, name)?.is_some(),
@@ -510,31 +504,14 @@ impl Vm {
 
     /// Returns an error for the attributes of functions that `CPython` has and the engine does
     /// not. Without this, they would become ordinary attributes.
-    fn check_own_name(
-        &self,
-        owner: TypeId,
-        name: Symbol,
-        value: Option<Value>,
-    ) -> Result<(), Raised> {
-        let name = self.symbol_name(name);
-        Err(match (owner, name) {
-            (TypeId::FUNCTION, "__code__") => {
-                Raised::type_error("__code__ must be set to a code object")
-            }
-            (TypeId::FUNCTION, "__globals__" | "__builtins__") => {
-                Raised::attribute_error("readonly attribute")
-            }
-            (TypeId::FUNCTION, "__type_params__")
-                if value.is_none_or(|value| self.tuple(value).is_none()) =>
-            {
+    fn check_function_name(&self, name: Symbol, value: Option<Value>) -> Result<(), Raised> {
+        Err(match self.symbol_name(name) {
+            "__code__" => Raised::type_error("__code__ must be set to a code object"),
+            "__globals__" | "__builtins__" => Raised::attribute_error("readonly attribute"),
+            "__type_params__" if value.is_none_or(|value| self.tuple(value).is_none()) => {
                 Raised::type_error("__type_params__ must be set to a tuple")
             }
-            (TypeId::FUNCTION, "__type_params__") => {
-                Raised::not_supported("changing '__type_params__' of a function")
-            }
-            (TypeId::BUILT_IN_FUNCTION | TypeId::BUILT_IN_METHOD, "__module__") => {
-                Raised::not_supported("changing '__module__' of a built-in function")
-            }
+            "__type_params__" => Raised::not_supported("changing '__type_params__' of a function"),
             _ => return Ok(()),
         })
     }
@@ -626,8 +603,12 @@ impl Vm {
     #[cold]
     fn no_change(&self, object: Value, name: Symbol, exists: bool) -> Raised {
         let text = self.symbol_name(name);
-        let bases = &self.type_object(self.type_of(object)).mro;
-        let missing = bases
+        let class = self.type_object(self.type_of(object));
+        if class.instances.has_dict {
+            return Raised::not_supported(&format!("a new attribute of a '{}' object", class.name));
+        }
+        let missing = class
+            .mro
             .iter()
             .find(|&&id| is_built_in(id) && is_missing(id, text));
         let Some(&owner) = missing else {
