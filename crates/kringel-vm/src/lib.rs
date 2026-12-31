@@ -19,8 +19,12 @@ use interpreter::{Interpreter, Options};
 
 /// Runs programs, one after another.
 ///
-/// Programs in one engine see the same global names. Several engines share
-/// nothing. An engine can move to another thread, but only one thread can use it
+/// Programs in one engine see the same global names. There is one limit: Kringel
+/// does not have all built-in functions yet, and the compiler rejects a program
+/// that reads a missing one, such as `len`, without assigning it. So a program
+/// cannot read a `len` that only an earlier program defined.
+///
+/// Several engines share nothing. An engine can move to another thread, but only one thread can use it
 /// at a time.
 pub struct Engine(Interpreter);
 
@@ -38,13 +42,18 @@ impl Engine {
     /// Runs a program to its end.
     ///
     /// The engine can run other programs afterwards, even after an error. The
-    /// global names keep their values.
+    /// global names keep their values. Each call loads the program again and keeps
+    /// it until the engine is dropped, so the memory use grows with every call.
     ///
     /// # Errors
     ///
     /// Returns [`RunError::Python`] if the program raises an exception, and
     /// [`RunError::Stopped`] after a request to stop. A request from before the
-    /// call counts too. It ends when this returns [`RunError::Stopped`].
+    /// call counts too. One that comes at the very end also gives
+    /// [`RunError::Stopped`], although the program has done everything by then.
+    ///
+    /// If there is an exception and a request, this returns the exception. In every
+    /// case the request is used up and does not stop the next program.
     pub fn run(&mut self, program: &VerifiedProgram) -> Result<(), RunError> {
         self.0.run(program)
     }
@@ -95,8 +104,11 @@ impl EngineBuilder {
 pub struct StopHandle(Arc<Interrupt>);
 
 impl StopHandle {
-    /// Makes [`Engine::run`] return [`RunError::Stopped`] soon. If no program is
-    /// running, this stops the next one.
+    /// Makes [`Engine::run`] return [`RunError::Stopped`] soon. A single long
+    /// operation, such as a huge power, finishes first.
+    ///
+    /// If no program is running, this stops the next one. So a request that comes
+    /// just after [`Engine::run`] has returned can stop the next run.
     pub fn stop(&self) {
         self.0.request_stop();
     }

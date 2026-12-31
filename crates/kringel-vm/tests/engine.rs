@@ -13,7 +13,7 @@ mod programs;
 
 use std::io::{self, Write};
 use std::panic::{self, AssertUnwindSafe};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -654,6 +654,51 @@ fn stop_before_run() {
         assert_eq!(engine.run(program), Ok(()));
         assert_eq!(output.take(), expected);
     }
+}
+
+/// Requests a stop in each write, and fails if there is an error.
+struct StoppingWriter {
+    handle: Arc<OnceLock<StopHandle>>,
+    error: MakeError,
+}
+
+impl Write for StoppingWriter {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.handle.get().unwrap().stop();
+        (self.error)().map_or(Ok(bytes.len()), Err)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Returns the error of a program whose last action requests a stop. Then it runs
+/// another program, which must not notice.
+fn stop_in_the_last_print(error: MakeError) -> RunError {
+    let handle = Arc::new(OnceLock::new());
+    let output = StoppingWriter {
+        handle: Arc::clone(&handle),
+        error,
+    };
+    let mut engine = Engine::builder().output(output).build();
+    handle.set(engine.stop_handle()).unwrap();
+    let error = engine.run(&print_after(vec![], 0, vec![])).unwrap_err();
+    assert_eq!(engine.run(&set_global(5)), Ok(()));
+    error
+}
+
+#[test]
+fn a_stop_at_the_end_does_not_reach_the_next_program() {
+    assert_eq!(stop_in_the_last_print(|| None), RunError::Stopped);
+}
+
+/// The error came first, so the host gets the error.
+#[test]
+fn an_error_uses_up_the_stop_request() {
+    let error = stop_in_the_last_print(|| Some(io::Error::from_raw_os_error(28)));
+    let error = python_error(Err(error));
+    assert_eq!(error.kind, ErrorKind::OSError);
 }
 
 #[test]

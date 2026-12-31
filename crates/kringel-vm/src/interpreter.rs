@@ -230,16 +230,28 @@ impl Interpreter {
         if self.take_stop_request() {
             return Err(RunError::Stopped);
         }
-        self.start(program).map_err(|raised| {
+        let started = self.start(program).map_err(|raised| {
             RunError::Python(PythonError {
                 kind: raised.kind,
                 message: raised.message,
                 traceback: Vec::new(),
             })
-        })?;
-        let result = self.execute();
+        });
+        let result = started.and_then(|()| self.execute());
         self.frames.clear();
-        result
+        self.finish(result)
+    }
+
+    /// Ends a run: uses up a stop request, so that it cannot stop the next program.
+    ///
+    /// The main loop does not notice a request that comes after its last check. An
+    /// exception wins over the request, because its details would be lost.
+    fn finish(&self, result: Result<(), RunError>) -> Result<(), RunError> {
+        let must_stop = self.take_stop_request();
+        match result {
+            Ok(()) if must_stop => Err(RunError::Stopped),
+            other => other,
+        }
     }
 
     fn take_stop_request(&self) -> bool {
@@ -1148,11 +1160,36 @@ mod tests {
         let fail = vec![abc(Op::Return, 0, 0, 0)];
         let functions = vec![module(1, main), function("f", 0, &[], 1, fail)];
         interpreter.start(&program(&[], vec![], functions)).unwrap();
-        assert!(interpreter.execute().is_err());
+        let result = interpreter.execute();
+        let Err(RunError::Python(error)) = result else {
+            panic!("unexpected {result:?}");
+        };
+        let functions: Vec<_> = error
+            .traceback
+            .iter()
+            .map(|entry| &entry.function)
+            .collect();
+        assert_eq!(functions, ["<module>", "f"]);
         assert_eq!(interpreter.frames.len(), 1);
 
         assert_eq!(interpreter.execute(), Ok(()));
         assert_eq!(output.take(), big_loop_output(3));
+    }
+
+    /// This is what happens when a request comes during a long operation at the
+    /// end of the program.
+    #[test]
+    fn a_stop_request_after_the_last_check_counts_for_the_same_program() {
+        let (mut interpreter, output) = interpreter(false);
+        interpreter.start(&fib(5)).unwrap();
+        let result = interpreter.execute();
+        assert_eq!(result, Ok(()));
+        interpreter.interrupt.request_stop();
+        assert_eq!(interpreter.finish(result), Err(RunError::Stopped));
+        assert_eq!(output.take(), "5\n");
+
+        assert_eq!(interpreter.run(&fib(5)), Ok(()));
+        assert_eq!(output.take(), "5\n");
     }
 
     #[test]

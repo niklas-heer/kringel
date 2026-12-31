@@ -85,3 +85,18 @@ fn write_error(error: &io::Error) -> Raised {
     }
     Raised::new(kind, message)
 }
+
+#[cfg(test)]
+mod tests {
+    use kringel_bytecode::is_missing_built_in;
+
+    use super::BUILT_INS;
+
+    /// The compiler would reject such a name, although the engine has it.
+    #[test]
+    fn no_built_in_is_also_listed_as_missing() {
+        for function in BUILT_INS {
+            assert!(!is_missing_built_in(function.name), "{}", function.name);
+        }
+    }
+}
