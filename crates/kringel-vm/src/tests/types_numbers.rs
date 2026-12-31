@@ -85,10 +85,10 @@ fn numbers_that_are_too_large_raise_at_once() {
         (int(1), Operator::LShift, two_pow_40),
         (int(1), Operator::LShift, trillion),
         (int(-3), Operator::LShift, large),
-        (large, Operator::LShift, int(1 << 33)),
+        (large, Operator::LShift, int(1 << 30)),
         (int(10), Operator::Pow, int(1_000_000_000)),
         (int(10), Operator::Pow, int(10_000_000_000)),
-        (int(2), Operator::Pow, int(1 << 33)),
+        (int(2), Operator::Pow, int(1 << 30)),
         (int(-6), Operator::Pow, large),
         (large, Operator::Pow, large),
         (data, Operator::Mul, trillion),
@@ -283,5 +283,54 @@ fn operators_of_subclasses_give_built_in_types() {
     ];
     for (result, expected) in results {
         assert_eq!(vm.heap.type_of(result.unwrap()), expected);
+    }
+}
+
+/// Large numbers and long texts take seconds or minutes, and a time limit must work there.
+#[test]
+fn a_stop_request_ends_long_calculations() {
+    let (mut vm, _) = new_vm(false);
+    let mut random = Random(9);
+    // The pieces are small in tests, so both are large numbers.
+    let [long, short] = [700, 350].map(|count| big(&vm, &random.digits(count)));
+    let data = bytes(&vm, &b"ab".repeat(50));
+    let part = bytes(&vm, b"b");
+    let half = int(-200);
+    let binary = [
+        Operator::Mul,
+        Operator::TrueDiv,
+        Operator::FloorDiv,
+        Operator::Mod,
+        Operator::Pow,
+    ];
+    let methods: [(&str, Value, Vec<Value>); 7] = [
+        ("__divmod__", long, vec![short]),
+        ("__round__", long, vec![half]),
+        ("__pow__", int(3), vec![int(100), int(7)]),
+        ("__pow__", int(3), vec![int(-1), short]),
+        ("find", data, vec![part]),
+        ("split", data, vec![part]),
+        ("replace", data, vec![part, data]),
+    ];
+    for is_stopped in [false, true] {
+        for op in binary {
+            let right = if op == Operator::Pow { int(4) } else { short };
+            if is_stopped {
+                vm.interrupt().request_stop();
+            }
+            let result = vm.binary(op, long, right);
+            assert_eq!(result == Err(Raised::Stopped), is_stopped, "{op:?}");
+            assert_eq!(vm.take_stop_request(), is_stopped);
+        }
+        for (name, receiver, arguments) in &methods {
+            let method = vm.intern(name);
+            let method = vm.get_attr(*receiver, method).unwrap();
+            if is_stopped {
+                vm.interrupt().request_stop();
+            }
+            let result = vm.call(method, arguments);
+            assert_eq!(result == Err(Raised::Stopped), is_stopped, "{name}");
+            assert_eq!(vm.take_stop_request(), is_stopped);
+        }
     }
 }

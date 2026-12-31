@@ -9,6 +9,8 @@
     reason = "the i128 results of two i64 operands cannot overflow, and big integers grow"
 )]
 
+mod large;
+
 use std::borrow::Cow;
 use std::cmp::Ordering;
 
@@ -26,12 +28,13 @@ use crate::vm::Vm;
 /// `CPython` refuses to read longer numbers, because that takes too long.
 const MAX_STRING_DIGITS: usize = 4300;
 
-/// The largest result of `*`, `<<` and `**`, in bits. That is 1 GiB.
-const MAX_BITS: u64 = 1 << 33;
+/// The largest result of `*`, `<<` and `**`, in bits. That is 128 MiB. `num-bigint` ends the
+/// process if there is not enough memory, so a program must not get close to that.
+const MAX_BITS: u64 = 1 << 30;
 
-/// The largest power that needs real multiplications, in bits. Nothing can stop a single
-/// multiplication, and the last one takes some seconds at this size. A power of two is only
-/// a shift, so it can have [`MAX_BITS`].
+/// The largest power that needs real multiplications, in bits. A request to stop ends them,
+/// but without one they take minutes at this size. A power of two is only a shift, so it can
+/// have [`MAX_BITS`].
 const MAX_POWER_BITS: u64 = 1 << 29;
 
 impl<'heap> IntRef<'heap> {
@@ -210,14 +213,25 @@ pub fn int_slot(vm: &Vm, op: BinaryOp, left: Value, right: Value) -> Result<Mayb
         BinaryOp::Sub => left.calculate(right, |a, b| a - b, |a, b| a - b),
         BinaryOp::Mul => {
             // The product has this many bits, or one less.
-            check_size(left.bits().saturating_add(right.bits()), MAX_BITS)?;
-            left.calculate(right, |a, b| a * b, |a, b| a * b)
+            let bits = left.bits().saturating_add(right.bits());
+            check_size(bits, MAX_BITS)?;
+            if bits > large::PIECE_BITS {
+                Number::Big(multiply_big(vm, &left.to_big(), &right.to_big())?)
+            } else {
+                left.calculate(right, |a, b| a * b, |a, b| a * b)
+            }
         }
         BinaryOp::TrueDiv => {
-            let quotient = divide(left, right)?;
+            let quotient = divide(vm, left, right)?;
             return Ok(MaybeValue::some(Value::float(quotient)));
         }
         BinaryOp::FloorDiv if right.is_zero() => return Err(division_by_zero(NO_QUOTIENT)),
+        BinaryOp::FloorDiv | BinaryOp::Mod
+            if left.bits() > large::DIVISION_BITS && !right.is_zero() =>
+        {
+            let (quotient, rest) = divide_big(vm, &left.to_big(), &right.to_big())?;
+            Number::Big(if op == BinaryOp::Mod { rest } else { quotient })
+        }
         BinaryOp::FloorDiv => left.calculate(
             right,
             |a, b| floor_divide(a, b).0,
@@ -270,7 +284,12 @@ pub fn divide_with_rest(
         let (quotient, rest) = floor_divide(left.into(), right.into());
         (Number::Small(quotient), Number::Small(rest))
     } else {
-        let (quotient, rest) = floor_divide_big(&left.to_big(), &right.to_big());
+        let (left, right) = (left.to_big(), right.to_big());
+        let (quotient, rest) = if left.bits() > large::DIVISION_BITS {
+            divide_big(vm, &left, &right)?
+        } else {
+            floor_divide_big(&left, &right)
+        };
         (Number::Big(quotient), Number::Big(rest))
     };
     Ok([quotient.store(&vm.heap), rest.store(&vm.heap)])
@@ -290,11 +309,16 @@ const fn floor_divide(left: i128, right: i128) -> (i128, i128) {
     }
 }
 
-/// Like [`floor_divide`], for big integers.
+/// Like [`floor_divide`], for big integers that are not too large. Others need
+/// [`divide_big`].
 fn floor_divide_big(left: &BigInt, right: &BigInt) -> (BigInt, BigInt) {
     let quotient = left / right;
     // This is faster than a second division.
     let remainder = left - &quotient * right;
+    round_down(quotient, remainder, right)
+}
+
+fn round_down(quotient: BigInt, remainder: BigInt, right: &BigInt) -> (BigInt, BigInt) {
     if remainder.sign() != Sign::NoSign && remainder.sign() != right.sign() {
         (quotient - 1, remainder + right)
     } else {
@@ -302,8 +326,28 @@ fn floor_divide_big(left: &BigInt, right: &BigInt) -> (BigInt, BigInt) {
     }
 }
 
+/// Like [`floor_divide_big`], but a request to stop ends it.
+fn divide_big(vm: &Vm, left: &BigInt, right: &BigInt) -> Result<(BigInt, BigInt), Raised> {
+    if left.bits() <= large::DIVISION_BITS {
+        return Ok(floor_divide_big(left, right));
+    }
+    let (quotient, remainder) = large::divide(vm, left.magnitude(), right.magnitude())?;
+    let quotient = BigInt::from_biguint(left.sign() * right.sign(), quotient);
+    let remainder = BigInt::from_biguint(left.sign(), remainder);
+    Ok(round_down(quotient, remainder, right))
+}
+
+/// `left * right`, which a request to stop ends.
+fn multiply_big(vm: &Vm, left: &BigInt, right: &BigInt) -> Result<BigInt, Raised> {
+    if left.bits().max(right.bits()) <= large::PIECE_BITS {
+        return Ok(left * right);
+    }
+    let product = large::multiply(vm, left.magnitude(), right.magnitude())?;
+    Ok(BigInt::from_biguint(left.sign() * right.sign(), product))
+}
+
 /// `left / right`, rounded once. Both numbers can be too large for a float.
-fn divide(left: IntRef<'_>, right: IntRef<'_>) -> Result<f64, Raised> {
+fn divide(vm: &Vm, left: IntRef<'_>, right: IntRef<'_>) -> Result<f64, Raised> {
     /// A float has room for 53 bits.
     const EXACT_BITS: u64 = 53;
 
@@ -328,9 +372,9 @@ fn divide(left: IntRef<'_>, right: IntRef<'_>) -> Result<f64, Raised> {
         if left.bits() == 0 || distance > 2 * MAX_FLOAT_BITS {
             return Ok(if is_negative { -0.0 } else { 0.0 });
         }
-        divide_magnitudes(&(left << distance), right)
+        divide_magnitudes(vm, &(left << distance), right)?
     } else {
-        divide_magnitudes(left, &(right << distance))
+        divide_magnitudes(vm, left, &(right << distance))?
     };
     let float = round_to_float(quotient, has_rest, -shift).ok_or_else(|| {
         let message = "integer division result too large for a float";
@@ -344,10 +388,16 @@ fn divide(left: IntRef<'_>, right: IntRef<'_>) -> Result<f64, Raised> {
 const MAX_FLOAT_BITS: u64 = 1100;
 
 /// The quotient, which must fit, and whether something is left.
-fn divide_magnitudes(left: &BigUint, right: &BigUint) -> (u128, bool) {
-    let quotient = left / right;
-    let has_rest = &quotient * right != *left;
-    (u128::try_from(quotient).unwrap_or_default(), has_rest)
+fn divide_magnitudes(vm: &Vm, left: &BigUint, right: &BigUint) -> Result<(u128, bool), Raised> {
+    let (quotient, has_rest) = if left.bits() > large::DIVISION_BITS {
+        let (quotient, rest) = large::divide(vm, left, right)?;
+        (quotient, rest != BigUint::ZERO)
+    } else {
+        let quotient = left / right;
+        let has_rest = &quotient * right != *left;
+        (quotient, has_rest)
+    };
+    Ok((u128::try_from(quotient).unwrap_or_default(), has_rest))
 }
 
 /// The float nearest to `number * 2^exponent`, and an even one in the middle. `has_rest`
@@ -454,9 +504,18 @@ fn power(vm: &Vm, base: IntRef<'_>, exponent: IntRef<'_>) -> Result<Number, Rais
         check_size(bits.saturating_add(shift), MAX_BITS)?;
         for bit in (0..exponent.bit_width()).rev() {
             vm.check_stop()?;
-            result = &result * &result;
+            let is_large = result.bits() > large::PIECE_BITS / 2;
+            result = if is_large {
+                large::multiply(vm, &result, &result)?
+            } else {
+                &result * &result
+            };
             if exponent >> bit & 1 == 1 {
-                result *= &odd;
+                if is_large {
+                    result = large::multiply(vm, &result, &odd)?;
+                } else {
+                    result *= &odd;
+                }
             }
         }
     }
@@ -477,15 +536,25 @@ pub fn power_modulo(
     }
     let signed = modulus.to_big();
     let modulus = BigInt::from(signed.magnitude().clone());
-    let mut base = floor_divide_big(&base.to_big(), &modulus).1;
+    let mut base = divide_big(vm, &base.to_big(), &modulus)?.1;
     if exponent.is_negative() && modulus != BigInt::from(1) {
         base = inverse(vm, &base, &modulus)?
             .ok_or_else(|| Raised::value_error("base is not invertible for the given modulus"))?;
     }
     let exponent = exponent.to_big();
     let mut result = BigInt::from(1) % &modulus;
+    let is_large = modulus.bits() > large::DIVISION_BITS / 2;
     for bit in (0..exponent.bits()).rev() {
         vm.check_stop()?;
+        if is_large {
+            let square = multiply_big(vm, &result, &result)?;
+            result = divide_big(vm, &square, &modulus)?.1;
+            if exponent.magnitude().bit(bit) {
+                let product = multiply_big(vm, &result, &base)?;
+                result = divide_big(vm, &product, &modulus)?.1;
+            }
+            continue;
+        }
         result = &result * &result % &modulus;
         if exponent.magnitude().bit(bit) {
             result = result * &base % &modulus;
@@ -503,13 +572,15 @@ fn inverse(vm: &Vm, number: &BigInt, modulus: &BigInt) -> Result<Option<BigInt>,
     let (mut old_factor, mut factor) = (BigInt::ZERO, BigInt::from(1));
     while rest.sign() != Sign::NoSign {
         vm.check_stop()?;
-        let (quotient, next) = floor_divide_big(&old_rest, &rest);
+        let (quotient, next) = divide_big(vm, &old_rest, &rest)?;
         old_rest = std::mem::replace(&mut rest, next);
-        let next = &old_factor - quotient * &factor;
+        let next = &old_factor - multiply_big(vm, &quotient, &factor)?;
         old_factor = std::mem::replace(&mut factor, next);
     }
-    let is_found = old_rest == BigInt::from(1);
-    Ok(is_found.then(|| floor_divide_big(&old_factor, modulus).1))
+    if old_rest != BigInt::from(1) {
+        return Ok(None);
+    }
+    Ok(Some(divide_big(vm, &old_factor, modulus)?.1))
 }
 
 /// Rounds to a multiple of `10^digits`, and to an even one in the middle. `has_rest` means
@@ -529,13 +600,13 @@ pub fn round_to_tens(
         Number::Small(unit) => unit.into(),
         Number::Big(unit) => unit,
     };
-    let (quotient, rest) = floor_divide_big(number, &unit);
+    let (quotient, rest) = divide_big(vm, number, &unit)?;
     let rounds_up = match (&rest * 2_u32).cmp(&unit) {
         Ordering::Less => false,
         Ordering::Equal => has_rest || quotient.bit(0),
         Ordering::Greater => true,
     };
-    Ok((quotient + u32::from(rounds_up)) * unit)
+    multiply_big(vm, &(quotient + u32::from(rounds_up)), &unit)
 }
 
 /// Evaluates `-value`.
@@ -830,7 +901,7 @@ mod tests {
             ("-1", ODD, "-1"),
             ("-1", "4294967296", "1"),
             ("-1", "4294967297", "-1"),
-            ("2", "8589934592", "MemoryError: "),
+            ("2", "1073741824", "MemoryError: "),
             ("-2", TWO_POW_100, "MemoryError: "),
             (TWO_POW_100, ODD, "MemoryError: "),
             // The real multiplications have a lower limit.
@@ -843,6 +914,23 @@ mod tests {
                 expected,
                 "{base} ** {exponent}"
             );
+        }
+    }
+
+    /// The signs of large numbers, which `large` does not know.
+    #[test]
+    fn large_numbers_have_the_signs_of_small_ones() {
+        let vm = Sandbox::new().vm;
+        let factor = BigInt::from(1) << (3 * large::PIECE_BITS);
+        for left in [-7, 7, -6, 6, 0] {
+            for right in [-3, 3, -2, 2] {
+                let quotient = BigInt::from(left).checked_div(&right.into());
+                let quotient = quotient.unwrap() - i32::from(left % right != 0 && left * right < 0);
+                let rest = (left - i32::try_from(&quotient * right).unwrap()) * &factor;
+                let (left, right) = (left * &factor, right * &factor);
+                assert_eq!(divide_big(&vm, &left, &right), Ok((quotient, rest)));
+                assert_eq!(multiply_big(&vm, &left, &right), Ok(&left * &right));
+            }
         }
     }
 
