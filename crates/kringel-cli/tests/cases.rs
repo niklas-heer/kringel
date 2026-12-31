@@ -10,8 +10,12 @@
 //! - `# raises: TypeError`: the program ends with this error. Without the line, an error in
 //!   `CPython` counts as a mistake in the program, such as a misspelled name.
 //! - `# type only`: the message of the error can be different.
-//! - `# waits for: name`: Kringel does not support something yet. The program must fail
-//!   with the message `name is not supported yet`, so nobody can forget to remove the line.
+//! - `# waits for: name`: Kringel does not support something yet. The program can stop with
+//!   the message `name is not supported yet`, if its output until then is right.
+//!
+//! Several tasks add features at the same time, so a program with `# waits for:` can also
+//! stop at another missing feature, or work already. With `KRINGEL_STRICT_WAITS=1`, the test
+//! fails for each of these lines that is outdated, and shows what to change.
 //!
 //! A program must print something or end with an error. Otherwise it checks nothing.
 //!
@@ -30,9 +34,9 @@ use std::panic::{self, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::mpsc::{self, RecvTimeoutError};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
-use std::{fs, process, thread};
+use std::{env, fs, process, thread};
 
 use kringel::{CompileErrorKind, Engine, ErrorKind, RunError};
 
@@ -42,6 +46,10 @@ const SEPARATOR: &str = "# ---";
 
 /// How long one program can run. `scripts/run_cases.py` has the same limit.
 const TIME_LIMIT: Duration = Duration::from_secs(10);
+
+/// Whether a `# waits for:` line must name exactly what is missing.
+static STRICT_WAITS: LazyLock<bool> =
+    LazyLock::new(|| env::var("KRINGEL_STRICT_WAITS").is_ok_and(|value| value == "1"));
 
 /// The end of every message about something that Kringel does not support yet.
 const UNSUPPORTED: &str = " is not supported yet";
@@ -295,15 +303,15 @@ fn check_unsupported(case: &Case, expected: &Outcome, actual: &Outcome) -> Resul
              the comments."
         ));
     };
-    if waits_for != name {
-        return Err(format!(
-            "The program waits for `{waits_for}`, but Kringel stops because of `{name}`."
-        ));
-    }
     if !expected.output.starts_with(&actual.output) {
         return Err(format!(
             "The output is wrong before Kringel stops because of `{name}`.\n{}",
             show_both(expected, actual)
+        ));
+    }
+    if *STRICT_WAITS && waits_for != name {
+        return Err(format!(
+            "The line `# waits for: {waits_for}` is outdated. Kringel stops because of `{name}`."
         ));
     }
     Ok(())
@@ -326,21 +334,20 @@ fn compare(case: &Case, expected: &Outcome, collect_always: bool) -> Result<(), 
         Ok(Run::TimeLimit) => return Err(format!("Kringel did not end within {TIME_LIMIT:?}.")),
         Err(_) => return Err("Kringel panicked.".to_owned()),
     };
-    if let Some(feature) = &case.waits_for {
-        return Err(format!(
-            "This does not wait for `{feature}` any more, so remove that line.\n{}",
-            show_both(expected, &actual)
-        ));
-    }
     let is_same_error = if case.type_only {
         actual.error_type() == expected.error_type()
     } else {
         actual.error == expected.error
     };
-    if is_same_error && actual.output == expected.output {
-        return Ok(());
+    if !is_same_error || actual.output != expected.output {
+        return Err(show_both(expected, &actual));
     }
-    Err(show_both(expected, &actual))
+    match &case.waits_for {
+        Some(feature) if *STRICT_WAITS => Err(format!(
+            "The line `# waits for: {feature}` is outdated. The program works, so remove the line."
+        )),
+        _ => Ok(()),
+    }
 }
 
 fn check(case: &Case, expected: &Outcome) -> Result<(), String> {
