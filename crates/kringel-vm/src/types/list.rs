@@ -315,11 +315,11 @@ pub fn binary(
     left: Value,
     right: Value,
 ) -> Result<Option<Value>, Raised> {
-    let is_own = |value| vm.heap.get::<List>(value).is_some();
-    let is_int = |value| vm.as_int(value).is_some();
+    let is_own = |vm: &Vm, value| vm.heap.get::<List>(value).is_some();
     let is_known = match op {
-        Operator::Add => is_own(left) && is_own(right),
-        Operator::Mul => is_own(left) && is_int(right) || is_int(left) && is_own(right),
+        Operator::Add => is_own(vm, left) && is_own(vm, right),
+        Operator::Mul if is_own(vm, left) => vm.repeat_count(right)?.is_some(),
+        Operator::Mul if is_own(vm, right) => vm.repeat_count(left)?.is_some(),
         _ => false,
     };
     if !is_known {
@@ -330,12 +330,17 @@ pub fn binary(
 
 /// Changes the list itself, for `+=` and `*=`.
 pub fn in_place(
-    _vm: &mut Vm,
+    vm: &mut Vm,
     op: Operator,
     _list: Value,
-    _other: Value,
+    other: Value,
 ) -> Result<Option<Value>, Raised> {
-    if !matches!(op, Operator::Add | Operator::Mul) {
+    let is_known = match op {
+        Operator::Add => true,
+        Operator::Mul => vm.repeat_count(other)?.is_some(),
+        _ => false,
+    };
+    if !is_known {
         return Ok(None);
     }
     Err(Raised::not_supported("changing a 'list' with an operator"))

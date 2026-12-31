@@ -10,7 +10,7 @@ use super::*;
 use crate::builtins::BUILT_INS;
 use crate::heap::{Bytes, Float, Set};
 use crate::types::testing::cpython;
-use crate::types::{Comparison, dict, list as lists, set, slice};
+use crate::types::{Comparison, Operator, dict, list as lists, set, slice};
 
 /// A value that both Python and this engine can create.
 #[derive(Debug, Clone)]
@@ -929,4 +929,34 @@ fn methods_of_collections() {
     assert_eq!(dict::remove(&mut vm, table, int(1)), Ok(None));
     let result = vm.delete_item(table, int(1)).map(|()| Value::NONE);
     assert_eq!(show(&mut vm, result), "KeyError: 1");
+}
+
+/// A `TypeError` would be wrong while the types cannot repeat their items.
+#[test]
+fn every_kind_of_integer_can_repeat_a_sequence() {
+    let (mut vm, _) = new_vm(false);
+    let index = method(&vm, native!("__index__", ANY, |_, _| Ok(int(2))));
+    let index = object(&mut vm, &[("__index__", index)]);
+    let data = Bytes {
+        data: Box::from(*b"ab"),
+    };
+    let (word, data) = (text(&vm, "ab"), vm.heap.alloc(data));
+    let pair = vm.heap.alloc_tuple(&[int(1), int(2)]).unwrap();
+    let items = list(&vm, vec![int(1)]);
+    for sequence in [word, data, pair, items] {
+        for (left, right) in [(sequence, index), (index, sequence), (sequence, int(2))] {
+            let result = vm.binary(Operator::Mul, left, right);
+            assert!(show(&mut vm, result).starts_with("NotImplementedError: "));
+        }
+        let result = vm.binary(Operator::Mul, sequence, Value::NONE);
+        assert_eq!(
+            show(&mut vm, result),
+            "TypeError: can't multiply sequence by non-int of type 'NoneType'"
+        );
+        let result = vm.in_place(Operator::Mul, sequence, Value::NONE);
+        assert_eq!(
+            show(&mut vm, result),
+            "TypeError: can't multiply sequence by non-int of type 'NoneType'"
+        );
+    }
 }

@@ -136,12 +136,12 @@ pub fn binary(
     left: Value,
     right: Value,
 ) -> Result<Option<Value>, Raised> {
-    let is_str = |value| vm.heap.str(value).is_some();
-    let is_int = |value| vm.as_int(value).is_some();
+    let is_str = |vm: &Vm, value| vm.heap.str(value).is_some();
     let is_known = match op {
-        Operator::Add => is_str(left) && is_str(right),
-        Operator::Mul => is_str(left) && is_int(right) || is_int(left) && is_str(right),
-        Operator::Mod => is_str(left),
+        Operator::Add => is_str(vm, left) && is_str(vm, right),
+        Operator::Mul if is_str(vm, left) => vm.repeat_count(right)?.is_some(),
+        Operator::Mul if is_str(vm, right) => vm.repeat_count(left)?.is_some(),
+        Operator::Mod => is_str(vm, left),
         _ => false,
     };
     if !is_known {
