@@ -1165,3 +1165,27 @@ x *= [1]
 # raises: TypeError
 x = None
 x *= [1]
+# ---
+# raises: TypeError
+x = {1}
+x *= [1]
+# ---
+# raises: TypeError
+x = frozenset()
+x *= [1]
+# ---
+# raises: TypeError
+x = {}.keys()
+x *= [1]
+# ---
+# raises: TypeError
+x = {}.values()
+x *= [1]
+# ---
+# raises: TypeError
+x = {}.items()
+x *= [1]
+# ---
+# raises: TypeError
+x = type(1).__dict__
+x *= [1]

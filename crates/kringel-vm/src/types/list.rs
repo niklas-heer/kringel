@@ -656,6 +656,8 @@ fn are_equal(vm: &Vm, left: Value, right: Value) -> Option<bool> {
 /// Compares two lists or two tuples: the first items that differ decide.
 ///
 /// The comparison of two items can change a list, so this reads each item again.
+///
+/// **A collection can happen inside.** `left` and `right` must be roots.
 pub fn compare_items(
     vm: &mut Vm,
     op: Comparison,
@@ -688,6 +690,8 @@ pub fn compare_items(
                 }
             };
         }
+        // The next items are read after this, so they need no roots.
+        vm.maybe_collect();
         index = index.saturating_add(1);
     }
     let order = items(vm, left).len().cmp(&items(vm, right).len());
@@ -724,6 +728,8 @@ fn contains_text(vm: &Vm, items: &[Value], item: Value) -> Option<bool> {
 }
 
 /// `item in container` for a list or a tuple.
+///
+/// **A collection can happen inside.** `container` and `item` must be roots.
 #[inline(never)]
 pub fn contains_item(
     vm: &mut Vm,
@@ -736,6 +742,8 @@ pub fn contains_item(
 
 /// Returns the position of the first item in `range` that is equal to `item`. The range can
 /// end after the last item.
+///
+/// **A collection can happen inside.** `container` and `item` must be roots.
 fn find(
     vm: &mut Vm,
     container: Value,
@@ -749,6 +757,7 @@ fn find(
     let mut index = range.start;
     loop {
         vm.check_stop()?;
+        vm.maybe_collect();
         // The last comparison can have changed a list, so this gets its items again.
         let all = items(vm, container);
         let part = all.get(index..range.end.min(all.len())).unwrap_or_default();
@@ -1051,8 +1060,11 @@ fn set_slice(vm: &mut Vm, list: Value, key: Value, iterable: Value) -> Result<()
     Ok(())
 }
 
-/// The items to put into a slice. This is a copy, so `x[::-1] = x` works. No collection
-/// happens inside.
+/// The items to put into a slice. This is a copy, so `x[::-1] = x` works.
+///
+/// **A collection can happen inside.** Values that only a Rust variable holds are lost after
+/// this, also those that the caller still needs. `iterable` must be a root. Only Rust holds
+/// the items of the result, so put them into a list before the next collection.
 fn read_new_items(vm: &mut Vm, iterable: Value) -> Result<Vec<Value>, Raised> {
     if let Some(items) = exact_items(vm, iterable) {
         return joined(vm, items, &[]);

@@ -392,7 +392,8 @@ pub fn compare(
     // `CPython` compares two tuples as well.
     let (left, right) = (parts(vm, left)?, parts(vm, right)?);
     let (left, right) = (vm.heap.alloc_tuple(&left)?, vm.heap.alloc_tuple(&right)?);
-    tuple::compare(vm, op, left, right)
+    // No one else has the tuples, and a collection can happen between two parts.
+    vm.with_roots(&[left, right], |vm| tuple::compare(vm, op, left, right))
 }
 
 fn parts(vm: &Vm, slice: Value) -> Result<[Value; 3], Raised> {

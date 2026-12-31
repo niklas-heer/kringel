@@ -140,6 +140,22 @@ print(x[1:2], x[::], x["a":], x[1:2, 3], x[...])
 x[1:2] = 5
 del x[::3]
 # ---
+# `__eq__` of the parts of a slice creates objects while the slices are compared.
+class Part:
+    def __init__(self, name):
+        self.name = name
+
+    def __eq__(self, other):
+        for number in range(10):
+            new = (number, [number], self.name + "x")
+        print(self.name, other.name)
+        return True
+
+
+x = slice(Part("a"), Part("b"), Part("c"))
+y = slice(Part("d"), Part("e"), Part("f"))
+print(x == y, x != y, x < y, x >= y)
+# ---
 # raises: TypeError
 range()
 # ---

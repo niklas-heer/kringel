@@ -248,6 +248,38 @@ fn a_stop_request_ends_a_sort() {
     assert!(vm.take_stop_request());
 }
 
+/// `__eq__` of a program can leave garbage. A long loop over the items has to free it.
+#[test]
+#[cfg_attr(miri, ignore = "this needs many objects")]
+fn long_searches_and_comparisons_free_garbage() {
+    let (mut vm, _) = new_vm(false);
+    let leaves_garbage = native!("__eq__", ANY, |vm, args| {
+        list(vm, vec![int(0); 100]);
+        Ok(Value::bool(args.rest(vm, 1) == Some(Value::NONE)))
+    });
+    let equal = method(&vm, leaves_garbage);
+    let item = object(&mut vm, &[("__eq__", equal)]);
+    let count = 20_000;
+    let all = list(&vm, vec![item; count]);
+    let same = list(&vm, vec![Value::NONE; count]);
+    let tuple = vm.heap.alloc_tuple(&vec![item; count]).unwrap();
+    vm.with_registers(3, &[all, same, tuple], |vm, _| {
+        let is_small = |vm: &Vm| {
+            let bytes = vm.heap.bytes();
+            assert!(bytes < 4 << 20, "heap grew to {bytes} bytes");
+        };
+        for container in [all, tuple] {
+            let found = vm.contains_in_registers(container, int(5));
+            assert_eq!(found, Ok(crate::value::Truth::FALSE));
+            is_small(vm);
+        }
+        let result = vm.compare_in_registers(Comparison::Eq, all, same);
+        assert_eq!(result, Ok(Value::TRUE));
+        is_small(vm);
+    });
+    assert_at_rest(&vm);
+}
+
 /// A search stops now and then to look for a request. It must not miss an item there.
 #[test]
 fn a_search_finds_items_at_every_position() {
