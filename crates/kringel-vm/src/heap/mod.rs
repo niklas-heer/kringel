@@ -199,53 +199,17 @@ impl Interrupt {
     }
 }
 
-/// Says which Rust type an object has.
+/// Lists every kind of object with its Rust type, and hands the list to another macro.
 ///
-/// The first four kinds hold no values, see [`Kind::is_leaf`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[repr(u8)]
-pub enum Kind {
-    BigInt,
-    Float,
-    Str,
-    Bytes,
-    List,
-    Tuple,
-    Range,
-    Slice,
-    Dict,
-    Set,
-    DictView,
-    Iterator,
-    Cell,
-    Function,
-    NativeFunction,
-    BoundMethod,
-    Type,
-    Instance,
-    Property,
-    ClassMethod,
-    StaticMethod,
-    Super,
-    MappingProxy,
-    /// Tests use it to watch and disturb the collector.
-    #[cfg(test)]
-    Probe,
-}
-
-impl Kind {
-    /// Whether the data of such an object holds no values.
-    const fn is_leaf(self) -> bool {
-        matches!(self, Self::BigInt | Self::Float | Self::Str | Self::Bytes)
-    }
-}
-
-/// Evaluates `$body` with `$Data` as the Rust type that belongs to a kind.
+/// This is the only place that connects the two. `define_kinds!` and `match_kind!` both
+/// use it, so they cannot disagree. A type that is not here has no kind and cannot be on
+/// the heap. A kind or a type that is here twice does not compile.
 ///
-/// Strings have no such type, because their size varies.
-macro_rules! match_kind {
-    ($kind:expr, Str => $text:expr, $data:ident => $body:expr $(,)?) => {
-        match_kind!(@types $kind, $text, $data, $body,
+/// Strings are missing, because their size varies. [`Str`] has functions of its own.
+macro_rules! with_all_kinds {
+    ($callback:ident! { $($arguments:tt)* }) => {
+        $callback! {
+            $($arguments)*
             BigInt: BigInt,
             Float: Float,
             Bytes: Bytes,
@@ -268,32 +232,78 @@ macro_rules! match_kind {
             StaticMethod: StaticMethod,
             Super: Super,
             MappingProxy: MappingProxy,
-        )
-    };
-    (@types $kind:expr, $text:expr, $data:ident, $body:expr, $($name:ident: $type:ty,)+) => {
-        match $kind {
-            Kind::Str => $text,
-            $(Kind::$name => {
-                type $data = $type;
-                const { assert!(is_kind_of::<$data>(Kind::$name)) };
-                $body
-            })+
+            // Tests use it to watch and disturb the collector.
             #[cfg(test)]
-            Kind::Probe => {
-                type $data = tests::Probe;
-                const { assert!(is_kind_of::<$data>(Kind::Probe)) };
-                $body
-            }
+            Probe: tests::Probe,
         }
     };
 }
 
-#[allow(
-    clippy::as_conversions,
-    reason = "a `const fn` cannot call `==` on an enum"
-)]
-const fn is_kind_of<T: HeapType>(kind: Kind) -> bool {
-    T::KIND as u8 == kind as u8
+macro_rules! define_kinds {
+    ($($(#[$condition:meta])? $name:ident: $type:ty,)+) => {
+        /// Says which Rust type an object has.
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        #[repr(u8)]
+        pub enum Kind {
+            Str,
+            $($(#[$condition])? $name,)+
+        }
+
+        $(
+            $(#[$condition])?
+            // SAFETY: Each variant exists once, so no other type has this kind.
+            // `match_kind!` uses the same list, so it finds this type for the kind.
+            unsafe impl HasKind for $type {
+                const KIND: Kind = Kind::$name;
+            }
+        )+
+    };
+}
+
+/// Connects a Rust type with the kind in the header of its objects.
+///
+/// # Safety
+///
+/// Only `define_kinds!` may implement this. [`Heap::get`] trusts the kind of an object, so
+/// a second type with the same kind leads to invalid memory access.
+pub unsafe trait HasKind {
+    const KIND: Kind;
+}
+
+with_all_kinds!(define_kinds! {});
+
+impl Kind {
+    /// Whether the data of such an object holds no values.
+    const fn is_leaf(self) -> bool {
+        matches!(self, Self::BigInt | Self::Float | Self::Str | Self::Bytes)
+    }
+}
+
+/// Evaluates `$body` with `$Data` as the Rust type that belongs to a kind.
+///
+/// Strings have no such type, so they need an expression of their own.
+macro_rules! match_kind {
+    ($kind:expr, Str => $text:expr, $data:ident => $body:expr $(,)?) => {
+        with_all_kinds!(match_listed_kind! { ($kind, $text, $data, $body) })
+    };
+}
+
+macro_rules! match_listed_kind {
+    (
+        ($kind:expr, $text:expr, $data:ident, $body:expr)
+        $($(#[$condition:meta])? $name:ident: $type:ty,)+
+    ) => {
+        match $kind {
+            Kind::Str => $text,
+            $(
+                $(#[$condition])?
+                Kind::$name => {
+                    type $data = $type;
+                    $body
+                }
+            )+
+        }
+    };
 }
 
 /// The object has [`Attributes`] after its data.
@@ -651,7 +661,8 @@ impl Heap {
         Some(unsafe { &mut (*object).data })
     }
 
-    /// Returns the attributes of an instance of a class. Other objects have none.
+    /// Returns the attributes of an instance of a class. Other objects have none here, see
+    /// [`Heap::shape`].
     #[inline]
     pub fn attributes(&self, value: Value) -> Option<&Attributes> {
         let object = value.as_heap_pointer()?.cast::<Header>();
@@ -668,10 +679,18 @@ impl Heap {
         unsafe { attributes_of(object).map(|attributes| &mut *attributes) }
     }
 
-    /// Returns the shape of any value. Values with the same shape have the same type
-    /// and the same attribute at each position.
+    /// Returns the shape of any value. Values with the same shape have the same type and
+    /// the same attribute at each position.
     ///
-    /// [`ShapeId::IN_TABLE`] is the exception. It says nothing about a value.
+    /// A cache must know the exceptions:
+    ///
+    /// - [`ShapeId::IN_TABLE`] says nothing about a value.
+    /// - A class ([`Type`]) keeps its attributes in the table of types.
+    /// - A [`Function`] keeps those that a program has set in
+    ///   [`FunctionDetails::attributes`].
+    /// - The attributes of a [`Super`] come from its object and its classes.
+    ///
+    /// For the last three, the shape only tells the type of the value itself.
     #[inline]
     pub fn shape(&self, value: Value) -> ShapeId {
         self.attributes(value).map_or_else(

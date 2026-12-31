@@ -7,7 +7,7 @@ use std::collections::TryReserveError;
 
 use num_bigint::BigInt;
 
-use super::{Kind, TypeId, memory_error};
+use super::{HasKind, TypeId, memory_error};
 use crate::builtins::BuiltInFunction;
 use crate::error::Raised;
 use crate::interpreter::CodeId;
@@ -31,16 +31,9 @@ pub unsafe trait Trace {
 
 /// A Rust type whose values can live on the heap.
 ///
-/// Objects are `Send` because the heap can move to another thread.
-///
-/// # Safety
-///
-/// No other type may have the same [`HeapType::KIND`], and `match_kind!` in
-/// `heap/mod.rs` must name this type for it.
-pub unsafe trait HeapType: Trace + Send + 'static {
-    /// Tells the Rust type of an object.
-    const KIND: Kind;
-
+/// Its kind comes from the list `with_all_kinds!` in `heap/mod.rs`. Objects are `Send`
+/// because the heap can move to another thread.
+pub trait HeapType: HasKind + Trace + Send + 'static {
     /// The Python type of an object from [`Heap::alloc`](super::Heap::alloc).
     const TYPE: TypeId;
 }
@@ -223,6 +216,8 @@ unsafe impl Trace for BigInt {
 }
 
 /// Creates a struct and implements [`Trace`] for it with all its fields.
+///
+/// The calls name the trait, because a field can have a method with the same name.
 macro_rules! traced_struct {
     (
         $(#[$meta:meta])*
@@ -241,13 +236,13 @@ macro_rules! traced_struct {
             #[inline]
             fn trace(&self, visit: &mut dyn FnMut(Value)) {
                 let Self { $($field,)* } = self;
-                $($field.trace(visit);)*
+                $(Trace::trace($field, visit);)*
             }
 
             #[inline]
             fn owned_bytes(&self) -> usize {
                 let Self { $($field,)* } = self;
-                0_usize$(.saturating_add($field.owned_bytes()))*
+                0_usize$(.saturating_add(Trace::owned_bytes($field)))*
             }
         }
     };
@@ -271,14 +266,14 @@ macro_rules! traced_enum {
         unsafe impl Trace for $name {
             fn trace(&self, visit: &mut dyn FnMut(Value)) {
                 match self {
-                    $(Self::$variant { $($field),* } => { $($field.trace(visit);)* })+
+                    $(Self::$variant { $($field),* } => { $(Trace::trace($field, visit);)* })+
                 }
             }
 
             fn owned_bytes(&self) -> usize {
                 match self {
                     $(Self::$variant { $($field),* } => {
-                        0_usize$(.saturating_add($field.owned_bytes()))*
+                        0_usize$(.saturating_add(Trace::owned_bytes($field)))*
                     })+
                 }
             }
@@ -286,50 +281,46 @@ macro_rules! traced_enum {
     };
 }
 
-/// Creates a type of object: its name, its [`Kind`], its [`TypeId`] and its fields.
+/// Creates a type of object: its name, its [`TypeId`] and its fields. The type must also
+/// be in the list `with_all_kinds!`.
 macro_rules! heap_type {
     (
         $(#[$meta:meta])*
-        pub struct $name:ident: $kind:ident, $type_id:ident { $($fields:tt)* }
+        pub struct $name:ident: $type_id:ident { $($fields:tt)* }
     ) => {
         traced_struct! {
             $(#[$meta])*
             pub struct $name { $($fields)* }
         }
 
-        // SAFETY: `match_kind!` checks that kinds and types belong together, so two
-        // types with the same kind do not compile.
-        unsafe impl HeapType for $name {
-            const KIND: Kind = Kind::$kind;
+        impl HeapType for $name {
             const TYPE: TypeId = TypeId::$type_id;
         }
     };
 }
 
-// SAFETY: As in `heap_type!`.
-unsafe impl HeapType for BigInt {
-    const KIND: Kind = Kind::BigInt;
+impl HeapType for BigInt {
     const TYPE: TypeId = TypeId::INT;
 }
 
 heap_type! {
     /// An instance of a subclass of `float`. Other floats are in the [`Value`] itself.
     #[cfg_attr(test, derive(Debug, PartialEq))]
-    pub struct Float: Float, FLOAT {
+    pub struct Float: FLOAT {
         pub value: f64,
     }
 }
 
 heap_type! {
     #[cfg_attr(test, derive(Debug, PartialEq, Eq))]
-    pub struct Bytes: Bytes, BYTES {
+    pub struct Bytes: BYTES {
         pub data: Box<[u8]>,
     }
 }
 
 heap_type! {
     #[cfg_attr(test, derive(Debug, PartialEq, Eq))]
-    pub struct List: List, LIST {
+    pub struct List: LIST {
         pub items: Vec<Value>,
         /// Set while `sort` has taken the items. Whatever changes the list clears it, so
         /// `sort` notices the change even if the list is empty again.
@@ -339,14 +330,14 @@ heap_type! {
 
 heap_type! {
     #[cfg_attr(test, derive(Debug, PartialEq, Eq))]
-    pub struct Tuple: Tuple, TUPLE {
+    pub struct Tuple: TUPLE {
         pub items: Box<[Value]>,
     }
 }
 
 heap_type! {
     /// All fields are integers, which can be large ones.
-    pub struct Range: Range, RANGE {
+    pub struct Range: RANGE {
         pub start: Value,
         pub stop: Value,
         pub step: Value,
@@ -355,7 +346,7 @@ heap_type! {
 }
 
 heap_type! {
-    pub struct Slice: Slice, SLICE {
+    pub struct Slice: SLICE {
         pub start: Value,
         pub stop: Value,
         pub step: Value,
@@ -363,14 +354,14 @@ heap_type! {
 }
 
 heap_type! {
-    pub struct Dict: Dict, DICT {
+    pub struct Dict: DICT {
         pub table: Table<Value>,
     }
 }
 
 heap_type! {
     /// A `set`, or a `frozenset` if the object has that type.
-    pub struct Set: Set, SET {
+    pub struct Set: SET {
         pub table: Table<()>,
     }
 }
@@ -398,7 +389,7 @@ heap_type! {
     /// The result of `keys()`, `values()` or `items()`. Create it with
     /// [`Heap::alloc_with_type`](super::Heap::alloc_with_type) and
     /// [`DictPart::view_type`].
-    pub struct DictView: DictView, DICT_KEYS {
+    pub struct DictView: DICT_KEYS {
         pub dict: Value,
         pub part: DictPart,
     }
@@ -407,7 +398,7 @@ heap_type! {
 heap_type! {
     /// Any built-in iterator. Create it with
     /// [`Heap::alloc_iterator`](super::Heap::alloc_iterator), which chooses the type.
-    pub struct IteratorObject: Iterator, SEQUENCE_ITERATOR {
+    pub struct IteratorObject: SEQUENCE_ITERATOR {
         pub state: IteratorState,
     }
 }
@@ -484,7 +475,7 @@ impl IteratorState {
 
 heap_type! {
     /// A variable that several functions share.
-    pub struct CellObject: Cell, CELL {
+    pub struct CellObject: CELL {
         /// Unset while the variable has no value.
         pub value: Value,
     }
@@ -492,7 +483,7 @@ heap_type! {
 
 heap_type! {
     /// A Python function.
-    pub struct Function: Function, FUNCTION {
+    pub struct Function: FUNCTION {
         pub code: CodeId,
         /// A tuple, or unset.
         pub defaults: Value,
@@ -530,7 +521,7 @@ pub enum NativeKind {
 
 heap_type! {
     /// A function that is written in Rust.
-    pub struct NativeFunction: NativeFunction, BUILT_IN_FUNCTION {
+    pub struct NativeFunction: BUILT_IN_FUNCTION {
         pub function: &'static BuiltInFunction,
         pub kind: NativeKind,
     }
@@ -538,7 +529,7 @@ heap_type! {
 
 heap_type! {
     /// A function together with its first argument.
-    pub struct BoundMethod: BoundMethod, BOUND_METHOD {
+    pub struct BoundMethod: BOUND_METHOD {
         pub function: Value,
         pub receiver: Value,
     }
@@ -546,7 +537,7 @@ heap_type! {
 
 heap_type! {
     /// A class. The table of types has everything else about it.
-    pub struct Type: Type, TYPE {
+    pub struct Type: TYPE {
         pub id: TypeId,
     }
 }
@@ -555,12 +546,12 @@ heap_type! {
     /// An instance of a class without a built-in base. It has only [`Attributes`],
     /// which come from [`Heap::alloc_subclass`](super::Heap::alloc_subclass).
     #[cfg_attr(test, derive(Debug, PartialEq, Eq))]
-    pub struct Instance: Instance, OBJECT {}
+    pub struct Instance: OBJECT {}
 }
 
 heap_type! {
     /// Every field can be unset.
-    pub struct Property: Property, PROPERTY {
+    pub struct Property: PROPERTY {
         pub getter: Value,
         pub setter: Value,
         pub deleter: Value,
@@ -569,20 +560,20 @@ heap_type! {
 }
 
 heap_type! {
-    pub struct ClassMethod: ClassMethod, CLASS_METHOD {
+    pub struct ClassMethod: CLASS_METHOD {
         pub function: Value,
     }
 }
 
 heap_type! {
-    pub struct StaticMethod: StaticMethod, STATIC_METHOD {
+    pub struct StaticMethod: STATIC_METHOD {
         pub function: Value,
     }
 }
 
 heap_type! {
     /// The result of `super(class, object)`.
-    pub struct Super: Super, SUPER {
+    pub struct Super: SUPER {
         /// The search starts after this class.
         pub class: TypeId,
         /// The class whose method resolution order is searched.
@@ -594,7 +585,7 @@ heap_type! {
 
 heap_type! {
     /// A view of the attributes of a class or an instance, which programs cannot change.
-    pub struct MappingProxy: MappingProxy, MAPPING_PROXY {
+    pub struct MappingProxy: MAPPING_PROXY {
         pub object: Value,
     }
 }

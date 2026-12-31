@@ -6,6 +6,8 @@ use std::sync::atomic::AtomicUsize;
 use std::thread;
 
 use super::*;
+use crate::table::Table;
+use crate::types::shape::{Shapes, Symbol};
 
 /// Refers to one other object, counts how often an object is dropped, and can panic.
 pub struct Probe {
@@ -56,9 +58,7 @@ unsafe impl Trace for Probe {
     }
 }
 
-// SAFETY: `match_kind!` names this type for its kind.
-unsafe impl HeapType for Probe {
-    const KIND: Kind = Kind::Probe;
+impl HeapType for Probe {
     const TYPE: TypeId = TypeId(200);
 }
 
@@ -248,7 +248,7 @@ fn all_objects() -> Vec<(Kind, Create)> {
         Slice: |new| Slice { start: new(), stop: new(), step: new() },
         Dict: |new| {
             // Enough entries for a table with positions, and one gap.
-            let mut table = crate::table::Table::new();
+            let mut table = Table::new();
             for hash in 0..12 {
                 table.insert_new(hash, new(), new()).unwrap();
             }
@@ -258,7 +258,7 @@ fn all_objects() -> Vec<(Kind, Create)> {
             Dict { table }
         },
         Set: |new| {
-            let mut table = crate::table::Table::new();
+            let mut table = Table::new();
             for hash in 0..3 {
                 table.insert_new(hash, new(), ()).unwrap();
             }
@@ -478,7 +478,7 @@ fn a_type_without_a_shape_of_its_own_is_never_cached() {
     assert_eq!(heap.shape(object), ShapeId::IN_TABLE);
     let frozen = heap.alloc_with_type(
         Set {
-            table: crate::table::Table::new(),
+            table: Table::new(),
         },
         TypeId::FROZEN_SET,
     );
@@ -647,6 +647,104 @@ fn owned_memory_counts_toward_the_threshold() {
         assert!(interrupt.is_collection_requested());
         collect(&mut heap, iter::empty());
         assert!(!interrupt.is_collection_requested());
+    }
+}
+
+/// The other tests compare `owned_bytes` with itself, so they cannot notice that it is
+/// too small. These numbers come from the sizes of the parts.
+#[test]
+fn owned_memory_has_the_expected_size() {
+    const SMALL_ENTRIES: usize = 8;
+    // A table with nine entries has 32 positions and room for 21 entries.
+    const ENTRIES: usize = 21;
+    const POSITIONS: usize = 32 * 4;
+
+    fn table<V: Copy>(count: i64, value: V) -> Table<V> {
+        let mut table = Table::new();
+        for hash in 0..count {
+            table.insert_new(hash, Value::NONE, value).unwrap();
+        }
+        table
+    }
+
+    fn assert_owns<T: HeapType>(object: T, expected: usize) {
+        let (mut heap, _) = new_heap();
+        let value = heap.alloc(object);
+        let bytes = size_of::<Object<T>>() + expected;
+        assert_eq!(heap.bytes(), bytes);
+        collect(&mut heap, iter::once(value));
+        assert_eq!(heap.bytes(), bytes);
+    }
+
+    // An entry is a hash and a key, and in a dictionary also a value.
+    let dict = |count| Dict {
+        table: table(count, Value::NONE),
+    };
+    assert_owns(dict(0), 0);
+    assert_owns(dict(5), SMALL_ENTRIES * 24);
+    assert_owns(dict(9), ENTRIES * 24 + POSITIONS);
+    let set = |count| Set {
+        table: table(count, ()),
+    };
+    assert_owns(set(5), SMALL_ENTRIES * 16);
+    assert_owns(set(9), ENTRIES * 16 + POSITIONS);
+
+    assert_owns(buffer(5), 5);
+    assert_owns(BigInt::from(u128::MAX), 16);
+    let items = Vec::with_capacity(6);
+    let is_sorting = false;
+    assert_owns(List { items, is_sorting }, 6 * 8);
+    let pair = || Box::new([Value::NONE; 2]);
+    assert_owns(Tuple { items: pair() }, 2 * 8);
+    let iterators = pair();
+    let is_strict = false;
+    let state = IteratorState::Zip {
+        iterators,
+        is_strict,
+    };
+    assert_owns(IteratorObject { state }, 2 * 8);
+    let function = Function {
+        code: crate::interpreter::CodeId::for_tests(),
+        defaults: Value::UNSET,
+        keyword_defaults: Value::UNSET,
+        closure: pair(),
+        details: Some(Box::new(FunctionDetails {
+            name: Value::UNSET,
+            qualified_name: Value::UNSET,
+            doc: Value::UNSET,
+            annotations: Value::UNSET,
+            attributes: Value::UNSET,
+        })),
+    };
+    assert_owns(function, 2 * 8 + 5 * 8);
+}
+
+#[test]
+fn owned_memory_of_attributes_has_the_expected_size() {
+    // `Overflow`, which is as large as a `Vec`.
+    const OVERFLOW: usize = 24;
+
+    let (mut heap, _) = new_heap();
+    let mut shapes = Shapes::new();
+    let instance = heap.alloc_subclass(Instance {}, CLASS.0, shapes.add_root());
+    for (count, expected) in [
+        (4, 0),
+        (5, OVERFLOW + 4 * 8),
+        (9, OVERFLOW + 8 * 8),
+        // The table moves here. It gets 256 positions and room for 170 entries.
+        (
+            129,
+            OVERFLOW + size_of::<Table<Value>>() + 256 * 4 + 170 * 24,
+        ),
+    ] {
+        let attributes = heap.attributes_mut(instance).unwrap();
+        for number in 0..count {
+            let name = Symbol(number);
+            attributes.set(&mut shapes, name, Value::NONE).unwrap();
+        }
+        assert_eq!(attributes.owned_bytes(), expected, "{count} attributes");
+        collect(&mut heap, iter::once(instance));
+        assert_eq!(heap.bytes(), 64 + expected, "{count} attributes");
     }
 }
 
