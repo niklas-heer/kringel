@@ -279,20 +279,6 @@ impl Heap {
         })
     }
 
-    #[cfg_attr(not(test), expect(clippy::unused_self, reason = "tests use it"))]
-    fn allocate(&self, layout: Layout) -> Result<*mut u8, Raised> {
-        #[cfg(test)]
-        if self.fails_to_allocate.get() {
-            return Err(memory_error());
-        }
-        // SAFETY: Every string has a prefix, so the size is not 0.
-        let memory = unsafe { alloc::alloc(layout) };
-        if memory.is_null() {
-            return Err(memory_error());
-        }
-        Ok(memory)
-    }
-
     /// Returns the string if `value` is one, or an instance of a subclass.
     #[inline]
     pub fn str(&self, value: Value) -> Option<&Str> {

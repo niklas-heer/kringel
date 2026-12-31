@@ -20,8 +20,11 @@
 //!    [`Heap::get`] or [`Heap::str`] exists then. For the same reason, a reference from
 //!    [`Heap::get_mut`] is the only one to any object.
 //! 5. The kind and the flags of an object never change, and they say what is in its
-//!    memory: the data type that `match_kind!` names for the kind, or a string for
-//!    [`Kind::Str`], then `Attributes` if the flags contain `HAS_ATTRIBUTES`.
+//!    memory: the data type that `match_kind!` names for the kind, a string for
+//!    [`Kind::Str`], or a tuple for [`Kind::Tuple`], then `Attributes` if the flags
+//!    contain `HAS_ATTRIBUTES`.
+//! 6. Every built-in [`TypeId`] is paired only with its own [`Kind`]. All allocators
+//!    enforce this, so matching a built-in `type_id` guarantees the corresponding `kind`.
 
 #![allow(
     unsafe_code,
@@ -41,6 +44,7 @@ mod objects;
 #[cfg(test)]
 mod tests;
 mod text;
+mod tuple;
 
 use std::alloc::{self, Layout, handle_alloc_error};
 use std::cell::Cell;
@@ -55,7 +59,7 @@ pub use objects::{
     Attributes, BoundMethod, Bytes, CellObject, ClassMethod, Dict, DictPart, DictView, Float,
     Function, FunctionDetails, HeapType, Instance, IteratorObject, IteratorState, List,
     MappingProxy, NativeFunction, NativeKind, Property, Range, Set, Slice, StaticMethod, Super,
-    Trace, Tuple, Type,
+    Trace, Type,
 };
 pub use text::Str;
 
@@ -214,7 +218,8 @@ impl Interrupt {
 /// use it, so they cannot disagree. A type that is not here has no kind and cannot be on
 /// the heap. A kind or a type that is here twice does not compile.
 ///
-/// Strings are missing, because their size varies. [`Str`] has functions of its own.
+/// Strings and tuples are missing, because their size varies. They have modules of their
+/// own (`text.rs` and `tuple.rs`).
 macro_rules! with_all_kinds {
     ($callback:ident! { $($arguments:tt)* }) => {
         $callback! {
@@ -223,7 +228,6 @@ macro_rules! with_all_kinds {
             Float: Float,
             Bytes: Bytes,
             List: List,
-            Tuple: Tuple,
             Range: Range,
             Slice: Slice,
             Dict: Dict,
@@ -255,6 +259,7 @@ macro_rules! define_kinds {
         #[repr(u8)]
         pub enum Kind {
             Str,
+            Tuple,
             $($(#[$condition])? $name,)+
         }
 
@@ -288,22 +293,96 @@ impl Kind {
     }
 }
 
+/// Returns whether a `TypeId` is allowed for an object of `kind`.
+///
+/// User-defined classes (`id >= BUILT_IN_COUNT`) may subclass any heap kind. Built-in
+/// type ids may only be paired with their own kind, which keeps exact-type lookups sound.
+const fn type_matches_kind(type_id: TypeId, kind: Kind) -> bool {
+    let expected = match type_id {
+        TypeId::INT => Some(Kind::BigInt),
+        TypeId::FLOAT => Some(Kind::Float),
+        TypeId::STR => Some(Kind::Str),
+        TypeId::TUPLE => Some(Kind::Tuple),
+        TypeId::BYTES => Some(Kind::Bytes),
+        TypeId::LIST => Some(Kind::List),
+        TypeId::RANGE => Some(Kind::Range),
+        TypeId::SLICE => Some(Kind::Slice),
+        TypeId::DICT => Some(Kind::Dict),
+        TypeId::SET | TypeId::FROZEN_SET => Some(Kind::Set),
+        TypeId::DICT_KEYS | TypeId::DICT_VALUES | TypeId::DICT_ITEMS => Some(Kind::DictView),
+        TypeId::LIST_ITERATOR
+        | TypeId::LIST_REVERSE_ITERATOR
+        | TypeId::TUPLE_ITERATOR
+        | TypeId::RANGE_ITERATOR
+        | TypeId::LONG_RANGE_ITERATOR
+        | TypeId::STR_ITERATOR
+        | TypeId::BYTES_ITERATOR
+        | TypeId::DICT_KEY_ITERATOR
+        | TypeId::DICT_VALUE_ITERATOR
+        | TypeId::DICT_ITEM_ITERATOR
+        | TypeId::DICT_REVERSE_KEY_ITERATOR
+        | TypeId::DICT_REVERSE_VALUE_ITERATOR
+        | TypeId::DICT_REVERSE_ITEM_ITERATOR
+        | TypeId::SET_ITERATOR
+        | TypeId::SEQUENCE_ITERATOR
+        | TypeId::CALLABLE_ITERATOR
+        | TypeId::REVERSED
+        | TypeId::ENUMERATE
+        | TypeId::ZIP
+        | TypeId::MAP
+        | TypeId::FILTER => Some(Kind::Iterator),
+        TypeId::CELL => Some(Kind::Cell),
+        TypeId::FUNCTION => Some(Kind::Function),
+        TypeId::BUILT_IN_FUNCTION | TypeId::METHOD_DESCRIPTOR => Some(Kind::NativeFunction),
+        TypeId::BOUND_METHOD => Some(Kind::BoundMethod),
+        TypeId::TYPE => Some(Kind::Type),
+        TypeId::OBJECT => Some(Kind::Instance),
+        TypeId::PROPERTY => Some(Kind::Property),
+        TypeId::CLASS_METHOD => Some(Kind::ClassMethod),
+        TypeId::STATIC_METHOD => Some(Kind::StaticMethod),
+        TypeId::SUPER => Some(Kind::Super),
+        TypeId::MAPPING_PROXY => Some(Kind::MappingProxy),
+        #[cfg(test)]
+        TypeId(200) => Some(Kind::Probe),
+        _ => None,
+    };
+    if let Some(expected) = expected {
+        return kind_eq(expected, kind);
+    }
+    #[allow(
+        clippy::as_conversions,
+        clippy::cast_possible_truncation,
+        reason = "BUILT_IN_COUNT is checked to fit in u16"
+    )]
+    let built_in_count = {
+        const { assert!(TypeId::BUILT_IN_COUNT <= u16::MAX as usize) };
+        TypeId::BUILT_IN_COUNT as u16
+    };
+    type_id.0 >= built_in_count
+}
+
+#[allow(clippy::as_conversions, reason = "enum comparison in const fn")]
+const fn kind_eq(left: Kind, right: Kind) -> bool {
+    left as u8 == right as u8
+}
+
 /// Evaluates `$body` with `$Data` as the Rust type that belongs to a kind.
 ///
-/// Strings have no such type, so they need an expression of their own.
+/// Strings and tuples have variable size, so they need expressions of their own.
 macro_rules! match_kind {
-    ($kind:expr, Str => $text:expr, $data:ident => $body:expr $(,)?) => {
-        with_all_kinds!(match_listed_kind! { ($kind, $text, $data, $body) })
+    ($kind:expr, Str => $text:expr, Tuple => $tuple:expr, $data:ident => $body:expr $(,)?) => {
+        with_all_kinds!(match_listed_kind! { ($kind, $text, $tuple, $data, $body) })
     };
 }
 
 macro_rules! match_listed_kind {
     (
-        ($kind:expr, $text:expr, $data:ident, $body:expr)
+        ($kind:expr, $text:expr, $tuple:expr, $data:ident, $body:expr)
         $($(#[$condition:meta])? $name:ident: $type:ty,)+
     ) => {
         match $kind {
             Kind::Str => $text,
+            Kind::Tuple => $tuple,
             $(
                 $(#[$condition])?
                 Kind::$name => {
@@ -389,6 +468,8 @@ unsafe fn subclass_attributes_of(object: *mut Header, kind: Kind) -> *mut Attrib
     let offset = match kind {
         // SAFETY: The object is a live string.
         Kind::Str => unsafe { text::offset_of_attributes(object) },
+        // SAFETY: The object is a live tuple.
+        Kind::Tuple => unsafe { tuple::offset_of_attributes(object) },
         _ => fixed_size(kind),
     };
     // SAFETY: By rule 5 the attributes are at this offset. `alloc_subclass` checks that
@@ -396,9 +477,9 @@ unsafe fn subclass_attributes_of(object: *mut Header, kind: Kind) -> *mut Attrib
     unsafe { object.byte_add(offset).cast() }
 }
 
-/// The size of an object without attributes. For a string, only the part before the text.
+/// The size of an object without attributes. Variable-size kinds return 0.
 const fn fixed_size(kind: Kind) -> usize {
-    match_kind!(kind, Str => 0, Data => size_of::<Object<Data>>())
+    match_kind!(kind, Str => 0, Tuple => 0, Data => size_of::<Object<Data>>())
 }
 
 /// Returns the memory of an object: what `Heap` allocated, and what its data owns.
@@ -412,6 +493,7 @@ unsafe fn size_of_object(object: *mut Header) -> usize {
     let owned = match_kind!(
         kind,
         Str => 0,
+        Tuple => 0,
         // SAFETY: By rule 5 the object has data of this type.
         Data => unsafe { &(*object.cast::<Object<Data>>()).data }.owned_bytes(),
     );
@@ -435,6 +517,8 @@ unsafe fn layout_of(object: *mut Header) -> Layout {
         kind,
         // SAFETY: The object is a live string.
         Str => unsafe { text::layout_of(object) },
+        // SAFETY: The object is a live tuple.
+        Tuple => unsafe { tuple::layout_of(object) },
         Data => if flags & HAS_ATTRIBUTES == 0 {
             Layout::new::<Object<Data>>()
         } else {
@@ -456,6 +540,8 @@ unsafe fn trace_object(object: *mut Header, visit: &mut dyn FnMut(Value)) {
     match_kind!(
         kind,
         Str => {},
+        // SAFETY: The object is a live tuple.
+        Tuple => unsafe { tuple::items(object) }.trace(visit),
         // SAFETY: By rule 5 the object has data of this type.
         Data => unsafe { &(*object.cast::<Object<Data>>()).data }.trace(visit),
     );
@@ -496,6 +582,7 @@ unsafe fn free_object(object: *mut Header) {
     match_kind!(
         kind,
         Str => {},
+        Tuple => {},
         // SAFETY: By rule 5 the object has data of this type. Nothing uses it afterwards.
         Data => unsafe { ptr::drop_in_place(&raw mut (*object.cast::<Object<Data>>()).data) },
     );
@@ -639,6 +726,22 @@ impl Heap {
         self.live_objects.set(self.live_objects.get() + 1);
         self.grew(bytes);
         Some(value)
+    }
+
+    /// Allocates non-zero memory for a variable-size object (string or tuple), returning
+    /// `MemoryError` on failure.
+    #[cfg_attr(not(test), expect(clippy::unused_self, reason = "tests use it"))]
+    fn allocate(&self, layout: Layout) -> Result<*mut u8, Raised> {
+        #[cfg(test)]
+        if self.fails_to_allocate.get() {
+            return Err(memory_error());
+        }
+        // SAFETY: Every variable-size object has a non-empty prefix, so the size is not 0.
+        let memory = unsafe { alloc::alloc(layout) };
+        if memory.is_null() {
+            return Err(memory_error());
+        }
+        Ok(memory)
     }
 
     /// Counts memory that an object has gained since it was created.

@@ -329,13 +329,6 @@ heap_type! {
 }
 
 heap_type! {
-    #[cfg_attr(test, derive(Debug, PartialEq, Eq))]
-    pub struct Tuple: TUPLE {
-        pub items: Box<[Value]>,
-    }
-}
-
-heap_type! {
     /// All fields are integers, which can be large ones.
     pub struct Range: RANGE {
         pub start: Value,

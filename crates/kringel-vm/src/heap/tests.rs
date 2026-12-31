@@ -117,7 +117,6 @@ fn objects_have_their_planned_size() {
         (Kind::Float, 24),
         (Kind::Bytes, 32),
         (Kind::List, 48),
-        (Kind::Tuple, 32),
         (Kind::Range, 48),
         (Kind::Slice, 40),
         (Kind::Dict, 80),
@@ -243,7 +242,6 @@ fn all_objects() -> Vec<(Kind, Create)> {
         Float: |new| Float { value: 1.5 },
         Bytes: |new| buffer(5),
         List: |new| List { items: vec![new(), new(), new()], is_sorting: false },
-        Tuple: |new| Tuple { items: Box::new([new(), new()]) },
         Range: |new| Range { start: new(), stop: new(), step: new(), length: new() },
         Slice: |new| Slice { start: new(), stop: new(), step: new() },
         Dict: |new| {
@@ -292,6 +290,13 @@ fn all_objects() -> Vec<(Kind, Create)> {
         Super: |new| Super { class: TypeId::INT, object_type: TypeId::BOOL, object: new() },
         MappingProxy: |new| MappingProxy { object: new() },
     ];
+    objects.push((Kind::Tuple, |heap, new, class| {
+        let items = [new(), new()];
+        match class {
+            Some((type_id, shape)) => heap.alloc_tuple_subclass(&items, type_id, shape).unwrap(),
+            None => heap.alloc_tuple(&items).unwrap(),
+        }
+    }));
     objects.extend::<Vec<(Kind, Create)>>(iterators![
         |new| IteratorState::Done {},
         |new| IteratorState::Range {
@@ -462,9 +467,6 @@ fn subclasses_have_the_data_of_their_base_and_attributes() {
     check(|| List {
         items: vec![Value::NONE; 3],
         is_sorting: true,
-    });
-    check(|| Tuple {
-        items: Box::new([Value::TRUE]),
     });
     check(|| Instance {});
 }
@@ -747,7 +749,6 @@ fn owned_memory_has_the_expected_size() {
     let is_sorting = false;
     assert_owns(List { items, is_sorting }, 6 * 8);
     let pair = || Box::new([Value::NONE; 2]);
-    assert_owns(Tuple { items: pair() }, 2 * 8);
     let iterators = pair();
     let is_strict = false;
     let state = IteratorState::Zip {
