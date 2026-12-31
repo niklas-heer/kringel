@@ -20,7 +20,8 @@
 //!    values are in use.
 //! 5. The `next` pointer of a frame points to an instruction of its function. If
 //!    the frame above it is not an entry frame, the instruction before `next` is
-//!    the call that created that frame.
+//!    the call that created that frame. A failed instruction can be the last one,
+//!    so `Interpreter::unwind` removes its frame before anything can continue it.
 
 #![allow(
     unsafe_code,
@@ -147,7 +148,9 @@ struct PausedFrame {
 
 /// Stands for a frame that [`Interpreter::save_frame`] took off the stack.
 ///
-/// The engine keeps the frame itself, so a collection can find its values.
+/// The engine keeps the frame itself, so a collection can find its values. That
+/// ends with [`Interpreter::restore_frame`] or [`Interpreter::discard_frame`], not
+/// when this is dropped.
 #[derive(Debug)]
 #[cfg_attr(not(test), expect(dead_code, reason = "generators will use this"))]
 pub struct SavedFrame(usize);
@@ -156,19 +159,6 @@ struct GlobalName {
     name: String,
     /// The value while the global is unset, or [`Value::UNSET`].
     built_in: Value,
-}
-
-/// Why the main loop ended early.
-#[derive(Debug, PartialEq, Eq)]
-pub enum Halt {
-    Raised(Raised),
-    Stopped,
-}
-
-impl From<Raised> for Halt {
-    fn from(raised: Raised) -> Self {
-        Self::Raised(raised)
-    }
 }
 
 /// The settings of an engine.
@@ -232,18 +222,20 @@ impl Interpreter {
     }
 
     pub fn run(&mut self, program: &VerifiedProgram) -> Result<(), RunError> {
+        // Frames are left over if the output panicked and the host continued.
+        self.frames.clear();
         // The program may not contain a call or a loop, which check this too.
         if self.take_stop_request() {
             return Err(RunError::Stopped);
         }
-        let result = self
-            .start(program)
-            .map_err(Halt::Raised)
-            .and_then(|()| self.execute())
-            .map_err(|halt| match halt {
-                Halt::Raised(raised) => RunError::Python(self.add_traceback(raised)),
-                Halt::Stopped => RunError::Stopped,
-            });
+        self.start(program).map_err(|raised| {
+            RunError::Python(PythonError {
+                kind: raised.kind,
+                message: raised.message,
+                traceback: Vec::new(),
+            })
+        })?;
+        let result = self.execute();
         self.frames.clear();
         result
     }
@@ -254,19 +246,6 @@ impl Interpreter {
             self.interrupt.clear_stop();
         }
         requested
-    }
-
-    fn add_traceback(&self, raised: Raised) -> PythonError {
-        let entry = |frame: &Frame| TraceEntry {
-            file: frame.code().file.as_ref().to_owned(),
-            line: frame.code().line_before(frame.next),
-            function: frame.code().name.clone(),
-        };
-        PythonError {
-            kind: raised.kind,
-            message: raised.message,
-            traceback: self.frames.iter().map(entry).collect(),
-        }
     }
 }
 
@@ -472,6 +451,21 @@ impl Interpreter {
         true
     }
 
+    /// Drops a saved frame that will not continue, so that its values can be freed.
+    ///
+    /// Use a saved frame only with its own engine. Returns `false` if this engine
+    /// has no such frame.
+    #[cfg_attr(not(test), expect(dead_code, reason = "generators will use this"))]
+    #[allow(
+        clippy::needless_pass_by_value,
+        reason = "a discarded frame cannot continue"
+    )]
+    pub fn discard_frame(&mut self, saved: SavedFrame) -> bool {
+        let SavedFrame(index) = saved;
+        let paused = self.paused_frames.get_mut(index).and_then(Option::take);
+        paused.is_some()
+    }
+
     fn collect(&mut self) {
         // The registers after this position are garbage, and some of them hold
         // values that an earlier collection has freed.
@@ -515,13 +509,17 @@ impl Interpreter {
 impl Interpreter {
     /// Runs until the innermost entry frame returns.
     ///
-    /// All frames stay if this returns an error. After [`Halt::Stopped`], another
-    /// call continues the program.
+    /// After [`RunError::Stopped`], all frames stay and another call continues the
+    /// program. After [`RunError::Python`], the frames from the entry frame on are
+    /// gone, and the traceback describes them. The frames below stay.
     #[allow(
         clippy::too_many_lines,
         reason = "one function lets the compiler keep the state of the loop in processor registers"
     )]
-    pub fn execute(&mut self) -> Result<(), Halt> {
+    // Inside another function, the loop would share the processor registers with
+    // the code around it. That makes calls slower.
+    #[inline(never)]
+    pub fn execute(&mut self) -> Result<(), RunError> {
         let interrupt = Arc::clone(&self.interrupt);
         let globals = self.globals.as_mut_ptr();
         let Some(frame) = self.frames.last() else {
@@ -558,7 +556,7 @@ impl Interpreter {
         macro_rules! handle_interrupts {
             () => {
                 if interrupt.is_any_requested() && self.handle_interrupts(next) {
-                    return Err(Halt::Stopped);
+                    return Err(RunError::Stopped);
                 }
             };
         }
@@ -766,8 +764,37 @@ impl Interpreter {
                 }
             }
         };
-        self.set_next(next);
-        Err(raised.into())
+        Err(RunError::Python(self.unwind(raised, next)))
+    }
+
+    /// Removes the frames that an exception ends, up to the innermost entry frame.
+    ///
+    /// `next` is the position after the instruction that failed.
+    #[cold]
+    #[inline(never)]
+    fn unwind(&mut self, raised: Raised, next: *const Instruction) -> PythonError {
+        let mut next = Some(next);
+        let mut traceback = Vec::new();
+        while let Some(frame) = self.frames.pop() {
+            let code = frame.code();
+            traceback.push(TraceEntry {
+                file: code.file.as_ref().to_owned(),
+                // Only the innermost frame has an outdated position.
+                line: code.line_before(next.take().unwrap_or(frame.next)),
+                function: code.name.clone(),
+            });
+            // `try` belongs here: if this function has a handler for the
+            // instruction that failed, keep the frame and continue the main loop at the handler.
+            if frame.is_entry {
+                break;
+            }
+        }
+        traceback.reverse();
+        PythonError {
+            kind: raised.kind,
+            message: raised.message,
+            traceback,
+        }
     }
 
     /// Whether `value` counts as true in a condition.
@@ -960,10 +987,19 @@ mod tests {
     fn collection_does_not_change_results() {
         let rounds = if cfg!(miri) { 60 } else { 1000 };
         let (mut interpreter, output) = interpreter(true);
-        assert_eq!(interpreter.run(&big_loop(rounds)), Ok(()));
+        interpreter.start(&big_loop(rounds)).unwrap();
+        let mut live_after_first_round = None;
+        for round in 1..=rounds {
+            interpreter.interrupt.request_stop();
+            assert_eq!(interpreter.execute(), Err(RunError::Stopped));
+            // Each round creates one object and makes another one garbage.
+            let live = interpreter.heap.live_objects();
+            let expected = *live_after_first_round.get_or_insert(live);
+            assert_eq!(live, expected, "after round {round}");
+            assert!(live < 50, "{live} objects are alive");
+        }
+        assert_eq!(interpreter.execute(), Ok(()));
         assert_eq!(output.take(), big_loop_output(rounds));
-        let live = interpreter.heap.live_objects();
-        assert!(live < 50, "{live} objects are alive");
         assert_eq!(interpreter.run(&fib(5)), Ok(()));
         assert_eq!(output.take(), "5\n");
     }
@@ -984,11 +1020,8 @@ mod tests {
         let (mut interpreter, output) = interpreter(true);
         let rounds = 20;
         interpreter.start(&big_loop(rounds)).unwrap();
-        // The total is still a small integer after the first round.
-        for _ in 0..3 {
-            interpreter.interrupt.request_stop();
-            assert_eq!(interpreter.execute(), Err(Halt::Stopped));
-        }
+        interpreter.interrupt.request_stop();
+        assert_eq!(interpreter.execute(), Err(RunError::Stopped));
         assert_eq!(interpreter.frames.len(), 1);
         let saved = interpreter.save_frame().unwrap();
         assert!(interpreter.frames.is_empty());
@@ -1009,7 +1042,7 @@ mod tests {
         for rounds in [3, 4, 5] {
             interpreter.start(&big_loop(rounds)).unwrap();
             interpreter.interrupt.request_stop();
-            assert_eq!(interpreter.execute(), Err(Halt::Stopped));
+            assert_eq!(interpreter.execute(), Err(RunError::Stopped));
             saved.push(interpreter.save_frame().unwrap());
         }
         for rounds in [3, 4, 5] {
@@ -1022,6 +1055,28 @@ mod tests {
         interpreter.start(&big_loop(1)).unwrap();
         interpreter.save_frame().unwrap();
         assert_eq!(interpreter.paused_frames.len(), 3);
+    }
+
+    #[test]
+    fn a_frame_can_continue_at_another_place_in_the_stack() {
+        let (mut interpreter, output) = interpreter(true);
+        let stop_in_loop = |interpreter: &mut Interpreter, rounds| {
+            interpreter.start(&big_loop(rounds)).unwrap();
+            interpreter.interrupt.request_stop();
+            assert!(interpreter.execute().is_err());
+        };
+        stop_in_loop(&mut interpreter, 4);
+        assert_eq!(interpreter.frames[0].base, 0);
+        let saved = interpreter.save_frame().unwrap();
+
+        stop_in_loop(&mut interpreter, 5);
+        assert!(interpreter.restore_frame(saved));
+        assert_eq!(interpreter.frames[1].base, 3);
+        assert_eq!(interpreter.execute(), Ok(()));
+        assert_eq!(output.take(), big_loop_output(4));
+        // The frame below still has its own registers.
+        assert_eq!(interpreter.execute(), Ok(()));
+        assert_eq!(output.take(), big_loop_output(5));
     }
 
     #[test]
@@ -1043,7 +1098,7 @@ mod tests {
             .start(&program(&["print"], vec![], functions))
             .unwrap();
         interpreter.interrupt.request_stop();
-        assert_eq!(interpreter.execute(), Err(Halt::Stopped));
+        assert_eq!(interpreter.execute(), Err(RunError::Stopped));
         assert_eq!(interpreter.frames.len(), 2);
 
         let saved = interpreter.save_frame().unwrap();
@@ -1056,6 +1111,56 @@ mod tests {
         assert!(interpreter.frames.is_empty());
     }
 
+    /// The last instruction fails, so no instruction follows that could run.
+    #[test]
+    fn a_failed_frame_cannot_continue() {
+        let main = module(1, vec![abc(Op::Return, 0, 0, 0)]);
+        let (mut interpreter, _) = interpreter(false);
+        interpreter
+            .start(&program(&[], vec![], vec![main]))
+            .unwrap();
+        assert!(interpreter.execute().is_err());
+        assert_eq!(interpreter.execute(), Ok(()));
+        assert!(interpreter.save_frame().is_none());
+    }
+
+    #[test]
+    fn an_error_removes_only_the_frames_from_the_entry_frame_on() {
+        let (mut interpreter, output) = interpreter(true);
+        interpreter.start(&big_loop(3)).unwrap();
+        interpreter.interrupt.request_stop();
+        assert!(interpreter.execute().is_err());
+
+        let main = vec![
+            wide(Op::MakeFunction, 0, 1),
+            abc(Op::Call, 0, 0, 0),
+            abc(Op::Return, 0, 0, 0),
+        ];
+        let fail = vec![abc(Op::Return, 0, 0, 0)];
+        let functions = vec![module(1, main), function("f", 0, &[], 1, fail)];
+        interpreter.start(&program(&[], vec![], functions)).unwrap();
+        assert!(interpreter.execute().is_err());
+        assert_eq!(interpreter.frames.len(), 1);
+
+        assert_eq!(interpreter.execute(), Ok(()));
+        assert_eq!(output.take(), big_loop_output(3));
+    }
+
+    #[test]
+    fn a_discarded_frame_keeps_nothing_alive() {
+        let (mut interpreter, _) = interpreter(false);
+        interpreter.start(&big_loop(5)).unwrap();
+        interpreter.interrupt.request_stop();
+        assert_eq!(interpreter.execute(), Err(RunError::Stopped));
+        let saved = interpreter.save_frame().unwrap();
+        interpreter.collect();
+        let live = interpreter.heap.live_objects();
+        assert!(interpreter.discard_frame(saved));
+        interpreter.collect();
+        // Only the frame held the total.
+        assert_eq!(interpreter.heap.live_objects(), live - 1);
+    }
+
     #[test]
     fn a_saved_frame_of_another_engine_is_rejected() {
         let (mut first, _) = interpreter(false);
@@ -1063,6 +1168,9 @@ mod tests {
         first.start(&big_loop(1)).unwrap();
         let saved = first.save_frame().unwrap();
         assert!(!second.restore_frame(saved));
+        first.start(&big_loop(1)).unwrap();
+        let saved = first.save_frame().unwrap();
+        assert!(!second.discard_frame(saved));
     }
 
     /// The compiler never uses registers after the arguments during a call. The

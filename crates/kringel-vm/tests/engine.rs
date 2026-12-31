@@ -12,6 +12,7 @@
 mod programs;
 
 use std::io::{self, Write};
+use std::panic::{self, AssertUnwindSafe};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -798,5 +799,24 @@ fn failed_writes_raise_errors() {
         let mut engine = Engine::builder().output(output).build();
         let error = python_error(engine.run(&print_after(vec![], 0, vec![])));
         assert_eq!((error.kind, error.message.as_str()), (kind, message));
+    }
+}
+
+/// The engine cannot remove its frames when the writer panics.
+#[test]
+fn a_panic_in_the_output_leaves_no_frames() {
+    let output = Writer {
+        writes: Arc::default(),
+        error: || panic!("the writer is broken"),
+    };
+    // There is room for the module body, but not for a frame that is left over.
+    let mut engine = Engine::builder().output(output).recursion_limit(1).build();
+    let print = print_after(vec![], 0, vec![]);
+    let nothing = vec![wide(Op::LoadSpecial, 0, NONE), abc(Op::Return, 0, 0, 0)];
+    let nothing = program(&[], vec![], vec![module(1, nothing)]);
+    for _ in 0..2 {
+        let result = panic::catch_unwind(AssertUnwindSafe(|| engine.run(&print)));
+        assert!(result.is_err());
+        assert_eq!(engine.run(&nothing), Ok(()));
     }
 }
