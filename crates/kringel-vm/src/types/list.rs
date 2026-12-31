@@ -109,7 +109,7 @@ pub fn extend(vm: &mut Vm, list: Value, iterable: Value) -> Result<(), Raised> {
 /// Adds the items for `[*iterable]`. Like [`extend`], but with the error of a display.
 pub fn extend_display(vm: &mut Vm, list: Value, iterable: Value) -> Result<(), Raised> {
     extend(vm, list, iterable).map_err(|raised| {
-        let has = |method| vm.special(iterable, method) != Value::UNSET;
+        let has = |method| vm.has_special(iterable, method);
         if !raised.is(ErrorKind::TypeError) || has(Special::Iter) || has(Special::GetItem) {
             return raised;
         }

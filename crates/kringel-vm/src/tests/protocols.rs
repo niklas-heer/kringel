@@ -36,7 +36,7 @@ fn truth() {
     let empty = (text(&vm, ""), list(&vm, vec![]));
     let full = (text(&vm, "a"), list(&vm, vec![int(0)]));
     let plain = object(&mut vm, &[]);
-    let class = vm.type_object(TypeId::INT).value;
+    let class = vm.type_value(TypeId::INT);
     for (value, expected) in [
         (Value::NONE, false),
         (Value::FALSE, false),
@@ -146,7 +146,7 @@ fn iteration() {
         &mut vm,
         &[("__iter__", Value::NONE), ("__getitem__", Value::NONE)],
     );
-    let class = vm.type_object(TypeId::INT).value;
+    let class = vm.type_value(TypeId::INT);
     for (value, expected) in [
         (int(5), "'int' object is not iterable"),
         (class, "'type' object is not iterable"),
@@ -300,7 +300,7 @@ fn texts() {
         (Value::ELLIPSIS, "Ellipsis"),
         (Value::NOT_IMPLEMENTED, "NotImplemented"),
         (int(-5), "-5"),
-        (vm.type_object(TypeId::INT).value, "<class 'int'>"),
+        (vm.type_value(TypeId::INT), "<class 'int'>"),
     ] {
         let expected = format!("'{expected}'");
         let result = vm.repr(value);
@@ -390,7 +390,7 @@ fn an_object_can_contain_itself() {
 #[test]
 fn a_mapping_proxy_has_no_hash() {
     let (mut vm, _) = new_vm(true);
-    let object = vm.type_object(TypeId::INT).value;
+    let object = vm.type_value(TypeId::INT);
     let proxy = vm.heap.alloc(crate::heap::MappingProxy { object });
     let result = vm.hash(proxy);
     let result = as_value(&vm, result);
@@ -448,7 +448,7 @@ fn endless_recursion_in_a_special_method_raises_an_error() {
 #[test]
 fn items() {
     let (mut vm, _) = new_vm(true);
-    let object_class = vm.type_object(TypeId::INT).value;
+    let object_class = vm.type_value(TypeId::INT);
     let plain = object(&mut vm, &[]);
     let any = method(&vm, native!("any", ANY, |vm, args| Ok(argument(vm, args))));
     let only_set = object(&mut vm, &[("__setitem__", any)]);
@@ -508,7 +508,7 @@ fn items() {
         TypeId::OBJECT,
         &[("__class_getitem__", generic)],
     );
-    let class = vm.type_object(class).value;
+    let class = vm.type_value(class);
     assert_eq!(vm.get_item(class, int(7)), Ok(int(7)));
 }
 
@@ -970,7 +970,7 @@ fn a_change_visits_each_subclass_once() {
     let top = class(&mut vm, "A", TypeId::OBJECT, &[]);
     let mut last = top;
     for _ in 0..if cfg!(miri) { 12 } else { 60 } {
-        let mro = vm.type_object(last).mro.clone();
+        let mro = vm.type_object(last).mro.to_vec();
         let left = derived(&mut vm, &[last], &mro);
         let right = derived(&mut vm, &[last], &mro);
         let both = [&[left, right], &*mro].concat();
@@ -1323,7 +1323,7 @@ fn class_epoch_tracks_cache_invalidating_changes() {
 
 #[test]
 fn type_flags_for_built_in_types() {
-    let (vm, _) = new_vm(false);
+    let (mut vm, _) = new_vm(false);
     let object_flags = vm.type_object(TypeId::OBJECT).flags;
     assert!(object_flags.has_default_new());
     assert!(object_flags.has_default_init());
@@ -1374,8 +1374,10 @@ fn type_flags_for_built_in_types() {
 
     for raw in 0..u16::try_from(TypeId::BUILT_IN_COUNT).unwrap() {
         let id = TypeId(raw);
+        let precomputed = vm.type_object(id).flags;
+        vm.ensure_mro_filled(id).unwrap();
         assert_eq!(
-            vm.type_object(id).flags,
+            precomputed,
             vm.types.compute_flags(id),
             "built-in flags mismatch for {id:?}"
         );

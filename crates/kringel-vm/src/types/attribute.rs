@@ -119,7 +119,7 @@ impl Vm {
         object: Value,
         name: Symbol,
     ) -> Result<MaybeValue, Raised> {
-        let has_default = self.special(object, Special::GetAttr) != Value::UNSET;
+        let has_default = self.type_object(self.type_of(object)).flags.has_getattr();
         let found = if has_default {
             self.get_attr_in_registers(object, name)
                 .map(MaybeValue::some)
@@ -141,15 +141,15 @@ impl Vm {
             object,
             owner,
         };
-        let from_type = self.types.lookup(owner, name);
-        if let Some(attribute) = from_type
+        let from_type = self.lookup_type(owner, name)?;
+        if let Some(attribute) = from_type.into_option()
             && self.reads_first(attribute)
         {
             return self.bind(attribute, binding).map(MaybeValue::some);
         }
         if let Some(class) = self.heap.get::<Type>(object) {
             let owner = class.id;
-            if let Some(attribute) = self.types.lookup(owner, name) {
+            if let Some(attribute) = self.lookup_type(owner, name)?.into_option() {
                 let binding = Binding {
                     name,
                     object: Value::UNSET,
@@ -160,7 +160,7 @@ impl Vm {
         } else if let Some(value) = self.own_attribute(object, name) {
             return Ok(MaybeValue::some(value));
         }
-        if let Some(attribute) = from_type {
+        if let Some(attribute) = from_type.into_option() {
             return self.bind(attribute, binding).map(MaybeValue::some);
         }
         if owner == TypeId::BOUND_METHOD {
@@ -180,20 +180,23 @@ impl Vm {
     pub fn find_method(&mut self, object: Value, name: Symbol) -> Result<(Value, Value), Raised> {
         let owner = self.type_of(object);
         if owner != TypeId::TYPE {
-            if let Some(attribute) = self.types.lookup(owner, name)
+            if let Some(attribute) = self.lookup_type(owner, name)?.into_option()
                 && self.takes_object(attribute)
                 && self.own_attribute(object, name).is_none()
             {
                 return Ok((attribute, object));
             }
-        } else if let Some(class) = self.heap.get::<Type>(object)
-            && let Some(attribute) = self.types.lookup(class.id, name)
+        } else if let Some(class) = self.heap.get::<Type>(object).map(|class| class.id)
+            && let Some(attribute) = self.lookup_type(class, name)?.into_option()
             && self.type_of(attribute) == TypeId::CLASS_METHOD
-            && let Some(method) = self.heap.get::<ClassMethod>(attribute)
-            && self.type_of(method.function) == TypeId::FUNCTION
-            && self.types.lookup(TypeId::TYPE, name).is_none()
+            && let Some(function) = self
+                .heap
+                .get::<ClassMethod>(attribute)
+                .map(|method| method.function)
+            && self.type_of(function) == TypeId::FUNCTION
+            && self.lookup_type(TypeId::TYPE, name)?.is_none()
         {
-            return Ok((method.function, object));
+            return Ok((function, object));
         }
         let attribute = self.get_attr_in_registers(object, name)?;
         Ok((attribute, Value::UNSET))
@@ -201,18 +204,15 @@ impl Vm {
 
     /// Whether an attribute of the class wins over one of the instance.
     fn reads_first(&self, attribute: Value) -> bool {
-        if self.type_of(attribute) == TypeId::PROPERTY {
-            return true;
-        }
+        let flags = self.type_object(self.type_of(attribute)).flags;
         // Without `__get__`, the class has nothing to say about reading.
-        self.special(attribute, Special::Get) != Value::UNSET && self.is_data_descriptor(attribute)
+        flags.is_data_descriptor() && flags.has_get_descriptor()
     }
 
     fn is_data_descriptor(&self, attribute: Value) -> bool {
-        let class = self.type_object(self.type_of(attribute));
-        self.heap.get::<Property>(attribute).is_some()
-            || class.special(Special::Set) != Value::UNSET
-            || class.special(Special::Delete) != Value::UNSET
+        self.type_object(self.type_of(attribute))
+            .flags
+            .is_data_descriptor()
     }
 
     /// Whether this attribute of a class becomes a method with the object as its first
@@ -246,7 +246,7 @@ impl Vm {
             id if is_built_in(id) => false,
             _ => return self.bind_object(attribute, binding),
         };
-        let class = self.type_object(owner).value;
+        let class = self.type_value(owner);
         if is_method {
             return Ok(self.bound_method(attribute, class));
         }
@@ -280,15 +280,8 @@ impl Vm {
 
     /// Whether reading this attribute from a class can return something else.
     fn has_get(&self, attribute: Value) -> bool {
-        match self.type_of(attribute) {
-            TypeId::FUNCTION
-            | TypeId::METHOD_DESCRIPTOR
-            | TypeId::BOUND_METHOD
-            | TypeId::PROPERTY
-            | TypeId::CLASS_METHOD
-            | TypeId::STATIC_METHOD => true,
-            _ => self.special(attribute, Special::Get) != Value::UNSET,
-        }
+        let id = self.type_of(attribute);
+        id == TypeId::BOUND_METHOD || self.type_object(id).flags.has_get_descriptor()
     }
 
     /// Asks the attribute itself with `__get__`.
@@ -297,8 +290,8 @@ impl Vm {
             Value::UNSET => Value::NONE,
             object => object,
         };
-        let class = self.type_object(binding.owner).value;
-        let get = self.special(attribute, Special::Get);
+        let class = self.type_value(binding.owner);
+        let get = self.special_value_of(self.type_of(attribute), Special::Get)?;
         if get == Value::UNSET {
             return Ok(attribute);
         }
@@ -335,8 +328,8 @@ impl Vm {
             self.check_mutable(class, name)?;
         }
         let owner = self.type_of(object);
-        let attribute = self.types.lookup(owner, name);
-        if let Some(attribute) = attribute
+        let attribute = self.lookup_type(owner, name)?;
+        if let Some(attribute) = attribute.into_option()
             && self.is_data_descriptor(attribute)
         {
             if let Some(property) = self.heap.get::<Property>(attribute) {
@@ -370,8 +363,8 @@ impl Vm {
             self.check_deletable(class, name)?;
         }
         let owner = self.type_of(object);
-        let attribute = self.types.lookup(owner, name);
-        if let Some(attribute) = attribute
+        let attribute = self.lookup_type(owner, name)?;
+        if let Some(attribute) = attribute.into_option()
             && self.is_data_descriptor(attribute)
         {
             if let Some(property) = self.heap.get::<Property>(attribute) {
@@ -473,7 +466,7 @@ impl Vm {
         let text = self.symbol_name(name);
         let class = self.heap.get::<Type>(object).map(|class| class.id);
         let types = class.into_iter().chain([self.type_of(object)]);
-        for id in types.flat_map(|id| &self.type_object(id).mro) {
+        for id in types.flat_map(|id| self.type_object(id).mro.as_ref()) {
             if is_built_in(*id) && is_missing(*id, text) {
                 let id = &self.type_object(*id).name;
                 return Err(Raised::not_supported(&format!(

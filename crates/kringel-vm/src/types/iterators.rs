@@ -142,7 +142,7 @@ fn new_reversed(vm: &mut Vm, args: Args) -> Result<Value, Raised> {
         Raised::type_error(format!("'{name}' object is not reversible"))
     };
     // With `None`, a class says that it has no order.
-    if vm.special(sequence, Special::Reversed) == Value::NONE {
+    if vm.special_value_of(vm.type_of(sequence), Special::Reversed)? == Value::NONE {
         return Err(not_reversible(vm));
     }
     if let Some(iterator) = vm
@@ -157,7 +157,7 @@ fn new_reversed(vm: &mut Vm, args: Args) -> Result<Value, Raised> {
         let name = &vm.type_object(layout).name;
         return Err(Raised::not_supported(&format!("reversing a '{name}'")));
     }
-    if vm.special(sequence, Special::GetItem) == Value::UNSET {
+    if !vm.has_special(sequence, Special::GetItem) {
         return Err(not_reversible(vm));
     }
     let length = i64::try_from(vm.len(sequence)?).unwrap_or(i64::MAX);

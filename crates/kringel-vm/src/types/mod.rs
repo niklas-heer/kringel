@@ -38,11 +38,15 @@ pub use int::BinaryOp;
 #[cfg(test)]
 pub use int::{binary, testing};
 
+use std::borrow::Cow;
+use std::cell::Cell;
+use std::sync::OnceLock;
+
 use crate::error::Raised;
 use crate::heap::{NativeFunction, NativeKind, Property, Type, TypeId};
 use crate::native::{NativeCode, NativeSpec, Parameters};
 use crate::table::{Search, Table};
-use crate::value::Value;
+use crate::value::{MaybeValue, Value};
 use crate::vm::Vm;
 use shape::{ShapeId, Symbol};
 
@@ -715,7 +719,6 @@ impl TypeFlags {
         self.contains(Self::HASHABLE)
     }
 
-    #[allow(dead_code, reason = "read by Task 15 attribute caches")]
     #[inline]
     pub const fn has_default_init(self) -> bool {
         self.contains(Self::HAS_DEFAULT_INIT)
@@ -727,7 +730,6 @@ impl TypeFlags {
         self.contains(Self::HAS_CUSTOM_GETATTRIBUTE)
     }
 
-    #[allow(dead_code, reason = "read by Task 15 attribute caches")]
     #[inline]
     pub const fn has_getattr(self) -> bool {
         self.contains(Self::HAS_GETATTR)
@@ -745,13 +747,11 @@ impl TypeFlags {
         self.contains(Self::HAS_CUSTOM_DELATTR)
     }
 
-    #[allow(dead_code, reason = "read by Task 15 attribute caches")]
     #[inline]
     pub const fn is_data_descriptor(self) -> bool {
         self.contains(Self::IS_DATA_DESCRIPTOR)
     }
 
-    #[allow(dead_code, reason = "read by Task 15 attribute caches")]
     #[inline]
     pub const fn has_get_descriptor(self) -> bool {
         self.contains(Self::HAS_GET_DESCRIPTOR)
@@ -760,12 +760,12 @@ impl TypeFlags {
 
 /// What the engine knows about one type. A class of a program has one too.
 pub struct TypeObject {
-    pub name: String,
+    pub name: Cow<'static, str>,
     /// The name with the classes and functions around it, if it is another one.
     qualified_name: Option<String>,
-    pub bases: Vec<TypeId>,
+    pub bases: Cow<'static, [TypeId]>,
     /// The classes in which attributes are searched, from the class itself to `object`.
-    pub mro: Vec<TypeId>,
+    pub mro: Cow<'static, [TypeId]>,
     pub subclasses: Vec<TypeId>,
     /// Change them only with [`Vm::set_class_attribute`] and
     /// [`Vm::remove_class_attribute`], or the special methods get out of date.
@@ -778,12 +778,11 @@ pub struct TypeObject {
     /// Whether `__new__` is the one of `object`.
     pub has_default_new: bool,
     pub can_be_base: bool,
+    /// Whether this type and every built-in type in its MRO have their attribute tables
+    /// populated. Always `true` for user classes; built-in types fill lazily on first use.
+    pub(crate) filled: bool,
     /// Cached descriptor, attribute-hook, call and hash flags for fast dispatch and caches.
     pub flags: TypeFlags,
-    /// The type as a Python value.
-    pub value: Value,
-    /// Inherited `object.__init__` for built-in types without their own `__init__`.
-    default_init: Value,
     /// Bit `method.index()` is set when a built-in type has or inherits that special method.
     has_special: u128,
     /// Allocated for user classes only. Built-in types use `has_special`, `attributes` and MRO.
@@ -791,7 +790,12 @@ pub struct TypeObject {
 }
 
 impl TypeObject {
-    const fn new(name: String, bases: Vec<TypeId>, mro: Vec<TypeId>, layout: TypeId) -> Self {
+    const fn new(
+        name: Cow<'static, str>,
+        bases: Cow<'static, [TypeId]>,
+        mro: Cow<'static, [TypeId]>,
+        layout: TypeId,
+    ) -> Self {
         Self {
             name,
             qualified_name: None,
@@ -803,9 +807,8 @@ impl TypeObject {
             root_shape: None,
             has_default_new: false,
             can_be_base: true,
+            filled: false,
             flags: TypeFlags::EMPTY,
-            value: Value::UNSET,
-            default_init: Value::UNSET,
             has_special: 0,
             specials: None,
         }
@@ -834,35 +837,204 @@ impl TypeObject {
         if (self.has_special & special_bit(method)) == 0 {
             return Value::UNSET;
         }
+        if method == Special::Hash && !self.flags.is_hashable() {
+            return Value::NONE;
+        }
         if let Some(value) = self.attributes.get(method.symbol()) {
             return value;
         }
-        if method == Special::Init {
-            return self.default_init;
-        }
         Value::UNSET
+    }
+}
+
+/// Process-wide static metadata for one built-in type, computed once so [`TypeTable::new`]
+/// allocates no per-type names, bases, MROs or method tables.
+struct BuiltInMeta {
+    bases: [TypeId; 1],
+    bases_len: u8,
+    mro: [TypeId; 3],
+    mro_len: u8,
+    has_special: u128,
+    flags: TypeFlags,
+}
+
+impl BuiltInMeta {
+    const EMPTY: Self = Self {
+        bases: [TypeId::UNSET; 1],
+        bases_len: 0,
+        mro: [TypeId::UNSET; 3],
+        mro_len: 0,
+        has_special: 0,
+        flags: TypeFlags::EMPTY,
+    };
+
+    fn bases(&self) -> &[TypeId] {
+        self.bases
+            .get(..usize::from(self.bases_len))
+            .unwrap_or_default()
+    }
+
+    fn mro(&self) -> &[TypeId] {
+        self.mro
+            .get(..usize::from(self.mro_len))
+            .unwrap_or_default()
+    }
+}
+
+struct BuiltInTable {
+    meta: [BuiltInMeta; TypeId::BUILT_IN_COUNT],
+    object_subclasses: Vec<TypeId>,
+    int_subclasses: Vec<TypeId>,
+}
+
+fn built_in_table() -> &'static BuiltInTable {
+    static TABLE: OnceLock<BuiltInTable> = OnceLock::new();
+    TABLE.get_or_init(compute_built_in_table)
+}
+
+#[cold]
+#[inline(never)]
+fn add_special_names(own: &mut u128, specs: &[NativeSpec]) {
+    for function in specs {
+        if let Some(special) = Special::find(function.name) {
+            *own |= special_bit(special);
+        }
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn compute_built_in_table() -> BuiltInTable {
+    let mut own_specials = [0_u128; TypeId::BUILT_IN_COUNT];
+    for spec in BUILT_IN_TYPES {
+        let mut own = u128::from(!spec.hashable) << Special::Hash.index();
+        for &method in spec.methods {
+            if let Some(special) = Special::find(method.name) {
+                own |= special_bit(special);
+            }
+        }
+        add_special_names(&mut own, spec.static_methods);
+        add_special_names(&mut own, spec.class_methods);
+        add_special_names(&mut own, spec.new.as_slice());
+        for property in spec.properties {
+            if let Some(special) = Special::find(property.name) {
+                own |= special_bit(special);
+            }
+        }
+        if let Some(slot) = own_specials.get_mut(index_of(spec.id)) {
+            *slot = own;
+        }
+    }
+    let object_own = own_specials
+        .get(index_of(TypeId::OBJECT))
+        .copied()
+        .unwrap_or(0);
+    let object_specials = object_own & !special_bit(Special::New);
+    let int_own = own_specials
+        .get(index_of(TypeId::INT))
+        .copied()
+        .unwrap_or(0);
+    let int_specials = (int_own | object_specials) & !special_bit(Special::New);
+
+    let mut object_subclasses = Vec::with_capacity(TypeId::BUILT_IN_COUNT);
+    let mut int_subclasses = Vec::with_capacity(1);
+    let mut meta = [BuiltInMeta::EMPTY; TypeId::BUILT_IN_COUNT];
+
+    for spec in BUILT_IN_TYPES {
+        match spec.base {
+            Some(TypeId::OBJECT) => object_subclasses.push(spec.id),
+            Some(TypeId::INT) => int_subclasses.push(spec.id),
+            _ => {}
+        }
+        let own = own_specials.get(index_of(spec.id)).copied().unwrap_or(0);
+        let (inherited, base_own) = match spec.base {
+            None => (0, 0),
+            Some(TypeId::OBJECT) => (object_specials, 0),
+            Some(TypeId::INT) => (int_specials, int_own),
+            Some(base) => {
+                let base_own = own_specials.get(index_of(base)).copied().unwrap_or(0);
+                (
+                    (base_own | object_specials) & !special_bit(Special::New),
+                    base_own,
+                )
+            }
+        };
+        let has_special = own | inherited;
+        let overridden = if spec.id == TypeId::OBJECT {
+            0
+        } else {
+            own | base_own
+        };
+        let flags = built_in_flags(spec, overridden, has_special);
+        let (bases, bases_len) = spec.base.map_or(([TypeId::UNSET], 0), |base| ([base], 1));
+        let (mro, mro_len) = match spec.base {
+            None => ([spec.id, TypeId::UNSET, TypeId::UNSET], 1),
+            Some(TypeId::OBJECT) => ([spec.id, TypeId::OBJECT, TypeId::UNSET], 2),
+            Some(base) => ([spec.id, base, TypeId::OBJECT], 3),
+        };
+        if let Some(entry) = meta.get_mut(index_of(spec.id)) {
+            *entry = BuiltInMeta {
+                bases,
+                bases_len,
+                mro,
+                mro_len,
+                has_special,
+                flags,
+            };
+        }
+    }
+
+    BuiltInTable {
+        meta,
+        object_subclasses,
+        int_subclasses,
     }
 }
 
 /// The types of one engine. A [`TypeId`] is an index into this table.
 pub struct TypeTable {
     types: Vec<TypeObject>,
+    /// The Python `type` object for each `TypeId`, allocated lazily for unnamed built-ins.
+    values: Vec<Cell<Value>>,
     /// Bumped whenever a class attribute change can invalidate an attribute or method cache.
     /// Starts at 1 so an uninitialized cache entry with epoch 0 never matches.
     class_epoch: u64,
 }
 
 impl TypeTable {
-    /// Creates a table with the built-in types, but without their methods.
+    /// Creates a table with the built-in types, without allocating their method tables or
+    /// unnamed `type` objects.
     pub fn new() -> Self {
-        let mut table = Self {
-            types: Vec::with_capacity(TypeId::BUILT_IN_COUNT),
-            class_epoch: 1,
-        };
-        for spec in BUILT_IN_TYPES {
-            table.add_built_in(spec);
+        let table = built_in_table();
+        let mut types = Vec::with_capacity(TypeId::BUILT_IN_COUNT);
+        for (spec, meta) in BUILT_IN_TYPES.iter().zip(table.meta.iter()) {
+            let subclasses = match spec.id {
+                TypeId::OBJECT => table.object_subclasses.clone(),
+                TypeId::INT => table.int_subclasses.clone(),
+                _ => Vec::new(),
+            };
+            types.push(TypeObject {
+                name: Cow::Borrowed(spec.name),
+                qualified_name: None,
+                bases: Cow::Borrowed(meta.bases()),
+                mro: Cow::Borrowed(meta.mro()),
+                subclasses,
+                attributes: NameTable::new(),
+                layout: spec.id,
+                root_shape: None,
+                has_default_new: meta.flags.has_default_new(),
+                can_be_base: spec.can_be_base,
+                filled: false,
+                flags: meta.flags,
+                has_special: meta.has_special,
+                specials: None,
+            });
         }
-        table
+        Self {
+            types,
+            values: vec![Cell::new(Value::UNSET); TypeId::BUILT_IN_COUNT],
+            class_epoch: 1,
+        }
     }
 
     /// Monotonic counter that changes when class mutations can invalidate attribute caches.
@@ -875,7 +1047,8 @@ impl TypeTable {
         self.class_epoch = self.class_epoch.wrapping_add(1).max(1);
     }
 
-    fn add_built_in(&mut self, spec: &TypeSpec) {
+    #[cfg(test)]
+    fn add_built_in(&mut self, spec: &'static TypeSpec) {
         let mro = match spec.base {
             None => vec![spec.id],
             Some(TypeId::OBJECT) => vec![spec.id, TypeId::OBJECT],
@@ -884,31 +1057,34 @@ impl TypeTable {
                 mro.push(spec.id);
                 if let Some(object) = self.types.get(index_of(base)) {
                     mro.extend_from_slice(&object.mro);
-                } else {
-                    let specs = BUILT_IN_TYPES.iter();
-                    mro.extend(std::iter::successors(Some(base), |&id| {
-                        specs
-                            .clone()
-                            .find(|spec| spec.id == id)
-                            .and_then(|spec| spec.base)
-                    }));
                 }
                 mro
             }
         };
         let bases = spec.base.map_or_else(Vec::new, |base| vec![base]);
-        let object = TypeObject::new(spec.name.to_owned(), bases, mro, spec.id);
+        let object = TypeObject::new(
+            Cow::Borrowed(spec.name),
+            Cow::Owned(bases),
+            Cow::Owned(mro),
+            spec.id,
+        );
         self.types.push(TypeObject {
             can_be_base: spec.can_be_base,
+            filled: true,
             ..object
         });
+        self.values.push(Cell::new(Value::UNSET));
     }
 
     /// Returns a type without a name or methods if `id` is not from this table.
     #[inline]
     pub fn get(&self, id: TypeId) -> &TypeObject {
-        const UNKNOWN: &TypeObject =
-            &TypeObject::new(String::new(), Vec::new(), Vec::new(), TypeId::UNSET);
+        const UNKNOWN: &TypeObject = &TypeObject::new(
+            Cow::Borrowed(""),
+            Cow::Borrowed(&[]),
+            Cow::Borrowed(&[]),
+            TypeId::UNSET,
+        );
         self.types.get(index_of(id)).unwrap_or(UNKNOWN)
     }
 
@@ -916,11 +1092,18 @@ impl TypeTable {
         self.types.get_mut(index_of(id))
     }
 
+    #[inline]
+    pub(crate) fn value_slot(&self, id: TypeId) -> Option<&Cell<Value>> {
+        self.values.get(index_of(id))
+    }
+
     /// Changes the name of a class. The qualified name stays.
     pub fn rename(&mut self, id: TypeId, name: String) {
         if let Some(object) = self.get_mut(id) {
-            let old = std::mem::replace(&mut object.name, name);
-            object.qualified_name.get_or_insert(old);
+            let old = std::mem::replace(&mut object.name, Cow::Owned(name));
+            object
+                .qualified_name
+                .get_or_insert_with(|| old.into_owned());
         }
     }
 
@@ -931,18 +1114,31 @@ impl TypeTable {
     }
 
     /// Returns an attribute that the type has or inherits, without binding it.
+    /// The caller must ensure `id` is filled first, see [`Vm::lookup_type`].
+    #[inline]
     pub fn lookup(&self, id: TypeId, name: Symbol) -> Option<Value> {
-        let mut classes = self.get(id).mro.iter();
-        classes.find_map(|&class| self.get(class).attributes.get(name))
+        let class = self.get(id);
+        if let Some(value) = class.attributes.get(name) {
+            return Some(value);
+        }
+        class
+            .mro
+            .get(1..)?
+            .iter()
+            .find_map(|&base| self.get(base).attributes.get(name))
     }
 
     /// Looks up a special method of a built-in type through its MRO.
+    /// The caller must ensure `id` is filled first, see [`Vm::special_value_of`].
     #[cold]
     #[inline(never)]
     pub(crate) fn built_in_special(&self, id: TypeId, method: Special) -> Value {
         let class = self.get(id);
         if (class.has_special & special_bit(method)) == 0 {
             return Value::UNSET;
+        }
+        if method == Special::Hash && !class.flags.is_hashable() {
+            return Value::NONE;
         }
         if method == Special::New {
             // Built-in types never inherit `object.__new__`.
@@ -954,7 +1150,8 @@ impl TypeTable {
         self.lookup(id, method.symbol()).unwrap_or(Value::UNSET)
     }
 
-    /// Looks up a special method of any type.
+    /// Looks up a special method of any type. Built-in types must already be filled if
+    /// their method value is needed; prefer [`Vm::special_value_of`] or [`Vm::has_special_of`].
     #[inline]
     pub fn special(&self, id: TypeId, method: Special) -> Value {
         let class = self.get(id);
@@ -968,6 +1165,28 @@ impl TypeTable {
             return Value::UNSET;
         }
         self.built_in_special(id, method)
+    }
+
+    /// Returns the user-class special entry if `id` is a user class, or `None` for built-ins.
+    #[inline]
+    pub(crate) fn user_special(&self, id: TypeId, method: Special) -> Option<Value> {
+        self.get(id).specials.as_deref().map(|specials| {
+            specials
+                .get(method.index())
+                .copied()
+                .unwrap_or(Value::UNSET)
+        })
+    }
+
+    /// Whether `id` defines or inherits `method` (even if set to `None`).
+    pub fn has_special(&self, id: TypeId, method: Special) -> bool {
+        let class = self.get(id);
+        if let Some(specials) = class.specials.as_deref() {
+            return specials
+                .get(method.index())
+                .is_some_and(|&entry| entry != Value::UNSET);
+        }
+        (class.has_special & special_bit(method)) != 0
     }
 
     /// Computes the cached [`TypeFlags`] of `id` from its layout and special methods.
@@ -1030,11 +1249,18 @@ impl TypeTable {
     /// Every value that belongs to a type. They are roots, because types live as long as
     /// the engine.
     pub fn values(&self) -> impl Iterator<Item = Value> {
-        self.types.iter().flat_map(|object| {
-            // The special methods are attributes of the type or of a base.
-            let attributes = object.attributes.iter().map(|(_, value)| value);
-            attributes.chain([object.value])
-        })
+        // The special methods are attributes of the type or of a base.
+        let attributes = self
+            .types
+            .iter()
+            .filter(|object| object.filled)
+            .flat_map(|object| object.attributes.iter().map(|(_, value)| value));
+        let type_objects = self
+            .values
+            .iter()
+            .map(Cell::get)
+            .filter(|&value| value != Value::UNSET);
+        attributes.chain(type_objects)
     }
 }
 
@@ -1050,65 +1276,111 @@ pub struct NewClass {
 
 /// Creating and changing types.
 impl Vm {
-    /// Gives the built-in types their methods and their names in Python.
+    /// Registers the named built-in types in Python. Their attribute tables and the
+    /// remaining built-in `type` objects are created lazily on first use.
     pub fn set_up_types(&mut self) -> Result<(), Raised> {
-        let mut own_specials = [0_u128; TypeId::BUILT_IN_COUNT];
-        for spec in BUILT_IN_TYPES {
-            self.fill_type(spec)?;
-            if let Some(slot) = own_specials.get_mut(index_of(spec.id)) {
-                *slot = self.types.get(spec.id).has_special;
-            }
-        }
-        let default_init = self
-            .types
-            .get(TypeId::OBJECT)
-            .attributes
-            .get(Special::Init.symbol())
-            .unwrap_or(Value::UNSET);
-        let object_specials =
-            self.types.get(TypeId::OBJECT).has_special & !special_bit(Special::New);
-        let int_own = own_specials
-            .get(index_of(TypeId::INT))
-            .copied()
-            .unwrap_or(0);
-        let int_specials = int_own | object_specials;
-        // A type can come before its base, so this needs all of them.
-        for spec in BUILT_IN_TYPES {
-            if let Some(base) = spec.base.and_then(|base| self.types.get_mut(base)) {
-                base.subclasses.push(spec.id);
-            }
-            let own = own_specials.get(index_of(spec.id)).copied().unwrap_or(0);
-            let (inherited, base_own) = match spec.base {
-                None => (0, 0),
-                Some(TypeId::OBJECT) => (object_specials, 0),
-                Some(TypeId::INT) => (int_specials, int_own),
-                Some(base) => {
-                    let base_own = own_specials.get(index_of(base)).copied().unwrap_or(0);
-                    (base_own | object_specials, base_own)
-                }
-            };
-            let has_special = own | inherited;
-            let overridden = if spec.id == TypeId::OBJECT {
-                0
-            } else {
-                own | base_own
-            };
-            let flags = built_in_flags(spec, overridden, has_special);
-            if let Some(object) = self.types.get_mut(spec.id) {
-                object.default_init = default_init;
-                object.has_default_new = flags.has_default_new();
-                object.has_special = has_special;
-                object.flags = flags;
-            }
-        }
         for &id in NAMED_TYPES {
-            let value = self.types.get(id).value;
+            let value = self.type_value(id);
             let name = TypeId::BUILT_IN_NAMES
                 .get(index_of(id))
                 .copied()
                 .unwrap_or("");
             let name = self.intern(name);
             self.interpreter.set_built_in(name, value)?;
+        }
+        Ok(())
+    }
+
+    /// Returns the Python `type` object for `id`, allocating it on first use.
+    pub fn type_value(&self, id: TypeId) -> Value {
+        let Some(slot) = self.types.value_slot(id) else {
+            return Value::UNSET;
+        };
+        let value = slot.get();
+        if value != Value::UNSET {
+            return value;
+        }
+        self.alloc_type_value(id, slot)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn alloc_type_value(&self, id: TypeId, slot: &Cell<Value>) -> Value {
+        let value = self.heap.alloc(Type { id });
+        slot.set(value);
+        value
+    }
+
+    /// Looks up an attribute on `id` or its bases, filling built-in types on first use.
+    #[inline]
+    pub fn lookup_type(&mut self, id: TypeId, name: Symbol) -> Result<MaybeValue, Raised> {
+        if is_built_in(id) && !self.types.get(id).filled {
+            self.ensure_mro_filled(id)?;
+        }
+        Ok(MaybeValue::from_option(self.types.lookup(id, name)))
+    }
+
+    /// Returns the special method of `id`, filling built-in types only when needed.
+    pub fn special_value_of(&mut self, id: TypeId, method: Special) -> Result<Value, Raised> {
+        let class = self.types.get(id);
+        if let Some(specials) = class.specials.as_deref() {
+            return Ok(specials
+                .get(method.index())
+                .copied()
+                .unwrap_or(Value::UNSET));
+        }
+        if (class.has_special & special_bit(method)) == 0 {
+            return Ok(Value::UNSET);
+        }
+        self.built_in_special_value(id, method)
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn built_in_special_value(
+        &mut self,
+        id: TypeId,
+        method: Special,
+    ) -> Result<Value, Raised> {
+        let class = self.types.get(id);
+        if (class.has_special & special_bit(method)) == 0 {
+            return Ok(Value::UNSET);
+        }
+        if method == Special::Hash && !class.flags.is_hashable() {
+            return Ok(Value::NONE);
+        }
+        if !class.filled {
+            self.ensure_mro_filled(id)?;
+        }
+        Ok(self.types.built_in_special(id, method))
+    }
+
+    /// Populates the attribute tables of every unfilled built-in type in `id`'s MRO.
+    /// Bases are filled before subclasses so `filled == true` implies every ancestor in
+    /// `mro` is also filled, even if an allocation fails partway through.
+    #[cold]
+    #[inline(never)]
+    pub fn ensure_mro_filled(&mut self, id: TypeId) -> Result<(), Raised> {
+        let mut pending = [TypeId::UNSET; 3];
+        let mut count = 0_usize;
+        for &class in self.types.get(id).mro.as_ref() {
+            if is_built_in(class)
+                && !self.types.get(class).filled
+                && let Some(slot) = pending.get_mut(count)
+            {
+                *slot = class;
+                count = count.saturating_add(1);
+            }
+        }
+        for &class in pending.get(..count).unwrap_or_default().iter().rev() {
+            self.fill_built_in(class)?;
+        }
+        Ok(())
+    }
+
+    fn fill_built_in(&mut self, id: TypeId) -> Result<(), Raised> {
+        if let Some(&spec) = BUILT_IN_TYPES.get(index_of(id)) {
+            self.fill_type(spec)?;
         }
         Ok(())
     }
@@ -1124,13 +1396,14 @@ impl Vm {
         }
         // The functions in the files of the types do not know this one.
         self.types.get_mut(spec.id).unwrap().layout = TypeId::OBJECT;
+        self.ensure_mro_filled(spec.id).unwrap();
         self.find_specials(spec.id);
-        let value = self.types.get(spec.id).value;
+        let value = self.type_value(spec.id);
         let name = self.intern(spec.name);
         self.interpreter.set_built_in(name, value).unwrap();
     }
 
-    /// Creates the Python object of a built-in type and its attributes.
+    /// Populates the attributes of a built-in type in [`TypeSpec`] declaration order.
     fn fill_type(&mut self, spec: &'static TypeSpec) -> Result<(), Raised> {
         let id = spec.id;
         let count = spec
@@ -1142,7 +1415,6 @@ impl Vm {
             .saturating_add(spec.properties.len())
             .saturating_add(usize::from(!spec.hashable));
         let mut attributes = NameTable::with_capacity(count)?;
-        let mut own_specials = 0_u128;
         for &method in spec.methods {
             let function = NativeFunction {
                 function: method,
@@ -1152,9 +1424,6 @@ impl Vm {
                 .heap
                 .alloc_with_type(function, TypeId::METHOD_DESCRIPTOR);
             let name = self.intern(method.name);
-            if let Some(special) = Special::from_symbol(name) {
-                own_specials |= special_bit(special);
-            }
             attributes.set(name, value)?;
         }
         let functions = [
@@ -1166,9 +1435,6 @@ impl Vm {
             for function in specs {
                 let value = self.heap.alloc(NativeFunction { function, kind });
                 let name = self.intern(function.name);
-                if let Some(special) = Special::from_symbol(name) {
-                    own_specials |= special_bit(special);
-                }
                 attributes.set(name, value)?;
             }
         }
@@ -1189,20 +1455,14 @@ impl Vm {
                 doc: Value::UNSET,
             });
             let name = self.intern(property.name);
-            if let Some(special) = Special::from_symbol(name) {
-                own_specials |= special_bit(special);
-            }
             attributes.set(name, value)?;
         }
         if !spec.hashable {
-            own_specials |= special_bit(Special::Hash);
             attributes.set(Special::Hash.symbol(), Value::NONE)?;
         }
-        let value = self.heap.alloc(Type { id });
         if let Some(object) = self.types.get_mut(id) {
-            object.value = value;
             object.attributes = attributes;
-            object.has_special = own_specials;
+            object.filled = true;
         }
         Ok(())
     }
@@ -1225,13 +1485,20 @@ impl Vm {
         }
         let mut mro = class.mro;
         mro.insert(0, id);
-        let object = TypeObject::new(class.name, class.bases, mro, layout);
+        let object = TypeObject::new(
+            Cow::Owned(class.name),
+            Cow::Owned(class.bases),
+            Cow::Owned(mro),
+            layout,
+        );
         self.types.types.push(TypeObject {
             attributes: class.attributes,
             root_shape: Some(self.shapes.add_root()),
-            value,
+            filled: true,
             ..object
         });
+        self.types.values.push(Cell::new(value));
+        self.ensure_mro_filled(id)?;
         self.find_specials(id);
         Ok(id)
     }
@@ -1418,6 +1685,12 @@ fn built_in_flags(spec: &TypeSpec, overridden: u128, has_special: u128) -> TypeF
 #[inline]
 pub const fn is_built_in(id: TypeId) -> bool {
     index_of(id) < TypeId::BUILT_IN_COUNT
+}
+
+/// The static specification of a built-in type.
+#[inline]
+pub fn built_in_spec(id: TypeId) -> Option<&'static TypeSpec> {
+    BUILT_IN_TYPES.get(index_of(id)).copied()
 }
 
 /// The names in [`TypeSpec::missing`]. A class of a program has none.

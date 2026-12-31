@@ -11,7 +11,7 @@ fn missing_features_say_so() {
     let part = slice::new(&vm, int(0), int(1), Value::NONE);
     let index = method(&vm, native!("__index__", ANY, |_, _| Ok(int(2))));
     let index = object(&mut vm, &[("__index__", index)]);
-    let class = vm.type_object(TypeId::STR).value;
+    let class = vm.type_value(TypeId::STR);
     let cases = [
         (vm.get_item(word, part), "a slice of a sequence"),
         (

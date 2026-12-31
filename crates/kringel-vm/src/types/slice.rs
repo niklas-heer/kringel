@@ -47,7 +47,7 @@ pub fn new(vm: &Vm, start: Value, stop: Value, step: Value) -> Value {
 
 /// Whether a value can be an index: an integer or an object with `__index__`.
 pub fn is_index(vm: &Vm, key: Value) -> bool {
-    vm.as_int(key).is_some() || vm.special(key, Special::Index) != Value::UNSET
+    vm.as_int(key).is_some() || vm.has_special(key, Special::Index)
 }
 
 /// What [`item_position`] needs to know about a type.

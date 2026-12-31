@@ -40,10 +40,11 @@ fn every_attribute_of_a_built_in_type_is_known() {
     let mut mistakes = Vec::new();
     for (&name, index) in TypeId::BUILT_IN_NAMES.iter().zip(0..).skip(1) {
         let id = TypeId::from_index(index).unwrap();
+        vm.ensure_mro_filled(id).unwrap();
         let mut lines = output.lines().map(|line| line.split(' '));
         let line = lines.find_map(|mut words| (words.next() == Some(name)).then_some(words));
         let expected: Vec<_> = line.unwrap_or_else(|| panic!("no type {name}")).collect();
-        let bases = vm.type_object(id).mro.clone();
+        let bases = vm.type_object(id).mro.to_vec();
         for &attribute in &expected {
             let symbol = vm.intern(attribute);
             let is_there = vm.types.lookup(id, symbol).is_some();

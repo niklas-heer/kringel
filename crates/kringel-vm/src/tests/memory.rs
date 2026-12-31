@@ -355,7 +355,7 @@ fn a_change_counts_the_new_memory() {
 #[test]
 fn contains_in_registers_collects_between_items() {
     let (mut vm, _) = new_vm(true);
-    let range_type = vm.type_object(TypeId::RANGE).value;
+    let range_type = vm.type_value(TypeId::RANGE);
     let start = vm.big_int(num_bigint::BigInt::from(1_u128 << 70));
     let stop = vm.big_int((num_bigint::BigInt::from(1_u128 << 70)) + 30_u32);
     let range = vm.call(range_type, &[start, stop]).unwrap();
@@ -376,7 +376,7 @@ fn contains_in_registers_collects_between_items() {
 #[cfg_attr(miri, ignore = "this needs many objects")]
 fn contains_in_registers_keeps_long_range_memory_bounded() {
     let (mut vm, _) = new_vm(false);
-    let range_type = vm.type_object(TypeId::RANGE).value;
+    let range_type = vm.type_value(TypeId::RANGE);
     let start = vm.big_int(num_bigint::BigInt::from(1_u128 << 70));
     let stop = vm.big_int((num_bigint::BigInt::from(1_u128 << 70)) + 200_000_u32);
     let range = vm.call(range_type, &[start, stop]).unwrap();

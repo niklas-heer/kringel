@@ -18,7 +18,7 @@ fn missing_features_say_so() {
     let index = method(&vm, native!("__index__", ANY, |_, _| Ok(int(2))));
     let index = object(&mut vm, &[("__index__", index)]);
     let [to_int, to_float, to_bytes] =
-        [TypeId::INT, TypeId::FLOAT, TypeId::BYTES].map(|id| vm.type_object(id).value);
+        [TypeId::INT, TypeId::FLOAT, TypeId::BYTES].map(|id| vm.type_value(id));
     let cases = [
         (vm.call(to_int, &[word]), "converting a value to 'int'"),
         (vm.call(to_float, &[word]), "converting a value to 'float'"),

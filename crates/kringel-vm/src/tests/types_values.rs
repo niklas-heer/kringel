@@ -112,7 +112,7 @@ impl Literal {
             }
             Self::Range(numbers) => {
                 let numbers = numbers.map(|digits| number(vm, digits));
-                let class = vm.type_object(TypeId::RANGE).value;
+                let class = vm.type_value(TypeId::RANGE);
                 vm.call(class, &numbers).unwrap()
             }
             Self::Slice(parts) => {
@@ -729,7 +729,7 @@ fn constructors_without_arguments_also_work_for_subclasses() {
         (TypeId::FROZEN_SET, "frozenset()"),
         (TypeId::BOOL, "False"),
     ] {
-        let callee = vm.type_object(base).value;
+        let callee = vm.type_value(base);
         let result = vm.call(callee, &[]).unwrap();
         assert_eq!(vm.type_of(result), base);
         assert_eq!(repr(&mut vm, result), expected);
@@ -737,7 +737,7 @@ fn constructors_without_arguments_also_work_for_subclasses() {
             continue;
         }
         let class = class(&mut vm, "C", base, &[]);
-        let callee = vm.type_object(class).value;
+        let callee = vm.type_value(class);
         let result = vm.call(callee, &[]).unwrap();
         assert_eq!(vm.type_of(result), class);
         let expected = expected.replace("frozenset", "C").replace("set", "C");
@@ -769,13 +769,13 @@ fn constructors_read_an_iterable() {
             ),
             (TypeId::DICT, pairs, "{1: 2}", "{1: 2}"),
         ] {
-            let callee = vm.type_object(base).value;
+            let callee = vm.type_value(base);
             // `types_collections.rs` fills these types while collections happen. A call from
             // Rust forbids them.
             let result = vm.call(callee, &[argument])?;
             assert_eq!(repr(vm, result), expected);
             let class = class(vm, "C", base, &[]);
-            let callee = vm.type_object(class).value;
+            let callee = vm.type_value(class);
             let result = vm.call(callee, &[argument])?;
             assert_eq!(repr(vm, result), subclass);
             let result = vm.call(callee, &[int(5)]);
@@ -828,11 +828,11 @@ fn wrong_arguments_of_constructors() {
             "bytes() takes at most 3 arguments (4 given)",
         ),
     ] {
-        let callee = vm.type_object(id).value;
+        let callee = vm.type_value(id);
         let result = vm.call(callee, &vec![int(1); count]);
         assert_eq!(show(&mut vm, result), format!("TypeError: {expected}"));
     }
-    let range = vm.type_object(TypeId::RANGE).value;
+    let range = vm.type_value(TypeId::RANGE);
     let result = vm.call(range, &[int(1), int(2), int(0)]);
     assert_eq!(
         show(&mut vm, result),
@@ -841,7 +841,7 @@ fn wrong_arguments_of_constructors() {
     let keywords = dict::new(&vm);
     let name = text(&vm, "self");
     dict::set_item(&mut vm, keywords, name, int(1)).unwrap();
-    let dict = vm.type_object(TypeId::DICT).value;
+    let dict = vm.type_value(TypeId::DICT);
     let result = vm.call_keywords(dict, &[], keywords).unwrap();
     assert_eq!(repr(&mut vm, result), "{'self': 1}");
 }

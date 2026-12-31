@@ -26,10 +26,10 @@ fn built_in_types_know_their_bases() {
     ] {
         let object = vm.type_object(id);
         assert_eq!(object.name, name);
-        assert_eq!(object.mro, mro);
+        assert_eq!(object.mro.as_ref(), mro.as_slice());
         assert_eq!(object.layout, id);
         assert_eq!(object.bases.first(), mro.get(1));
-        assert_eq!(vm.type_of(object.value), TypeId::TYPE);
+        assert_eq!(vm.type_of(vm.type_value(id)), TypeId::TYPE);
     }
     assert!(vm.type_object(TypeId::INT).can_be_base);
     assert!(!vm.type_object(TypeId::BOOL).can_be_base);
@@ -38,19 +38,19 @@ fn built_in_types_know_their_bases() {
     // An id of another engine is harmless.
     let unknown = vm.type_object(TypeId(u16::MAX));
     assert_eq!(unknown.name, "");
-    assert_eq!(unknown.mro, []);
+    assert_eq!(unknown.mro.as_ref(), &[]);
 }
 
 #[test]
 fn a_class_without_init_takes_no_arguments() {
     let (mut vm, _) = new_vm(true);
     let id = class(&mut vm, "P", TypeId::OBJECT, &[]);
-    let class = vm.type_object(id).value;
+    let class = vm.type_value(id);
     let object = vm.call(class, &[]).unwrap();
     assert_eq!(vm.type_of(object), id);
     let result = vm.call(class, &[int(1)]);
     assert_eq!(show(&mut vm, result), type_error("P() takes no arguments"));
-    let plain = vm.type_object(TypeId::OBJECT).value;
+    let plain = vm.type_value(TypeId::OBJECT);
     let object = vm.call(plain, &[]).unwrap();
     assert_eq!(vm.type_of(object), TypeId::OBJECT);
     let result = vm.call(plain, &[int(1)]);
@@ -58,7 +58,7 @@ fn a_class_without_init_takes_no_arguments() {
         show(&mut vm, result),
         type_error("object() takes no arguments")
     );
-    let iterator = vm.type_object(TypeId::LIST_ITERATOR).value;
+    let iterator = vm.type_value(TypeId::LIST_ITERATOR);
     let result = vm.call(iterator, &[]);
     let expected = type_error("cannot create 'list_iterator' instances");
     assert_eq!(show(&mut vm, result), expected);
@@ -83,7 +83,7 @@ fn init_gets_the_new_object_and_the_arguments() {
     );
     let init = method(&vm, init);
     let id = class(&mut vm, "P", TypeId::OBJECT, &[("__init__", init)]);
-    let class = vm.type_object(id).value;
+    let class = vm.type_value(id);
     let argument = text(&vm, "text");
     let object = vm.call(class, &[argument]).unwrap();
     let name = vm.intern("x");
@@ -110,7 +110,7 @@ fn new_and_init_both_get_the_arguments() {
         if args.rest(vm, 1) == Some(int(0)) {
             return Ok(int(0));
         }
-        let plain = vm.type_object(TypeId::OBJECT).value;
+        let plain = vm.type_value(TypeId::OBJECT);
         let name = vm.intern("__new__");
         let create = vm.get_attr(plain, name)?;
         vm.call(create, &[class])
@@ -127,7 +127,7 @@ fn new_and_init_both_get_the_arguments() {
         TypeId::OBJECT,
         &[("__new__", new), ("__init__", init)],
     );
-    let class = vm.type_object(id).value;
+    let class = vm.type_value(id);
     let object = vm.call(class, &[int(1), int(2)]).unwrap();
     assert_eq!(vm.type_of(object), id);
     assert_eq!(output.take(), "new 3 init 3 ");
@@ -141,8 +141,8 @@ fn new_and_init_both_get_the_arguments() {
 fn constructors_check_their_class() {
     let (mut vm, _) = new_vm(true);
     let name = vm.intern("__new__");
-    let boolean = vm.type_object(TypeId::BOOL).value;
-    let integer = vm.type_object(TypeId::INT).value;
+    let boolean = vm.type_value(TypeId::BOOL);
+    let integer = vm.type_value(TypeId::INT);
     let new = vm.get_attr(boolean, name).unwrap();
     assert_eq!(vm.call(new, &[boolean, int(3)]), Ok(Value::TRUE));
     for (arguments, expected) in [
@@ -163,7 +163,7 @@ fn constructors_check_their_class() {
         let result = vm.call(new, &arguments);
         assert_eq!(show(&mut vm, result), type_error(expected));
     }
-    let plain = vm.type_object(TypeId::OBJECT).value;
+    let plain = vm.type_value(TypeId::OBJECT);
     let new = vm.get_attr(plain, name).unwrap();
     let result = vm.call(new, &[integer]);
     let expected = type_error("object.__new__(int) is not safe, use int.__new__()");
@@ -186,7 +186,7 @@ fn constructor_without_arguments_does_not_read_freed_register() {
         (TypeId::BOOL, "bool.__new__(): not enough arguments"),
         (TypeId::OBJECT, "object.__new__(): not enough arguments"),
     ] {
-        let class = vm.type_object(id).value;
+        let class = vm.type_value(id);
         let new = vm.get_attr(class, Special::New.symbol()).unwrap();
         let result = vm.call(new, &[]);
         assert_eq!(show(&mut vm, result), type_error(expected));
@@ -201,7 +201,7 @@ fn constructor_without_arguments_does_not_read_freed_register() {
             "descriptor '__init__' of 'list' object needs an argument",
         ),
     ] {
-        let class = vm.type_object(id).value;
+        let class = vm.type_value(id);
         let init = vm.get_attr(class, Special::Init.symbol()).unwrap();
         let result = vm.call(init, &[]);
         assert_eq!(show(&mut vm, result), type_error(expected));
@@ -212,8 +212,8 @@ fn constructor_without_arguments_does_not_read_freed_register() {
 #[test]
 fn type_returns_the_class_of_an_object() {
     let (mut vm, _) = new_vm(true);
-    let of_types = vm.type_object(TypeId::TYPE).value;
-    let integer = vm.type_object(TypeId::INT).value;
+    let of_types = vm.type_value(TypeId::TYPE);
+    let integer = vm.type_value(TypeId::INT);
     assert_eq!(vm.call(of_types, &[int(5)]), Ok(integer));
     assert_eq!(vm.call(of_types, &[integer]), Ok(of_types));
     let result = vm.call(of_types, &[]);
@@ -223,8 +223,12 @@ fn type_returns_the_class_of_an_object() {
     );
     // This is what `super().__call__(...)` in a metaclass uses.
     let name = vm.intern("__call__");
-    let call = vm.types.lookup(TypeId::TYPE, name).unwrap();
-    let boolean = vm.type_object(TypeId::BOOL).value;
+    let call = vm
+        .lookup_type(TypeId::TYPE, name)
+        .unwrap()
+        .into_option()
+        .unwrap();
+    let boolean = vm.type_value(TypeId::BOOL);
     assert_eq!(vm.call(call, &[boolean, int(3)]), Ok(Value::TRUE));
 }
 
@@ -285,7 +289,7 @@ fn a_type_specification_becomes_a_type() {
         is_sorting: false,
     };
     let warm = vm.heap.alloc_with_type(items, CELSIUS.id);
-    let class = vm.type_object(CELSIUS.id).value;
+    let class = vm.type_value(CELSIUS.id);
     let names = ["double", "freezing", "name", "degrees"].map(|name| vm.intern(name));
     let [double, freezing, name, degrees] = names;
     for object in [warm, class] {
@@ -333,6 +337,7 @@ fn every_listed_method_belongs_to_its_type() {
     ];
     for value in values {
         let id = vm.type_of(value);
+        vm.ensure_mro_filled(id).unwrap();
         for &method in &shared {
             let name = vm.intern(method.name);
             let Some(function) = vm.type_object(id).attributes.get(name) else {
@@ -349,4 +354,61 @@ fn every_listed_method_belongs_to_its_type() {
             );
         }
     }
+}
+
+#[test]
+fn built_in_types_fill_lazily_and_preserve_identity_order_and_subclasses() {
+    let (mut vm, _) = new_vm(true);
+    // Built-in types start unfilled, with only named globals on the heap.
+    assert!(!vm.type_object(TypeId::OBJECT).filled);
+    assert!(!vm.type_object(TypeId::LIST).filled);
+    assert!(
+        vm.type_object(TypeId::OBJECT)
+            .subclasses
+            .contains(&TypeId::LIST)
+    );
+    assert_eq!(vm.type_object(TypeId::INT).subclasses, vec![TypeId::BOOL]);
+    let startup_objects = vm.heap.live_objects();
+    assert!(
+        startup_objects < 80,
+        "expected lazy startup, got {startup_objects} live objects"
+    );
+
+    // Calling a built-in constructor like `range(3)` does not fill `range`'s method table.
+    let range_type = vm.type_value(TypeId::RANGE);
+    let _ = vm.call(range_type, &[int(3)]).unwrap();
+    assert!(!vm.type_object(TypeId::RANGE).filled);
+
+    // Filling `object` first must never shadow an unfilled subclass's own `__repr__`.
+    let object_class = vm.type_value(TypeId::OBJECT);
+    let list_class = vm.type_value(TypeId::LIST);
+    let repr = Special::Repr.symbol();
+    let object_repr = vm.get_attr(object_class, repr).unwrap();
+    assert!(vm.type_object(TypeId::OBJECT).filled);
+    assert!(!vm.type_object(TypeId::LIST).filled);
+    let list_repr = vm.get_attr(list_class, repr).unwrap();
+    assert!(vm.type_object(TypeId::LIST).filled);
+    assert_ne!(list_repr, object_repr);
+
+    // `list.append is list.append` stays true across lookups and collections.
+    let append = vm.intern("append");
+    let first = vm.get_attr(list_class, append).unwrap();
+    vm.collect();
+    let second = vm.get_attr(list_class, append).unwrap();
+    assert_eq!(first, second);
+
+    // Built-in attributes keep their exact `TypeSpec` declaration order.
+    let names: Vec<_> = vm
+        .type_object(TypeId::LIST)
+        .attributes
+        .iter()
+        .map(|(symbol, _)| vm.symbol_name(symbol).to_owned())
+        .collect();
+    let expected_prefix: Vec<_> = crate::types::list::TYPE
+        .methods
+        .iter()
+        .map(|spec| spec.name.to_owned())
+        .collect();
+    assert_eq!(&names[..expected_prefix.len()], expected_prefix.as_slice());
+    assert_eq!(names.last().map(String::as_str), Some("__hash__"));
 }

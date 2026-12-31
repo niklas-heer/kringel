@@ -9,12 +9,12 @@ fn missing_features_say_so() {
     let (mut vm, _) = new_vm(false);
     let items = list(&vm, vec![int(1), int(2)]);
     let pair = vm.heap.alloc_tuple(&[int(1), int(2)]).unwrap();
-    let range = vm.type_object(TypeId::RANGE).value;
+    let range = vm.type_value(TypeId::RANGE);
     let range = vm.call(range, &[int(3)]).unwrap();
     let part = slice::new(&vm, int(0), int(1), Value::NONE);
     let index = method(&vm, native!("__index__", ANY, |_, _| Ok(int(2))));
     let index = object(&mut vm, &[("__index__", index)]);
-    let reversed = vm.type_object(TypeId::REVERSED).value;
+    let reversed = vm.type_value(TypeId::REVERSED);
     let cases = [
         (vm.call(reversed, &[items]), "reversing a 'list'"),
         (vm.call(reversed, &[range]), "reversing a 'range'"),

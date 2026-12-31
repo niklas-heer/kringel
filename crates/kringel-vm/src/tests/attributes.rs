@@ -55,7 +55,7 @@ fn functions_become_methods() {
             ("function", function),
         ],
     );
-    let class = vm.type_object(vm.type_of(object)).value;
+    let class = vm.type_value(vm.type_of(object));
     for (name, of_object, of_class) in [
         ("method", "C int", "int"),
         ("class_method", "type int", "type int"),
@@ -110,7 +110,7 @@ fn properties() {
             ("writable", writable),
         ],
     );
-    let class = vm.type_object(vm.type_of(object)).value;
+    let class = vm.type_value(vm.type_of(object));
     let names = ["both", "readable", "writable"].map(|name| vm.intern(name));
     let [both_name, readable_name, writable_name] = names;
     assert_eq!(vm.get_attr(object, both_name), Ok(Value::NONE));
@@ -148,7 +148,7 @@ fn descriptors_of_a_program() {
         &mut vm,
         &[("reading", reading), ("data", data), ("writing", writing)],
     );
-    let class = vm.type_object(vm.type_of(object)).value;
+    let class = vm.type_value(vm.type_of(object));
     let names = ["reading", "data", "writing"].map(|name| vm.intern(name));
     let [reading_name, data_name, writing_name] = names;
     let result = vm.get_attr(object, reading_name);
@@ -174,11 +174,11 @@ fn descriptors_of_a_program() {
 fn wrong_attributes_raise_the_errors_of_cpython() {
     let (mut vm, _) = new_vm(true);
     let items = list(&vm, vec![]);
-    let integer = vm.type_object(TypeId::INT).value;
-    let plain = vm.type_object(TypeId::OBJECT).value;
+    let integer = vm.type_value(TypeId::INT);
+    let plain = vm.type_value(TypeId::OBJECT);
     let plain = vm.call(plain, &[]).unwrap();
     let id = class(&mut vm, "P", TypeId::OBJECT, &[]);
-    let class = vm.type_object(id).value;
+    let class = vm.type_value(id);
     let [foo, len] = ["foo", "__len__"].map(|name| vm.intern(name));
     for (result, expected) in [
         (

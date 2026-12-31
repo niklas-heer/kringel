@@ -230,7 +230,10 @@ impl Vm {
         method: Special,
         arguments: &[Value],
     ) -> Result<MaybeValue, Raised> {
-        let entry = self.special_of(owner, method);
+        let entry = match self.types.user_special(owner, method) {
+            Some(entry) => entry,
+            None => self.built_in_special_value(owner, method)?,
+        };
         if entry == Value::UNSET {
             return Ok(MaybeValue::NONE);
         }
@@ -671,6 +674,18 @@ impl Vm {
     #[inline]
     pub fn special_of(&self, id: TypeId, method: Special) -> Value {
         self.types.special(id, method)
+    }
+
+    /// Whether the type of `value` defines or inherits `method` (even if set to `None`).
+    #[inline]
+    pub fn has_special(&self, value: Value, method: Special) -> bool {
+        self.types.has_special(self.type_of(value), method)
+    }
+
+    /// Whether `id` defines or inherits `method` (even if set to `None`).
+    #[inline]
+    pub fn has_special_of(&self, id: TypeId, method: Special) -> bool {
+        self.types.has_special(id, method)
     }
 }
 

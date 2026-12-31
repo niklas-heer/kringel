@@ -9,16 +9,16 @@ fn missing_features_say_so() {
     let (mut vm, _) = new_vm(false);
     let table = dict::new(&vm);
     let members = set::new(&vm);
-    let frozen = vm.type_object(TypeId::FROZEN_SET).value;
+    let frozen = vm.type_value(TypeId::FROZEN_SET);
     let frozen = vm.call(frozen, &[]).unwrap();
     let keys = vm.intern("keys");
     let keys = vm.get_attr(table, keys).unwrap();
     let keys = vm.call(keys, &[]).unwrap();
     let missing = method(&vm, native!("__missing__", ANY, |_, _| Ok(int(7))));
     let with_default = class(&mut vm, "D", TypeId::DICT, &[("__missing__", missing)]);
-    let with_default = vm.type_object(with_default).value;
+    let with_default = vm.type_value(with_default);
     let with_default = vm.call(with_default, &[]).unwrap();
-    let reversed = vm.type_object(TypeId::REVERSED).value;
+    let reversed = vm.type_value(TypeId::REVERSED);
     let cases = [
         (vm.call(reversed, &[table]), "reversing a 'dict'"),
         (vm.call(reversed, &[keys]), "reversing a 'dict_keys'"),

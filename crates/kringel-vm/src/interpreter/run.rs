@@ -801,8 +801,11 @@ impl Vm {
             return Value::UNSET;
         };
         let class = self.type_object(id);
+        if crate::types::is_built_in(id) || !class.has_default_new {
+            return Value::UNSET;
+        }
         let init = class.special(Special::Init);
-        if !class.has_default_new || self.plain_code(init, count + 1).is_none() {
+        if self.plain_code(init, count + 1).is_none() {
             return Value::UNSET;
         }
         let object = self.alloc_as(Instance {}, id);

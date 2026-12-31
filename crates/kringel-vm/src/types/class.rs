@@ -7,13 +7,14 @@
 
 use crate::error::Raised;
 use crate::heap::{
-    CellObject, ClassMethod, Dict, Instance, NativeFunction, StaticMethod, Type, TypeId,
+    CellObject, ClassMethod, Dict, Instance, NativeFunction, NativeKind, StaticMethod, Type, TypeId,
 };
 use crate::native::{Args, Keywords, NativeSpec, Parameters};
 use crate::protocol::identity_hash;
 use crate::types::attribute::Binding;
 use crate::types::{
-    Comparison, NameTable, NewClass, PropertySpec, Special, TypeSpec, dict, is_built_in, methods,
+    Comparison, NameTable, NewClass, PropertySpec, Special, TypeSpec, built_in_spec, dict,
+    is_built_in, methods,
 };
 use crate::value::{MaybeBool, Value};
 use crate::vm::Vm;
@@ -65,7 +66,7 @@ pub static OBJECT: TypeSpec = TypeSpec {
     ],
     properties: &[PropertySpec::new(
         "__class__",
-        |vm, args| Ok(vm.type_object(vm.type_of(args.receiver(vm))).value),
+        |vm, args| Ok(vm.type_value(vm.type_of(args.receiver(vm)))),
         Some(|_vm, _args| Err(Raised::not_supported("changing '__class__'"))),
     )],
     can_be_base: true,
@@ -214,7 +215,7 @@ fn new_name(vm: &Vm, args: Args, attribute: &str) -> Result<(TypeId, String), Ra
 }
 
 fn class_tuple(vm: &Vm, classes: &[TypeId]) -> Result<Value, Raised> {
-    let classes = classes.iter().map(|&id| vm.type_object(id).value);
+    let classes = classes.iter().map(|&id| vm.type_value(id));
     vm.heap.alloc_tuple(&classes.collect::<Vec<_>>())
 }
 
@@ -260,21 +261,43 @@ impl Vm {
         keywords: Keywords,
     ) -> Result<(Value, bool), Raised> {
         let class = self.type_object(id);
-        let (new, init) = (class.special(Special::New), class.special(Special::Init));
-        let has_default_init = init == self.default_init();
+        let has_default_init = class.flags.has_default_init();
         if class.has_default_new {
             if has_default_init && (count > 0 || !keywords.is_empty(self)) {
                 return Err(self.no_arguments(id));
             }
             return Ok((self.alloc_as(Instance {}, id), !has_default_init));
         }
+        // Built-in constructors with `object.__init__` (such as `range`, `int`, `str`)
+        // run directly from `TypeSpec::new` without filling their attribute tables.
+        if is_built_in(id) && has_default_init {
+            let Some(new) = built_in_spec(id).and_then(|spec| spec.new.as_ref()) else {
+                let name = &self.type_object(id).name;
+                return Err(Raised::type_error(format!(
+                    "cannot create '{name}' instances"
+                )));
+            };
+            let class = self.type_value(id);
+            self.interpreter.set_register(position, class);
+            let object = self.with_stack(|vm| {
+                vm.call_native(
+                    new,
+                    NativeKind::StaticMethod(id),
+                    position,
+                    count + 1,
+                    keywords,
+                )
+            })?;
+            return Ok((object, false));
+        }
+        let new = self.special_value_of(id, Special::New)?;
         if new == Value::UNSET {
             let name = &self.type_object(id).name;
             return Err(Raised::type_error(format!(
                 "cannot create '{name}' instances"
             )));
         }
-        let class = self.type_object(id).value;
+        let class = self.type_value(id);
         if has_default_init && self.heap.get::<NativeFunction>(new).is_some() {
             self.interpreter.set_register(position, class);
             let object = self.call_with(new, position, count + 1, keywords)?;
@@ -289,12 +312,11 @@ impl Vm {
             vm.call_with(new, copy, count + 1, keywords)
         })?;
         // The object can belong to a subclass that has an `__init__` of its own.
-        let has_init = self.special(object, Special::Init) != self.default_init();
+        let has_init = !self
+            .type_object(self.type_of(object))
+            .flags
+            .has_default_init();
         Ok((object, has_init && self.is_instance(object, id)))
-    }
-
-    pub fn default_init(&self) -> Value {
-        self.type_object(TypeId::OBJECT).special(Special::Init)
     }
 
     /// Calls `__init__` with the `count` arguments after the register at `position`.
@@ -307,7 +329,7 @@ impl Vm {
     ) -> Result<Value, Raised> {
         // `__init__` can assign another value to `self`.
         self.with_registers(2, &[object], |vm, own| {
-            let init = vm.special(object, Special::Init);
+            let init = vm.special_value_of(vm.type_of(object), Special::Init)?;
             let result = if vm.takes_object(init) {
                 vm.interpreter.set_register(position, object);
                 vm.call_with(init, position, count + 1, keywords)?
@@ -412,7 +434,7 @@ impl Vm {
                 "__init_subclass__" | "__class_getitem__" => self.wrap_function(entry.item, true),
                 _ => entry.item,
             };
-            if self.special(value, Special::SetName) != Value::UNSET {
+            if self.has_special(value, Special::SetName) {
                 return Err(Raised::not_supported("'__set_name__'"));
             }
             attributes.set(symbol, value)?;
@@ -422,11 +444,10 @@ impl Vm {
             attributes.set(doc, Value::NONE)?;
         }
         let mro = self.resolution_order(bases)?;
-        let has_hook = |&&class: &&TypeId| {
-            let class = &self.type_object(class).attributes;
-            class.get(Special::InitSubclass.symbol()).is_some()
-        };
-        if mro.iter().any(|class| has_hook(&class)) {
+        if mro
+            .iter()
+            .any(|&class| self.has_special_of(class, Special::InitSubclass))
+        {
             return Err(Raised::not_supported("'__init_subclass__' of a base"));
         }
         // Equal objects need equal hashes, so a class must define both.
@@ -443,7 +464,7 @@ impl Vm {
             attributes,
         })?;
         self.types.set_qualified_name(id, qualified_name);
-        let class = self.type_object(id).value;
+        let class = self.type_value(id);
         if let Some(cell) = cell {
             self.object_mut::<CellObject>(cell)?.value = class;
         }
@@ -464,7 +485,7 @@ impl Vm {
         if self.heap.get::<CellObject>(cell).is_some() {
             return Ok(cell);
         }
-        let class = repr_type(self, self.type_object(self.type_of(cell)).value)?;
+        let class = repr_type(self, self.type_value(self.type_of(cell)))?;
         let class = self.heap.str(class).map_or("", |class| class.as_str());
         Err(Raised::type_error(format!(
             "__classcell__ must be a nonlocal cell, not {class}"
@@ -526,7 +547,7 @@ impl Vm {
         }
         let mut lists: Vec<&[TypeId]> = bases
             .iter()
-            .map(|&base| self.type_object(base).mro.as_slice())
+            .map(|&base| self.type_object(base).mro.as_ref())
             .collect();
         if let &[only] = lists.as_slice() {
             return Ok(only.to_vec());
@@ -565,7 +586,7 @@ impl Vm {
                 classes.push(class);
             }
         }
-        let names = classes.iter().map(|&id| self.type_object(id).name.as_str());
+        let names = classes.iter().map(|&id| self.type_object(id).name.as_ref());
         let names = names.collect::<Vec<_>>().join(", ");
         Raised::type_error(format!(
             "Cannot create a consistent method resolution\norder (MRO) for bases {names}"
@@ -606,7 +627,7 @@ fn new_object(vm: &mut Vm, args: Args) -> Result<Value, Raised> {
                 "object.__new__() takes exactly one argument (the type to instantiate)",
             ));
         }
-        if class.special(Special::Init) == vm.default_init() {
+        if class.flags.has_default_init() {
             let name = &class.name;
             return Err(Raised::type_error(format!("{name}() takes no arguments")));
         }
@@ -624,7 +645,7 @@ fn new_object(vm: &mut Vm, args: Args) -> Result<Value, Raised> {
 fn init_object(vm: &mut Vm, args: Args) -> Result<Value, Raised> {
     if has_more_arguments(vm, args) {
         let class = vm.type_object(vm.type_of(args.receiver(vm)));
-        if class.special(Special::Init) != vm.default_init() {
+        if !class.flags.has_default_init() {
             return Err(Raised::type_error(
                 "object.__init__() takes exactly one argument (the instance to initialize)",
             ));
@@ -658,7 +679,7 @@ fn new_type(vm: &mut Vm, args: Args) -> Result<Value, Raised> {
         && class == TypeId::TYPE
         && args.extra_keywords(vm).is_none()
     {
-        return Ok(vm.type_object(vm.type_of(object)).value);
+        return Ok(vm.type_value(vm.type_of(object)));
     }
     if count == 3 {
         return Err(Raised::not_supported("creating a class with 'type'"));
@@ -684,7 +705,7 @@ fn full_name(vm: &Vm, id: TypeId) -> String {
         Some(module) if !is_built_in(id) && module.as_str() != "builtins" => {
             format!("{}.{}", module.as_str(), class.qualified_name())
         }
-        _ => class.name.clone(),
+        _ => class.name.as_ref().to_owned(),
     }
 }
 

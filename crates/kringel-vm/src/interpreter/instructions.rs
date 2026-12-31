@@ -315,8 +315,8 @@ impl Vm {
     /// Whether `iter` raised this error because the object has no way to iterate.
     fn is_not_iterable(&self, raised: &Raised, value: Value) -> bool {
         raised.is(ErrorKind::TypeError)
-            && self.special(value, Special::Iter) == Value::UNSET
-            && self.special(value, Special::GetItem) == Value::UNSET
+            && !self.has_special(value, Special::Iter)
+            && !self.has_special(value, Special::GetItem)
     }
 
     /// Returns a new tuple with the items of the iterable in a register.
@@ -770,7 +770,7 @@ impl Vm {
             let keywords = self.interpreter.local(b + 2);
             self.expect::<Dict>(keywords, "dictionary")?;
             if !self.are_strings(keywords)? {
-                return Err(self.wrong_keywords(callee));
+                return Err(self.wrong_keywords(callee)?);
             }
             keywords
         };
@@ -789,34 +789,39 @@ impl Vm {
     /// prepares the arguments of a function, and some calls fail before that.
     #[cold]
     #[inline(never)]
-    fn wrong_keywords(&self, callee: Value) -> Raised {
-        let call_of_type = self.type_object(TypeId::TYPE).special(Special::Call);
+    fn wrong_keywords(&mut self, callee: Value) -> Result<Raised, Raised> {
         let mut callee = callee;
         for _ in 0..self.recursion_limit() {
-            let is_function = matches!(
-                self.type_of(callee),
-                TypeId::FUNCTION
+            let id = self.type_of(callee);
+            if matches!(
+                id,
+                TypeId::TYPE
+                    | TypeId::FUNCTION
                     | TypeId::BUILT_IN_FUNCTION
                     | TypeId::METHOD_DESCRIPTOR
                     | TypeId::BOUND_METHOD
                     | TypeId::STATIC_METHOD
-            );
-            let call = self.special(callee, Special::Call);
-            if is_function || call == call_of_type {
+            ) {
                 break;
             }
+            let call = self.special_value_of(id, Special::Call)?;
             if call == Value::UNSET {
-                return self.not_callable(callee);
+                return Ok(self.not_callable(callee));
+            }
+            if self.heap.get::<Type>(callee).is_some()
+                && call == self.special_value_of(TypeId::TYPE, Special::Call)?
+            {
+                break;
             }
             callee = call;
         }
         if let Some(class) = self.heap.get::<Type>(callee) {
             let id = class.id;
             let class = self.type_object(id);
-            if class.has_default_new && class.special(Special::Init) == self.default_init() {
-                return self.no_arguments(id);
+            if class.has_default_new && class.flags.has_default_init() {
+                return Ok(self.no_arguments(id));
             }
         }
-        Raised::type_error("keywords must be strings")
+        Ok(Raised::type_error("keywords must be strings"))
     }
 }

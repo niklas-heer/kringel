@@ -365,8 +365,12 @@ pub fn merge_display(vm: &mut Vm, dict: Value, mapping: Value) -> Result<(), Rai
 /// Whether this is a dictionary whose entries can be read directly. A subclass with its
 /// own `__iter__` is none, as in `CPython`.
 fn is_plain(vm: &Vm, value: Value) -> bool {
-    let iter = vm.type_object(TypeId::DICT).special(Special::Iter);
-    vm.heap.get::<Dict>(value).is_some() && vm.special(value, Special::Iter) == iter
+    let id = vm.type_of(value);
+    if id == TypeId::DICT {
+        return true;
+    }
+    vm.heap.get::<Dict>(value).is_some()
+        && vm.special_of(id, Special::Iter) == vm.special_of(TypeId::DICT, Special::Iter)
 }
 
 fn merge_dict<const UNIQUE: bool>(
@@ -603,7 +607,7 @@ pub fn get_item(vm: &mut Vm, dict: Value, key: Value) -> Result<Value, Raised> {
     let is_exact = vm.type_of(dict) == TypeId::DICT;
     if !is_exact
         && let Some(name) = vm.find_symbol("__missing__")
-        && vm.types.lookup(vm.type_of(dict), name).is_some()
+        && vm.lookup_type(vm.type_of(dict), name)?.is_some()
     {
         return Err(Raised::not_supported("'__missing__'"));
     }

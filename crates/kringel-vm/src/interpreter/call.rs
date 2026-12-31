@@ -405,7 +405,7 @@ impl Vm {
         count: usize,
         keywords: Keywords,
     ) -> Result<Value, Raised> {
-        let entry = self.special(callee, Special::Call);
+        let entry = self.special_value_of(self.type_of(callee), Special::Call)?;
         if entry == Value::UNSET {
             return Err(self.not_callable(callee));
         }
@@ -512,12 +512,14 @@ impl Vm {
         let mut first = Value::UNSET;
         if let Some(method) = self.heap.get::<BoundMethod>(callee) {
             (callee, first) = (method.function, method.receiver);
+        } else if let Some(class) = self.heap.get_exact::<Type>(callee) {
+            return self.begin_instance(class.id, given, result);
         } else if self.heap.get::<Function>(callee).is_none() {
-            let call = self.special(callee, Special::Call);
-            if let Some(class) = self.heap.get::<Type>(callee)
-                && call == self.type_object(TypeId::TYPE).special(Special::Call)
+            let call = self.special_value_of(self.type_of(callee), Special::Call)?;
+            if let Some(id) = self.heap.get::<Type>(callee).map(|class| class.id)
+                && call == self.special_value_of(TypeId::TYPE, Special::Call)?
             {
-                return self.begin_instance(class.id, given, result);
+                return self.begin_instance(id, given, result);
             }
             if self.heap.get::<Function>(call).is_some() {
                 (callee, first) = (call, callee);
@@ -565,7 +567,7 @@ impl Vm {
         if !needs_init {
             return Ok(object);
         }
-        let init = self.special(object, Special::Init);
+        let init = self.special_value_of(self.type_of(object), Special::Init)?;
         if self.heap.get::<Function>(init).is_none() {
             return self.initialize(object, position, count, keywords);
         }

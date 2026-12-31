@@ -54,7 +54,7 @@ use crate::value::Value;
 use crate::vm::Vm;
 
 /// The stack starts with this many registers.
-const FIRST_STACK_SIZE: usize = 1024;
+const FIRST_STACK_SIZE: usize = 128;
 
 /// No name has this number, because the table of names would be larger than the memory.
 const NO_NAME: Symbol = Symbol(u32::MAX);

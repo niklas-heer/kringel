@@ -84,7 +84,7 @@ fn an_end_in_nested_constructors_leaves_nothing() {
         let init = crate::interpreter::programs::function("__init__", 1, &["self"], 2, init);
         let init = python(&mut vm, vec![init.clone(), init]).remove(0);
         let class = class(&mut vm, "C", TypeId::OBJECT, &[("__init__", init)]);
-        let class = vm.type_object(class).value;
+        let class = vm.type_value(class);
         for (name, value) in [("f0", class), ("f1", function(&vm, before))] {
             let name = vm.intern(name);
             vm.interpreter.set_global(name, value).unwrap();
@@ -132,7 +132,7 @@ fn a_keyword_with_methods_does_not_overwrite_the_parameters() {
     };
     let methods = [("__hash__", hash), ("__eq__", equal)];
     let class = class(&mut vm, "S", TypeId::STR, &methods);
-    let class = vm.type_object(class).value;
+    let class = vm.type_value(class);
     let dict = crate::types::dict::new(&vm);
     for (name, value) in [("x", 5), ("y", 6)] {
         let name = text(&vm, name);

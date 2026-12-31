@@ -223,11 +223,11 @@ impl Vm {
             let iterator = self.built_in_iter(id, value)?;
             return iterator.ok_or_else(|| self.not_iterable(value));
         }
-        let entry = self.special_of(id, Special::Iter);
+        let entry = self.special_value_of(id, Special::Iter)?;
         match entry {
             Value::NONE => return Err(self.not_iterable(value)),
             Value::UNSET => {
-                if self.special_of(id, Special::GetItem) == Value::UNSET {
+                if !self.has_special_of(id, Special::GetItem) {
                     return Err(self.not_iterable(value));
                 }
                 let state = IteratorState::Sequence {
@@ -239,7 +239,7 @@ impl Vm {
             _ => {}
         }
         let iterator = self.call_special_entry(id, value, Special::Iter, entry, &[])?;
-        if self.special(iterator, Special::Next) == Value::UNSET {
+        if !self.has_special(iterator, Special::Next) {
             return Err(self.non_iterator_returned(iterator));
         }
         Ok(iterator)
@@ -319,7 +319,7 @@ impl Vm {
         {
             return Ok(Truth::from_bool(result));
         }
-        let entry = self.special_of(id, Special::Contains);
+        let entry = self.special_value_of(id, Special::Contains)?;
         if entry == Value::NONE {
             return Err(self.not_container(container));
         }
@@ -882,7 +882,7 @@ impl Vm {
     #[cold]
     #[inline(never)]
     fn no_item_change(&self, object: Value, key: Value, other: Special) -> Raised {
-        if self.special(object, other) != Value::UNSET {
+        if self.has_special(object, other) {
             return Raised::attribute_error(match other {
                 Special::SetItem => "__delitem__",
                 _ => "__setitem__",
@@ -909,8 +909,7 @@ impl Vm {
                     | TypeId::DICT_ITEMS
                     | TypeId::MAPPING_PROXY
             );
-        let is_index =
-            self.as_int(key).is_some() || self.special(key, Special::Index) != Value::UNSET;
+        let is_index = self.as_int(key).is_some() || self.has_special(key, Special::Index);
         let verb = if is_sequence && is_index {
             "doesn't"
         } else {
@@ -993,7 +992,8 @@ impl Vm {
             Operator::Add => left == TypeId::LIST,
             Operator::Mul => {
                 is_sequence(class.layout)
-                    && class.special(in_place) == self.special_of(class.layout, in_place)
+                    && (is_built_in(left)
+                        || class.special(in_place) == self.special_of(class.layout, in_place))
             }
             _ => false,
         }
@@ -1162,7 +1162,8 @@ impl Vm {
         let right_is_number = left_type != right_type && !self.is_sequence_operator(right_type, op);
         let right_goes_first = right_is_number
             && self.is_subclass(right_type, left_type)
-            && self.special_of(right_type, reflected) != self.special_of(left_type, reflected);
+            && self.special_value_of(right_type, reflected)?
+                != self.special_value_of(left_type, reflected)?;
         if right_goes_first {
             let answer = self.attempt_as_number(right, right_type, reflected, left)?;
             if answer.is_some() {
@@ -1190,12 +1191,12 @@ impl Vm {
         method: Special,
         argument: Value,
     ) -> Result<MaybeValue, Raised> {
-        let entry = self.special_of(owner, method);
+        let entry = self.special_value_of(owner, method)?;
         if entry == Value::UNSET {
             return Ok(MaybeValue::NONE);
         }
         let layout = self.type_object(owner).layout;
-        let is_inherited = is_sequence(layout) && entry == self.special_of(layout, method);
+        let is_inherited = is_sequence(layout) && entry == self.special_value_of(layout, method)?;
         if is_inherited && matches!(method, Special::Mul | Special::RMul) {
             let answer = self.repeat(value, layout, argument)?;
             return if answer.is_some() {
@@ -1332,7 +1333,7 @@ impl Vm {
                 .exact_int(result)
                 .ok_or_else(|| self.bad_int_return(result));
         }
-        if self.special(value, Special::Index) != Value::UNSET {
+        if self.has_special(value, Special::Index) {
             return self.index(value);
         }
         // A subclass of `float` or `int` without a method of its own.
@@ -1378,7 +1379,7 @@ impl Vm {
                 .as_float(result)
                 .ok_or_else(|| self.bad_float_return(value, result));
         }
-        if self.special(value, Special::Index) != Value::UNSET {
+        if self.has_special(value, Special::Index) {
             let number = self.index(value)?;
             return self.int_to_float(number);
         }
@@ -1481,7 +1482,7 @@ impl Vm {
             return Ok(number);
         }
         let is_integer = self.as_int(value).is_some();
-        if !is_integer && self.special(value, Special::Index) == Value::UNSET {
+        if !is_integer && !self.has_special(value, Special::Index) {
             return Err(Raised::type_error(
                 "slice indices must be integers or None or have an __index__ method",
             ));
@@ -1512,7 +1513,7 @@ impl Vm {
     /// Reads `n` for `'a' * n`. Returns `None` if the value is not a kind of integer, so
     /// that the type can answer `NotImplemented`.
     pub fn repeat_count(&mut self, value: Value) -> Result<Option<isize>, Raised> {
-        if self.as_int(value).is_none() && self.special(value, Special::Index) == Value::UNSET {
+        if self.as_int(value).is_none() && !self.has_special(value, Special::Index) {
             return Ok(None);
         }
         self.index_or(value, ErrorKind::OverflowError).map(Some)

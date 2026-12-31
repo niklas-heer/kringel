@@ -84,7 +84,7 @@ fn class(vm: &mut Vm, name: &str, base: TypeId, attributes: &[(&str, Value)]) ->
     let new = NewClass {
         name: name.to_owned(),
         bases: vec![base],
-        mro: vm.type_object(base).mro.clone(),
+        mro: vm.type_object(base).mro.to_vec(),
         metaclass: TypeId::TYPE,
         attributes: table,
     };
