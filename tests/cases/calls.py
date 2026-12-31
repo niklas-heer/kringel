@@ -1,0 +1,830 @@
+# Decorators are evaluated from top to bottom and called from bottom to top.
+def show(name):
+    print("evaluate", name)
+    def decorate(function):
+        print("call", name, function.__name__)
+        return function
+    return decorate
+@show("a")
+@show("b")
+def f(x=print("default")) -> print("annotation"):
+    return 1
+print(f())
+# ---
+# Default values, then those of keyword-only parameters, then annotations. The annotations of parameters before / come after the others.
+def show(name):
+    print(name)
+    return name
+def f(p: show("P") = show(1), /, a: show("A") = show(2), *r: show("R"), k: show("K") = show(3), m, n=show(4), **w: show("W")) -> show("E"):
+    pass
+print(f.__defaults__, f.__kwdefaults__)
+print(f.__annotations__)
+# ---
+# Decorators come before the default values.
+def show(name, result=None):
+    print(name)
+    return result
+@show("decorator", lambda f: f)
+def f(a: show("annotation") = show("default")):
+    pass
+# ---
+# Annotations of local variables are not evaluated, and those of parameters are.
+def show(name):
+    print(name)
+def f(a: show("parameter")):
+    x: show("local") = 1
+    y: show("local without value")
+    return x
+print(f(0))
+# ---
+# A name with only an annotation is a local variable.
+# raises: UnboundLocalError
+def f():
+    x: int
+    return x
+x = 1
+f()
+# ---
+# Private names of parameters, default values and annotations are mangled.
+_C__d = "default"
+_C__t = "type"
+class C:
+    def __f(self, __a: __t, *, __k: __t = __d) -> __t:
+        return __a, __k
+    def g(self):
+        return self.__f(1)
+print(C().g())
+print(C._C__f.__name__, C._C__f.__qualname__, C._C__f.__kwdefaults__, C._C__f.__annotations__)
+# ---
+# An annotation of *args with a star takes the only item.
+def f(*a: *[int]): pass
+print(f.__annotations__)
+# ---
+# An annotation of *args with a star and too many items.
+# raises: ValueError
+def f(*a: *[int, str]): pass
+# ---
+# A default value is evaluated once.
+def f(a, items=[]):
+    items.append(a)
+    return items
+f(1)
+print(f(2))
+# ---
+# A default value reads the old value of the same name.
+def f(g):
+    def g(a=g):
+        return a
+    return g()
+print(f(5))
+# ---
+# A variable keeps its value if its decorator fails.
+# raises: ZeroDivisionError
+def outer():
+    x = "old"
+    def show(): print(x)
+    def fail(function):
+        show()
+        1 // 0
+    @fail
+    def x(): pass
+outer()
+# ---
+# The line of a failing decorator is that of the decorator.
+# raises: ZeroDivisionError
+def fail(function): return 1 // 0
+@fail
+
+# comment
+def f(): pass
+# ---
+# All kinds of parameters.
+def f(a, b=2, /, c=3, *d, e, g=7, **h):
+    print(a, b, c, d, e, g, h)
+f(1, e=5)
+f(1, 2, 3, 4, 5, e=6, g=7, x=8, a=9)
+# ---
+# Closures share the variable and not its value.
+def f():
+    x = 1
+    def get(): return x
+    def set(value):
+        nonlocal x
+        x = value
+    set(5)
+    print(get(), x)
+    x = 6
+    print(get())
+f()
+# ---
+# Every call creates its own variables.
+def counter(n):
+    def step(by=1):
+        nonlocal n
+        n += by
+        return n
+    return step
+a, b = counter(0), counter(10)
+a(); a()
+print(a(), b(5))
+# ---
+# A captured parameter keeps its argument. This also goes for *args, **kwargs and keyword-only ones.
+def f(a, *b, c, **d):
+    return lambda: (a, b, c, d)
+print(f(1, 2, 3, c=4, e=5)())
+# ---
+# A variable goes through functions that do not use it.
+def f(x):
+    def g():
+        def h():
+            return lambda: x
+        return h
+    return g
+print(f("deep")()()())
+# ---
+# Free variables in another order than in the function around.
+def f(b, a, c):
+    def g(): return a, b, c
+    def h(): return c, b
+    return g(), h()
+print(f(1, 2, 3))
+# ---
+# A free variable without a value.
+# raises: NameError
+def f():
+    def g(): return x
+    g()
+    x = 1
+f()
+# ---
+# A function can call itself and one that comes later.
+def f(n):
+    def even(n): return True if n == 0 else odd(n - 1)
+    def odd(n): return False if n == 0 else even(n - 1)
+    return even(n)
+print(f(10), f(7))
+# ---
+# lambda with default values and stars.
+f = lambda a, /, b=2, *c, d=4, e, **g: (a, b, c, d, e, g)
+print(f(1, e=5), f(1, 2, 3, d=0, e=5, x=6), f.__name__, f.__qualname__, f.__doc__)
+# ---
+# The default value of a lambda is evaluated before the call.
+def f(x):
+    x = lambda a=x: a
+    return x()
+print(f(3))
+# ---
+# A lambda in the arguments keeps the arguments before it.
+def f(b, a):
+    print(1, (lambda x=2: (a, b, x))(), 3)
+f("b", "a")
+# ---
+# A lambda with a condition returns either side.
+f = lambda a: "yes" if a else "no"
+print(f(1), f(0))
+# ---
+# A string in a lambda is not a doc string.
+print((lambda: "text").__doc__, (lambda: "text")())
+# ---
+# The doc string is the first string of the body.
+def a(): "one" 'two'
+def b():
+    pass
+    "no"
+def c(): f"no"
+def d(): b"no"
+def e(): "a" + "b"
+def f(): ("yes")
+def g(): r"\n"
+def h(): return "no"
+print(a.__doc__, b.__doc__, c.__doc__, d.__doc__, e.__doc__, f.__doc__, g.__doc__, h.__doc__)
+# ---
+# A comprehension keeps its variables for itself.
+x = "outside"
+print([x for x in "abc"], x)
+def f():
+    x = 1
+    y = [x for x in "ab"]
+    return x, y
+print(f())
+# ---
+# The first iterable belongs to the scope outside.
+def f(x):
+    return [x for x in x], {x for x in x} == set(x), {x: 1 for x in x}
+print(f("ab"))
+# ---
+# The other iterables see the variables of the comprehension.
+print([(x, y) for x in [[1, 2], [3]] for y in x])
+# ---
+# Several for and if.
+print([(x, y, z) for x in range(6) if x % 2 if x > 1 for y in range(x) if y != 2 for z in (x, y) if z])
+# ---
+# A comprehension in the arguments keeps the arguments before it.
+def f(a):
+    print(1, [x + a for x in range(3)], 2, {x: a for x in range(2)}, 3)
+f(5)
+# ---
+# The target of an assignment can appear in the comprehension.
+def f(a):
+    a = [a + x for x in range(3)]
+    a = {x: a for x in a}
+    return a
+print(f(1))
+# ---
+# All functions of one run share the variable.
+print([f() for f in [lambda: x for x in range(3)]])
+# ---
+# Every run in a loop has its own variable.
+def f():
+    all = []
+    for i in range(3):
+        all.append([lambda: x + i for x in range(i + 1)])
+    return [g() for fs in all for g in fs]
+print(f())
+# ---
+# A run inside of another comprehension has its own variable.
+print([[g() for g in fs] for fs in [[lambda: (x, y) for y in range(x)] for x in range(1, 4)]])
+# ---
+# A lambda can capture the variables of a comprehension and of the function.
+def f(n):
+    return [g(1) for g in [lambda a, b=x: (a, b, x, n) for x in range(2)]]
+print(f(9))
+# ---
+# A variable from an earlier run is not visible.
+# raises: UnboundLocalError
+def f():
+    for i in range(2):
+        print([x for y in [1] if i == 0 or x for x in [1]])
+f()
+# ---
+# A variable of a second for that is read too early.
+# raises: UnboundLocalError
+def f(a):
+    return [z for x in a if z for z in a]
+f([1])
+# ---
+# An empty iterable.
+print([x for x in []], {x for x in []}, {x: x for x in []})
+# ---
+# In a dictionary comprehension the key comes before the value, and the last value counts.
+def show(x):
+    print(x)
+    return x
+print({show(x % 2): show(x * 10) for x in range(3)})
+# ---
+# The value of a dictionary comprehension changes the variable that is the key.
+def f():
+    y = 0
+    return {y: (y := x) for x in [1, 2, 3]}
+print(f())
+# ---
+# := in a comprehension assigns a variable of the function.
+def f():
+    total = 0
+    parts = [total := total + x for x in range(4)]
+    return total, parts
+print(f(), [last := x for x in "ab"], last)
+# ---
+# A comprehension in a class body does not see the class, except for the first iterable.
+y = "global"
+class C:
+    y = [1, 2]
+    z = [(x, y) for x in y]
+print(C.z)
+# ---
+# A comprehension in a class body inside a function.
+def f(y):
+    class C:
+        y = "class"
+        z = [y for x in range(2)]
+        g = [lambda: (x, y) for x in range(2)]
+    return C.z, C.g[0]()
+print(f("function"))
+# ---
+# Targets with several names, a star, an attribute and an item.
+class A: pass
+def f():
+    a = A()
+    items = [0]
+    print([(x, y) for x, (y, *z) in [(1, "ab"), (2, "cde")]])
+    print([z for x, *z in ["abc", "d"]])
+    print([a.x for a.x in "ab"], a.x)
+    print([items[0] for items[0] in "ab"], items)
+    print([(items, b, c) for items[0], (b, *c) in [(1, "xyz"), (2, "uv")]])
+f()
+# ---
+# The target of a comprehension with the wrong number of items.
+# raises: ValueError
+[x for x, y in [(1, 2),
+  (3, 4, 5)]]
+# ---
+# An iterable that is not one.
+# raises: TypeError
+[x
+ for x in "a" for y in
+ 5]
+# ---
+# An element of a set that cannot be hashed.
+# raises: TypeError
+{
+    x
+    for x in [[]]
+}
+# ---
+# A comprehension leaves the variable as it is if it fails. Here it still has its old value.
+# raises: ZeroDivisionError
+def f():
+    x = "old"
+    def show(): return x
+    return [1 // y for y in [1, 0]
+            if print(show()) is None]
+f()
+# ---
+# A comprehension inside a condition of a loop.
+def f(n):
+    while [x for x in range(n) if x > 1]:
+        n -= 1
+    return n
+print(f(5))
+# ---
+# A generator expression is not a part of this step.
+# waits for: a generator expression
+print(sum(x for x in range(3)))
+# ---
+# Every kind of parameter, filled in every way.
+def f(a, b=2, /, c=3, *rest, d, e=5, **others):
+    print(a, b, c, rest, d, e, others)
+
+
+f(1, d=4)
+f(1, 20, 30, 40, 50, d=4, e=6, g=7)
+f(*[1, 20], *(30,), d=4, **{"h": 8}, i=9)
+f(1, d=4, a=10, b=20)
+# ---
+# A positional-only name can come again as a keyword.
+def f(a, /, **others):
+    print(a, others)
+
+
+f(1, a=2)
+f(1, **{"a": 3})
+# ---
+# One argument is missing.
+# raises: TypeError
+def f(a): pass
+f()
+# ---
+# Two arguments are missing.
+# raises: TypeError
+def f(a, b, c): pass
+f(1)
+# ---
+# Three arguments are missing.
+# raises: TypeError
+def f(a, b, c): pass
+f()
+# ---
+# A missing argument after one that came as a keyword.
+# raises: TypeError
+def f(a, b, c): pass
+f(1, c=3)
+# ---
+# A keyword-only argument is missing.
+# raises: TypeError
+def f(a, *, b): pass
+f(1)
+# ---
+# Several keyword-only arguments are missing.
+# raises: TypeError
+def f(*, a, b=1, c, d): pass
+f(b=2)
+# ---
+# Missing positional arguments win over keyword-only ones.
+# raises: TypeError
+def f(a, *, b): pass
+f()
+# ---
+# Too many arguments for a function without parameters.
+# raises: TypeError
+def f(): pass
+f(1)
+# ---
+# Too many arguments for one parameter.
+# raises: TypeError
+def f(a): pass
+f(1, 2)
+# ---
+# Too many arguments for parameters with default values.
+# raises: TypeError
+def f(a, b=1, c=2): pass
+f(1, 2, 3, 4)
+# ---
+# Too many arguments and a keyword-only one.
+# raises: TypeError
+def f(a, *, b): pass
+f(1, 2, b=3)
+# ---
+# Too many arguments and two keyword-only ones.
+# raises: TypeError
+def f(a, *, b, c=1): pass
+f(1, 2, 3, b=3, c=4)
+# ---
+# Too many arguments, and a keyword-only one is missing.
+# raises: TypeError
+def f(a, *, b): pass
+f(1, 2)
+# ---
+# A keyword that no parameter has.
+# raises: TypeError
+def f(a): pass
+f(1, b=2)
+# ---
+# The unknown keyword wins over the missing argument.
+# raises: TypeError
+def f(a): pass
+f(b=2)
+# ---
+# A similar name is not suggested in the message itself.
+# raises: TypeError
+def f(value): pass
+f(valeu=2)
+# ---
+# The same parameter twice.
+# raises: TypeError
+def f(a, b): pass
+f(1, a=2)
+# ---
+# A positional-only parameter by its name.
+# raises: TypeError
+def f(a, /): pass
+f(a=1)
+# ---
+# Two positional-only parameters by their names.
+# raises: TypeError
+def f(a, b, /, c): pass
+f(b=1, a=2, c=3)
+# ---
+# A positional-only name next to an unknown one.
+# raises: TypeError
+def f(a, /): pass
+f(1, a=1, b=2)
+# ---
+# The message has the qualified name.
+# raises: TypeError
+class C:
+    def method(self, a): pass
+
+
+C().method()
+# ---
+# A method without parameters.
+# raises: TypeError
+class C:
+    def method(): pass
+
+
+C().method()
+# ---
+# A lambda in a message.
+# raises: TypeError
+(lambda a: a)()
+# ---
+# A name inside of a function in a message.
+# raises: TypeError
+def outer():
+    def inner(a): pass
+    inner(1, 2)
+
+
+outer()
+# ---
+# Two keywords from two mappings.
+# raises: TypeError
+def f(**others): pass
+f(**{"a": 1}, **{"a": 2})
+# ---
+# A keyword and a mapping with the same name.
+# raises: TypeError
+def f(**others): pass
+f(a=1, **{"a": 2})
+# ---
+# Keywords for a built-in function that takes none.
+# raises: TypeError
+len(object=[])
+# ---
+# Too many arguments for a built-in function.
+# raises: TypeError
+len([], [])
+# ---
+# A default value is shared by all calls.
+def f(value, items=[]):
+    items.append(value)
+    return items
+
+
+print(f(1), f(2), f(3, []), f(4))
+# ---
+# A keyword-only default value is shared too.
+def f(value, *, items=[]):
+    items.append(value)
+    return items
+
+
+print(f(1), f(2))
+# ---
+# Two functions share a variable.
+def counter():
+    count = 0
+
+    def add():
+        nonlocal count
+        count += 1
+
+    def get():
+        return count
+
+    return add, get
+
+
+add, get = counter()
+add()
+add()
+print(get())
+add2, get2 = counter()
+add2()
+print(get(), get2())
+# ---
+# nonlocal goes to the closest function that has the name.
+def outer():
+    x = 1
+
+    def middle():
+        x = 2
+
+        def inner():
+            nonlocal x
+            x = 3
+
+        inner()
+        return x
+
+    return middle(), x
+
+
+print(outer())
+# ---
+# A free variable that has no value yet.
+# raises: NameError
+def outer():
+    def inner():
+        return x
+
+    inner()
+    x = 1
+
+
+outer()
+# ---
+# A free variable that was deleted.
+# raises: NameError
+def outer():
+    x = 1
+
+    def inner():
+        return x
+
+    del x
+    inner()
+
+
+outer()
+# ---
+# A captured variable of the function itself that has no value yet.
+# raises: UnboundLocalError
+def outer():
+    def inner():
+        return x
+
+    print(x)
+    x = 1
+
+
+outer()
+# ---
+# A captured variable cannot be deleted twice.
+# raises: UnboundLocalError
+def outer():
+    x = 1
+
+    def inner():
+        return x
+
+    del x
+    del x
+
+
+outer()
+# ---
+# Stars take any iterable, and two stars any mapping.
+# waits for: calculating with a 'str'
+class Mapping:
+    def keys(self):
+        return ["a", "b"]
+
+    def __getitem__(self, key):
+        return key + "!"
+
+
+class Items:
+    def __getitem__(self, index):
+        return (10, 20, 30)[index]
+
+
+def f(*rest, **others):
+    print(rest, others)
+
+
+f(*"ab", *range(2), *{1: 2}, *Items(), **Mapping())
+f(**{"x": 1}, y=2, **Mapping())
+# ---
+# A mapping of another type can bring a name twice.
+# raises: TypeError
+class Mapping:
+    def keys(self):
+        return ["a", "a"]
+
+    def __getitem__(self, key):
+        return key
+
+
+def f(**others): pass
+f(**Mapping())
+# ---
+# The dictionary of the arguments is always a new one.
+def f(**others):
+    others["b"] = 2
+
+
+d = {"a": 1}
+f(**d)
+print(d)
+# ---
+# A decorator with arguments.
+def times(count):
+    def decorate(function):
+        def call(*rest, **others):
+            for i in range(count):
+                function(*rest, **others)
+        return call
+    return decorate
+
+
+@times(2)
+def greet(name, end="!"):
+    print("hello", name, end)
+
+
+greet("you")
+greet(name="me", end="?")
+# ---
+# The result of a keyword call goes to any variable.
+def f(a, b):
+    return a - b
+
+
+def g():
+    x = f(b=1, a=5)
+    y = f(5, b=x)
+    return x, y, f(b=y, a=x)
+
+
+print(g())
+# ---
+# An expression as the called object.
+def f():
+    return lambda *rest: rest
+
+
+print(f()(1, 2), [f][0]()(3), (f if f else None)()())
+# ---
+# A name that a caller changes while the arguments are evaluated.
+def f(a):
+    return "first", a
+
+
+def change():
+    global f
+    f = None
+    return 1
+
+
+print(f(change()))
+# ---
+# An integer cannot be called.
+# raises: TypeError
+5()
+# ---
+# None from a function cannot be called.
+# raises: TypeError
+def f(): pass
+f()()
+# ---
+# An object with __call__ gets everything.
+class C:
+    def __call__(self, *rest, **others):
+        return rest, others
+
+
+c = C()
+print(c(), c(1, 2), c(1, a=2), c(*[1], **{"b": 3}))
+# ---
+# __call__ can be an object with __call__ itself.
+class Inner:
+    def __call__(self, *rest):
+        return "inner", rest
+
+
+class C:
+    __call__ = Inner()
+
+
+print(C()(1, 2))
+# ---
+# __call__ on the object does not count.
+# raises: TypeError
+class C: pass
+c = C()
+c.__call__ = lambda: 1
+c()
+# ---
+# A built-in name can be replaced and comes back.
+print(len("abc"))
+len = lambda value: "mine"
+print(len("abc"))
+del len
+print(len("abc"))
+# ---
+# A built-in name that the program did not assign cannot be deleted.
+# raises: NameError
+del len
+# ---
+# A name can get the value of the built-in one.
+len = len
+print(len("ab"))
+del len
+print(len("abc"))
+# ---
+# A deleted built-in name cannot be deleted again.
+# raises: NameError
+len = 1
+del len
+del len
+# ---
+# A function can delete its own global name.
+# raises: NameError
+def f():
+    global f
+    del f
+    return "done"
+
+
+print(f())
+f
+# ---
+# Functions have attributes.
+def f(): "text"
+f.count = 1
+f.count += 1
+print(f.count, f.__name__, f.__qualname__, f.__doc__, f.__defaults__)
+f.__name__ = "g"
+f.__defaults__ = (1,)
+print(f.__name__, f.__qualname__)
+# ---
+# New default values count at the next call.
+# raises: TypeError
+def f(a, b=1, *, c=2):
+    return a, b, c
+
+
+f.__defaults__ = (10, 20)
+f.__kwdefaults__ = {"c": 30}
+print(f(), f(1), f(c=3))
+f.__defaults__ = None
+f()
+# ---
+# Many arguments and many local variables.
+def f(a, b, c, d, e, g, h, i, j, k, l, m):
+    n = o = p = q = r = a
+    return a + b + c + d + e + g + h + i + j + k + l + m + n + o + p + q + r
+
+
+print(f(1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12), f(*range(12)))
+# ---
+# A recursion through a closure.
+def outer(limit):
+    def inner(n):
+        return n if n >= limit else inner(n + 1)
+    return inner(0)
+
+
+print(outer(50))
