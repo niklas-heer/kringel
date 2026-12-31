@@ -316,6 +316,9 @@ thread_local! {
     static METHOD: std::cell::Cell<Option<&'static NativeSpec>> = const { std::cell::Cell::new(None) };
 }
 
+/// Keeps the wrappers of [`call_and_stop`], so that Miri does not report them as lost memory.
+static WRAPPERS: std::sync::Mutex<Vec<&'static NativeSpec>> = std::sync::Mutex::new(Vec::new());
+
 /// Requests a stop like another thread would, and then runs a method.
 fn stop_first(vm: &mut Vm, args: Args) -> Result<Value, Raised> {
     vm.interrupt().request_stop();
@@ -329,7 +332,9 @@ fn call_and_stop(vm: &mut Vm, name: &str, arguments: &[Value]) -> Result<Value, 
     let spec: &'static NativeSpec = specs.find(|spec| spec.name == name).unwrap();
     METHOD.set(Some(spec));
     let parameters = spec.parameters;
-    let wrapper = Box::leak(Box::new(NativeSpec::new("stop", parameters, stop_first)));
+    let wrapper: &'static NativeSpec =
+        Box::leak(Box::new(NativeSpec::new("stop", parameters, stop_first)));
+    WRAPPERS.lock().unwrap().push(wrapper);
     let wrapper = method(vm, wrapper);
     let result = vm.call(wrapper, arguments);
     assert!(vm.take_stop_request(), "{name}");

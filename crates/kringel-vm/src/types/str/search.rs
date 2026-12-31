@@ -206,27 +206,18 @@ pub fn remove_affix(vm: &mut Vm, args: Args, name: &str, at_end: bool) -> Result
     part_of(vm, value, rest.unwrap_or(text))
 }
 
-/// The characters that `strip` removes.
-enum CharSet<'a> {
-    /// For a few characters, a search is faster than a table.
-    Short(&'a str),
-    Long {
-        /// One bit for each ASCII character.
-        ascii: u128,
-        /// One bit for each other character. Empty if the set has only ASCII.
-        others: Vec<u64>,
-    },
+/// Many characters that `strip` removes, for a search that takes the same time for all of them.
+struct CharTable {
+    /// One bit for each ASCII character.
+    ascii: u128,
+    /// One bit for each other character. Empty if there are only ASCII characters.
+    others: Vec<u64>,
 }
 
-impl<'a> CharSet<'a> {
-    const SHORT: usize = 16;
-
-    fn new(vm: &Vm, set: &'a str) -> Result<Self, Raised> {
+impl CharTable {
+    fn new(vm: &Vm, set: &str) -> Result<Self, Raised> {
         /// The number of all characters, in groups of 64.
         const GROUPS: usize = 0x11_0000 / 64;
-        if set.len() <= Self::SHORT {
-            return Ok(Self::Short(set));
-        }
         let mut ascii = 0_u128;
         let mut others: Vec<u64> = Vec::new();
         for character in set.chars() {
@@ -244,7 +235,7 @@ impl<'a> CharSet<'a> {
                 *group |= bit;
             }
         }
-        Ok(Self::Long { ascii, others })
+        Ok(Self { ascii, others })
     }
 
     /// The group and the bit of a character.
@@ -255,31 +246,37 @@ impl<'a> CharSet<'a> {
     }
 
     fn contains(&self, character: char) -> bool {
-        match self {
-            Self::Short(set) => set.contains(character),
-            Self::Long { ascii, .. } if character.is_ascii() => {
-                ascii.wrapping_shr(character.into()) & 1 == 1
-            }
-            Self::Long { others, .. } => {
-                let (group, bit) = Self::place(character);
-                others.get(group).is_some_and(|group| group & bit != 0)
-            }
+        if let Some(bit) = 1_u128.checked_shl(character.into()) {
+            return self.ascii & bit != 0;
         }
+        let (group, bit) = Self::place(character);
+        self.others.get(group).is_some_and(|group| group & bit != 0)
     }
 }
 
-/// `strip`, `lstrip` and `rstrip`
-pub fn strip(
-    vm: &mut Vm,
-    args: Args,
-    name: &str,
+/// Removes characters at the start, at the end or at both.
+#[inline]
+fn trim(
+    mut text: &str,
     (at_start, at_end): (bool, bool),
-) -> Result<Value, Raised> {
+    is_removed: impl Fn(char) -> bool + Copy,
+) -> &str {
+    if at_start {
+        text = text.trim_start_matches(is_removed);
+    }
+    if at_end {
+        text = text.trim_end_matches(is_removed);
+    }
+    text
+}
+
+/// `strip`, `lstrip` and `rstrip`
+pub fn strip(vm: &mut Vm, args: Args, name: &str, ends: (bool, bool)) -> Result<Value, Raised> {
     let value = args.receiver(vm);
     let set = match args.get(vm, 1) {
         None | Some(Value::NONE) => None,
         Some(set) => match vm.heap.str(set) {
-            Some(set) => Some(CharSet::new(vm, set.as_str())?),
+            Some(set) => Some(set.as_str()),
             None => {
                 return Err(Raised::type_error(format!(
                     "{name} arg must be None or str"
@@ -287,23 +284,35 @@ pub fn strip(
             }
         },
     };
-    // A closure cannot return the request to stop. So it ends the search, and the check after
-    // it returns the request.
-    let is_removed = |character: char| {
-        vm.check_stop().is_ok()
-            && set.as_ref().map_or_else(
+    let text = read(vm, value)?.as_str();
+    // For a few characters, a search is faster than a table.
+    let is_long_set = set.is_some_and(|set| set.len() > 16);
+    let text = if text.len() > 4096 || is_long_set {
+        let table = match set {
+            Some(set) if is_long_set => Some(CharTable::new(vm, set)?),
+            _ => None,
+        };
+        let table = table.as_ref();
+        let text = trim(text, ends, |character| {
+            // This cannot return the request to stop. So it ends the search, and the check
+            // below returns the request.
+            vm.check_stop().is_ok()
+                && match (set, table) {
+                    (None, _) => characters::is_space(character),
+                    (Some(set), None) => set.contains(character),
+                    (_, Some(table)) => table.contains(character),
+                }
+        });
+        vm.check_stop()?;
+        text
+    } else {
+        trim(text, ends, |character| {
+            set.map_or_else(
                 || characters::is_space(character),
                 |set| set.contains(character),
             )
+        })
     };
-    let mut text = read(vm, value)?.as_str();
-    if at_start {
-        text = text.trim_start_matches(is_removed);
-    }
-    if at_end {
-        text = text.trim_end_matches(is_removed);
-    }
-    vm.check_stop()?;
     part_of(vm, value, text)
 }
 
