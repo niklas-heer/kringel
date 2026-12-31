@@ -633,6 +633,7 @@ pub enum Raised { Error { kind: ErrorKind, message: String }, Stopped }   // ste
 - `**`, `<<` and `*` check the size of the result first. Above 2^33 bits they raise `MemoryError` without computing. Powers of large integers call `check_stop` between steps.
 - `10**400 / 10**400` is `1.0`. A quotient that does not fit into a float raises `OverflowError`.
 - `format(True, '')` is `'True'`, but `format(True, '>6')` is `'     1'`.
+- The method list of `float` names its operators, so that `F(1.0) + 1` and `I(2) * 1.5` work for subclasses of `float` and `int`.
 
 - [ ] **Step 1: Write failing cases** for a normal, an edge and an error use of everything above, extend `random_arithmetic_matches_cpython` to floats and all operators, and add Review Focus 5.
 - [ ] **Step 2: Implement.**
