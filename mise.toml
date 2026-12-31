@@ -2,6 +2,8 @@
 # Keep Rust aligned with rust-toolchain.toml for direct Cargo users.
 rust = { version = "1.100.1", profile = "minimal", components = ["clippy", "rustfmt"] }
 python = "3.12.14"
+# Keep this aligned with dagger.json and .github/workflows/ci.yml.
+dagger = "0.21.9"
 
 [tasks.check]
 description = "Check formatting, lints and tests"
@@ -16,6 +18,10 @@ run = [
 description = "Run the tests under Miri, Rust's checker for invalid memory use"
 env = { MIRIFLAGS = "-Zmiri-strict-provenance" }
 run = "cargo +nightly-2026-09-06 miri test --locked -p kringel-bytecode -p kringel-vm"
+
+[tasks.ci]
+description = "Run the Linux checks and Miri in containers, like GitHub does; needs a container engine"
+run = ["dagger call check", "dagger call miri"]
 
 [tasks.compare-random]
 description = "Compare random programs with CPython, optionally with --seed NUMBER"
