@@ -52,6 +52,8 @@ impl TypeId {
     /// Small and big integers. Python has one type for both.
     pub const INT: Self = Self(3);
     pub const STR: Self = Self(4);
+    pub const FUNCTION: Self = Self(5);
+    pub const BUILT_IN_FUNCTION: Self = Self(6);
 }
 
 /// Requests to the interpreter, which another thread can make too.
@@ -387,6 +389,7 @@ impl Heap {
         }
     }
 
+    #[cfg_attr(not(test), expect(dead_code, reason = "tests watch the collector"))]
     pub const fn live_objects(&self) -> usize {
         self.live_objects
     }

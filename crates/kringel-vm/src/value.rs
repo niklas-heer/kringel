@@ -5,6 +5,8 @@
 //! - `0xFFFE`: a small integer in the low 48 bits.
 //! - `0x0000`: a pointer to an object on the heap, or one of the constants.
 //! - `0x0002` to `0xFFFC`: reserved for floats. Nothing creates these yet.
+//!
+//! No value has the tag `0xFFFF`, see [`Value::shifted_small_ints`].
 
 #![allow(
     unsafe_code,
@@ -25,6 +27,8 @@ use std::ptr;
 const PAYLOAD_BITS: u32 = 48;
 const PAYLOAD: usize = (1 << PAYLOAD_BITS) - 1;
 const SMALL_INT_TAG: usize = 0xFFFE;
+/// Moves the payload to the top of 64 bits and drops the tag.
+const TAG_BITS: u32 = usize::BITS - PAYLOAD_BITS;
 
 /// Heap objects are aligned to at least this many bytes, so no object has a
 /// lower address. All constants are below it.
@@ -46,6 +50,7 @@ const _: () = assert!(size_of::<Value>() == 8, "Kringel needs a 64-bit target");
 // This is a pointer and not a `u64`, because a pointer that is rebuilt from a
 // number has no permission to access its object.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(transparent)]
 pub struct Value(*mut ());
 
 // SAFETY: A value gives no access to an object on its own. That needs a
@@ -62,12 +67,39 @@ impl Value {
     /// Returns `None` unless `value` is in `-2^47 ..= 2^47 - 1`.
     #[inline]
     pub const fn small_int(value: i64) -> Option<Self> {
-        let unused_bits = i64::BITS - PAYLOAD_BITS;
-        if (value << unused_bits) >> unused_bits != value {
+        if (value << TAG_BITS) >> TAG_BITS != value {
             return None;
         }
-        let bits = (SMALL_INT_TAG << PAYLOAD_BITS) | (value as usize & PAYLOAD);
-        Some(Self(ptr::without_provenance_mut(bits)))
+        Some(Self::from_shifted_small_int(value << TAG_BITS))
+    }
+
+    /// Every `i32` fits into a small integer.
+    #[inline]
+    pub const fn from_i32(value: i32) -> Self {
+        Self::from_shifted_small_int((value as i64) << TAG_BITS)
+    }
+
+    /// Returns both integers multiplied by 2^16, or `None` unless both are small.
+    ///
+    /// The payload then sits at the top of the `i64`. A result that does not fit
+    /// into a small integer overflows the `i64`, which the processor detects.
+    #[inline]
+    pub fn shifted_small_ints(self, other: Self) -> Option<(i64, i64)> {
+        let left = self.0.addr();
+        let right = other.0.addr();
+        // One comparison covers both tags. The result is `0xFFFE` only if each
+        // tag is `0xFFFE` or `0xFFFF`, and no value has `0xFFFF`.
+        if (left & right) >> PAYLOAD_BITS != SMALL_INT_TAG {
+            return None;
+        }
+        Some(((left << TAG_BITS) as i64, (right << TAG_BITS) as i64))
+    }
+
+    /// Creates a small integer from a multiple of 2^16.
+    #[inline]
+    pub const fn from_shifted_small_int(shifted: i64) -> Self {
+        let bits = (SMALL_INT_TAG << PAYLOAD_BITS) | (shifted as usize >> TAG_BITS);
+        Self(ptr::without_provenance_mut(bits))
     }
 
     #[inline]
@@ -77,8 +109,7 @@ impl Value {
             return None;
         }
         // Move the sign to the top bit and back, which fills the tag with it.
-        let unused_bits = i64::BITS - PAYLOAD_BITS;
-        Some(((bits << unused_bits) as i64) >> unused_bits)
+        Some(((bits << TAG_BITS) as i64) >> TAG_BITS)
     }
 
     #[inline]
@@ -127,6 +158,27 @@ mod tests {
         }
         for int in [SMALLEST - 1, LARGEST + 1, 1 << 48, i64::MIN, i64::MAX] {
             assert!(Value::small_int(int).is_none(), "{int} is too large");
+        }
+    }
+
+    #[test]
+    fn every_i32_is_a_small_int() {
+        for int in [0, -1, i32::MIN, i32::MAX] {
+            assert_eq!(Value::from_i32(int).as_small_int(), Some(int.into()));
+        }
+    }
+
+    #[test]
+    fn shifted_small_ints_need_two_small_ints() {
+        let small = Value::small_int(SMALLEST).unwrap();
+        let other = Value::small_int(LARGEST).unwrap();
+        let (left, right) = small.shifted_small_ints(other).unwrap();
+        assert_eq!((left, right), (SMALLEST << 16, LARGEST << 16));
+        assert_eq!(Value::from_shifted_small_int(left), small);
+        assert_eq!(Value::from_shifted_small_int(right), other);
+        for constant in [Value::UNSET, Value::NONE, Value::FALSE, Value::TRUE] {
+            assert_eq!(small.shifted_small_ints(constant), None);
+            assert_eq!(constant.shifted_small_ints(small), None);
         }
     }
 

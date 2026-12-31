@@ -102,6 +102,76 @@ impl<'heap> Int<'heap> {
     }
 }
 
+/// Operators for two small integers, which the interpreter tries first.
+///
+/// `None` means that [`binary`](crate::types::binary) must decide, because an
+/// operand or the result is not a small integer, or because of an error.
+///
+/// The numbers are multiplied by 2^16, see [`Value::shifted_small_ints`].
+pub mod small {
+    use crate::value::Value;
+
+    #[inline]
+    pub fn add(left: Value, right: Value) -> Option<Value> {
+        let (left, right) = left.shifted_small_ints(right)?;
+        left.checked_add(right).map(Value::from_shifted_small_int)
+    }
+
+    #[inline]
+    pub fn sub(left: Value, right: Value) -> Option<Value> {
+        let (left, right) = left.shifted_small_ints(right)?;
+        left.checked_sub(right).map(Value::from_shifted_small_int)
+    }
+
+    #[inline]
+    pub fn mul(left: Value, right: Value) -> Option<Value> {
+        let (left, right) = left.shifted_small_ints(right)?;
+        // Only one factor may be multiplied, or the product would be too large.
+        (left >> 16)
+            .checked_mul(right)
+            .map(Value::from_shifted_small_int)
+    }
+
+    /// Rounds down like [`floor_divide`](super::floor_divide).
+    #[inline]
+    pub fn floor_div(left: Value, right: Value) -> Option<Value> {
+        let (left, right) = left.shifted_small_ints(right)?;
+        // Both numbers have the same factor, so the quotient has none.
+        let quotient = left.checked_div(right)?;
+        let remainder = left % right;
+        let rounds_up = remainder != 0 && (remainder < 0) != (right < 0);
+        Value::small_int(quotient - i64::from(rounds_up))
+    }
+
+    #[inline]
+    pub fn modulo(left: Value, right: Value) -> Option<Value> {
+        let (left, right) = left.shifted_small_ints(right)?;
+        let remainder = left.checked_rem(right)?;
+        let has_wrong_sign = remainder != 0 && (remainder < 0) != (right < 0);
+        let correction = if has_wrong_sign { right } else { 0 };
+        Some(Value::from_shifted_small_int(remainder + correction))
+    }
+
+    #[inline]
+    pub fn pow(left: Value, right: Value) -> Option<Value> {
+        let exponent = u32::try_from(right.as_small_int()?).ok()?;
+        let power = left.as_small_int()?.checked_pow(exponent)?;
+        Value::small_int(power)
+    }
+
+    #[inline]
+    pub fn compare(left: Value, right: Value, test: fn(&i64, &i64) -> bool) -> Option<Value> {
+        let (left, right) = left.shifted_small_ints(right)?;
+        Some(Value::bool(test(&left, &right)))
+    }
+
+    #[inline]
+    pub fn negate(value: Value) -> Option<Value> {
+        // The operand order also keeps the smallest number out.
+        sub(Value::from_i32(0), value)
+    }
+}
+
 /// A result that is not a [`Value`] yet.
 enum Number {
     Small(i128),
@@ -293,6 +363,77 @@ mod tests {
     use super::*;
     use crate::types::binary;
     use crate::types::testing::{ALL_OPS, Sandbox, cpython, expression};
+
+    /// The fast paths must give the same results as the operators for all integers.
+    #[test]
+    fn fast_paths_agree_with_the_operators() {
+        const LIMIT: i64 = 1 << 47;
+        let numbers = [
+            0,
+            1,
+            -1,
+            2,
+            -2,
+            3,
+            7,
+            -7,
+            46,
+            47,
+            1 << 23,
+            1 << 24,
+            -(1 << 24),
+            LIMIT - 2,
+            LIMIT - 1,
+            1 - LIMIT,
+            -LIMIT,
+        ];
+        let mut sandbox = Sandbox::new();
+        let types = &sandbox.types;
+        let heap = &mut sandbox.heap;
+        let mut fast_results = 0;
+        for left in numbers {
+            let left_value = Value::small_int(left).unwrap();
+            if let Some(result) = small::negate(left_value) {
+                assert_eq!(Ok(result), negate(types, heap, left_value), "-({left})");
+            } else {
+                assert_eq!(left, -LIMIT);
+            }
+            for right in numbers {
+                let right_value = Value::small_int(right).unwrap();
+                for op in ALL_OPS {
+                    // These powers are too large to compute here.
+                    if op == BinaryOp::Pow && right > 100 {
+                        continue;
+                    }
+                    let fast = match op {
+                        BinaryOp::Add => small::add(left_value, right_value),
+                        BinaryOp::Sub => small::sub(left_value, right_value),
+                        BinaryOp::Mul => small::mul(left_value, right_value),
+                        BinaryOp::FloorDiv => small::floor_div(left_value, right_value),
+                        BinaryOp::Mod => small::modulo(left_value, right_value),
+                        BinaryOp::Pow => small::pow(left_value, right_value),
+                        BinaryOp::Eq => small::compare(left_value, right_value, i64::eq),
+                        BinaryOp::Ne => small::compare(left_value, right_value, i64::ne),
+                        BinaryOp::Lt => small::compare(left_value, right_value, i64::lt),
+                        BinaryOp::Le => small::compare(left_value, right_value, i64::le),
+                        BinaryOp::Gt => small::compare(left_value, right_value, i64::gt),
+                        BinaryOp::Ge => small::compare(left_value, right_value, i64::ge),
+                    };
+                    let slow = binary(types, heap, op, left_value, right_value);
+                    if let Some(fast) = fast {
+                        assert_eq!(Ok(fast), slow, "{left} {op:?} {right}");
+                        fast_results += 1;
+                    } else {
+                        // The fast path gives up only if there is a reason.
+                        let is_small = slow.is_ok_and(|slow| slow.as_small_int().is_some());
+                        let is_hard = op == BinaryOp::Pow && matches!(left, -1..=1);
+                        assert!(!is_small || is_hard, "{left} {op:?} {right}");
+                    }
+                }
+            }
+        }
+        assert!(fast_results > 2500, "only {fast_results} fast results");
+    }
 
     const SMALLEST: &str = "-140737488355328";
     const LARGEST: &str = "140737488355327";

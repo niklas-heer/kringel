@@ -90,9 +90,12 @@ impl TypeTable {
             built_in("bool", Some(int_slot), None),
             built_in("int", Some(int_slot), None),
             built_in("str", Some(str_slot), Some(str_slot)),
+            built_in("function", None, None),
+            built_in("builtin_function_or_method", None, None),
         ])
     }
 
+    #[cfg_attr(not(test), expect(dead_code, reason = "classes will use this"))]
     pub fn register(&mut self, info: TypeInfo) -> TypeId {
         // Memory runs out long before the ids do.
         let id = u32::try_from(self.0.len()).unwrap_or(u32::MAX);
@@ -231,6 +234,8 @@ pub mod testing {
     use std::process::{Command, Stdio};
     use std::sync::Arc;
 
+    use num_bigint::BigInt;
+
     use super::{BinaryOp, TypeTable, binary};
     use crate::error::Raised;
     use crate::heap::{Heap, Interrupt, TypeId};
@@ -285,7 +290,13 @@ pub mod testing {
                 TypeId::NONE => Ok("None".to_owned()),
                 TypeId::BOOL if value == Value::TRUE => Ok("True".to_owned()),
                 TypeId::BOOL => Ok("False".to_owned()),
-                _ => int_to_string(&self.heap, value),
+                _ => {
+                    if let Some(number) = self.heap.get::<BigInt>(value) {
+                        let small = i64::try_from(number).ok().and_then(Value::small_int);
+                        assert_eq!(small, None, "{number} does not belong on the heap");
+                    }
+                    int_to_string(&self.heap, value)
+                }
             });
             result.unwrap_or_else(|error| format!("{}: {}", error.kind.class_name(), error.message))
         }
@@ -355,10 +366,13 @@ mod tests {
     fn built_in_types_have_their_fixed_ids() {
         let types = TypeTable::new();
         for (id, name) in [
+            (TypeId::UNSET, "unset"),
             (TypeId::NONE, "NoneType"),
             (TypeId::BOOL, "bool"),
             (TypeId::INT, "int"),
             (TypeId::STR, "str"),
+            (TypeId::FUNCTION, "function"),
+            (TypeId::BUILT_IN_FUNCTION, "builtin_function_or_method"),
         ] {
             assert_eq!(types.get(id).name, name);
         }
@@ -368,7 +382,7 @@ mod tests {
     #[test]
     fn registered_types_continue_after_the_built_in_types() {
         let mut types = TypeTable::new();
-        for (name, id) in [("First", 5), ("Second", 6)] {
+        for (name, id) in [("First", 7), ("Second", 8)] {
             let registered = types.register(TypeInfo {
                 name: name.to_owned(),
                 binary: None,
@@ -382,7 +396,7 @@ mod tests {
     #[test]
     fn an_id_of_another_table_is_harmless() {
         let types = TypeTable::new();
-        for id in [5, u32::MAX] {
+        for id in [7, u32::MAX] {
             let info = types.get(TypeId(id));
             assert!(info.binary.is_none() && info.reflected.is_none());
         }
@@ -536,7 +550,7 @@ mod tests {
             assert_eq!(is_true(&sandbox.heap, value), expected, "{literal}");
         }
         // An object of an unknown type is true, even if its Rust value is empty.
-        let instance = sandbox.heap.alloc_with_type(String::new(), TypeId(5));
+        let instance = sandbox.heap.alloc_with_type(String::new(), TypeId(7));
         assert!(is_true(&sandbox.heap, instance));
     }
 
