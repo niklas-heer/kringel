@@ -505,23 +505,29 @@ fn a_function_with_the_address_of_a_freed_one() {
     let mut e = Engine::new();
     let id = e.class(TypeId::OBJECT, &[]);
     let x = e.instance(id);
+    // Nothing guarantees that the system uses freed memory again soon, so this waits for it.
+    // Miri and AddressSanitizer keep freed memory for a while.
+    let keeps_memory = cfg!(miri)
+        || option_env!("RUSTFLAGS").is_some_and(|flags| flags.contains("sanitizer=address"));
+    let rounds = if keeps_memory { 20 } else { 10_000 };
     let mut addresses = Vec::new();
-    for round in 0..20 {
+    let mut reused = 0;
+    for round in 0..rounds {
         let number = round % 3 + 1;
         let next = returns(&e.vm, number);
+        reused += i32::from(addresses.contains(&next.raw_addr()));
         addresses.push(next.raw_addr());
         e.set_in_class(id, "a", next);
         assert_eq!(e.call(x), Ok(int(number)));
         assert_eq!(e.call(x), Ok(int(number)));
         e.remove_from_class(id, "a");
         e.vm.collect();
+        if reused == 10 {
+            break;
+        }
     }
-    // Otherwise this checks nothing. Miri and AddressSanitizer keep freed memory for a while.
-    let keeps_memory = cfg!(miri)
-        || option_env!("RUSTFLAGS").is_some_and(|flags| flags.contains("sanitizer=address"));
-    addresses.sort_unstable();
-    addresses.dedup();
-    assert!(keeps_memory || addresses.len() < 20);
+    // Otherwise this checks nothing.
+    assert!(keeps_memory || reused == 10);
 }
 
 /// Only a damaged file does this. The list must not get something that is no value.

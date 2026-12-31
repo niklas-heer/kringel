@@ -3,24 +3,28 @@
 Usage: python3.12 scripts/run_miri.py [--jobs NUMBER] [FILTER ...]
 
 Miri is Rust's checker for invalid memory use. It runs all tests of a program on
-one processor, which takes half an hour. So this script gives each of several
-runs a part of the tests. With filters, only tests with one of these texts in
-their name run.
+one processor, which takes half an hour. So this script starts several runs at
+once, each with a few tests. With filters, only tests with one of these texts in
+their name run. Examples in the documentation do not run.
 
 The exit status is 1 if a test fails, or if not every test has run.
 """
 import argparse
+import concurrent.futures
 import os
 import re
 import subprocess
 import sys
-import tempfile
 
 TOOLCHAIN = "+nightly-2026-09-06"
 COMMAND = [
-    "cargo", TOOLCHAIN, "miri", "test", "--locked", "-p", "kringel-bytecode", "-p", "kringel-vm",
+    "cargo", TOOLCHAIN, "miri", "test", "--locked", "--tests",
+    "-p", "kringel-bytecode", "-p", "kringel-vm",
 ]
+# Each start costs a few seconds, but one with many tests can keep the others waiting at the end.
+TESTS_PER_RUN = 12
 RESULT = re.compile(r"^test result: .* (\d+) passed; (\d+) failed; (\d+) ignored", re.MULTILINE)
+SECONDS = re.compile(r"^test (\S+) \.\.\. \w+ <([\d.]+)s>", re.MULTILINE)
 
 
 def main():
@@ -40,28 +44,31 @@ def main():
     # Tests of one module often take equally long, so neighbors go to different runs. A name
     # that two programs have is in only one part, because the filter finds both tests.
     names = sorted(set(tests))
-    parts = [names[start::options.jobs] for start in range(options.jobs)]
-    runs = []
-    for part in filter(None, parts):
-        output = tempfile.TemporaryFile("w+")
-        runs.append((output, subprocess.Popen(
-            [*COMMAND, "--no-fail-fast", "--", "--exact", *part],
-            stdout=output, stderr=subprocess.STDOUT,
-        )))
+    count = -(-len(names) // TESTS_PER_RUN)
+    parts = [names[start::count] for start in range(count)]
+    with concurrent.futures.ThreadPoolExecutor(options.jobs) as pool:
+        runs = list(pool.map(run, parts))
 
-    failed = False
-    finished = 0
-    for output, process in runs:
-        failed |= process.wait() != 0
-        output.seek(0)
-        text = output.read()
-        finished += sum(sum(map(int, counts)) for counts in RESULT.findall(text))
-        if process.returncode != 0:
+    texts = [text for text, _ in runs]
+    for text, status in runs:
+        if status != 0:
             print(text)
-    print(f"{finished} of {len(tests)} tests have run, in {len(runs)} parts.")
-    if failed or finished != len(tests):
+    seconds = [(float(time), name) for text in texts for name, time in SECONDS.findall(text)]
+    for time, name in sorted(seconds, reverse=True)[:10]:
+        print(f"{time:7.1f} s  {name}")
+    finished = sum(sum(map(int, counts)) for text in texts for counts in RESULT.findall(text))
+    print(f"{finished} of {len(tests)} tests have run.")
+    if finished != len(tests) or any(status != 0 for _, status in runs):
         sys.exit("Miri: FAILED")
     print("Miri: ok")
+
+
+def run(names):
+    process = subprocess.run(
+        [*COMMAND, "--no-fail-fast", "--", "-Zunstable-options", "--report-time", "--exact", *names],
+        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+    )
+    return process.stdout, process.returncode
 
 
 if __name__ == "__main__":
