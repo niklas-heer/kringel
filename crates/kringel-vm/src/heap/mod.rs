@@ -665,6 +665,9 @@ pub struct Heap {
     mark_bit: u8,
     /// Stays set if a panic ends a collection.
     is_collecting: bool,
+    /// Set once `bytes` crosses `threshold`, so further allocations do not call
+    /// `request_collection` again until the next collection starts.
+    collection_requested: Cell<bool>,
     interrupt: Arc<Interrupt>,
     #[cfg(test)]
     fails_to_allocate: Cell<bool>,
@@ -685,6 +688,7 @@ impl Heap {
             threshold: MIN_THRESHOLD,
             mark_bit: 0,
             is_collecting: false,
+            collection_requested: Cell::new(false),
             interrupt,
             #[cfg(test)]
             fails_to_allocate: Cell::new(false),
@@ -906,7 +910,7 @@ impl Heap {
     pub fn grew(&self, bytes: usize) {
         let bytes = self.bytes.get().saturating_add(bytes);
         self.bytes.set(bytes);
-        if bytes > self.threshold {
+        if bytes > self.threshold && !self.collection_requested.get() {
             self.request_collection();
         }
     }
@@ -914,6 +918,7 @@ impl Heap {
     #[cold]
     #[inline(never)]
     fn request_collection(&self) {
+        self.collection_requested.set(true);
         self.interrupt.request_collection();
     }
 }
@@ -1232,6 +1237,7 @@ impl Heap {
 
     #[inline(never)]
     fn begin_collect(&mut self) -> Marker {
+        self.collection_requested.set(false);
         self.interrupt.clear_collection();
         if self.is_collecting {
             // A panic ended the last collection, so objects can have mixed mark bits.

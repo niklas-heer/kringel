@@ -1169,6 +1169,39 @@ fn passing_the_threshold_requests_a_collection() {
 }
 
 #[test]
+fn grew_requests_collection_once_per_crossed_threshold() {
+    let (mut heap, interrupt) = new_heap();
+    heap.alloc(buffer(MIN_THRESHOLD));
+    assert!(interrupt.is_collection_requested());
+
+    // Simulate `without_collection` clearing the interrupt bit before collecting.
+    interrupt.clear_collection();
+    heap.alloc(buffer(64));
+    heap.alloc_str("more").unwrap();
+    heap.grew(1024);
+    assert!(!interrupt.is_collection_requested());
+
+    // A collection arms the next crossing again.
+    collect(&mut heap, iter::empty());
+    assert!(!interrupt.is_collection_requested());
+    heap.alloc(buffer(MIN_THRESHOLD));
+    assert!(interrupt.is_collection_requested());
+
+    // A panic during marking cleared the interrupt, so further growth asks again.
+    let drops = Arc::default();
+    let probe = heap.alloc(Probe::with_fault(
+        Value::NONE,
+        &drops,
+        Fault::FirstTrace(Cell::new(false)),
+    ));
+    let result = panic::catch_unwind(AssertUnwindSafe(|| collect(&mut heap, iter::once(probe))));
+    assert!(result.is_err());
+    assert!(!interrupt.is_collection_requested());
+    heap.alloc(buffer(64));
+    assert!(interrupt.is_collection_requested());
+}
+
+#[test]
 fn owned_memory_counts_toward_the_threshold() {
     let create: [fn(&Heap); 3] = [
         |heap| {
