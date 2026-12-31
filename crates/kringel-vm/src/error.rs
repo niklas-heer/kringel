@@ -230,23 +230,27 @@ impl Raised {
     }
 
     #[cold]
+    #[inline(never)]
     pub fn new(kind: ErrorKind, message: impl Into<String>) -> Self {
         Self::error(kind, message.into())
     }
 
     #[cold]
+    #[inline(never)]
     pub fn type_error(message: impl Into<String>) -> Self {
-        Self::new(ErrorKind::TypeError, message)
+        Self::error(ErrorKind::TypeError, message.into())
     }
 
     #[cold]
+    #[inline(never)]
     pub fn value_error(message: impl Into<String>) -> Self {
-        Self::new(ErrorKind::ValueError, message)
+        Self::error(ErrorKind::ValueError, message.into())
     }
 
     #[cold]
+    #[inline(never)]
     pub fn attribute_error(message: impl Into<String>) -> Self {
-        Self::new(ErrorKind::AttributeError, message)
+        Self::error(ErrorKind::AttributeError, message.into())
     }
 
     /// The error for a key that does not exist. The message is the `repr` of the key. If
@@ -257,6 +261,7 @@ impl Raised {
     #[allow(clippy::redundant_pub_crate, reason = "see above")]
     #[cfg_attr(not(test), allow(dead_code, reason = "dictionaries will use this"))]
     #[cold]
+    #[inline(never)]
     pub(crate) fn key_error(vm: &mut Vm, key: Value) -> Self {
         let text = match vm.repr(key) {
             Ok(text) => text,
@@ -268,22 +273,31 @@ impl Raised {
 
     /// `CPython` gives this error no message either.
     #[cold]
+    #[inline(never)]
     pub fn memory_error() -> Self {
-        Self::new(ErrorKind::MemoryError, "")
+        Self::error(ErrorKind::MemoryError, String::new())
     }
 
     #[cold]
+    #[inline(never)]
     pub fn recursion_error() -> Self {
-        Self::new(
-            ErrorKind::RecursionError,
-            "maximum recursion depth exceeded",
-        )
+        Self::recursion_error_in("")
+    }
+
+    /// Like [`Raised::recursion_error`], with a `CPython` suffix such as `" in comparison"`.
+    #[cold]
+    #[inline(never)]
+    pub fn recursion_error_in(context: &str) -> Self {
+        let mut message = String::from("maximum recursion depth exceeded");
+        message.push_str(context);
+        Self::error(ErrorKind::RecursionError, message)
     }
 
     /// The error for something that Python has and Kringel does not have yet.
     #[cold]
+    #[inline(never)]
     pub fn not_supported(feature: &str) -> Self {
-        Self::new(
+        Self::error(
             ErrorKind::NotImplementedError,
             format!("{feature} is not supported yet"),
         )
@@ -292,6 +306,7 @@ impl Raised {
     /// The error for a register that was never set. The compiler never creates a program
     /// that leads to it, but a damaged file can.
     #[cold]
+    #[inline(never)]
     pub fn unset() -> Self {
         Self::type_error("a value of type 'unset' cannot be used")
     }

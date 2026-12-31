@@ -49,9 +49,11 @@ use crate::value::Value;
 
 /// How much of the Rust stack nested calls can use, in bytes. A thread has at least 2 MB
 /// by default, so the last call has room left.
+#[cfg(not(miri))]
 const STACK_BUDGET: usize = 1 << 20;
 
 /// Miri has no real stack addresses, so it counts the nested calls.
+#[cfg(miri)]
 const MAX_MIRI_DEPTH: usize = 50;
 
 /// No object can be larger.
@@ -83,8 +85,10 @@ pub struct Vm {
     /// A collection was requested while they were forbidden.
     collection_is_due: bool,
     /// An address in the Rust stack near the start of the run.
+    #[cfg(not(miri))]
     stack_start: usize,
     /// The number of running [`Vm::with_stack`].
+    #[cfg(miri)]
     stack_depth: usize,
     /// The objects whose `repr` is running.
     active_reprs: Vec<Value>,
@@ -106,7 +110,9 @@ impl Vm {
             symbols: Symbols(Table::new()),
             no_collection: 0,
             collection_is_due: false,
+            #[cfg(not(miri))]
             stack_start: stack_address(),
+            #[cfg(miri)]
             stack_depth: 0,
             active_reprs: Vec::new(),
         };
@@ -145,8 +151,14 @@ impl Vm {
         self.interpreter.reset();
         self.no_collection = 0;
         self.active_reprs.clear();
-        self.stack_start = stack_address();
-        self.stack_depth = 0;
+        #[cfg(not(miri))]
+        {
+            self.stack_start = stack_address();
+        }
+        #[cfg(miri)]
+        {
+            self.stack_depth = 0;
+        }
     }
 
     pub const fn interrupt(&self) -> &Arc<Interrupt> {
@@ -295,10 +307,16 @@ impl Vm {
         let result = body(self);
         self.no_collection = self.no_collection.saturating_sub(1);
         if self.no_collection == 0 && self.collection_is_due {
-            self.collection_is_due = false;
-            self.interrupt.request_collection();
+            self.resume_collection();
         }
         result
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn resume_collection(&mut self) {
+        self.collection_is_due = false;
+        self.interrupt.request_collection();
     }
 
     /// Frees unreachable objects if the heap has asked for it. Call it now and then in
@@ -427,14 +445,22 @@ impl Vm {
     /// Creates an exact `int`.
     #[inline]
     pub fn int(&self, number: impl TryInto<i64> + Into<BigInt> + Copy) -> Value {
-        let small = number.try_into().ok().and_then(Value::small_int);
-        small.unwrap_or_else(|| self.heap.alloc::<BigInt>(number.into()))
+        if let Some(small) = number.try_into().ok().and_then(Value::small_int) {
+            return small;
+        }
+        self.alloc_int_slow(number)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn alloc_int_slow<T: Into<BigInt>>(&self, number: T) -> Value {
+        self.heap.alloc::<BigInt>(number.into())
     }
 
     /// Creates an exact `int` from the result of a calculation.
     pub fn big_int(&self, number: BigInt) -> Value {
         let small = i64::try_from(&number).ok().and_then(Value::small_int);
-        small.unwrap_or_else(|| self.heap.alloc(number))
+        small.unwrap_or_else(|| self.alloc_int_slow(number))
     }
 }
 
@@ -444,23 +470,40 @@ impl Vm {
     /// function that can call itself through other objects needs this.
     ///
     /// Also notices a request to stop, because such functions can take very long.
+    #[inline]
     pub fn with_stack<R>(
         &mut self,
         body: impl FnOnce(&mut Self) -> Result<R, Raised>,
     ) -> Result<R, Raised> {
+        self.with_stack_in("", body)
+    }
+
+    /// Like [`Vm::with_stack`], with an ending for the `RecursionError` message such as
+    /// `" in comparison"`.
+    #[inline]
+    pub fn with_stack_in<R>(
+        &mut self,
+        context: &'static str,
+        body: impl FnOnce(&mut Self) -> Result<R, Raised>,
+    ) -> Result<R, Raised> {
         self.check_stop()?;
-        let is_full = if cfg!(miri) {
-            self.stack_depth >= MAX_MIRI_DEPTH
-        } else {
-            self.stack_start.abs_diff(stack_address()) > STACK_BUDGET
-        };
-        if is_full {
-            return Err(Raised::recursion_error());
+        #[cfg(miri)]
+        {
+            if self.stack_depth >= MAX_MIRI_DEPTH {
+                return Err(Raised::recursion_error_in(context));
+            }
+            self.stack_depth = self.stack_depth.saturating_add(1);
+            let result = body(self);
+            self.stack_depth = self.stack_depth.saturating_sub(1);
+            result
         }
-        self.stack_depth = self.stack_depth.saturating_add(1);
-        let result = body(self);
-        self.stack_depth = self.stack_depth.saturating_sub(1);
-        result
+        #[cfg(not(miri))]
+        {
+            if self.stack_start.abs_diff(stack_address()) > STACK_BUDGET {
+                return Err(Raised::recursion_error_in(context));
+            }
+            body(self)
+        }
     }
 
     /// Raises [`Raised::Stopped`] after a request to stop. Call it now and then in long
@@ -568,7 +611,13 @@ impl Vm {
 
     #[inline]
     pub fn is_subclass(&self, id: TypeId, of: TypeId) -> bool {
-        id == of || self.type_object(id).mro.contains(&of)
+        id == of || self.is_subclass_slow(id, of)
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn is_subclass_slow(&self, id: TypeId, of: TypeId) -> bool {
+        self.type_object(id).mro.contains(&of)
     }
 
     /// The special method of the type of a value. It is [`Value::UNSET`] if the type does
@@ -615,7 +664,8 @@ fn hash_name(name: &str) -> i64 {
 }
 
 /// Returns an address in the part of the Rust stack that is in use.
-#[inline(never)]
+#[cfg(not(miri))]
+#[inline]
 fn stack_address() -> usize {
     let marker = 0_u8;
     ptr::from_ref(black_box(&marker)).addr()
@@ -625,9 +675,13 @@ fn stack_address() -> usize {
 #[cfg(test)]
 impl Vm {
     pub const fn is_at_rest(&self) -> bool {
+        #[cfg(miri)]
+        let stack_clear = self.stack_depth == 0;
+        #[cfg(not(miri))]
+        let stack_clear = true;
         self.interpreter.is_at_rest()
             && self.no_collection == 0
-            && self.stack_depth == 0
+            && stack_clear
             && self.active_reprs.is_empty()
     }
 }

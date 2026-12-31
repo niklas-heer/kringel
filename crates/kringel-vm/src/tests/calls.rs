@@ -242,6 +242,31 @@ fn wrong_calls_raise_the_errors_of_cpython() {
 }
 
 #[test]
+fn fixed_positional_only_with_keywords_matches_cpython() {
+    let (mut vm, _) = new_vm(true);
+    let sorted = native!(
+        "sorted",
+        Parameters::positional(&["iterable"]).keyword_only(&["key", "reverse"]),
+        describe
+    );
+    let function = function(&vm, sorted);
+    for (count, names, expected) in [
+        (0, &[][..], "sorted expected 1 argument, got 0"),
+        (0, &["key"], "sorted expected 1 argument, got 0"),
+        (2, &[], "sorted expected 1 argument, got 2"),
+        (4, &[], "sorted expected 1 argument, got 4"),
+        (
+            1,
+            &["foo"],
+            "'foo' is an invalid keyword argument for sorted()",
+        ),
+    ] {
+        let actual = call(&mut vm, function, count, names);
+        assert_eq!(actual, format!("TypeError: {expected}"));
+    }
+}
+
+#[test]
 fn methods_do_not_count_their_object() {
     let (mut vm, _) = new_vm(true);
     let kind = NativeKind::Method(TypeId::LIST);

@@ -27,6 +27,9 @@ use crate::types::{
 use crate::value::Value;
 use crate::vm::Vm;
 
+/// The `CPython` suffix for a `RecursionError` while formatting a nested collection.
+const REPR_RECURSION: &str = " while getting the repr of an object";
+
 /// Defines the functions that built-in code calls.
 macro_rules! without_collection {
     ($(
@@ -101,16 +104,18 @@ impl Vm {
             return match result {
                 Value::TRUE => Ok(true),
                 Value::FALSE => Ok(false),
-                _ => {
-                    let name = self.type_name(result);
-                    Err(Raised::type_error(format!(
-                        "__bool__ should return bool, returned {name}"
-                    )))
-                }
+                _ => Err(self.bad_bool_return(result)),
             };
         }
         let length = self.call_len(value)?;
         Ok(length.is_none_or(|length| length > 0))
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn bad_bool_return(&self, result: Value) -> Raised {
+        let name = self.type_name(result);
+        Raised::type_error(format!("__bool__ should return bool, returned {name}"))
     }
 
     /// Every object without a rule of its own is true.
@@ -135,10 +140,14 @@ impl Vm {
         } else {
             self.call_len(value)?
         };
-        length.ok_or_else(|| {
-            let name = self.type_name(value);
-            Raised::type_error(format!("object of type '{name}' has no len()"))
-        })
+        length.ok_or_else(|| self.no_len(value))
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn no_len(&self, value: Value) -> Raised {
+        let name = self.type_name(value);
+        Raised::type_error(format!("object of type '{name}' has no len()"))
     }
 
     pub fn built_in_len(&mut self, id: TypeId, value: Value) -> Result<Option<usize>, Raised> {
@@ -198,12 +207,16 @@ impl Vm {
         let iterator = self.call_special_in_registers(value, Special::Iter, &[])?;
         let iterator = iterator.unwrap_or(Value::NONE);
         if self.special(iterator, Special::Next) == Value::UNSET {
-            let name = self.type_name(iterator);
-            return Err(Raised::type_error(format!(
-                "iter() returned non-iterator of type '{name}'"
-            )));
+            return Err(self.non_iterator_returned(iterator));
         }
         Ok(iterator)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn non_iterator_returned(&self, iterator: Value) -> Raised {
+        let name = self.type_name(iterator);
+        Raised::type_error(format!("iter() returned non-iterator of type '{name}'"))
     }
 
     pub fn built_in_iter(&mut self, id: TypeId, value: Value) -> Result<Option<Value>, Raised> {
@@ -226,6 +239,7 @@ impl Vm {
     }
 
     #[cold]
+    #[inline(never)]
     fn not_iterable(&self, value: Value) -> Raised {
         let name = self.type_name(value);
         Raised::type_error(format!("'{name}' object is not iterable"))
@@ -238,15 +252,17 @@ impl Vm {
         }
         match self.call_special_in_registers(iterator, Special::Next, &[]) {
             Ok(Some(item)) => Ok(Some(item)),
-            Ok(None) => {
-                let name = self.type_name(iterator);
-                Err(Raised::type_error(format!(
-                    "'{name}' object is not an iterator"
-                )))
-            }
+            Ok(None) => Err(self.not_iterator(iterator)),
             Err(raised) if raised.is(ErrorKind::StopIteration) => Ok(None),
             Err(raised) => Err(raised),
         }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn not_iterator(&self, iterator: Value) -> Raised {
+        let name = self.type_name(iterator);
+        Raised::type_error(format!("'{name}' object is not an iterator"))
     }
 
     pub fn built_in_next(&mut self, id: TypeId, iterator: Value) -> Result<Option<Value>, Raised> {
@@ -266,10 +282,7 @@ impl Vm {
         }
         let entry = self.special(container, Special::Contains);
         if entry == Value::NONE {
-            let name = self.type_name(container);
-            return Err(Raised::type_error(format!(
-                "'{name}' object is not a container"
-            )));
+            return Err(self.not_container(container));
         }
         if let Some(result) =
             self.call_special_in_registers(container, Special::Contains, &[item])?
@@ -277,6 +290,13 @@ impl Vm {
             return self.truth(result);
         }
         self.contains_by_iteration(container, item)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn not_container(&self, container: Value) -> Raised {
+        let name = self.type_name(container);
+        Raised::type_error(format!("'{name}' object is not a container"))
     }
 
     pub fn built_in_contains(
@@ -305,13 +325,9 @@ impl Vm {
     /// A collection can happen between two items if the caller allows collections. Both
     /// values must then be roots.
     pub fn contains_by_iteration(&mut self, container: Value, item: Value) -> Result<bool, Raised> {
-        let iterator = self.iter_in_registers(container).map_err(|raised| {
-            if !raised.is(ErrorKind::TypeError) {
-                return raised;
-            }
-            let name = self.type_name(container);
-            Raised::type_error(format!("argument of type '{name}' is not iterable"))
-        })?;
+        let iterator = self
+            .iter_in_registers(container)
+            .map_err(|raised| self.not_iterable_for_in(container, raised))?;
         self.with_registers(2, [iterator, item], |vm, _| {
             loop {
                 vm.check_stop()?;
@@ -324,6 +340,16 @@ impl Vm {
                 }
             }
         })
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn not_iterable_for_in(&self, container: Value, raised: Raised) -> Raised {
+        if !raised.is(ErrorKind::TypeError) {
+            return raised;
+        }
+        let name = self.type_name(container);
+        Raised::type_error(format!("argument of type '{name}' is not iterable"))
     }
 }
 
@@ -363,15 +389,19 @@ impl Vm {
             (Some(answer), _) => Ok(answer),
             (None, Comparison::Eq) => Ok(Value::bool(left == right)),
             (None, Comparison::Ne) => Ok(Value::bool(left != right)),
-            (None, _) => {
-                let symbol = op.symbol();
-                let left = self.type_name(left);
-                let right = self.type_name(right);
-                Err(Raised::type_error(format!(
-                    "'{symbol}' not supported between instances of '{left}' and '{right}'"
-                )))
-            }
+            (None, _) => Err(self.unsupported_compare(op, left, right)),
         }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn unsupported_compare(&self, op: Comparison, left: Value, right: Value) -> Raised {
+        let symbol = op.symbol();
+        let left = self.type_name(left);
+        let right = self.type_name(right);
+        Raised::type_error(format!(
+            "'{symbol}' not supported between instances of '{left}' and '{right}'"
+        ))
     }
 
     /// Compares two objects if the type of the left one knows how. `None` stands for
@@ -391,19 +421,23 @@ impl Vm {
             TypeId::RANGE => range::compare(self, op, left, right),
             TypeId::BOUND_METHOD => function::compare_methods(self, op, left, right),
             // These compare their items, which can be collections too.
-            TypeId::LIST => self.with_stack(|vm| list::compare(vm, op, left, right)),
-            TypeId::TUPLE => self.with_stack(|vm| tuple::compare(vm, op, left, right)),
-            TypeId::SLICE => self.with_stack(|vm| slice::compare(vm, op, left, right)),
-            TypeId::DICT => self.with_stack(|vm| dict::compare(vm, op, left, right)),
-            TypeId::SET | TypeId::FROZEN_SET => {
-                self.with_stack(|vm| set::compare(vm, op, left, right))
-            }
-            TypeId::DICT_KEYS | TypeId::DICT_ITEMS => {
-                self.with_stack(|vm| dict::compare_views(vm, op, left, right))
-            }
-            TypeId::MAPPING_PROXY => {
-                self.with_stack(|vm| class::compare_proxies(vm, op, left, right))
-            }
+            TypeId::LIST
+            | TypeId::TUPLE
+            | TypeId::SLICE
+            | TypeId::DICT
+            | TypeId::SET
+            | TypeId::FROZEN_SET
+            | TypeId::DICT_KEYS
+            | TypeId::DICT_ITEMS
+            | TypeId::MAPPING_PROXY => self.with_stack(|vm| match id {
+                TypeId::LIST => list::compare(vm, op, left, right),
+                TypeId::TUPLE => tuple::compare(vm, op, left, right),
+                TypeId::SLICE => slice::compare(vm, op, left, right),
+                TypeId::DICT => dict::compare(vm, op, left, right),
+                TypeId::SET | TypeId::FROZEN_SET => set::compare(vm, op, left, right),
+                TypeId::DICT_KEYS | TypeId::DICT_ITEMS => dict::compare_views(vm, op, left, right),
+                _ => class::compare_proxies(vm, op, left, right),
+            }),
             _ => Ok(None),
         }
     }
@@ -473,10 +507,13 @@ impl Vm {
             TypeId::RANGE => range::hash(self, value),
             // These hash what they hold, which can hold the next one. A method can even have
             // another method as its function.
-            TypeId::BOUND_METHOD => self.with_stack(|vm| function::hash_method(vm, value)),
-            TypeId::TUPLE => self.with_stack(|vm| tuple::hash(vm, value)),
-            TypeId::SLICE => self.with_stack(|vm| slice::hash(vm, value)),
-            TypeId::FROZEN_SET => self.with_stack(|vm| set::hash(vm, value)),
+            TypeId::BOUND_METHOD | TypeId::TUPLE | TypeId::SLICE | TypeId::FROZEN_SET => self
+                .with_stack(|vm| match id {
+                    TypeId::BOUND_METHOD => function::hash_method(vm, value),
+                    TypeId::TUPLE => tuple::hash(vm, value),
+                    TypeId::SLICE => slice::hash(vm, value),
+                    _ => set::hash(vm, value),
+                }),
             _ if self.type_object(id).special(Special::Hash) == Value::NONE => {
                 Err(self.unhashable(value))
             }
@@ -485,6 +522,7 @@ impl Vm {
     }
 
     #[cold]
+    #[inline(never)]
     fn unhashable(&self, value: Value) -> Raised {
         let name = self.type_name(value);
         Raised::type_error(format!("unhashable type: '{name}'"))
@@ -538,18 +576,31 @@ impl Vm {
             }
             TypeId::TYPE => class::repr_type(self, value),
             // These contain other values, which can contain them again.
-            TypeId::BOUND_METHOD => self.with_stack(|vm| function::repr_method(vm, value)),
-            TypeId::LIST => self.with_stack(|vm| list::repr(vm, value)),
-            TypeId::TUPLE => self.with_stack(|vm| tuple::repr(vm, value)),
             TypeId::RANGE => range::repr(self, value),
-            TypeId::SLICE => self.with_stack(|vm| slice::repr(vm, value)),
-            TypeId::DICT => self.with_stack(|vm| dict::repr(vm, value)),
-            TypeId::SET | TypeId::FROZEN_SET => self.with_stack(|vm| set::repr(vm, value)),
-            TypeId::DICT_KEYS | TypeId::DICT_VALUES | TypeId::DICT_ITEMS => {
-                self.with_stack(|vm| dict::repr_view(vm, value))
-            }
-            TypeId::MAPPING_PROXY => self.with_stack(|vm| class::repr_proxy(vm, value)),
-            TypeId::SUPER => self.with_stack(|vm| class::repr_super(vm, value)),
+            TypeId::BOUND_METHOD
+            | TypeId::LIST
+            | TypeId::TUPLE
+            | TypeId::SLICE
+            | TypeId::DICT
+            | TypeId::SET
+            | TypeId::FROZEN_SET
+            | TypeId::DICT_KEYS
+            | TypeId::DICT_VALUES
+            | TypeId::DICT_ITEMS
+            | TypeId::MAPPING_PROXY
+            | TypeId::SUPER => self.with_stack_in(REPR_RECURSION, |vm| match id {
+                TypeId::BOUND_METHOD => function::repr_method(vm, value),
+                TypeId::LIST => list::repr(vm, value),
+                TypeId::TUPLE => tuple::repr(vm, value),
+                TypeId::SLICE => slice::repr(vm, value),
+                TypeId::DICT => dict::repr(vm, value),
+                TypeId::SET | TypeId::FROZEN_SET => set::repr(vm, value),
+                TypeId::DICT_KEYS | TypeId::DICT_VALUES | TypeId::DICT_ITEMS => {
+                    dict::repr_view(vm, value)
+                }
+                TypeId::MAPPING_PROXY => class::repr_proxy(vm, value),
+                _ => class::repr_super(vm, value),
+            }),
             _ => class::default_repr(self, value),
         }
     }
@@ -581,12 +632,16 @@ impl Vm {
         let text = self.call_special_in_registers(value, method, &[])?;
         let text = text.unwrap_or(Value::NONE);
         if self.heap.str(text).is_none() {
-            let given = self.type_name(text);
-            return Err(Raised::type_error(format!(
-                "{name} returned non-string (type {given})"
-            )));
+            return Err(self.bad_text_return(name, text));
         }
         Ok(text)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn bad_text_return(&self, name: &str, text: Value) -> Raised {
+        let given = self.type_name(text);
+        Raised::type_error(format!("{name} returned non-string (type {given})"))
     }
 
     fn ascii_in_steps(&mut self, value: Value) -> Result<Value, Raised> {
@@ -610,10 +665,7 @@ impl Vm {
 
     fn format_in_steps(&mut self, value: Value, spec: Value) -> Result<Value, Raised> {
         if self.heap.str(spec).is_none() {
-            let name = self.type_name(spec);
-            return Err(Raised::type_error(format!(
-                "format() argument 2 must be str, not {name}"
-            )));
+            return Err(self.bad_format_arg(spec));
         }
         let id = self.type_of(value);
         if is_built_in(id) {
@@ -622,12 +674,23 @@ impl Vm {
         let text = self.call_special(value, Special::Format, &[spec])?;
         let text = text.unwrap_or(Value::NONE);
         if self.heap.str(text).is_none() {
-            let name = self.type_name(text);
-            return Err(Raised::type_error(format!(
-                "__format__ must return a str, not {name}"
-            )));
+            return Err(self.bad_format_return(text));
         }
         Ok(text)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn bad_format_arg(&self, spec: Value) -> Raised {
+        let name = self.type_name(spec);
+        Raised::type_error(format!("format() argument 2 must be str, not {name}"))
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn bad_format_return(&self, text: Value) -> Raised {
+        let name = self.type_name(text);
+        Raised::type_error(format!("__format__ must return a str, not {name}"))
     }
 
     pub fn built_in_format(
@@ -659,22 +722,30 @@ impl Vm {
             return Ok(item);
         }
         let Some(class) = self.heap.get::<Type>(object).map(|class| class.id) else {
-            let name = self.type_name(object);
-            return Err(Raised::type_error(format!(
-                "'{name}' object is not subscriptable"
-            )));
+            return Err(self.not_subscriptable(object));
         };
         // The two calls need `method` and `key` at different times, so this must not collect.
         self.without_collection(|vm| {
             let name = Special::ClassGetItem.symbol();
             let Some(method) = vm.find_attr_in_registers(object, name)? else {
-                let name = &vm.type_object(class).name;
-                return Err(Raised::type_error(format!(
-                    "type '{name}' is not subscriptable"
-                )));
+                return Err(vm.type_not_subscriptable(class));
             };
             vm.call(method, &[key])
         })
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn not_subscriptable(&self, object: Value) -> Raised {
+        let name = self.type_name(object);
+        Raised::type_error(format!("'{name}' object is not subscriptable"))
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn type_not_subscriptable(&self, class: TypeId) -> Raised {
+        let name = &self.type_object(class).name;
+        Raised::type_error(format!("type '{name}' is not subscriptable"))
     }
 
     pub fn built_in_get_item(
@@ -757,6 +828,7 @@ impl Vm {
     /// `CPython` has one slot for both changes, so it notices later that only the `other`
     /// one exists.
     #[cold]
+    #[inline(never)]
     fn no_item_change(&self, object: Value, key: Value, other: Special) -> Raised {
         if self.special(object, other) != Value::UNSET {
             return Raised::attribute_error(match other {
@@ -1006,11 +1078,15 @@ impl Vm {
         } else {
             self.call_special_in_registers(value, op.method(), &[])?
         };
-        answer.ok_or_else(|| {
-            let symbol = op.symbol();
-            let name = self.type_name(value);
-            Raised::type_error(format!("bad operand type for unary {symbol}: '{name}'"))
-        })
+        answer.ok_or_else(|| self.bad_unary(op, value))
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn bad_unary(&self, op: UnaryOperator, value: Value) -> Raised {
+        let symbol = op.symbol();
+        let name = self.type_name(value);
+        Raised::type_error(format!("bad operand type for unary {symbol}: '{name}'"))
     }
 
     pub fn built_in_unary(
@@ -1059,10 +1135,9 @@ impl Vm {
             }
         }
         if let Some(result) = self.call_special(value, Special::Int, &[])? {
-            return self.exact_int(result).ok_or_else(|| {
-                let name = self.type_name(result);
-                Raised::type_error(format!("__int__ returned non-int (type {name})"))
-            });
+            return self
+                .exact_int(result)
+                .ok_or_else(|| self.bad_int_return(result));
         }
         if self.special(value, Special::Index) != Value::UNSET {
             return self.index(value);
@@ -1074,10 +1149,23 @@ impl Vm {
         if let Some(number) = self.as_float(value) {
             return self.float_to_int(number);
         }
+        Err(self.bad_int_arg(value))
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn bad_int_return(&self, result: Value) -> Raised {
+        let name = self.type_name(result);
+        Raised::type_error(format!("__int__ returned non-int (type {name})"))
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn bad_int_arg(&self, value: Value) -> Raised {
         let name = self.type_name(value);
-        Err(Raised::type_error(format!(
+        Raised::type_error(format!(
             "int() argument must be a string, a bytes-like object or a real number, not '{name}'"
-        )))
+        ))
     }
 
     /// `float(value)` for everything except text. A constructor must handle strings and
@@ -1093,12 +1181,9 @@ impl Vm {
             }
         }
         if let Some(result) = self.call_special(value, Special::Float, &[])? {
-            return self.as_float(result).ok_or_else(|| {
-                let (class, name) = (self.type_name(value), self.type_name(result));
-                Raised::type_error(format!(
-                    "{class}.__float__ returned non-float (type {name})"
-                ))
-            });
+            return self
+                .as_float(result)
+                .ok_or_else(|| self.bad_float_return(value, result));
         }
         if self.special(value, Special::Index) != Value::UNSET {
             let number = self.index(value)?;
@@ -1111,10 +1196,25 @@ impl Vm {
         if self.as_int(value).is_some() {
             return self.int_to_float(value);
         }
+        Err(self.bad_float_arg(value))
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn bad_float_return(&self, value: Value, result: Value) -> Raised {
+        let (class, name) = (self.type_name(value), self.type_name(result));
+        Raised::type_error(format!(
+            "{class}.__float__ returned non-float (type {name})"
+        ))
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn bad_float_arg(&self, value: Value) -> Raised {
         let name = self.type_name(value);
-        Err(Raised::type_error(format!(
+        Raised::type_error(format!(
             "float() argument must be a string or a real number, not '{name}'"
-        )))
+        ))
     }
 
     /// Cuts off the part after the point.
@@ -1147,15 +1247,26 @@ impl Vm {
             return Ok(number);
         }
         let Some(result) = self.call_special_in_registers(value, Special::Index, &[])? else {
-            let name = self.type_name(value);
-            return Err(Raised::type_error(format!(
-                "'{name}' object cannot be interpreted as an integer"
-            )));
+            return Err(self.not_an_index(value));
         };
-        self.exact_int(result).ok_or_else(|| {
-            let name = self.type_name(result);
-            Raised::type_error(format!("__index__ returned non-int (type {name})"))
-        })
+        self.exact_int(result)
+            .ok_or_else(|| self.bad_index_return(result))
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn not_an_index(&self, value: Value) -> Raised {
+        let name = self.type_name(value);
+        Raised::type_error(format!(
+            "'{name}' object cannot be interpreted as an integer"
+        ))
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn bad_index_return(&self, result: Value) -> Raised {
+        let name = self.type_name(result);
+        Raised::type_error(format!("__index__ returned non-int (type {name})"))
     }
 
     /// Returns the value of any integer as an exact `int`.
@@ -1212,6 +1323,7 @@ impl Vm {
     }
 
     #[cold]
+    #[inline(never)]
     fn too_large(&self, value: Value, error: ErrorKind) -> Raised {
         let name = self.type_name(value);
         Raised::new(

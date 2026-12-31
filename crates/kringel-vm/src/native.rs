@@ -12,7 +12,6 @@
 use crate::error::Raised;
 use crate::heap::{Dict, NativeKind, Type, TypeId};
 use crate::table::Table;
-use crate::types::Comparison;
 use crate::value::Value;
 use crate::vm::Vm;
 
@@ -376,18 +375,22 @@ impl Vm {
 
     /// Checks the first argument of a method, so that its code can rely on the type.
     #[inline]
-    fn check_receiver(
+    pub fn check_receiver(
         &self,
         function: &NativeSpec,
         id: TypeId,
         start: usize,
         count: usize,
     ) -> Result<(), Raised> {
-        let receiver = self.interpreter.register(start);
-        if count > 0 && (id == TypeId::OBJECT || self.is_instance(receiver, id)) {
-            return Ok(());
+        if count > 0 {
+            let receiver = self.interpreter.register(start);
+            let actual = self.type_of(receiver);
+            if actual == id || id == TypeId::OBJECT || self.is_subclass_slow(actual, id) {
+                return Ok(());
+            }
+            return Err(self.wrong_receiver(function, id, Some(receiver)));
         }
-        Err(self.wrong_receiver(function, id, (count > 0).then_some(receiver)))
+        Err(self.wrong_receiver(function, id, None))
     }
 
     #[cold]
@@ -490,19 +493,33 @@ impl NativeCall {
                 "{name}(): not enough arguments"
             )));
         }
+        let minimum = to_usize(parameters.required).saturating_sub(hidden);
         if !parameters.has_names() {
             if self.keywords > 0 && !parameters.extra_keywords {
                 return Err(self.no_keywords(vm));
             }
-            let minimum = to_usize(parameters.required).saturating_sub(hidden);
             if given < minimum || (given > maximum && !parameters.rest) {
                 return Err(self.wrong_count(vm, minimum, maximum, given));
             }
             return Ok(());
         }
+        let name = self.name(vm);
+        // Functions such as `sorted(iterable, /, *, key=None, reverse=False)` check their
+        // fixed positional-only parameters with `expected N argument(s), got M`.
+        if to_usize(parameters.positional_only) == named
+            && minimum == maximum
+            && maximum > 0
+            && !parameters.rest
+            && !parameters.keyword_only.is_empty()
+            && given != maximum
+        {
+            let plural = plural(maximum);
+            return Err(Raised::type_error(format!(
+                "{name} expected {maximum} argument{plural}, got {given}"
+            )));
+        }
         let all = maximum + parameters.keyword_only.len();
         let total = given + self.keywords;
-        let name = self.name(vm);
         if total > all && !parameters.rest && !parameters.extra_keywords {
             let keyword = if given == 0 { "keyword " } else { "" };
             let plural = plural(all);
@@ -648,31 +665,7 @@ impl NativeCall {
 impl Vm {
     /// Adds a keyword to a new dictionary. Equal names replace each other.
     pub fn add_keyword(&mut self, dict: Value, name: Value, value: Value) -> Result<(), Raised> {
-        let hash = self.hash(name)?;
-        let mut search = crate::table::Search::new();
-        loop {
-            let table = self.heap.get::<Dict>(dict).map(|dict| &dict.table);
-            let candidate = table.and_then(|table| table.candidate(hash, &mut search));
-            let Some((index, key)) = candidate else {
-                break;
-            };
-            // Strings of subclasses can have an `__eq__` of their own.
-            let is_equal = self.compare(Comparison::Eq, key, name)?;
-            if self.truth(is_equal)? {
-                if let Some(dict) = self.heap.get_mut::<Dict>(dict) {
-                    dict.table.set(index, value);
-                }
-                return Ok(());
-            }
-        }
-        let Some(dict) = self.heap.get_mut::<Dict>(dict) else {
-            return Ok(());
-        };
-        let before = dict.table.owned_bytes();
-        let added = dict.table.insert_new(hash, name, value);
-        let grown = dict.table.owned_bytes().saturating_sub(before);
-        self.heap.grew(grown);
-        added.map_err(|_| Raised::memory_error())
+        crate::types::dict::insert(self, dict, name, value).map(drop)
     }
 }
 

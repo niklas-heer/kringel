@@ -3,7 +3,7 @@
 use std::{io, mem};
 
 use crate::error::{ErrorKind, Raised};
-use crate::heap::{IteratorState, Type, TypeId};
+use crate::heap::{Bytes, Dict, IteratorState, List, Set, Str, Type, TypeId};
 use crate::native::{Args, NativeSpec, Parameters};
 use crate::types::{Special, list};
 use crate::value::Value;
@@ -14,10 +14,7 @@ pub use crate::native::NativeSpec as BuiltInFunction;
 
 pub static BUILT_INS: [NativeSpec; 9] = [
     NativeSpec::new("print", Parameters::NONE.rest(), print),
-    NativeSpec::new("len", OBJECT, |vm, args| {
-        let length = vm.len(args.required(vm, 0))?;
-        Ok(vm.int(length))
-    }),
+    NativeSpec::new("len", OBJECT, len),
     NativeSpec::new(
         "iter",
         Parameters::positional(&["object", "sentinel"]).optional(1),
@@ -80,6 +77,39 @@ impl Vm {
         }
         Ok(())
     }
+}
+
+/// `len(object)`. Exact built-in containers skip `without_collection` and `sret`.
+fn len(vm: &mut Vm, args: Args) -> Result<Value, Raised> {
+    let value = args.required(vm, 0);
+    let fast = match vm.type_of(value) {
+        TypeId::LIST => vm
+            .heap
+            .get_exact::<List>(value)
+            .map(|list| list.items.len()),
+        TypeId::STR => vm.heap.str_exact(value).map(Str::char_len),
+        TypeId::TUPLE => vm.heap.tuple_exact(value).map(<[Value]>::len),
+        TypeId::DICT => vm
+            .heap
+            .get_exact::<Dict>(value)
+            .map(|dict| dict.table.len()),
+        TypeId::SET | TypeId::FROZEN_SET => vm.heap.get::<Set>(value).map(|set| set.table.len()),
+        TypeId::BYTES => vm
+            .heap
+            .get_exact::<Bytes>(value)
+            .map(|bytes| bytes.data.len()),
+        _ => None,
+    };
+    if let Some(length) = fast {
+        return Ok(vm.int(length));
+    }
+    len_slow(vm, value)
+}
+
+#[inline(never)]
+fn len_slow(vm: &mut Vm, value: Value) -> Result<Value, Raised> {
+    let length = vm.len(value)?;
+    Ok(vm.int(length))
 }
 
 fn print(vm: &mut Vm, args: Args) -> Result<Value, Raised> {

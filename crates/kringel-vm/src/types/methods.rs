@@ -20,6 +20,7 @@ const fn special(
 }
 
 /// Returns the object and the built-in type whose functions know it.
+#[inline(never)]
 fn receiver(vm: &Vm, args: Args) -> (TypeId, Value) {
     let object = args.receiver(vm);
     (vm.layout_of(object), object)
@@ -27,8 +28,51 @@ fn receiver(vm: &Vm, args: Args) -> (TypeId, Value) {
 
 /// A type has listed a method that `protocol.rs` does not know for it.
 #[cold]
+#[inline(never)]
 fn missing() -> Raised {
     Raised::not_supported("this special method")
+}
+
+#[cold]
+#[inline(never)]
+fn bad_format_spec(vm: &Vm, spec: Value) -> Raised {
+    let name = vm.type_name(spec);
+    Raised::type_error(format!("__format__() argument must be str, not {name}"))
+}
+
+#[inline(never)]
+fn compare_method(vm: &mut Vm, args: Args, op: Comparison) -> Result<Value, Raised> {
+    let (id, left) = receiver(vm, args);
+    let right = args.required(vm, 1);
+    let answer = vm.built_in_compare(id, op, left, right)?;
+    Ok(or_not_implemented(answer.map(Value::bool)))
+}
+
+#[inline(never)]
+fn binary_method(vm: &mut Vm, args: Args, op: Operator, reflected: bool) -> Result<Value, Raised> {
+    let (id, object) = receiver(vm, args);
+    let other = args.required(vm, 1);
+    let (left, right) = if reflected {
+        (other, object)
+    } else {
+        (object, other)
+    };
+    let answer = vm.built_in_binary(id, op, left, right)?;
+    Ok(or_not_implemented(answer))
+}
+
+#[inline(never)]
+fn in_place_method(vm: &mut Vm, args: Args, op: Operator) -> Result<Value, Raised> {
+    let (id, left) = receiver(vm, args);
+    let right = args.required(vm, 1);
+    let answer = vm.built_in_in_place(id, op, left, right)?;
+    Ok(or_not_implemented(answer))
+}
+
+#[inline(never)]
+fn unary_method(vm: &mut Vm, args: Args, op: UnaryOperator) -> Result<Value, Raised> {
+    let (id, object) = receiver(vm, args);
+    vm.built_in_unary(id, op, object)?.ok_or_else(missing)
 }
 
 const ONE: Parameters = Parameters::positional(&["self", "other"]);
@@ -103,10 +147,7 @@ pub const FORMAT: NativeSpec = special(
         let (id, object) = receiver(vm, args);
         let spec = args.required(vm, 1);
         if vm.heap.str(spec).is_none() {
-            let name = vm.type_name(spec);
-            return Err(Raised::type_error(format!(
-                "__format__() argument must be str, not {name}"
-            )));
+            return Err(bad_format_spec(vm, spec));
         }
         vm.built_in_format(id, object, spec)
     },
@@ -154,10 +195,7 @@ macro_rules! comparisons {
     ($($name:ident = $op:ident,)+) => {
         $(
             pub const $name: NativeSpec = special(Special::$op, ONE, |vm, args| {
-                let (id, left) = receiver(vm, args);
-                let right = args.required(vm, 1);
-                let answer = vm.built_in_compare(id, Comparison::$op, left, right)?;
-                Ok(or_not_implemented(answer.map(Value::bool)))
+                compare_method(vm, args, Comparison::$op)
             });
         )+
     };
@@ -177,17 +215,11 @@ macro_rules! operators {
     ($($name:ident $reflected:ident = $op:ident $right:ident,)+) => {
         $(
             pub const $name: NativeSpec = special(Special::$op, ONE, |vm, args| {
-                let (id, left) = receiver(vm, args);
-                let right = args.required(vm, 1);
-                let answer = vm.built_in_binary(id, Operator::$op, left, right)?;
-                Ok(or_not_implemented(answer))
+                binary_method(vm, args, Operator::$op, false)
             });
 
             pub const $reflected: NativeSpec = special(Special::$right, ONE, |vm, args| {
-                let (id, right) = receiver(vm, args);
-                let left = args.required(vm, 1);
-                let answer = vm.built_in_binary(id, Operator::$op, left, right)?;
-                Ok(or_not_implemented(answer))
+                binary_method(vm, args, Operator::$op, true)
             });
         )+
     };
@@ -212,10 +244,7 @@ macro_rules! in_place_operators {
     ($($name:ident = $method:ident $op:ident,)+) => {
         $(
             pub const $name: NativeSpec = special(Special::$method, ONE, |vm, args| {
-                let (id, left) = receiver(vm, args);
-                let right = args.required(vm, 1);
-                let answer = vm.built_in_in_place(id, Operator::$op, left, right)?;
-                Ok(or_not_implemented(answer))
+                in_place_method(vm, args, Operator::$op)
             });
         )+
     };
@@ -234,8 +263,7 @@ macro_rules! unary_operators {
     ($($name:ident = $op:ident,)+) => {
         $(
             pub const $name: NativeSpec = special(Special::$op, Parameters::SELF, |vm, args| {
-                let (id, object) = receiver(vm, args);
-                vm.built_in_unary(id, UnaryOperator::$op, object)?.ok_or_else(missing)
+                unary_method(vm, args, UnaryOperator::$op)
             });
         )+
     };
