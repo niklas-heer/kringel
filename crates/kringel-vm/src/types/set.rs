@@ -55,6 +55,9 @@ pub static TYPE: TypeSpec = TypeSpec {
     )),
     can_be_base: true,
     hashable: false,
+    missing: "__class_getitem__ add clear copy difference difference_update discard intersection \
+              intersection_update isdisjoint issubset issuperset pop remove symmetric_difference \
+              symmetric_difference_update union update",
     ..TypeSpec::built_in(TypeId::SET)
 };
 
@@ -86,6 +89,8 @@ pub static FROZEN_SET: TypeSpec = TypeSpec {
         new_frozen,
     )),
     can_be_base: true,
+    missing: "__class_getitem__ copy difference intersection isdisjoint issubset issuperset \
+              symmetric_difference union",
     ..TypeSpec::built_in(TypeId::FROZEN_SET)
 };
 

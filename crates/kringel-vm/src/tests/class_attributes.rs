@@ -4,7 +4,7 @@ use std::process::Command;
 
 use super::new_vm;
 use crate::heap::TypeId;
-use crate::types::attribute::missing;
+use crate::types::{is_missing, missing_names};
 
 /// How Python gets each type that has no name there.
 const TYPES: &str = r#"
@@ -47,12 +47,12 @@ fn every_attribute_of_a_built_in_type_is_known() {
         for &attribute in &expected {
             let symbol = vm.intern(attribute);
             let is_there = vm.types.lookup(id, symbol).is_some();
-            let is_missing = bases.iter().any(|&id| missing::is_missing(id, attribute));
-            if !is_there && !is_missing {
+            let waits = bases.iter().any(|&id| is_missing(id, attribute));
+            if !is_there && !waits {
                 mistakes.push(format!("add {name}.{attribute} to the list"));
             }
         }
-        for attribute in missing::names(id) {
+        for attribute in missing_names(id) {
             let symbol = vm.intern(attribute);
             if !expected.contains(&attribute) || vm.types.lookup(id, symbol).is_some() {
                 mistakes.push(format!("remove {name}.{attribute} from the list"));

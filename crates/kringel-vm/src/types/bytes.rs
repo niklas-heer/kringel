@@ -45,6 +45,11 @@ pub static TYPE: TypeSpec = TypeSpec {
         },
     )),
     can_be_base: true,
+    missing: "__buffer__ __bytes__ __getnewargs__ capitalize center count decode endswith \
+              expandtabs find fromhex hex index isalnum isalpha isascii isdigit islower isspace \
+              istitle isupper join ljust lower lstrip maketrans partition removeprefix \
+              removesuffix replace rfind rindex rjust rpartition rsplit rstrip split splitlines \
+              startswith strip swapcase title translate upper zfill",
     ..TypeSpec::built_in(TypeId::BYTES)
 };
 

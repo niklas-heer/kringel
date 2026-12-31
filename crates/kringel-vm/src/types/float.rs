@@ -62,6 +62,8 @@ pub static TYPE: TypeSpec = TypeSpec {
         },
     )),
     can_be_base: true,
+    missing: "__abs__ __ceil__ __divmod__ __floor__ __getformat__ __getnewargs__ __rdivmod__ \
+              __round__ __trunc__ as_integer_ratio conjugate fromhex hex imag is_integer real",
     ..TypeSpec::built_in(TypeId::FLOAT)
 };
 

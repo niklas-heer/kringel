@@ -35,6 +35,7 @@ pub static TYPE: TypeSpec = TypeSpec {
             Ok(new(vm, first, stop, step))
         },
     )),
+    missing: "indices start step stop",
     ..TypeSpec::built_in(TypeId::SLICE)
 };
 

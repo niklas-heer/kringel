@@ -39,6 +39,7 @@ pub static TYPE: TypeSpec = TypeSpec {
         },
     )),
     can_be_base: true,
+    missing: "__class_getitem__ __getnewargs__ count index",
     ..TypeSpec::built_in(TypeId::TUPLE)
 };
 

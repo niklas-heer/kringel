@@ -69,6 +69,9 @@ pub static OBJECT: TypeSpec = TypeSpec {
         Some(|_vm, _args| Err(Raised::not_supported("changing '__class__'"))),
     )],
     can_be_base: true,
+    missing: "__delattr__ __dir__ __doc__ __ge__ __getattribute__ __getstate__ __gt__ \
+              __init_subclass__ __le__ __lt__ __reduce__ __reduce_ex__ __setattr__ __sizeof__ \
+              __subclasshook__",
     ..TypeSpec::built_in(TypeId::OBJECT)
 };
 
@@ -135,11 +138,17 @@ pub static TYPE: TypeSpec = TypeSpec {
         ),
     ],
     can_be_base: true,
+    missing: "__annotations__ __base__ __basicsize__ __dict__ __dictoffset__ __flags__ \
+              __instancecheck__ __itemsize__ __module__ __or__ __prepare__ __ror__ \
+              __subclasscheck__ __subclasses__ __text_signature__ __type_params__ \
+              __weakrefoffset__ mro",
     ..TypeSpec::built_in(TypeId::TYPE)
 };
 
 pub static PROPERTY: TypeSpec = TypeSpec {
     new: Some(NEW_LATER),
+    missing: "__delete__ __get__ __isabstractmethod__ __set__ __set_name__ deleter fdel fget \
+              fset getter setter",
     ..TypeSpec::built_in(TypeId::PROPERTY)
 };
 
@@ -153,6 +162,7 @@ pub static CLASS_METHOD: TypeSpec = TypeSpec {
             Ok(vm.alloc_as(ClassMethod { function }, class))
         },
     )),
+    missing: "__dict__ __func__ __get__ __isabstractmethod__ __wrapped__",
     ..TypeSpec::built_in(TypeId::CLASS_METHOD)
 };
 
@@ -166,11 +176,13 @@ pub static STATIC_METHOD: TypeSpec = TypeSpec {
             Ok(vm.alloc_as(StaticMethod { function }, class))
         },
     )),
+    missing: "__call__ __dict__ __func__ __get__ __isabstractmethod__ __wrapped__",
     ..TypeSpec::built_in(TypeId::STATIC_METHOD)
 };
 
 pub static SUPER: TypeSpec = TypeSpec {
     new: Some(NEW_LATER),
+    missing: "__get__ __self__ __self_class__ __thisclass__",
     ..TypeSpec::built_in(TypeId::SUPER)
 };
 
@@ -184,6 +196,7 @@ pub static MAPPING_PROXY: TypeSpec = TypeSpec {
         methods::EQ,
         methods::NE,
     ],
+    missing: "__class_getitem__ __ior__ __or__ __reversed__ __ror__ copy get items keys values",
     ..TypeSpec::built_in(TypeId::MAPPING_PROXY)
 };
 

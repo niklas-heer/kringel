@@ -223,6 +223,7 @@ static CELSIUS: TypeSpec = TypeSpec {
     new: None,
     can_be_base: true,
     hashable: false,
+    missing: "",
 };
 
 fn degrees(vm: &mut Vm, args: Args) -> Result<Value, Raised> {

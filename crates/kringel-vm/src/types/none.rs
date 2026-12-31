@@ -26,6 +26,7 @@ pub static ELLIPSIS: TypeSpec = TypeSpec {
 pub static NOT_IMPLEMENTED: TypeSpec = TypeSpec {
     methods: &[methods::REPR],
     new: Some(NEW),
+    missing: "__bool__",
     ..TypeSpec::built_in(TypeId::NOT_IMPLEMENTED)
 };
 

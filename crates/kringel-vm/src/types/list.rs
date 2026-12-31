@@ -58,6 +58,8 @@ pub static TYPE: TypeSpec = TypeSpec {
     )),
     can_be_base: true,
     hashable: false,
+    missing: "__class_getitem__ __reversed__ clear copy count extend index insert pop remove \
+              reverse sort",
     ..TypeSpec::built_in(TypeId::LIST)
 };
 

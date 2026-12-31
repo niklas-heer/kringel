@@ -55,6 +55,8 @@ pub static TYPE: TypeSpec = TypeSpec {
     )),
     can_be_base: true,
     hashable: false,
+    missing: "__class_getitem__ __reversed__ clear copy fromkeys get pop popitem setdefault \
+              update",
     ..TypeSpec::built_in(TypeId::DICT)
 };
 
@@ -80,11 +82,13 @@ pub static KEYS: TypeSpec = TypeSpec {
         methods::RXOR,
     ],
     hashable: false,
+    missing: "__reversed__ isdisjoint mapping",
     ..TypeSpec::built_in(TypeId::DICT_KEYS)
 };
 
 pub static VALUES: TypeSpec = TypeSpec {
     methods: &[methods::LEN, methods::ITER, methods::REPR],
+    missing: "__reversed__ mapping",
     ..TypeSpec::built_in(TypeId::DICT_VALUES)
 };
 
@@ -110,6 +114,7 @@ pub static ITEMS: TypeSpec = TypeSpec {
         methods::RXOR,
     ],
     hashable: false,
+    missing: "__reversed__ isdisjoint mapping",
     ..TypeSpec::built_in(TypeId::DICT_ITEMS)
 };
 

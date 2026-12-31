@@ -504,6 +504,10 @@ pub struct TypeSpec {
     pub can_be_base: bool,
     /// If this is `false`, `__hash__` is `None`.
     pub hashable: bool,
+    /// The attributes that `CPython` has and this type does not have yet, with spaces in
+    /// between and without those of the base. Reading one says so, instead of raising an
+    /// `AttributeError`. A test compares these names with `CPython`.
+    pub missing: &'static str,
 }
 
 impl TypeSpec {
@@ -524,6 +528,7 @@ impl TypeSpec {
             new: None,
             can_be_base: false,
             hashable: true,
+            missing: "",
         }
     }
 }
@@ -1413,6 +1418,23 @@ fn built_in_flags(spec: &TypeSpec, overridden: u128, has_special: u128) -> TypeF
 #[inline]
 pub const fn is_built_in(id: TypeId) -> bool {
     index_of(id) < TypeId::BUILT_IN_COUNT
+}
+
+/// The names in [`TypeSpec::missing`]. A class of a program has none.
+pub fn missing_names(id: TypeId) -> impl Iterator<Item = &'static str> {
+    let spec = BUILT_IN_TYPES.get(index_of(id));
+    spec.map_or("", |spec| spec.missing)
+        .split_ascii_whitespace()
+}
+
+/// Whether `CPython` has the attribute on exactly this type and Kringel does not.
+pub fn is_missing(id: TypeId, name: &str) -> bool {
+    // Many programs look for names that an object does not have. Every object has this
+    // type as a base, and it has only names of this kind.
+    if id == TypeId::OBJECT && !name.starts_with("__") {
+        return false;
+    }
+    missing_names(id).any(|missing| missing == name)
 }
 
 /// The position of a type in the table.

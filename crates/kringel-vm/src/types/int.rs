@@ -73,6 +73,9 @@ pub static TYPE: TypeSpec = TypeSpec {
         },
     )),
     can_be_base: true,
+    missing: "__abs__ __ceil__ __divmod__ __floor__ __getnewargs__ __rdivmod__ __round__ \
+              __trunc__ as_integer_ratio bit_count bit_length conjugate denominator from_bytes \
+              imag is_integer numerator real to_bytes",
     ..TypeSpec::built_in(TypeId::INT)
 };
 

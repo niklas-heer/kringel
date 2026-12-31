@@ -3,45 +3,55 @@
 use crate::error::{ErrorKind, Raised};
 use crate::heap::{IteratorObject, IteratorState, TypeId};
 use crate::native::{Args, NativeSpec, Parameters};
-use crate::types::attribute::missing;
 use crate::types::class::NEW_LATER;
-use crate::types::{Special, TypeSpec, bytes, dict, list, methods, range, set, str, tuple};
+use crate::types::{
+    Special, TypeSpec, bytes, dict, is_missing, list, methods, range, set, str, tuple,
+};
 use crate::value::Value;
 use crate::vm::Vm;
 
 const METHODS: &[NativeSpec] = &[methods::ITER, methods::NEXT];
 
-const fn iterator(id: TypeId) -> TypeSpec {
+/// What most iterators do not have yet.
+const HINT: &str = "__length_hint__";
+const HINT_AND_STATE: &str = "__length_hint__ __setstate__";
+
+/// `missing` is that of [`TypeSpec`].
+const fn iterator(id: TypeId, missing: &'static str) -> TypeSpec {
     TypeSpec {
         methods: METHODS,
+        missing,
         ..TypeSpec::built_in(id)
     }
 }
 
 /// An iterator that programs create by calling its type.
-const fn named_iterator(id: TypeId) -> TypeSpec {
+const fn named_iterator(id: TypeId, missing: &'static str) -> TypeSpec {
     TypeSpec {
         new: Some(NEW_LATER),
-        ..iterator(id)
+        ..iterator(id, missing)
     }
 }
 
-pub static LIST_ITERATOR: TypeSpec = iterator(TypeId::LIST_ITERATOR);
-pub static LIST_REVERSE_ITERATOR: TypeSpec = iterator(TypeId::LIST_REVERSE_ITERATOR);
-pub static TUPLE_ITERATOR: TypeSpec = iterator(TypeId::TUPLE_ITERATOR);
-pub static RANGE_ITERATOR: TypeSpec = iterator(TypeId::RANGE_ITERATOR);
-pub static LONG_RANGE_ITERATOR: TypeSpec = iterator(TypeId::LONG_RANGE_ITERATOR);
-pub static STR_ITERATOR: TypeSpec = iterator(TypeId::STR_ITERATOR);
-pub static BYTES_ITERATOR: TypeSpec = iterator(TypeId::BYTES_ITERATOR);
-pub static DICT_KEY_ITERATOR: TypeSpec = iterator(TypeId::DICT_KEY_ITERATOR);
-pub static DICT_VALUE_ITERATOR: TypeSpec = iterator(TypeId::DICT_VALUE_ITERATOR);
-pub static DICT_ITEM_ITERATOR: TypeSpec = iterator(TypeId::DICT_ITEM_ITERATOR);
-pub static DICT_REVERSE_KEY_ITERATOR: TypeSpec = iterator(TypeId::DICT_REVERSE_KEY_ITERATOR);
-pub static DICT_REVERSE_VALUE_ITERATOR: TypeSpec = iterator(TypeId::DICT_REVERSE_VALUE_ITERATOR);
-pub static DICT_REVERSE_ITEM_ITERATOR: TypeSpec = iterator(TypeId::DICT_REVERSE_ITEM_ITERATOR);
-pub static SET_ITERATOR: TypeSpec = iterator(TypeId::SET_ITERATOR);
-pub static SEQUENCE_ITERATOR: TypeSpec = iterator(TypeId::SEQUENCE_ITERATOR);
-pub static CALLABLE_ITERATOR: TypeSpec = iterator(TypeId::CALLABLE_ITERATOR);
+pub static LIST_ITERATOR: TypeSpec = iterator(TypeId::LIST_ITERATOR, HINT_AND_STATE);
+pub static LIST_REVERSE_ITERATOR: TypeSpec =
+    iterator(TypeId::LIST_REVERSE_ITERATOR, HINT_AND_STATE);
+pub static TUPLE_ITERATOR: TypeSpec = iterator(TypeId::TUPLE_ITERATOR, HINT_AND_STATE);
+pub static RANGE_ITERATOR: TypeSpec = iterator(TypeId::RANGE_ITERATOR, HINT_AND_STATE);
+pub static LONG_RANGE_ITERATOR: TypeSpec = iterator(TypeId::LONG_RANGE_ITERATOR, HINT_AND_STATE);
+pub static STR_ITERATOR: TypeSpec = iterator(TypeId::STR_ITERATOR, HINT_AND_STATE);
+pub static BYTES_ITERATOR: TypeSpec = iterator(TypeId::BYTES_ITERATOR, HINT_AND_STATE);
+pub static DICT_KEY_ITERATOR: TypeSpec = iterator(TypeId::DICT_KEY_ITERATOR, HINT);
+pub static DICT_VALUE_ITERATOR: TypeSpec = iterator(TypeId::DICT_VALUE_ITERATOR, HINT);
+pub static DICT_ITEM_ITERATOR: TypeSpec = iterator(TypeId::DICT_ITEM_ITERATOR, HINT);
+pub static DICT_REVERSE_KEY_ITERATOR: TypeSpec = iterator(TypeId::DICT_REVERSE_KEY_ITERATOR, HINT);
+pub static DICT_REVERSE_VALUE_ITERATOR: TypeSpec =
+    iterator(TypeId::DICT_REVERSE_VALUE_ITERATOR, HINT);
+pub static DICT_REVERSE_ITEM_ITERATOR: TypeSpec =
+    iterator(TypeId::DICT_REVERSE_ITEM_ITERATOR, HINT);
+pub static SET_ITERATOR: TypeSpec = iterator(TypeId::SET_ITERATOR, HINT);
+pub static SEQUENCE_ITERATOR: TypeSpec = iterator(TypeId::SEQUENCE_ITERATOR, HINT_AND_STATE);
+pub static CALLABLE_ITERATOR: TypeSpec = iterator(TypeId::CALLABLE_ITERATOR, "");
 
 pub static REVERSED: TypeSpec = TypeSpec {
     new: Some(NativeSpec::new(
@@ -50,12 +60,12 @@ pub static REVERSED: TypeSpec = TypeSpec {
         new_reversed,
     )),
     can_be_base: true,
-    ..iterator(TypeId::REVERSED)
+    ..iterator(TypeId::REVERSED, HINT_AND_STATE)
 };
-pub static ENUMERATE: TypeSpec = named_iterator(TypeId::ENUMERATE);
-pub static ZIP: TypeSpec = named_iterator(TypeId::ZIP);
-pub static MAP: TypeSpec = named_iterator(TypeId::MAP);
-pub static FILTER: TypeSpec = named_iterator(TypeId::FILTER);
+pub static ENUMERATE: TypeSpec = named_iterator(TypeId::ENUMERATE, "__class_getitem__");
+pub static ZIP: TypeSpec = named_iterator(TypeId::ZIP, "__setstate__");
+pub static MAP: TypeSpec = named_iterator(TypeId::MAP, "");
+pub static FILTER: TypeSpec = named_iterator(TypeId::FILTER, "");
 
 /// Whether a type has [`IteratorObject`] as its Rust type.
 #[inline]
@@ -139,7 +149,7 @@ fn new_reversed(vm: &mut Vm, args: Args) -> Result<Value, Raised> {
         return Ok(iterator);
     }
     let layout = vm.layout_of(sequence);
-    if missing::is_missing(layout, "__reversed__") {
+    if is_missing(layout, "__reversed__") {
         // `CPython` calls it here, and the result has a type of its own.
         let name = &vm.type_object(layout).name;
         return Err(Raised::not_supported(&format!("reversing a '{name}'")));

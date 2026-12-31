@@ -3,8 +3,6 @@
 //! An attribute of a class often needs its object. A function becomes a method, for
 //! example. That step is [`Vm::bind`].
 
-pub mod missing;
-
 use crate::error::{ErrorKind, Raised};
 use crate::heap::{
     BoundMethod, ClassMethod, Dict, NativeFunction, NativeKind, Property, StaticMethod, Type,
@@ -13,7 +11,7 @@ use crate::heap::{
 use crate::native::Keywords;
 use crate::table::Search;
 use crate::types::shape::Symbol;
-use crate::types::{Special, is_built_in};
+use crate::types::{Special, is_built_in, is_missing};
 use crate::value::Value;
 use crate::vm::Vm;
 
@@ -447,7 +445,7 @@ impl Vm {
         let class = self.heap.get::<Type>(object).map(|class| class.id);
         let types = class.into_iter().chain([self.type_of(object)]);
         for id in types.flat_map(|id| &self.type_object(id).mro) {
-            if is_built_in(*id) && missing::is_missing(*id, text) {
+            if is_built_in(*id) && is_missing(*id, text) {
                 let id = &self.type_object(*id).name;
                 return Err(Raised::not_supported(&format!(
                     "the attribute '{text}' of '{id}'"

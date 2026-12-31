@@ -139,6 +139,7 @@ pub static TYPE: TypeSpec = TypeSpec {
             None,
         ),
     ],
+    missing: "__builtins__ __call__ __code__ __get__ __globals__ __type_params__",
     ..TypeSpec::built_in(TypeId::FUNCTION)
 };
 
@@ -167,12 +168,14 @@ const NATIVE_NAMES: &[PropertySpec] = &[
 pub static BUILT_IN_FUNCTION: TypeSpec = TypeSpec {
     methods: &[methods::REPR],
     properties: NATIVE_NAMES,
+    missing: "__call__ __module__ __self__ __text_signature__",
     ..TypeSpec::built_in(TypeId::BUILT_IN_FUNCTION)
 };
 
 pub static METHOD_DESCRIPTOR: TypeSpec = TypeSpec {
     methods: &[methods::REPR],
     properties: NATIVE_NAMES,
+    missing: "__call__ __get__ __objclass__ __text_signature__",
     ..TypeSpec::built_in(TypeId::METHOD_DESCRIPTOR)
 };
 
@@ -207,6 +210,7 @@ pub static BOUND_METHOD: TypeSpec = TypeSpec {
             None,
         ),
     ],
+    missing: "__call__",
     ..TypeSpec::built_in(TypeId::BOUND_METHOD)
 };
 

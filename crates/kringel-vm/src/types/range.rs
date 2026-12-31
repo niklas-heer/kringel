@@ -39,6 +39,7 @@ pub static TYPE: TypeSpec = TypeSpec {
             new(vm, first, stop, step)
         },
     )),
+    missing: "__reversed__ count index start step stop",
     ..TypeSpec::built_in(TypeId::RANGE)
 };
 
