@@ -11,6 +11,7 @@
 
 mod programs;
 
+use std::cell::RefCell;
 use std::io::{self, Write};
 use std::panic::{self, AssertUnwindSafe};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -35,10 +36,25 @@ fn engine() -> (Engine, Output) {
 }
 
 /// Runs a program in a new engine and returns its output.
+///
+/// Under Miri, creating an engine takes seconds. So there, all programs of one test share
+/// one.
 fn run(program: &VerifiedProgram) -> (Result<(), RunError>, String) {
+    thread_local! {
+        static SHARED: RefCell<Option<(Engine, Output)>> = const { RefCell::new(None) };
+    }
+    let run = |engine: &mut Engine, output: &Output| {
+        let result = engine.run(program);
+        (result, output.take())
+    };
+    if cfg!(miri) {
+        return SHARED.with_borrow_mut(|shared| {
+            let (engine, output) = shared.get_or_insert_with(engine);
+            run(engine, output)
+        });
+    }
     let (mut engine, output) = engine();
-    let result = engine.run(program);
-    (result, output.take())
+    run(&mut engine, &output)
 }
 
 fn python_error(result: Result<(), RunError>) -> PythonError {
