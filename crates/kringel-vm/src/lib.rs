@@ -4,10 +4,6 @@ mod builtins;
 mod error;
 mod format;
 mod heap;
-#[allow(
-    clippy::needless_pass_by_ref_mut,
-    reason = "a change of `int_slot` to a shared reference can wait for the other operators"
-)]
 mod int;
 mod interpreter;
 #[cfg_attr(
