@@ -264,10 +264,6 @@ def main():
                 if output.startswith(actual[0]) and actual[2] == 1:
                     unsupported += 1
                     continue
-            else:
-                # Kringel's program format does not tell `x += y` from `x + y`.
-                for operator in "+-*":
-                    error_output = error_output.replace(f" for {operator}=: ", f" for {operator}: ")
             if actual == (output, error_output, exit_code):
                 equal += 1
                 continue
