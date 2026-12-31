@@ -24,7 +24,7 @@ use crate::error::{ErrorKind, Raised, RunError, TraceEntry};
 use crate::heap::{CellObject, Function, Instance, NativeFunction, NativeKind, Type, TypeId};
 use crate::int::small;
 use crate::native::{Args, Keywords};
-use crate::types::{Comparison, Operator, Special, UnaryOperator};
+use crate::types::{Comparison, Operator, Special, UnaryOperator, list};
 use crate::value::{Truth, Value};
 use crate::vm::Vm;
 
@@ -121,7 +121,7 @@ impl Vm {
             return Ok(Value::NONE);
         };
         let mut next: *const Instruction = frame.next;
-        // Kept in a processor register for Task 15 inline caches and attribute lookups.
+        // Every access to an attribute needs this, so it stays in a processor register.
         let mut sites: *const Site = frame.code().sites.as_ptr();
         // After every call to code that can run a program, the stack may have moved, and
         // this must be set again.
@@ -166,6 +166,15 @@ impl Vm {
                 let (register, value) = (usize::from($register), $value);
                 // SAFETY: As in `get`.
                 unsafe { *registers.add(register) = value }
+            }};
+        }
+        // What the current instruction remembers about its attribute.
+        macro_rules! site {
+            ($index:expr) => {{
+                let index = usize::from($index);
+                // SAFETY: The entry exists by rule 1. By rule 2 the code stays where it is,
+                // and all that changes in an entry is in cells.
+                unsafe { &*sites.add(index) }
             }};
         }
         // Leaves the loop if the result is an error.
@@ -456,6 +465,14 @@ impl Vm {
                         code
                     } else if let Some(native) = self.heap.get::<NativeFunction>(callee) {
                         let (function, kind) = (native.function, native.kind);
+                        if ptr::eq(function, &raw const list::APPEND)
+                            && count == 2
+                            && self.push_to_list(get!(first), get!(first + 1))
+                        {
+                            step!();
+                            set!(a, Value::NONE);
+                            continue;
+                        }
                         // SAFETY: By rule 1, `first..first + count` are registers of the
                         // current frame, or one-past-the-end when `count == 0`.
                         let args_ptr = unsafe { registers.add(first) };
@@ -634,16 +651,25 @@ impl Vm {
                     self.set_other_item(object, key, value)
                 }
                 Op::GetAttr => {
-                    let site = usize::from(operand!(c));
-                    // SAFETY: The site index is verified by rule 1.
-                    let name = unsafe { (*sites.add(site)).name };
-                    self.load_attribute(get!(operand!(b)), name)
+                    let object = get!(operand!(b));
+                    let site = site!(operand!(c));
+                    let value = self.cached_attribute(object, site);
+                    if value != Value::UNSET {
+                        let dst = operand!(a);
+                        step!();
+                        set!(dst, value);
+                        continue;
+                    }
+                    self.load_attribute(object, site)
                 }
                 Op::SetAttr => {
-                    let site = usize::from(operand!(c));
-                    // SAFETY: The site index is verified by rule 1.
-                    let name = unsafe { (*sites.add(site)).name };
-                    self.store_attribute(get!(operand!(a)), get!(operand!(b)), name)
+                    let (object, value) = (get!(operand!(a)), get!(operand!(b)));
+                    let site = site!(operand!(c));
+                    if self.set_cached_attribute(object, value, site) {
+                        step!();
+                        continue;
+                    }
+                    self.store_attribute(object, value, site)
                 }
                 Op::LoadCell => {
                     let cell = self.heap.get::<CellObject>(get!(operand!(b)));
@@ -669,10 +695,15 @@ impl Vm {
                 Op::LoadMethod => {
                     let dst = operand!(a);
                     let object = get!(operand!(b));
-                    let site = usize::from(operand!(c));
-                    // SAFETY: The site index is verified by rule 1.
-                    let name = unsafe { (*sites.add(site)).name };
-                    check!(self.load_method(object, name, dst));
+                    let site = site!(operand!(c));
+                    let function = self.cached_method(object, site);
+                    if function != Value::UNSET {
+                        step!();
+                        set!(dst, function);
+                        set!(dst + 1, object);
+                        continue;
+                    }
+                    check!(self.load_method(object, site, dst));
                     step!();
                     // SAFETY: An active frame is running in this loop.
                     registers = unsafe { self.current_registers() };

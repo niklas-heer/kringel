@@ -106,6 +106,21 @@ impl Vm {
         self.get_item_in_registers(object, key)
     }
 
+    /// `list.append(item)` for a list that has room for the item. Returns `false` if the
+    /// method itself must do it.
+    #[inline]
+    pub(super) fn push_to_list(&mut self, list: Value, item: Value) -> bool {
+        let Some(list) = self.heap.get_exact_mut::<List>(list) else {
+            return false;
+        };
+        if item == Value::UNSET || list.items.len() == list.items.capacity() {
+            return false;
+        }
+        list.is_sorting = false;
+        list.items.push(item);
+        true
+    }
+
     /// Changes an item of an exact list. Returns `false` if [`Vm::set_other_item`] must
     /// do it.
     #[inline]

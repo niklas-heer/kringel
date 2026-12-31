@@ -45,7 +45,7 @@ print(c, c["z"], len(c), "a" in c)
 # ---
 # waits for: calculating with a 'str'
 class Name(str):
-    def __new__(cls, text, number): 
+    def __new__(cls, text, number):
         self = super().__new__(cls, text + "!")
         self.number = number
         return self

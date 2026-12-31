@@ -40,6 +40,7 @@
     reason = "the built-in types and classes that use most of this come later"
 )]
 
+mod cached;
 mod objects;
 #[cfg(test)]
 mod tests;

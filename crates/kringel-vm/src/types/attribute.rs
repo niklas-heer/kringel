@@ -16,6 +16,16 @@ use crate::types::{Special, is_built_in, is_missing, proxy};
 use crate::value::{MaybeValue, Value};
 use crate::vm::Vm;
 
+/// What [`Vm::find_method`] returns.
+pub struct FoundMethod {
+    pub function: Value,
+    /// The first argument, or an unset value if the call only gets its own arguments.
+    pub receiver: Value,
+    /// Whether every object with the same shape gives the same function, as long as the epoch
+    /// of the classes stays the same.
+    pub is_plain: bool,
+}
+
 /// The operators of Python for attributes. No collection happens while they run.
 impl Vm {
     /// `object.name`
@@ -183,7 +193,10 @@ impl Vm {
         if owner == TypeId::BOUND_METHOD {
             // A method has the attributes of its function too.
             let function = self.innermost_function(object);
-            return self.find_attr_in_registers(function, name);
+            // If the function does not have it either, the error names the function.
+            return self
+                .get_attr_in_registers(function, name)
+                .map(MaybeValue::some);
         }
         self.check_known(object, name)?;
         Ok(MaybeValue::NONE)
@@ -209,20 +222,27 @@ impl Vm {
         self.read_from_type(object, name, owner, from_type)
     }
 
-    /// Prepares a call of `object.name`. Returns the function and its first argument, or
-    /// the attribute and an unset value.
+    /// Prepares a call of `object.name`.
     ///
     /// This finds the same as [`Vm::get_attr_in_registers`], but creates no method object
     /// that only the call would use.
-    pub fn find_method(&mut self, object: Value, name: Symbol) -> Result<(Value, Value), Raised> {
+    pub fn find_method(&mut self, object: Value, name: Symbol) -> Result<FoundMethod, Raised> {
         let owner = self.type_of(object);
         if !self.type_object(owner).flags.has_custom_getattribute()
             && let Some(function) = self.find_function(object, name, owner)?
         {
-            return Ok((function, object_of(self, object, owner)));
+            return Ok(FoundMethod {
+                function,
+                receiver: object_of(self, object, owner),
+                is_plain: true,
+            });
         }
         let attribute = self.get_attr_in_registers(object, name)?;
-        Ok((attribute, Value::UNSET))
+        Ok(FoundMethod {
+            function: attribute,
+            receiver: Value::UNSET,
+            is_plain: false,
+        })
     }
 
     /// Returns the function that `object.name(...)` calls with the object in front of the
@@ -516,7 +536,7 @@ impl Vm {
         })
     }
 
-    fn check_mutable(&self, class: TypeId, name: Symbol) -> Result<(), Raised> {
+    pub fn check_mutable(&self, class: TypeId, name: Symbol) -> Result<(), Raised> {
         if is_built_in(class) {
             let class = &self.type_object(class).name;
             let name = self.symbol_name(name);

@@ -38,7 +38,7 @@ impl ShapeId {
 
     /// No shape has this number, because no value is unset.
     #[allow(clippy::as_conversions, reason = "u16 widens cleanly to u32 in const")]
-    const NONE: Self = Self(TypeId::UNSET.0 as u32);
+    pub const NONE: Self = Self(TypeId::UNSET.0 as u32);
 
     /// Returns the shape of all objects that have exactly this type and no attributes.
     ///
@@ -91,6 +91,11 @@ impl Shapes {
     }
 
     /// Creates the shape of new instances of one class.
+    ///
+    /// Unsafe code relies on this: each class needs a root of its own. Then two objects with
+    /// the same shape have the same class, so they also have the same layout in memory, and
+    /// `heap/cached.rs` reads their attributes without looking at the type. An object whose
+    /// class changes therefore needs a shape from the tree of its new class.
     pub fn add_root(&mut self) -> ShapeId {
         self.push(Shape {
             parent: ShapeId::NONE,
@@ -144,6 +149,9 @@ impl Shapes {
     /// Returns the shape that has one more name at the end. The shape must not have
     /// this name yet.
     ///
+    /// The new shape is in the same tree, so it belongs to the same class. Unsafe code relies on
+    /// that, see [`Shapes::add_root`], and on `len` being the number of attributes.
+    ///
     /// Returns `None` if the instance should get a table instead.
     pub fn with_name(&mut self, id: ShapeId, name: Symbol) -> Option<ShapeId> {
         let parent = self.get(id)?;
@@ -174,6 +182,15 @@ impl Shapes {
         })?;
         self.get_mut(id)?.first_child = child;
         Some(child)
+    }
+
+    /// Returns the position of a name that is the only difference between a shape and the
+    /// `new` one.
+    pub fn added_position(&self, old: ShapeId, new: ShapeId, name: Symbol) -> Option<usize> {
+        let shape = self.get(new)?;
+        let is_child = shape.parent == old && shape.name == name && shape.len > 0;
+        let position = usize::try_from(shape.len.checked_sub(1)?).ok()?;
+        is_child.then_some(position)
     }
 
     /// Returns the shape without the name at one position. The later names move down.

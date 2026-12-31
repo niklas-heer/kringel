@@ -29,7 +29,7 @@ impl Interpreter {
         self.register(self.base() + usize::from(register))
     }
 
-    fn set_local(&mut self, register: u16, value: Value) {
+    pub(super) fn set_local(&mut self, register: u16, value: Value) {
         self.set_register(self.base() + usize::from(register), value);
     }
 
@@ -642,45 +642,6 @@ impl Vm {
             return Err(self.name_error(name));
         };
         self.object_mut::<Dict>(namespace)?.table.remove(index);
-        Ok(())
-    }
-}
-
-/// Attributes.
-impl Vm {
-    /// `GetAttr`
-    #[inline(never)]
-    pub(super) fn load_attribute(&mut self, object: Value, name: Symbol) -> Result<Value, Raised> {
-        check_set(object)?;
-        self.get_attr_in_registers(object, name)
-    }
-
-    /// `SetAttr`. Returns the object.
-    #[inline(never)]
-    pub(super) fn store_attribute(
-        &mut self,
-        object: Value,
-        value: Value,
-        name: Symbol,
-    ) -> Result<Value, Raised> {
-        check_set(object)?;
-        check_set(value)?;
-        self.set_attr_in_registers(object, name, value)?;
-        Ok(object)
-    }
-
-    /// `LoadMethod`. Stores what a call needs in the register `target` and the next one.
-    #[inline(never)]
-    pub(super) fn load_method(
-        &mut self,
-        object: Value,
-        name: Symbol,
-        target: u16,
-    ) -> Result<(), Raised> {
-        check_set(object)?;
-        let (function, receiver) = self.find_method(object, name)?;
-        self.interpreter.set_local(target, function);
-        self.interpreter.set_local(target + 1, receiver);
         Ok(())
     }
 }

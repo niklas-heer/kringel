@@ -286,8 +286,10 @@ fn read_annotations(vm: &mut Vm, args: Args) -> Result<Value, Raised> {
 }
 
 /// Returns a class and its new name.
-fn new_name(vm: &Vm, args: Args, attribute: &str) -> Result<(TypeId, String), Raised> {
+fn new_name(vm: &mut Vm, args: Args, attribute: &str) -> Result<(TypeId, String), Raised> {
     let class = vm.object::<Type>(args.receiver(vm))?.id;
+    let symbol = vm.intern(attribute);
+    vm.check_mutable(class, symbol)?;
     let value = args.required(vm, 1);
     let Some(name) = vm.heap.str(value) else {
         let (class, given) = (&vm.type_object(class).name, vm.type_name(value));

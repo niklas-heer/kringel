@@ -38,14 +38,7 @@ pub static TYPE: TypeSpec = TypeSpec {
             Parameters::positional(&["self", "iterable"]).optional(1),
             init,
         ),
-        &NativeSpec::new(
-            "append",
-            Parameters::positional(&["self", "object"]),
-            |vm, args| {
-                append(vm, args.receiver(vm), args.required(vm, 1))?;
-                Ok(Value::NONE)
-            },
-        ),
+        &APPEND,
         &NativeSpec::new(
             "extend",
             Parameters::positional(&["self", "iterable"]),
@@ -120,6 +113,16 @@ pub static TYPE: TypeSpec = TypeSpec {
 /// The parameters of `index` for lists and tuples.
 pub const INDEX: Parameters =
     Parameters::positional(&["self", "value", "start", "stop"]).optional(2);
+
+/// The main loop knows this one, because so many loops call it.
+pub static APPEND: NativeSpec = NativeSpec::new(
+    "append",
+    Parameters::positional(&["self", "object"]),
+    |vm, args| {
+        append(vm, args.receiver(vm), args.required(vm, 1))?;
+        Ok(Value::NONE)
+    },
+);
 
 /// The message of the `OverflowError` for a position or a length with too many bits.
 pub const TOO_LARGE: &str = "Python int too large to convert to C ssize_t";

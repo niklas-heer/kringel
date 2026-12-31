@@ -614,7 +614,7 @@ heap_type! {
 }
 
 /// How many attributes have a place inside [`Attributes`].
-const INLINE: usize = 4;
+pub(super) const INLINE: usize = 4;
 
 traced_struct! {
     /// The attributes of one instance.
@@ -783,6 +783,16 @@ impl Attributes {
             slots.truncate(last.saturating_sub(INLINE));
         }
         self.len = self.len.saturating_sub(1);
+    }
+
+    /// # Safety
+    ///
+    /// `attributes` must point to attributes without a table, to which nothing else refers.
+    /// Exactly the first `len` positions must have a value.
+    #[inline]
+    pub(super) unsafe fn set_len(attributes: *mut Self, len: u32) {
+        // SAFETY: The caller guarantees that the pointer is valid.
+        unsafe { (*attributes).len = len }
     }
 
     /// The number of positions that are in use.

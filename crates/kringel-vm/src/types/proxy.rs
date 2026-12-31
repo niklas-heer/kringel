@@ -51,9 +51,7 @@ pub static MAPPING_PROXY: TypeSpec = TypeSpec {
         &methods::NE,
         &NativeSpec::new(
             "get",
-            Parameters::positional(&["self", "key", "default"])
-                .optional(1)
-                .positional_only(1),
+            Parameters::positional(&["self", "key", "default"]).optional(1),
             |vm, args| {
                 let found = find(vm, args.receiver(vm), args.required(vm, 1))?;
                 Ok(found.or_else(|| args.get(vm, 2)).unwrap_or(Value::NONE))

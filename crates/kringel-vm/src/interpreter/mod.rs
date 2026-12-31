@@ -29,6 +29,7 @@
 //! so only the files in this folder can break a rule.
 
 mod arguments;
+mod cache;
 mod call;
 mod collect;
 mod instructions;
@@ -91,44 +92,42 @@ impl Code {
     const NEVER_PLAIN: u32 = u32::MAX;
 }
 
-/// What kind of cached entry a [`Site`] holds. Task 15 populates and reads these.
+/// What kind of entry a [`Site`] has. The slot of the attribute is in [`Site::slot`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
-#[allow(dead_code, reason = "populated and read by Task 15 inline caches")]
 enum CacheKind {
-    Empty = 0,
-    /// Plain `Kind::Instance` inline slot (`slot < 4`); `byte_offset = 16 + slot * 8`.
-    InlineSlot = 1,
-    /// Plain `Kind::Instance` shape transition adding inline slot `slot < 4`.
-    TransitionInline = 2,
-    /// Bound method (`Function` or `NativeFunction`) stored in `value`.
-    Method = 3,
+    /// Nothing can be remembered for this shape, so the slow way does not try again.
+    Nothing,
+    /// The object is a plain instance and has the attribute inside itself.
+    Inline,
+    /// Writing adds the attribute, and it gets such a place.
+    InlineAddition,
+    /// The object has the attribute at any other place.
+    Place,
+    /// Writing adds the attribute at any other place.
+    Addition,
+    /// The class has a function in [`Site::value`] that becomes a method.
+    Method,
 }
 
-/// What one instruction that reads or changes an attribute knows about it.
+/// What one instruction that reads, changes or calls an attribute knows about it. See
+/// `cache.rs`.
 ///
-/// There is one for each such instruction, in a 32-byte `Cell`-based layout prepared for
-/// Task 15. Never cache plain class data values in `value`, because
-/// [`Vm::set_class_attribute`] keeps `class_epoch` unchanged when replacing them.
+/// The fields are cells, because the main loop has other pointers to the code while it fills
+/// them. `repr(C)` keeps what the main loop compares first together.
 #[repr(C)]
-#[allow(dead_code, reason = "cache fields are populated and read by Task 15")]
 struct Site {
-    /// Class epoch when cached (`0` means empty/invalid; `TypeTable::class_epoch` starts at `1`).
+    /// The epoch of the classes for which the entry is right, or 0 for no entry.
     epoch: Cell<u64>,
-    /// Cached `Method` value (`Function` or `NativeFunction`); preserves pointer provenance.
+    /// The function of a method. It may be gone if the epoch is another one.
     value: Cell<Value>,
-    /// Expected `Header::shape` (never `ShapeId::IN_TABLE`).
+    /// The shape for which the entry is right.
     shape: Cell<ShapeId>,
-    /// New `Header::shape` for `CacheKind::TransitionInline`.
+    /// The shape after adding the attribute.
     target_shape: Cell<ShapeId>,
-    /// Attribute name (immutable after loading).
     name: Symbol,
     kind: Cell<CacheKind>,
-    /// Byte offset of an inline slot (`16`, `24`, `32`, or `40` for slots `0..4`).
-    byte_offset: Cell<u8>,
-    /// New `Attributes::len` (`slot + 1`) for `CacheKind::TransitionInline`.
-    new_len: Cell<u8>,
-    _pad: u8,
+    slot: Cell<u8>,
 }
 
 const _: () = assert!(size_of::<Site>() == 32);
@@ -138,13 +137,11 @@ impl Site {
         Self {
             epoch: Cell::new(0),
             value: Cell::new(Value::UNSET),
-            shape: Cell::new(ShapeId(0)),
-            target_shape: Cell::new(ShapeId(0)),
+            shape: Cell::new(ShapeId::IN_TABLE),
+            target_shape: Cell::new(ShapeId::IN_TABLE),
             name,
-            kind: Cell::new(CacheKind::Empty),
-            byte_offset: Cell::new(0),
-            new_len: Cell::new(0),
-            _pad: 0,
+            kind: Cell::new(CacheKind::Nothing),
+            slot: Cell::new(0),
         }
     }
 }
