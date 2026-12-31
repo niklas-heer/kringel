@@ -928,12 +928,13 @@ fn every_instruction_survives_every_operand() {
     const REGISTERS: u16 = 13;
     let operands = || (0..REGISTERS).step_by(if cfg!(miri) { 6 } else { 1 });
     let mut runs = 0_u32;
+    let (mut engine, output) = engine();
     for &op in Op::ALL {
-        let (mut engine, output) = engine();
-        for (a, b, c) in operands()
+        let all = operands()
             .flat_map(|a| operands().map(move |b| (a, b)))
-            .flat_map(|(a, b)| operands().map(move |c| (a, b, c)))
-        {
+            .flat_map(|(a, b)| operands().map(move |c| (a, b, c)));
+        // Miri is slow, so it sees only every pair of two operands.
+        for (a, b, c) in all.filter(|(a, b, c)| !cfg!(miri) || (a + b + c) % 18 == 0) {
             // If `b` is no register, then `c` is a part of a number. Only 0 is in range.
             let mut body = one_of_each_kind();
             body.push(abc(op, a, b, c));
