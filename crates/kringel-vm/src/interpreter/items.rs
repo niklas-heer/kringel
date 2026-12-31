@@ -161,6 +161,12 @@ impl Vm {
                         return Ok(object);
                     }
                     Found::Missing(hash) => {
+                        if table.has_room() {
+                            // This is faster, because the memory stays the same.
+                            let added = table.insert_new(hash, key, value);
+                            added.map_err(|_| Raised::memory_error())?;
+                            return Ok(object);
+                        }
                         let before = table.owned_bytes();
                         let added = table.insert_new(hash, key, value);
                         let grown = table.owned_bytes().saturating_sub(before);
