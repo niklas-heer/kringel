@@ -9,8 +9,15 @@ use crate::{Constant, Function, Instruction, LineEntry, LoadError, Op, Program};
 ///
 /// Only [`Program::verify`] and [`load`] create one.
 ///
-/// Registers can still be read before anything sets them. The engine must
-/// handle an unset register.
+/// The checks leave four things to the engine:
+///
+/// - A register can be read before anything sets it.
+/// - An operand that an instruction does not use can have any value. Do not
+///   turn it into a register or an index.
+/// - For a [`Op::Call`] without arguments, `b + 1` can equal `registers`. There
+///   is no register to read at that position.
+/// - The number of arguments in a [`Op::Call`] is not compared with the
+///   parameters of the called function, which is only known at run time.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VerifiedProgram(Program);
 

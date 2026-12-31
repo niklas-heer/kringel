@@ -409,6 +409,7 @@ fn damaged_files_never_panic() {
     let original = valid().to_bytes();
     let mut random = Random(SEED);
     let mut accepted: usize = 0;
+    let mut rejected_by_verify: usize = 0;
     for change in 0..CHANGES {
         // Damage a fresh copy each time. Otherwise the start of the file soon
         // breaks and the later checks never run.
@@ -416,14 +417,22 @@ fn damaged_files_never_panic() {
         let position = random.below(bytes.len());
         let byte = random.byte();
         bytes[position] = byte;
-        let result = catch_unwind(|| load(&bytes)).unwrap_or_else(|_| {
-            panic!("load panicked: seed {SEED:#x}, change {change}, byte {position} = {byte}")
-        });
-        accepted += usize::from(result.is_ok());
+        // These are the two steps of `load`, kept apart to see which one fails.
+        let result = catch_unwind(|| Program::from_bytes(&bytes).map(Program::verify))
+            .unwrap_or_else(|_| {
+                panic!(
+                    "loading panicked: seed {SEED:#x}, change {change}, byte {position} = {byte}"
+                )
+            });
+        match result {
+            Ok(Ok(_)) => accepted += 1,
+            Ok(Err(_)) => rejected_by_verify += 1,
+            Err(_) => {}
+        }
     }
-    // Both results must occur, or the test does not reach the checks.
+    // Both must occur, or the test does not reach the checks in `verify`.
     assert!(
-        accepted > 0 && accepted < CHANGES,
-        "accepted {accepted} of {CHANGES} files, seed {SEED:#x}"
+        accepted > 0 && rejected_by_verify > 0,
+        "of {CHANGES} files, verify accepted {accepted} and rejected {rejected_by_verify}, seed {SEED:#x}"
     );
 }

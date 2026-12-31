@@ -44,3 +44,7 @@ lto = "fat"
 codegen-units = 1
 panic = "abort"
 strip = "symbols"
+
+[profile.release.package.kringel-vm]
+# The engine's speed matters more than its size.
+opt-level = 3

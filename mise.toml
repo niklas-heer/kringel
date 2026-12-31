@@ -13,7 +13,8 @@ run = [
 
 [tasks.miri]
 description = "Run the tests under Miri, Rust's checker for invalid memory use"
-run = "cargo +nightly-2026-09-06 miri test --locked -p kringel-bytecode"
+env = { MIRIFLAGS = "-Zmiri-strict-provenance" }
+run = "cargo +nightly-2026-09-06 miri test --locked -p kringel-bytecode -p kringel-vm"
 
 [tasks.clean-debug]
 description = "Remove debug build output"
