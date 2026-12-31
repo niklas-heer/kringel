@@ -25,6 +25,10 @@ use crate::vm::Vm;
 
 // SAFETY: Both pointers refer to a `Code`, which is `Send` and `Sync`. Nothing
 // changes it, and it moves to the other thread together with its engine.
+//
+// A `Site` is a part of `Code`. A cache in it changes while frames point to the code, so
+// its fields must be `Cell`s. `Code` is not `Sync` then, and this needs another reason: the
+// code and its frames belong to one engine, so only one thread at a time uses them.
 unsafe impl Send for Frame {}
 
 impl Frame {
@@ -403,10 +407,7 @@ impl Vm {
     ) -> Result<Value, Raised> {
         let entry = self.special(callee, Special::Call);
         if entry == Value::UNSET {
-            let name = self.type_name(callee);
-            return Err(Raised::type_error(format!(
-                "'{name}' object is not callable"
-            )));
+            return Err(self.not_callable(callee));
         }
         if self.takes_object(entry) {
             return self.with_first(callee, start, count, |vm, position| {
@@ -425,6 +426,12 @@ impl Vm {
         self.with_first(bound, start, count, |vm, position| {
             vm.call_registers(position, count, keywords)
         })
+    }
+
+    #[cold]
+    pub(super) fn not_callable(&self, value: Value) -> Raised {
+        let name = self.type_name(value);
+        Raised::type_error(format!("'{name}' object is not callable"))
     }
 
     /// Runs a Python function in a main loop of its own.

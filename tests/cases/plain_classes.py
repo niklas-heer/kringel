@@ -928,3 +928,86 @@ len(A())
 class A: pass
 A.__len__ = A
 len(A())
+# ---
+# The name of a class cannot be deleted.
+# raises: TypeError
+class C: pass
+del C.__name__
+# ---
+# The qualified name of a class cannot be deleted.
+# raises: TypeError
+class C: pass
+del C.__qualname__
+# ---
+# The bases of a class cannot be deleted.
+# raises: TypeError
+class C: pass
+del C.__bases__
+# ---
+# The order of the bases cannot be changed.
+# raises: AttributeError
+class C: pass
+C.__mro__ = ()
+# ---
+# The order of the bases cannot be deleted.
+# raises: AttributeError
+class C: pass
+del C.__mro__
+# ---
+# A name of a built-in type cannot be deleted.
+# raises: TypeError
+del int.__name__
+# ---
+# The class of an object cannot be deleted.
+# raises: TypeError
+class C: pass
+del C().__class__
+# ---
+# __init__ returns text.
+# raises: TypeError
+class C:
+    def __init__(self): return "x"
+C(*[])
+# ---
+# __init__ is a built-in method that returns something.
+# raises: TypeError
+class C(list): __init__ = list.__len__
+C()
+# ---
+# The module and the docstring of a class cannot be deleted.
+# raises: TypeError
+class C: "text"
+del C.__module__
+# ---
+# The docstring of a class cannot be deleted.
+# raises: TypeError
+class C: "text"
+del C.__doc__
+# ---
+# The attributes of a number cannot be changed.
+# raises: AttributeError
+(5).real = 5
+# ---
+# A bool has the attributes of int.
+# raises: AttributeError
+True.numerator = 3
+# ---
+# The methods of a number cannot be changed.
+# raises: AttributeError
+(5).bit_length = 5
+# ---
+# The parts of a range cannot be changed.
+# raises: AttributeError
+range(3).start = 3
+# ---
+# The parts of a slice cannot be deleted.
+# raises: AttributeError
+del slice(3).stop
+# ---
+# The object of a built-in function cannot be changed.
+# raises: AttributeError
+len.__self__ = 5
+# ---
+# A number has no such attribute.
+# raises: AttributeError
+(5).nothing = 5

@@ -17,6 +17,7 @@ use std::ptr;
 use kringel_bytecode::{Instruction, Op, VerifiedProgram, is_missing_built_in};
 
 use super::arguments::Given;
+use super::instructions::unknown_instruction;
 use super::items::check_set;
 use super::{Code, Frame, FrameKind, numbers};
 use crate::error::{ErrorKind, Raised, RunError, TraceEntry};
@@ -703,7 +704,8 @@ impl Vm {
             Op::RShift | Op::InPlaceRShift => Operator::RShift,
             Op::And | Op::InPlaceAnd => Operator::And,
             Op::Or | Op::InPlaceOr => Operator::Or,
-            _ => Operator::Xor,
+            Op::Xor | Op::InPlaceXor => Operator::Xor,
+            _ => return Err(unknown_instruction()),
         };
         let is_in_place = matches!(
             instruction.op,
@@ -736,7 +738,8 @@ impl Vm {
             Op::Lt => Comparison::Lt,
             Op::Le => Comparison::Le,
             Op::Gt => Comparison::Gt,
-            _ => Comparison::Ge,
+            Op::Ge => Comparison::Ge,
+            _ => return Err(unknown_instruction()),
         };
         self.compare_in_registers(op, left, right)
     }
@@ -757,7 +760,8 @@ impl Vm {
         let op = match instruction.op {
             Op::Neg => UnaryOperator::Neg,
             Op::Pos => UnaryOperator::Pos,
-            _ => UnaryOperator::Invert,
+            Op::Invert => UnaryOperator::Invert,
+            _ => return Err(unknown_instruction()),
         };
         self.unary_in_registers(op, value)
     }
@@ -847,13 +851,6 @@ impl Vm {
         self.begin_call(callee, given, call.a)
     }
 
-    #[cold]
-    #[inline(never)]
-    fn wrong_init_result(&self, value: Value) -> Raised {
-        let name = self.type_name(value);
-        Raised::type_error(format!("__init__() should return None, not '{name}'"))
-    }
-
     /// The error for `StoreCell` in a damaged file.
     #[cold]
     #[inline(never)]
@@ -870,7 +867,8 @@ impl Vm {
     fn missing_global(&self, slot: usize) -> Raised {
         let name = self.interpreter.built_ins.entry(slot);
         let name = name.map_or("", |(name, _)| self.symbol_name(name));
-        if is_missing_built_in(name) {
+        // Without its own `__doc__`, a program sees that of the built-in functions.
+        if is_missing_built_in(name) || name == "__doc__" {
             // CPython would find it, so a `NameError` would be wrong.
             return Raised::new(
                 ErrorKind::NotImplementedError,

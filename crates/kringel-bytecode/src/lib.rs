@@ -325,7 +325,10 @@ ops! {
     SetUpdate = 72,
     /// `r[a].update(r[b])` for the dictionary `r[a]`
     DictUpdate = 73,
-    /// Like [`Op::DictUpdate`] for the keywords of a call. A repeated name is an error.
+    /// Like [`Op::DictUpdate`] for the keywords of a call. A repeated name is an error. The
+    /// message names what is called: this reads it from `r[a - 2]`, where the compiler puts
+    /// the callee, or the name of the class in a class statement. So the dictionary must be
+    /// two registers after it, as [`Op::CallSpread`] and [`Op::MakeClass`] need it anyway.
     KeywordsUpdate = 74,
     /// `r[a] = tuple(r[b])` for the list `r[b]`
     ListToTuple = 75,

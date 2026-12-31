@@ -56,6 +56,9 @@ use crate::vm::Vm;
 /// The stack starts with this many registers.
 const FIRST_STACK_SIZE: usize = 1024;
 
+/// No name has this number, because the table of names would be larger than the memory.
+const NO_NAME: Symbol = Symbol(u32::MAX);
+
 /// A loaded function. Its instructions refer to the tables of the engine.
 struct Code {
     name: String,
@@ -164,6 +167,8 @@ pub struct Interpreter {
     /// The name of each global, and its value while the program has not assigned it. The
     /// positions are those in `globals`, which has only what every access needs.
     built_ins: NameTable,
+    /// The name `__dict__`, if a program uses it. See [`Vm::set_attr_in_registers`].
+    dict_name: Symbol,
 }
 
 impl Interpreter {
@@ -179,7 +184,13 @@ impl Interpreter {
             globals: Vec::new(),
             is_own: Vec::new(),
             built_ins: NameTable::new(),
+            dict_name: NO_NAME,
         }
+    }
+
+    #[inline]
+    pub const fn dict_name(&self) -> Symbol {
+        self.dict_name
     }
 
     /// Forgets all frames and reserved registers. They are left over if the output

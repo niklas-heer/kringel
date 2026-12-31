@@ -828,3 +828,228 @@ def outer(limit):
 
 
 print(outer(50))
+# ---
+# A keyword can be an instance of a subclass of str.
+class S(str): pass
+def f(a, **kw): print(a, kw)
+f(**{S('a'): 5, S('b'): 6})
+# ---
+# Such keywords, with every other kind of parameter.
+class S(str):
+    def __hash__(self):
+        x = [1, 2, 3]
+        return str.__hash__(self)
+    def __eq__(self, other):
+        x, y, z = 1, 2, 3
+        return str.__eq__(self, other)
+def f(a, b=2, /, c=3, *rest, d, e=5, **others):
+    g = [a, b, c]
+    print(a, b, c, rest, d, e, others, g)
+f(1, **{S('d'): 4, S('x'): 7, S('y'): 8})
+f(1, 2, 3, 4, 5, **{S('x'): 7, 'e': 1, S('d'): 4, S('z'): 8})
+# ---
+# Such keywords for __init__ and __new__.
+class S(str): pass
+class A:
+    def __new__(cls, *rest, **others):
+        print(rest, others)
+        return object.__new__(cls)
+    def __init__(self, a, *rest, b=0, **others):
+        self.all = a, rest, b, others
+print(A(1, 2, **{S('x'): 3, S('b'): 4, S('y'): 5}).all)
+# ---
+# Such keywords for a function that captures variables.
+class S(str): pass
+def outer(p, q):
+    def inner(a, *rest, **others):
+        nonlocal p
+        p += 1
+        return p, q, a, rest, others
+    return inner
+f = outer(10, [20])
+print(f(1, 2, **{S('x'): 3, S('y'): 4}), f(**{S('x'): 3, S('a'): 4}))
+# ---
+# Such keywords for a method and for an object that can be called.
+class S(str): pass
+class A:
+    def f(self, a, **others): return self is x, a, others
+    __call__ = f
+x = A()
+print(x.f(**{S('a'): 1, S('b'): 2}), x(**{S('b'): 1, S('a'): 2}))
+# ---
+# A keyword is compared with its own __eq__.
+class S(str):
+    def __eq__(self, other):
+        print("eq", str.__str__(self), str.__str__(other))
+        return str.__eq__(other, "b")
+    def __hash__(self): return 1
+def f(a=1, b=2, **others): return a, b, others
+print(f(**{S('zzz'): 5}))
+# ---
+# The comparison of a keyword fails.
+# raises: ZeroDivisionError
+class S(str):
+    def __eq__(self, other): return 1 // 0
+    def __hash__(self): return 1
+def f(a=1, **others): pass
+f(**{S('a'): 5})
+# ---
+# The hash of a keyword fails while the arguments are given to the parameters.
+# raises: ZeroDivisionError
+class S(str):
+    count = 0
+    def __hash__(self):
+        S.count = S.count + 1
+        return 1 // (2 - S.count)
+def f(a=1, **others): return others
+d = {S('x'): 5}
+f(**d)
+# ---
+# The comparison of a keyword calls the same function.
+class S(str):
+    def __eq__(self, other): return f(1, **{'c': 2}) == other
+    def __hash__(self): return 1
+def f(a, b=5, **others):
+    x = [a, b]
+    return x, others
+print(f(**{S('q'): 5, S('r'): 6, 'a': 1}))
+# ---
+# An error of the iterable after a star is not replaced, and nothing else runs.
+# raises: IndexError
+class A:
+    def __str__(self):
+        print("never")
+        return self.missing
+class B:
+    def __iter__(self): return [][0]
+A()(*B())
+# ---
+# An error of __getitem__ after a star is not replaced either.
+# raises: ZeroDivisionError
+class A:
+    def __str__(self): return self.missing
+class B:
+    def __getitem__(self, index): return 1 // 0
+A()(*B())
+# ---
+# A TypeError of the iterable after a star is not replaced.
+# raises: TypeError
+class A:
+    def __str__(self): return self.missing
+class B:
+    def __iter__(self): return None + 1
+A()(*B())
+# ---
+# The message about a star asks the object that is called.
+# raises: TypeError
+class A:
+    def __str__(self):
+        print("asked")
+        return "text"
+A()(*5)
+# ---
+# An integer cannot be called, also with a wrong keyword.
+# raises: TypeError
+5(**{1: 2})
+# ---
+# A class without parameters counts before it looks at the keywords.
+# raises: TypeError
+class C: pass
+C(**{1: 2})
+# ---
+# A class with a constructor looks at the keywords first.
+# raises: TypeError
+class C:
+    def __init__(self): pass
+C(1, **{1: 2})
+# ---
+# A function looks at all keywords first.
+# raises: TypeError
+def f(): pass
+f(1, **{'x': 1, 1: 2})
+# ---
+# A built-in function looks at the keywords first.
+# raises: TypeError
+len(**{1: 2})
+# ---
+# An object with __call__ looks at the keywords first.
+# raises: TypeError
+class C:
+    def __call__(self): pass
+C()(1, **{1: 2})
+# ---
+# object without parameters and a wrong keyword.
+# raises: TypeError
+object(**{1: 2})
+# ---
+# A list and a wrong keyword.
+# raises: TypeError
+list(**{1: 2})
+# ---
+# A class with its own __new__ looks at the keywords first.
+# raises: TypeError
+class C:
+    def __new__(cls): pass
+C(1, **{1: 2})
+# ---
+# More default values than parameters.
+# raises: TypeError
+def f(a, b): pass
+f.__defaults__ = (1, 2, 3)
+f(1, 2, 3)
+# ---
+# A deleted __name__ is that of the built-in names.
+print(__name__)
+del __name__
+print(__name__)
+# ---
+# The text of a keyword in a message comes from its __str__.
+# raises: TypeError
+class S(str):
+    def __str__(self): return "other"
+def f(a): pass
+f(1, **{S("a"): 2})
+# ---
+# The message about positional parameters does not use the __str__ of the keyword.
+# raises: TypeError
+class S(str):
+    def __str__(self): return 1 // 0
+def f(a, b, /): pass
+f(1, **{S("b"): 2, S("a"): 3})
+# ---
+# An error from the __str__ of a keyword stays.
+# raises: ZeroDivisionError
+class S(str):
+    def __str__(self): return 1 // 0
+def f(a): pass
+f(1, **{S("b"): 2})
+# ---
+# A keyword is compared with positional parameters only for the message.
+# raises: TypeError
+class S(str):
+    def __eq__(self, other):
+        print(repr(self), repr(other))
+        return str.__eq__(self, "x") and other == "a"
+    def __hash__(self): return 5
+def f(a, b, /, c=3): pass
+f(1, 2, **{S("x"): 2})
+# ---
+# A keyword can be equal to a parameter with another name.
+class S(str):
+    def __eq__(self, other): return other == "z"
+    def __hash__(self): return 5
+def f(*, a, z, k=1): return a, z, k
+print(f(**{S("x"): 2, "a": 6}))
+# ---
+# A class whose __call__ cannot be called.
+# raises: TypeError
+class C: __call__ = 5
+C()(**{1: 2})
+# ---
+# A deleted __name__ can be deleted only once.
+# raises: NameError
+del __name__
+__name__ = "own"
+del __name__
+print(__name__)
+del __name__

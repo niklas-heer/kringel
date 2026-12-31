@@ -353,6 +353,9 @@ impl Vm {
             self.check_class_attribute(name)?;
             return self.set_class_attribute(class, name, value);
         }
+        if name == self.interpreter.dict_name() && self.has_own_attributes(object) {
+            return Err(Raised::not_supported("changing '__dict__'"));
+        }
         if self.set_own_attribute(object, name, value)? {
             return Ok(());
         }
@@ -364,6 +367,7 @@ impl Vm {
         let class = self.heap.get::<Type>(object).map(|class| class.id);
         if let Some(class) = class {
             self.check_mutable(class, name)?;
+            self.check_deletable(class, name)?;
         }
         let owner = self.type_of(object);
         let attribute = self.types.lookup(owner, name);
@@ -387,6 +391,7 @@ impl Vm {
             return Ok(());
         }
         if class.is_some() || self.has_own_attributes(object) {
+            self.check_known(object, name)?;
             return Err(self.no_attribute(object, name));
         }
         Err(self.no_change(object, name, attribute.is_some()))
@@ -416,6 +421,10 @@ impl Vm {
                     "deleting '{name}' of a function"
                 )));
             }
+            if name == "__class__" {
+                // Only deleting it comes here.
+                return Err(Raised::type_error("can't delete __class__ attribute"));
+            }
             if matches!(name, "__closure__" | "__self__" | "__func__") {
                 return Err(Raised::attribute_error("readonly attribute"));
             }
@@ -433,6 +442,22 @@ impl Vm {
             let name = self.symbol_name(name);
             return Err(Raised::type_error(format!(
                 "cannot set '{name}' attribute of immutable type '{class}'"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Returns an error for the attributes that every class must have.
+    fn check_deletable(&self, class: TypeId, name: Symbol) -> Result<(), Raised> {
+        let name = self.symbol_name(name);
+        if matches!(
+            name,
+            "__name__" | "__qualname__" | "__module__" | "__bases__" | "__doc__"
+        ) {
+            // `CPython` says this about every class, also about one that can change.
+            let class = &self.type_object(class).name;
+            return Err(Raised::type_error(format!(
+                "cannot delete '{name}' attribute of immutable type '{class}'"
             )));
         }
         Ok(())
@@ -474,6 +499,7 @@ impl Vm {
                 | "__setattr__"
                 | "__delattr__"
                 | "__del__"
+                | "__dict__"
                 | "__abstractmethods__"
         );
         if is_unknown {
@@ -501,9 +527,33 @@ impl Vm {
 
     #[cold]
     fn no_change(&self, object: Value, name: Symbol, exists: bool) -> Raised {
-        if !exists {
-            return self.no_attribute(object, name);
+        let text = self.symbol_name(name);
+        let bases = &self.type_object(self.type_of(object)).mro;
+        let missing = bases
+            .iter()
+            .find(|&&id| is_built_in(id) && is_missing(id, text));
+        let Some(&owner) = missing else {
+            if !exists {
+                return self.no_attribute(object, name);
+            }
+            return self.read_only(object, name);
+        };
+        // These attributes do not exist yet, but every way to change them fails. So this
+        // can say the same as `CPython`, which has three texts for it.
+        match text {
+            "start" | "stop" | "step" => Raised::attribute_error("readonly attribute"),
+            "real" | "imag" | "numerator" | "denominator" | "__self__" | "__text_signature__" => {
+                let owner = &self.type_object(owner).name;
+                Raised::attribute_error(format!(
+                    "attribute '{text}' of '{owner}' objects is not writable"
+                ))
+            }
+            _ => self.read_only(object, name),
         }
+    }
+
+    #[cold]
+    fn read_only(&self, object: Value, name: Symbol) -> Raised {
         let class = self.type_name(object);
         let name = self.symbol_name(name);
         Raised::attribute_error(format!("'{class}' object attribute '{name}' is read-only"))

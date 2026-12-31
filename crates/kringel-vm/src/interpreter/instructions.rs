@@ -125,11 +125,25 @@ impl Vm {
             Op::StoreNamespace => return self.store_namespace(name, a),
             Op::DeleteNamespace => return self.delete_namespace(name),
             Op::RaiseAssertion => return Err(self.assertion(instruction)),
-            _ => self.build(instruction)?,
+            Op::BuildList
+            | Op::BuildTuple
+            | Op::BuildSet
+            | Op::BuildString
+            | Op::BuildDict
+            | Op::BuildSlice => self.build(instruction)?,
+            _ => return Err(unknown_instruction()),
         };
         self.interpreter.set_local(a, result);
         Ok(())
     }
+}
+
+/// The error for an instruction that the main loop gives to a function that does not know
+/// it. Only a mistake in this crate leads to it. Running it as another one would be worse.
+#[cold]
+#[inline(never)]
+pub(super) fn unknown_instruction() -> Raised {
+    Raised::not_supported("this instruction")
 }
 
 /// Collections.
@@ -176,7 +190,7 @@ impl Vm {
                     step: stride,
                 }))
             }
-            _ => {
+            Op::BuildString => {
                 let mut parts = Vec::with_capacity(count);
                 for &part in self.set_values(b, count)? {
                     let text = self.heap.str(part);
@@ -187,6 +201,7 @@ impl Vm {
                 }
                 self.heap.alloc_str_joined(&parts)
             }
+            _ => Err(unknown_instruction()),
         }
     }
 
@@ -243,10 +258,11 @@ impl Vm {
                 self.expect::<Dict>(collection, "dictionary")?;
                 dict::merge_display(self, collection, other)
             }
-            _ => {
+            Op::KeywordsUpdate => {
                 self.expect::<Dict>(collection, "dictionary")?;
                 self.add_keywords(collection, other, a)
             }
+            _ => Err(unknown_instruction()),
         }
     }
 
@@ -257,8 +273,7 @@ impl Vm {
         mapping: Value,
         register: u16,
     ) -> Result<(), Raised> {
-        // The called function, or the name of a class. The compiler puts it two registers
-        // before the dictionary.
+        // The called function, or the name of a class. See `Op::KeywordsUpdate`.
         let callee = register
             .checked_sub(2)
             .map_or(Value::UNSET, |callee| self.interpreter.local(callee));
@@ -291,12 +306,17 @@ impl Vm {
         value: Value,
         message: impl FnOnce() -> String,
     ) -> Raised {
-        let is_iterable = self.special(value, Special::Iter) != Value::UNSET
-            || self.special(value, Special::GetItem) != Value::UNSET;
-        if is_iterable || !raised.is(ErrorKind::TypeError) {
-            return raised;
+        if self.is_not_iterable(&raised, value) {
+            return Raised::type_error(message());
         }
-        Raised::type_error(message())
+        raised
+    }
+
+    /// Whether `iter` raised this error because the object has no way to iterate.
+    fn is_not_iterable(&self, raised: &Raised, value: Value) -> bool {
+        raised.is(ErrorKind::TypeError)
+            && self.special(value, Special::Iter) == Value::UNSET
+            && self.special(value, Special::GetItem) == Value::UNSET
     }
 
     /// Returns a new tuple with the items of the iterable in a register.
@@ -518,6 +538,12 @@ impl Vm {
         if let Some(value) = interpreter.globals.get_mut(slot) {
             *value = built_in;
         }
+        if built_in == Value::UNSET && self.symbol_name(name) == "__name__" {
+            // This is the name of the module with the built-in functions. Hardly any
+            // program looks at it, so it exists only from here on.
+            let value = self.heap.alloc_str_ascii("builtins")?;
+            self.interpreter.set_built_in(name, value)?;
+        }
         Ok(())
     }
 
@@ -668,7 +694,8 @@ impl Vm {
                 self.expect::<Dict>(part, "dictionary")?;
                 self.change_details(function, |details| details.annotations = part)
             }
-            _ => self.set_closure(function, b, c),
+            Op::SetClosure => self.set_closure(function, b, c),
+            _ => Err(unknown_instruction()),
         }
     }
 
@@ -726,33 +753,70 @@ impl Vm {
         let iterable = self.set_value(b + 1)?;
         let arguments = match tuple::from_iterable(self, iterable, TypeId::TUPLE) {
             Ok(arguments) => arguments,
-            Err(raised) => {
+            // Finding the name can run code of the callee, so it must not happen for an error
+            // that stays.
+            Err(raised) if self.is_not_iterable(&raised, iterable) => {
                 let function = self.callee_name(callee)?;
                 let name = self.type_name(iterable);
-                return Err(self.describe_not_iterable(raised, iterable, || {
-                    format!("{function} argument after * must be an iterable, not {name}")
-                }));
+                return Err(Raised::type_error(format!(
+                    "{function} argument after * must be an iterable, not {name}"
+                )));
             }
+            Err(raised) => return Err(raised),
         };
         let keywords = if c == 0 {
             Value::UNSET
         } else {
             let keywords = self.interpreter.local(b + 2);
             self.expect::<Dict>(keywords, "dictionary")?;
-            self.check_keywords(keywords)?;
+            if !self.are_strings(keywords)? {
+                return Err(self.wrong_keywords(callee));
+            }
             keywords
         };
         self.begin_spread_call(callee, arguments, keywords, a)
     }
 
-    /// `CPython` checks this before it looks at the function.
-    fn check_keywords(&self, keywords: Value) -> Result<(), Raised> {
+    /// Whether all keys of a dictionary are strings.
+    fn are_strings(&self, keywords: Value) -> Result<bool, Raised> {
         let table = &self.object::<Dict>(keywords)?.table;
         let mut are_strings = true;
         table.for_each_live(|key, _| are_strings &= self.heap.str(key).is_some());
-        if !are_strings {
-            return Err(Raised::type_error("keywords must be strings"));
+        Ok(are_strings)
+    }
+
+    /// The error for a call with a keyword that is no string. `CPython` finds it when it
+    /// prepares the arguments of a function, and some calls fail before that.
+    #[cold]
+    #[inline(never)]
+    fn wrong_keywords(&self, callee: Value) -> Raised {
+        let call_of_type = self.type_object(TypeId::TYPE).special(Special::Call);
+        let mut callee = callee;
+        for _ in 0..self.recursion_limit() {
+            let is_function = matches!(
+                self.type_of(callee),
+                TypeId::FUNCTION
+                    | TypeId::BUILT_IN_FUNCTION
+                    | TypeId::METHOD_DESCRIPTOR
+                    | TypeId::BOUND_METHOD
+                    | TypeId::STATIC_METHOD
+            );
+            let call = self.special(callee, Special::Call);
+            if is_function || call == call_of_type {
+                break;
+            }
+            if call == Value::UNSET {
+                return self.not_callable(callee);
+            }
+            callee = call;
         }
-        Ok(())
+        if let Some(class) = self.heap.get::<Type>(callee) {
+            let id = class.id;
+            let class = self.type_object(id);
+            if class.has_default_new && class.special(Special::Init) == self.default_init() {
+                return self.no_arguments(id);
+            }
+        }
+        Raised::type_error("keywords must be strings")
     }
 }

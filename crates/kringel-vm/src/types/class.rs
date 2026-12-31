@@ -264,8 +264,7 @@ impl Vm {
         let has_default_init = init == self.default_init();
         if class.has_default_new {
             if has_default_init && (count > 0 || !keywords.is_empty(self)) {
-                let name = &self.type_object(id).name;
-                return Err(Raised::type_error(format!("{name}() takes no arguments")));
+                return Err(self.no_arguments(id));
             }
             return Ok((self.alloc_as(Instance {}, id), !has_default_init));
         }
@@ -294,7 +293,7 @@ impl Vm {
         Ok((object, has_init && self.is_instance(object, id)))
     }
 
-    fn default_init(&self) -> Value {
+    pub fn default_init(&self) -> Value {
         self.type_object(TypeId::OBJECT).special(Special::Init)
     }
 
@@ -323,13 +322,24 @@ impl Vm {
                 vm.call_with(init, position + 1, count, keywords)?
             };
             if result != Value::NONE {
-                let name = vm.type_name(result);
-                return Err(Raised::type_error(format!(
-                    "__init__() should return None, not '{name}'"
-                )));
+                return Err(vm.wrong_init_result(result));
             }
             Ok(object)
         })
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub fn wrong_init_result(&self, result: Value) -> Raised {
+        let name = self.type_name(result);
+        Raised::type_error(format!("__init__() should return None, not '{name}'"))
+    }
+
+    /// The error for arguments to a class without an `__init__` and a `__new__`.
+    #[cold]
+    pub fn no_arguments(&self, id: TypeId) -> Raised {
+        let name = &self.type_object(id).name;
+        Raised::type_error(format!("{name}() takes no arguments"))
     }
 }
 
