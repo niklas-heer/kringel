@@ -2,7 +2,9 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    # GitHub starts a workflow by hand only if it is on main. So a branch for a large step
+    # gets its checks with each push.
+    branches: [main, "step-*"]
   pull_request:
   workflow_dispatch:
 
