@@ -14,6 +14,8 @@
 mod common;
 mod listing;
 
+use std::fmt::Write;
+
 use common::{describe, error, python};
 use kringel_bytecode::Op;
 use kringel_compiler::{CompileErrorKind, compile};
@@ -618,6 +620,30 @@ fn locals_are_checked_only_if_they_can_be_unset() {
         (" print(f'{x}{x}')\n x = 1", 1),
     ] {
         assert_eq!(checks(&format!("def f(a):\n{body}\n")), expected, "{body}");
+    }
+}
+
+/// The compiler keeps a bit for each local, and 64 of them share a number.
+#[test]
+fn each_of_many_locals_is_checked_on_its_own() {
+    for unset in [0, 1, 63, 64, 65, 127, 128, 129] {
+        let mut source = "def f(a):\n if a:\n  pass".to_owned();
+        for local in 0..130 {
+            let indent = if local == unset {
+                "\n if a:\n  "
+            } else {
+                "\n "
+            };
+            write!(source, "{indent}x{local} = a").unwrap();
+        }
+        for local in 0..130 {
+            write!(source, "\n x{local}").unwrap();
+        }
+        let program = program(&source);
+        let instructions = &function(&program, "f").instructions;
+        let checks = instructions.iter().filter(|next| next.op == Op::CheckLocal);
+        let checked: Vec<_> = checks.map(|check| check.a).collect();
+        assert_eq!(checked, [unset + 1]);
     }
 }
 

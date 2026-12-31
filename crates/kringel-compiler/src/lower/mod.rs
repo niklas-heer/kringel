@@ -196,20 +196,60 @@ struct Label {
     state: State,
 }
 
-/// For each local, if it certainly has a value here. `None` means that the
-/// program never gets here.
-type State = Option<Vec<bool>>;
+/// The locals that certainly have a value here. `None` means that the program never
+/// gets here.
+type State = Option<Locals>;
 
-/// Combines the states of two ways to the same place.
-fn join(left: State, right: State) -> State {
-    match (left, right) {
-        (Some(left), Some(right)) => Some(
-            left.into_iter()
-                .zip(right)
-                .map(|(left, right)| left && right)
-                .collect(),
-        ),
-        (left, right) => left.or(right),
+/// A set of locals, with one bit for each.
+///
+/// Every conditional jump copies or combines such sets, so a function with many locals
+/// needs small ones.
+#[derive(Clone)]
+struct Locals(Vec<u64>);
+
+impl Locals {
+    /// Creates a set with the first locals of a function.
+    fn first(count: usize, locals: usize) -> Self {
+        let mut set = Self(vec![0; locals.div_ceil(64)]);
+        for local in 0..count {
+            if let Ok(local) = u16::try_from(local) {
+                set.set(local, true);
+            }
+        }
+        set
+    }
+
+    fn contains(&self, local: u16) -> bool {
+        let (word, bit) = Self::place(local);
+        self.0.get(word).is_some_and(|word| word & bit != 0)
+    }
+
+    fn set(&mut self, local: u16, is_in_set: bool) {
+        let (word, bit) = Self::place(local);
+        if let Some(word) = self.0.get_mut(word) {
+            *word = if is_in_set { *word | bit } else { *word & !bit };
+        }
+    }
+
+    /// Removes the locals that are not in the other set.
+    fn keep_common(&mut self, other: &Self) {
+        for (word, other) in self.0.iter_mut().zip(&other.0) {
+            *word &= other;
+        }
+    }
+
+    fn place(local: u16) -> (usize, u64) {
+        let bit = 1_u64.rotate_left(u32::from(local % 64));
+        (usize::from(local / 64), bit)
+    }
+}
+
+/// Combines a state with the one of another way to the same place.
+fn join(state: &mut State, other: State) {
+    match (state, other) {
+        (Some(state), Some(other)) => state.keep_common(&other),
+        (state @ None, other) => *state = other,
+        (_, None) => {}
     }
 }
 
@@ -284,10 +324,7 @@ impl<'source> Lowering<'source> {
 impl Body {
     fn new(scopes: &Scopes<'_>, scope: ScopeId, qualified_name: String) -> Self {
         let names = scopes.get(scope);
-        let mut state = vec![false; names.locals.len()];
-        for is_set in state.iter_mut().take(names.signature.count()) {
-            *is_set = true;
-        }
+        let state = Locals::first(names.signature.count(), names.locals.len());
         let registers = names.locals.len().saturating_add(names.free.len());
         Self {
             scope,
@@ -300,9 +337,8 @@ impl Body {
     }
 
     fn set_assigned(&mut self, local: u16, is_assigned: bool) {
-        let state = self.state.as_mut();
-        if let Some(is_set) = state.and_then(|state| state.get_mut(usize::from(local))) {
-            *is_set = is_assigned;
+        if let Some(state) = &mut self.state {
+            state.set(local, is_assigned);
         }
     }
 }
@@ -516,7 +552,12 @@ impl Lowering<'_> {
             self.set_target(position, jump, target)?;
         } else {
             label.jumps.push(jump);
-            label.state = join(label.state.take(), self.body.state.clone());
+            match (&mut label.state, &self.body.state) {
+                // This is the usual case, and it needs no copy.
+                (Some(state), Some(other)) => state.keep_common(other),
+                (state, _) if op == Op::Jump => *state = self.body.state.take(),
+                (state, other) => state.clone_from(other),
+            }
         }
         if op == Op::Jump {
             self.body.state = None;
@@ -531,7 +572,7 @@ impl Lowering<'_> {
         for jump in std::mem::take(&mut label.jumps) {
             self.set_target(position, jump, target)?;
         }
-        self.body.state = join(self.body.state.take(), label.state.take());
+        join(&mut self.body.state, label.state.take());
         Ok(())
     }
 
@@ -748,7 +789,7 @@ impl Lowering<'_> {
     /// Checks that a local has a value, unless that is certain.
     fn check_local(&mut self, position: TextSize, local: u16) -> Lowered {
         let state = self.body.state.as_ref();
-        if state.and_then(|state| state.get(usize::from(local))) == Some(&false) {
+        if state.is_some_and(|state| !state.contains(local)) {
             self.emit(position, Instruction::abc(Op::CheckLocal, local, 0, 0))?;
             // The program only continues if the local has a value.
             self.body.set_assigned(local, true);
