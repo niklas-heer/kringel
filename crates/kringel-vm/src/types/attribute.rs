@@ -3,10 +3,12 @@
 //! An attribute of a class often needs its object. A function becomes a method, for
 //! example. That step is [`Vm::bind`].
 
+pub mod missing;
+
 use crate::error::{ErrorKind, Raised};
 use crate::heap::{
-    BoundMethod, ClassMethod, Dict, Function, NativeFunction, NativeKind, Property, StaticMethod,
-    Type, TypeId,
+    BoundMethod, ClassMethod, Dict, NativeFunction, NativeKind, Property, StaticMethod, Type,
+    TypeId,
 };
 use crate::native::Keywords;
 use crate::table::Search;
@@ -442,31 +444,18 @@ impl Vm {
     #[inline(never)]
     fn check_known(&self, object: Value, name: Symbol) -> Result<(), Raised> {
         let text = self.symbol_name(name);
-        if !text.starts_with("__") && text != "mro" {
-            return Ok(());
+        let class = self.heap.get::<Type>(object).map(|class| class.id);
+        let types = class.into_iter().chain([self.type_of(object)]);
+        for id in types.flat_map(|id| &self.type_object(id).mro) {
+            if is_built_in(*id) && missing::is_missing(*id, text) {
+                let id = &self.type_object(*id).name;
+                return Err(Raised::not_supported(&format!(
+                    "the attribute '{text}' of '{id}'"
+                )));
+            }
         }
-        let is_known = match text {
-            "__delattr__" | "__dir__" | "__getattribute__" | "__getstate__"
-            | "__init_subclass__" | "__reduce__" | "__reduce_ex__" | "__setattr__"
-            | "__sizeof__" | "__subclasshook__" | "__doc__" => true,
-            "__dict__" => {
-                self.has_own_attributes(object) || self.heap.get::<Type>(object).is_some()
-            }
-            "__weakref__" => self.heap.attributes(object).is_some(),
-            "mro" | "__base__" | "__subclasses__" | "__prepare__" | "__instancecheck__"
-            | "__subclasscheck__" | "__or__" | "__ror__" | "__basicsize__" | "__itemsize__"
-            | "__flags__" | "__dictoffset__" | "__weakrefoffset__" | "__text_signature__"
-            | "__type_params__" | "__module__" | "__annotations__" => {
-                self.heap.get::<Type>(object).is_some()
-                    || (self.heap.get::<Function>(object).is_some() && text == "__type_params__")
-            }
-            "__code__" | "__globals__" | "__builtins__" | "__get__" | "__call__" => {
-                self.heap.get::<Function>(object).is_some()
-                    || self.heap.get::<NativeFunction>(object).is_some()
-            }
-            _ => false,
-        };
-        if is_known {
+        // Only classes of the program give their objects these attributes.
+        if matches!(text, "__dict__" | "__weakref__") && self.has_own_attributes(object) {
             return Err(Raised::not_supported(&format!("the attribute '{text}'")));
         }
         Ok(())

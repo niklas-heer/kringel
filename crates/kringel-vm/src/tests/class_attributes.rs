@@ -1,0 +1,69 @@
+//! Compares the attributes of the built-in types with `CPython`.
+
+use std::process::Command;
+
+use super::new_vm;
+use crate::heap::TypeId;
+use crate::types::attribute::missing;
+
+/// How Python gets each type that has no name there.
+const TYPES: &str = r#"
+import types
+class C:
+    def __getitem__(self, index): pass
+named = "bool int str object type float bytes list tuple range slice dict set frozenset " \
+    "reversed enumerate zip map filter property classmethod staticmethod super"
+found = {name: getattr(__builtins__, name) for name in named.split()}
+values = [
+    None, C.__getitem__, len, ..., NotImplemented, {}.keys(), {}.values(), {}.items(),
+    iter([]), reversed([]), iter(()), iter(range(1)), iter(range(1 << 70)), iter(b""),
+    iter({}), iter({}.values()), iter({}.items()), reversed({}), reversed({}.values()),
+    reversed({}.items()), iter(set()), iter(C()), iter(len, 0), types.CellType(),
+    C().__getitem__, str.join, C.__dict__,
+]
+for value in values:
+    found[type(value).__name__] = type(value)
+found["str_iterator"] = type(iter("é"))
+for name, type_ in found.items():
+    # This one is in the list, but reading it raises AttributeError.
+    print(name, *(attribute for attribute in dir(type_) if attribute != "__abstractmethods__"))
+"#;
+
+/// Each attribute of `CPython` either works or is in the list of the missing ones. So a
+/// program never gets an `AttributeError` for something that Python has.
+#[test]
+#[cfg_attr(miri, ignore = "Miri cannot start other programs")]
+fn every_attribute_of_a_built_in_type_is_known() {
+    let python = Command::new("python3.12").args(["-c", TYPES]).output();
+    let output = String::from_utf8(python.unwrap().stdout).unwrap();
+    let (mut vm, _) = new_vm(false);
+    let mut mistakes = Vec::new();
+    for (&name, index) in TypeId::BUILT_IN_NAMES.iter().zip(0..).skip(1) {
+        let id = TypeId::from_index(index).unwrap();
+        let mut lines = output.lines().map(|line| line.split(' '));
+        let line = lines.find_map(|mut words| (words.next() == Some(name)).then_some(words));
+        let expected: Vec<_> = line.unwrap_or_else(|| panic!("no type {name}")).collect();
+        let bases = vm.type_object(id).mro.clone();
+        for &attribute in &expected {
+            let symbol = vm.intern(attribute);
+            let is_there = vm.types.lookup(id, symbol).is_some();
+            let is_missing = bases.iter().any(|&id| missing::is_missing(id, attribute));
+            if !is_there && !is_missing {
+                mistakes.push(format!("add {name}.{attribute} to the list"));
+            }
+        }
+        for attribute in missing::names(id) {
+            let symbol = vm.intern(attribute);
+            if !expected.contains(&attribute) || vm.types.lookup(id, symbol).is_some() {
+                mistakes.push(format!("remove {name}.{attribute} from the list"));
+            }
+        }
+        for (symbol, _) in vm.type_object(id).attributes.iter() {
+            let attribute = vm.symbol_name(symbol);
+            if !expected.contains(&attribute) {
+                mistakes.push(format!("CPython has no {name}.{attribute}"));
+            }
+        }
+    }
+    assert!(mistakes.is_empty(), "{}", mistakes.join("\n"));
+}

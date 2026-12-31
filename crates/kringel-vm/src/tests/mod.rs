@@ -16,6 +16,7 @@
 
 mod attributes;
 mod calls;
+mod class_attributes;
 mod classes;
 mod memory;
 mod protocols;
