@@ -111,6 +111,23 @@ impl Vm {
         true
     }
 
+    /// `dict.get(key, default)` for an exact dictionary. Returns [`Value::UNSET`] if the method
+    /// itself must do it.
+    #[inline(never)]
+    pub(super) fn get_from_dict(&self, dict: Value, key: Value, default: Value) -> Value {
+        let Some(dict) = self.heap.get_exact::<Dict>(dict) else {
+            return Value::UNSET;
+        };
+        match find_simple(&self.heap, &dict.table, key) {
+            Found::Entry(index) => {
+                let entry = dict.table.entry(index);
+                entry.map_or(Value::UNSET, |(_, _, value)| value)
+            }
+            Found::Missing(_) => default,
+            Found::Unknown => Value::UNSET,
+        }
+    }
+
     /// Changes an item of an exact list. Returns `false` if [`Vm::set_other_item`] must
     /// do it.
     #[inline]

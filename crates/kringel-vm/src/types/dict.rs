@@ -59,11 +59,7 @@ pub static TYPE: TypeSpec = TypeSpec {
         &NativeSpec::new("copy", Parameters::SELF, |vm, args| {
             copy(vm, args.receiver(vm))
         }),
-        &NativeSpec::new("get", KEY_AND_DEFAULT, |vm, args| {
-            let (dict, key) = (args.receiver(vm), args.required(vm, 1));
-            let value = get(vm, dict, key)?;
-            Ok(value.or_else(|| args.get(vm, 2)).unwrap_or(Value::NONE))
-        }),
+        &GET,
         &NativeSpec::new("pop", KEY_AND_DEFAULT, pop),
         &NativeSpec::new("popitem", Parameters::SELF, pop_item),
         &NativeSpec::new("setdefault", KEY_AND_DEFAULT, set_default),
@@ -95,6 +91,13 @@ pub static TYPE: TypeSpec = TypeSpec {
     missing: "__class_getitem__",
     ..TypeSpec::built_in(TypeId::DICT)
 };
+
+/// The main loop knows this method and has a short way for it.
+pub static GET: NativeSpec = NativeSpec::new("get", KEY_AND_DEFAULT, |vm, args| {
+    let (dict, key) = (args.receiver(vm), args.required(vm, 1));
+    let value = get(vm, dict, key)?;
+    Ok(value.or_else(|| args.get(vm, 2)).unwrap_or(Value::NONE))
+});
 
 const KEY_AND_DEFAULT: Parameters = Parameters::positional(&["self", "key", "default"]).optional(1);
 

@@ -24,7 +24,7 @@ use crate::error::{ErrorKind, Raised, RunError, TraceEntry};
 use crate::heap::{CellObject, Function, Instance, NativeFunction, NativeKind, Type, TypeId};
 use crate::int::small;
 use crate::native::{Args, Keywords};
-use crate::types::{Comparison, Operator, Special, UnaryOperator, list};
+use crate::types::{Comparison, Operator, Special, UnaryOperator, dict, list};
 use crate::value::{Truth, Value};
 use crate::vm::Vm;
 
@@ -464,14 +464,33 @@ impl Vm {
                     let code: *const Code = if let Some(code) = self.plain_code(callee, count) {
                         code
                     } else if let Some(native) = self.heap.get::<NativeFunction>(callee) {
-                        let (function, kind) = (native.function, native.kind);
-                        if ptr::eq(function, &raw const list::APPEND)
-                            && count == 2
-                            && self.push_to_list(get!(first), get!(first + 1))
-                        {
-                            step!();
-                            set!(a, Value::NONE);
-                            continue;
+                        let (function, mut kind) = (native.function, native.kind);
+                        // Calls with fewer arguments, such as `len(x)`, skip both comparisons.
+                        if count >= 2 {
+                            if ptr::eq(function, &raw const list::APPEND)
+                                && count == 2
+                                && self.push_to_list(get!(first), get!(first + 1))
+                            {
+                                step!();
+                                set!(a, Value::NONE);
+                                continue;
+                            }
+                            if ptr::eq(function, &raw const dict::GET) && count <= 3 {
+                                let default = if count == 3 {
+                                    get!(first + 2)
+                                } else {
+                                    Value::NONE
+                                };
+                                let value =
+                                    self.get_from_dict(get!(first), get!(first + 1), default);
+                                if value != Value::UNSET {
+                                    step!();
+                                    set!(a, value);
+                                    continue;
+                                }
+                                // It is the same, but now it need not be kept during the call.
+                                kind = NativeKind::Method(TypeId::DICT);
+                            }
                         }
                         // SAFETY: By rule 1, `first..first + count` are registers of the
                         // current frame, or one-past-the-end when `count == 0`.
