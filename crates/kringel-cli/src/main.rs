@@ -26,9 +26,30 @@ fn main() -> ExitCode {
 }
 
 fn compile_file(source: &OsStr, output: &OsStr) -> Result<(), String> {
+    if is_same_file(source, output) {
+        let problem = "this is the source file, so it is not replaced";
+        return Err(file_error(COMMAND, output, problem));
+    }
     let program = compile_source(&read(COMMAND, source)?, source)?;
-    fs::write(output, program.program().to_bytes())
+    fs::write(output, program.to_bytes())
         .map_err(|error| file_error(COMMAND, output, &error.to_string()))
+}
+
+/// Whether both paths lead to the same file, also through links.
+#[cfg(unix)]
+fn is_same_file(left: &OsStr, right: &OsStr) -> bool {
+    use std::os::unix::fs::MetadataExt;
+
+    let identity = |path| fs::metadata(path).map(|file| (file.dev(), file.ino())).ok();
+    let left = identity(left);
+    left.is_some() && left == identity(right)
+}
+
+/// Whether both paths lead to the same file. This does not notice hard links.
+#[cfg(not(unix))]
+fn is_same_file(left: &OsStr, right: &OsStr) -> bool {
+    let left = fs::canonicalize(left).ok();
+    left.is_some() && left == fs::canonicalize(right).ok()
 }
 
 fn run_file(file: &OsStr) -> Result<(), String> {

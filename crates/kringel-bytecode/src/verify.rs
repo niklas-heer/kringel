@@ -26,6 +26,15 @@ impl VerifiedProgram {
     pub const fn program(&self) -> &Program {
         &self.0
     }
+
+    /// Writes the compiled file, which [`load`] reads.
+    ///
+    /// The format cannot hold a list or text with more than `u32::MAX` entries or
+    /// bytes. A longer one produces an invalid file.
+    #[must_use]
+    pub fn to_bytes(&self) -> Vec<u8> {
+        self.0.to_bytes()
+    }
 }
 
 /// Reads a compiled file and checks it.

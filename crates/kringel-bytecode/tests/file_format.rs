@@ -64,7 +64,7 @@ fn one_instruction() -> Program {
 
 #[rustfmt::skip]
 const ONE_INSTRUCTION: &[u8] = &[
-    b'K', b'R', b'N', b'G', 1, 0,           // magic and version
+    b'K', b'R', b'N', 0, 1, 0,              // magic and version
     1, 0, 0, 0, b'a',                       // file name
     1, 0, 0, 0, 1, 0, 0, 0, b'g',           // globals
     2, 0, 0, 0,                             // constants
@@ -122,10 +122,9 @@ fn wide_keeps_negative_values() {
 
 #[test]
 fn other_files_are_rejected() {
-    assert_eq!(
-        Program::from_bytes(b"#!/bin/sh"),
-        Err(LoadError::NotKringel)
-    );
+    for bytes in [&b""[..], b"KRN", b"KRNG = 1", b"#!/bin/sh"] {
+        assert_eq!(Program::from_bytes(bytes), Err(LoadError::NotKringel));
+    }
 }
 
 #[test]

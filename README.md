@@ -23,7 +23,7 @@ target/release/kringel compile evidence/benchmarks/fib.py target/fib.kringel
 target/release/kringel-run target/fib.kringel
 ```
 
-Today Kringel runs functions, `if`, `while`, integers of any size and `print`. It can print strings but not join them, and it stops with an error at anything else, such as lists, classes and imports.
+Today Kringel runs functions, `if`, `while`, integers of any size and `print`. It can print strings but not join or order them, and it stops with an error at anything else, such as lists, classes and imports.
 
 ## License
 

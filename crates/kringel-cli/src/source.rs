@@ -27,6 +27,10 @@ pub fn decode<'bytes>(bytes: &'bytes [u8], file_name: &str) -> Result<&'bytes st
     };
     let without_mark = bytes.strip_prefix(BYTE_ORDER_MARK);
     let text = without_mark.unwrap_or(bytes);
+    if text.starts_with(BYTE_ORDER_MARK) {
+        let message = "invalid non-printable character U+FEFF".to_owned();
+        return Err(error(1, CompileErrorKind::Syntax, message));
+    }
 
     if let Some((line, name)) = named_encoding(text) {
         let normal_name = name.to_ascii_lowercase().replace('_', "-");

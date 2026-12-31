@@ -5,7 +5,7 @@ Usage: python3.12 scripts/compare_random.py [--seed NUMBER] [--programs NUMBER]
 
 The same seed always creates the same programs. The programs use loops,
 conditions, functions, unset names and expressions over several lines. Output,
-exception, message and traceback lines must be equal.
+exception, message, traceback lines and exit code must be equal.
 
 The engine must print the same as CPython up to a NotImplementedError. Such a
 program counts as unsupported.
@@ -164,20 +164,18 @@ class Generator:
 
 
 def run_kringel(engine, folder, limit):
-    """Return the output and the error output, or None after the time limit."""
+    """Return output, error output and exit code, or None after the time limit."""
     try:
         result = subprocess.run(
             [*engine, FILE_NAME], cwd=folder, capture_output=True, text=True, timeout=limit
         )
     except subprocess.TimeoutExpired:
         return None
-    # A crash must not look like an error of the program.
-    status = "" if result.returncode in (0, 1) else f"exit status {result.returncode}\n"
-    return result.stdout, result.stderr + status
+    return result.stdout, result.stderr, result.returncode
 
 
 def run_cpython(source, limit):
-    """Return the output and the error output, or None after the time limit."""
+    """Return output, error output and exit code, or None after the time limit."""
     signal.setitimer(signal.ITIMER_REAL, limit)
     try:
         return execute(source)
@@ -190,6 +188,7 @@ def run_cpython(source, limit):
 def execute(source):
     output = io.StringIO()
     error_output = ""
+    exit_code = 0
     try:
         code = compile(source, FILE_NAME, "exec")
         with contextlib.redirect_stdout(output):
@@ -200,7 +199,13 @@ def execute(source):
         # The first entry is this function.
         frames = error.__traceback__.tb_next
         error_output = "".join(traceback.format_exception(type(error), error, frames))
-    return output.getvalue(), error_output
+        exit_code = 1
+    return output.getvalue(), error_output, exit_code
+
+
+def describe(result):
+    output, error_output, exit_code = result
+    return f"{output}{error_output}exit code: {exit_code}"
 
 
 def is_slow_in_cpython(folder, limit):
@@ -221,7 +226,10 @@ def parse_arguments():
     parser.add_argument("--programs", type=int, default=1000)
     parser.add_argument("--limit", type=float, default=2, help="seconds for each program")
     parser.add_argument("--engine", default=ENGINE, help="command that gets the file name")
-    return parser.parse_args()
+    options = parser.parse_args()
+    if options.programs < 1:
+        parser.error("--programs must be at least 1")
+    return options
 
 
 def main():
@@ -243,30 +251,30 @@ def main():
                     slow += 1
                     print(f"program {index} is too slow in both engines")
                     continue
-                expected = "", f"a result within {options.limit} seconds\n"
-                actual = "", "no result\n"
-            else:
-                expected = run_cpython(source, options.limit)
-                if expected is None:
-                    slow_in_cpython += 1
-                    print(f"program {index} is too slow only in CPython")
+                failed += 1
+                print(f"program {index} is too slow only in Kringel\n{source}")
+                continue
+            expected = run_cpython(source, options.limit)
+            if expected is None:
+                slow_in_cpython += 1
+                print(f"program {index} is too slow only in CPython")
+                continue
+            output, error_output, exit_code = expected
+            if "\nNotImplementedError: " in actual[1]:
+                if output.startswith(actual[0]) and actual[2] == 1:
+                    unsupported += 1
                     continue
-                if "\nNotImplementedError: " in actual[1]:
-                    if expected[0].startswith(actual[0]):
-                        unsupported += 1
-                        continue
-                else:
-                    # Kringel's program format does not tell `x += y` from `x + y`.
-                    for operator in "+-*":
-                        message = expected[1].replace(f" for {operator}=: ", f" for {operator}: ")
-                        expected = expected[0], message
-            if actual == expected:
+            else:
+                # Kringel's program format does not tell `x += y` from `x + y`.
+                for operator in "+-*":
+                    error_output = error_output.replace(f" for {operator}=: ", f" for {operator}: ")
+            if actual == (output, error_output, exit_code):
                 equal += 1
                 continue
             failed += 1
             print(
                 f"program {index} differs\n{source}\n"
-                f"CPython:\n{''.join(expected)}\nKringel:\n{''.join(actual)}"
+                f"CPython:\n{describe(expected)}\nKringel:\n{describe(actual)}"
             )
     print(
         f"seed {options.seed}: {equal} equal, {failed} different, {unsupported} unsupported, "

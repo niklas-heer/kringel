@@ -7,54 +7,20 @@
     reason = "clippy.toml allows these in test functions, but not in their helpers"
 )]
 
+mod common;
+
+use std::fs;
 use std::io::{self, BufRead, BufReader, Read};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::{Command, Output, Stdio};
-use std::sync::OnceLock;
-use std::{env, fs};
+
+use common::{cargo, folder, kringel_run};
 
 const FIB: &str = include_str!("../../../evidence/benchmarks/fib.py");
 const HELLO: &str = include_str!("../../../evidence/benchmarks/hello.py");
 
 fn kringel() -> Command {
     Command::new(env!("CARGO_BIN_EXE_kringel"))
-}
-
-/// Returns the command `kringel-run`.
-///
-/// It is built on its own, as it is for the measurements. In one build with
-/// `kringel`, Cargo would give it the parser too.
-fn kringel_run() -> Command {
-    static PATH: OnceLock<PathBuf> = OnceLock::new();
-    let path = PATH.get_or_init(|| {
-        let target = Path::new(env!("CARGO_TARGET_TMPDIR")).parent().unwrap();
-        let output = cargo()
-            .args(["build", "--locked", "-p", "kringel-runner", "--target-dir"])
-            .arg(target)
-            .output()
-            .unwrap();
-        assert!(output.status.success(), "{}", text(&output.stderr));
-        let name = format!("kringel-run{}", env::consts::EXE_SUFFIX);
-        target.join("debug").join(name)
-    });
-    Command::new(path)
-}
-
-/// Returns the Cargo that runs this test.
-fn cargo() -> Command {
-    let mut command = Command::new(env::var_os("CARGO").unwrap());
-    command.current_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../.."));
-    command
-}
-
-/// Creates an empty folder for the files of one test.
-fn folder(test: &str) -> PathBuf {
-    let path = Path::new(env!("CARGO_TARGET_TMPDIR"))
-        .join("commands")
-        .join(test);
-    let _ = fs::remove_dir_all(&path);
-    fs::create_dir_all(&path).unwrap();
-    path
 }
 
 fn text(bytes: &[u8]) -> String {
@@ -156,6 +122,36 @@ fn a_compile_error_keeps_the_old_output() {
     let error = "  File \"app.py\", line 2\nUnsupported: a list is not supported yet\n";
     assert_result(&output, 1, "", error);
     assert_eq!(fs::read(folder.join("app.kringel")).unwrap(), b"old");
+}
+
+/// In an earlier format, compiled files started with these letters.
+#[test]
+fn a_script_can_start_with_krng() {
+    let folder = folder("a_script_can_start_with_krng");
+    let file = folder.join("app.py");
+    fs::write(&file, "KRNG = 1\nprint(KRNG)\n").unwrap();
+    let output = kringel().arg("run").arg(&file).output().unwrap();
+    assert_result(&output, 0, "1\n", "");
+}
+
+#[test]
+#[cfg(unix)]
+fn compile_does_not_replace_the_source() {
+    let folder = folder("compile_does_not_replace_the_source");
+    let source = folder.join("app.py");
+    fs::write(&source, HELLO).unwrap();
+    fs::hard_link(&source, folder.join("hard_link")).unwrap();
+    std::os::unix::fs::symlink("app.py", folder.join("symbolic_link")).unwrap();
+    for name in ["app.py", "./app.py", "hard_link", "symbolic_link"] {
+        let output = kringel()
+            .current_dir(&folder)
+            .args(["compile", "app.py", name])
+            .output()
+            .unwrap();
+        let error = format!("kringel: {name}: this is the source file, so it is not replaced\n");
+        assert_result(&output, 1, "", &error);
+        assert_eq!(fs::read_to_string(&source).unwrap(), HELLO);
+    }
 }
 
 #[test]

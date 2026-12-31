@@ -14,7 +14,9 @@ use std::fmt;
 pub use built_ins::is_missing_built_in;
 pub use verify::{VerifiedProgram, load};
 
-const MAGIC: &[u8; 4] = b"KRNG";
+/// The null byte is there because Python source cannot contain one. So no script
+/// looks like a compiled file.
+const MAGIC: &[u8; 4] = b"KRN\0";
 const VERSION: u16 = 1;
 
 // Each constant starts with one of these bytes.

@@ -112,12 +112,14 @@ fn assert_rejected(program: &Program, expected: &str) {
 #[test]
 fn valid_program_is_accepted() {
     assert_accepted(&valid());
-    assert_eq!(load(&valid().to_bytes()).unwrap().program(), &valid());
+    let loaded = load(&valid().to_bytes()).unwrap();
+    assert_eq!(loaded.program(), &valid());
+    assert_eq!(loaded.to_bytes(), valid().to_bytes());
 }
 
 #[test]
 fn load_rejects_what_either_step_rejects() {
-    assert_eq!(load(b"KRNG"), Err(LoadError::Truncated));
+    assert_eq!(load(b"KRN\0"), Err(LoadError::Truncated));
     let mut program = valid();
     program.functions.clear();
     assert!(matches!(

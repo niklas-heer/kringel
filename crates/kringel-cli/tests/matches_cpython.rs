@@ -7,11 +7,15 @@
     reason = "clippy.toml allows these in test functions, but not in their helpers"
 )]
 
+mod common;
+
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Mutex;
 use std::thread;
+
+use common::{folder, kringel_run};
 
 const REPOSITORY: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
 const THREADS: usize = 6;
@@ -72,18 +76,47 @@ fn run_cpython(file: &Path) -> Finished {
     run(Command::new("python3.12").args(["-I", "-S"]).arg(file))
 }
 
-/// Returns a description of the difference, if there is one.
-fn compare(file: &Path) -> Result<(), String> {
-    let expected = run_cpython(file);
-    let actual = run_kringel(file);
-    if actual.outcome == expected.outcome {
-        return Ok(());
+/// Compiles a file into the folder and runs it with `kringel-run`.
+fn run_compiled(file: &Path, folder: &Path) -> Finished {
+    let compiled = folder.join(file.file_stem().unwrap());
+    let compiling = run(Command::new(env!("CARGO_BIN_EXE_kringel"))
+        .arg("compile")
+        .args([file, &compiled]));
+    if compiling.outcome.exit_code != Some(0) {
+        return compiling;
     }
-    Err(format!(
-        "CPython:\n{}\nKringel:\n{}",
-        expected.describe(),
-        actual.describe()
-    ))
+    run(kringel_run().arg(compiled))
+}
+
+/// Checks that a program ends as its name says, and in the same way everywhere.
+///
+/// Without the first check, a typo in a program could stop it early in both
+/// engines, and nobody would notice.
+fn compare(file: &Path, compiled: &Path) -> Result<(), String> {
+    let expected = run_cpython(file);
+    let is_error = file
+        .file_stem()
+        .is_some_and(|name| name.to_string_lossy().starts_with("error_"));
+    let exit_code = i32::from(is_error);
+    if expected.outcome.exit_code != Some(exit_code) {
+        let actual = expected.describe();
+        return Err(format!(
+            "CPython must end with exit code {exit_code}:\n{actual}"
+        ));
+    }
+    for (command, actual) in [
+        ("kringel run", run_kringel(file)),
+        ("kringel-run", run_compiled(file, compiled)),
+    ] {
+        if actual.outcome != expected.outcome {
+            return Err(format!(
+                "CPython:\n{}\n{command}:\n{}",
+                expected.describe(),
+                actual.describe()
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Checks all files in a few threads and reports every failure.
@@ -134,7 +167,8 @@ fn programs_match_cpython() {
     let benchmarks = Path::new(REPOSITORY).join("evidence/benchmarks");
     let benchmarks = benchmarks.canonicalize().unwrap();
     files.extend(["hello.py", "fib.py", "loop.py"].map(|name| benchmarks.join(name)));
-    check_all(&files, compare);
+    let compiled = folder("compiled_programs");
+    check_all(&files, |file| compare(file, &compiled));
 }
 
 /// Each of these files names the feature that Kringel does not support in its
@@ -180,11 +214,10 @@ fn unsupported_features_are_rejected() {
 
 /// Writes source files that are not plain UTF-8 and returns their paths.
 fn write_sources<const COUNT: usize>(
-    folder: &str,
+    test: &str,
     sources: [(&str, &[u8]); COUNT],
 ) -> [PathBuf; COUNT] {
-    let folder = Path::new(env!("CARGO_TARGET_TMPDIR")).join(folder);
-    fs::create_dir_all(&folder).unwrap();
+    let folder = folder(test);
     sources.map(|(name, bytes)| {
         let path = folder.join(name).with_extension("py");
         fs::write(&path, bytes).unwrap();
@@ -227,7 +260,8 @@ fn source_encodings_match_cpython() {
             ),
         ],
     );
-    check_all(&files, compare);
+    let compiled = folder("compiled_encodings");
+    check_all(&files, |file| compare(file, &compiled));
 }
 
 #[test]
@@ -239,6 +273,7 @@ fn wrong_source_encodings_are_syntax_errors() {
             ("not_as_named", b"# coding: utf-8\nx = 1\nprint('\xe9')\n"),
             ("not_ascii", b"# coding: ascii\nprint('\xc3\xa9')\n"),
             ("mark_and_ascii", b"\xef\xbb\xbf# coding: ascii\nprint(1)\n"),
+            ("two_marks", b"\xef\xbb\xbf\xef\xbb\xbfprint(1)\n"),
             ("mark_and_utf8", b"\xef\xbb\xbf# coding: utf8\nprint(1)\n"),
         ],
     );

@@ -67,6 +67,10 @@ fn print_error(mut text: String) {
 }
 
 /// Standard output, which the engine and [`run`] both use.
+///
+/// If standard output exists but is not open for writing, as with `1< FILE`, the
+/// output is lost without an error. Rust's standard library ignores that error,
+/// while `CPython` raises an `OSError`.
 #[derive(Clone)]
 struct Output(Arc<Mutex<Box<dyn Write + Send>>>);
 

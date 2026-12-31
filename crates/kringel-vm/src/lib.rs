@@ -75,7 +75,9 @@ impl EngineBuilder {
         self
     }
 
-    /// Collects garbage at every opportunity. This is slow and meant for tests.
+    /// Collects garbage at every opportunity. This is slow.
+    // Tests in other crates need this, so it is public but not documented.
+    #[doc(hidden)]
     #[must_use]
     pub const fn collect_always(mut self, yes: bool) -> Self {
         self.0.collect_always = yes;
