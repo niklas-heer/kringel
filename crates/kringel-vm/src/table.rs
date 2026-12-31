@@ -42,7 +42,7 @@ const MAX_BYTES: usize = u32::MAX as usize;
 ///
 /// An index stays valid until the entry is removed or [`version`](Self::version)
 /// changes. [`remove`](Self::remove) never moves other entries.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct Table<V> {
     entries: Vec<Entry<V>>,
     /// Empty for a small table. Otherwise the length is a power of two.
@@ -255,6 +255,10 @@ impl<V: Copy> Table<V> {
     }
 
     /// Returns the first entry at `from` or after it.
+    ///
+    /// This walks over the gaps before that entry. So removing the first entry again
+    /// and again takes quadratic time. To empty a table step by step, as `set.pop()`
+    /// does, use [`last_index`](Self::last_index).
     #[inline]
     pub fn next_index(&self, from: usize) -> Option<usize> {
         let gaps = self.entries.get(from..)?.iter().position(Entry::is_live)?;
@@ -291,6 +295,36 @@ impl<V: Copy> Table<V> {
         self.used_slots = 0;
     }
 
+    /// Copies the table. Entries keep their indexes.
+    ///
+    /// # Errors
+    ///
+    /// Fails if there is not enough memory.
+    pub fn try_clone(&self) -> Result<Self, TryReserveError> {
+        let mut entries = Vec::new();
+        entries.try_reserve_exact(self.entries.len())?;
+        entries.extend_from_slice(&self.entries);
+        let mut positions = Vec::new();
+        positions.try_reserve_exact(self.positions.len())?;
+        positions.extend_from_slice(&self.positions);
+        Ok(Self {
+            entries,
+            positions,
+            ..*self
+        })
+    }
+
+    /// Puts another table in place of this one and changes the version.
+    ///
+    /// Never assign a table over another one. Both can have the same version, and a
+    /// lookup that is still running would then go on with an outdated [`Search`].
+    pub fn replace(&mut self, new: Self) {
+        let version = self.version;
+        *self = new;
+        self.version = version;
+        self.changed();
+    }
+
     /// Returns how many bytes the table has allocated.
     pub const fn owned_bytes(&self) -> usize {
         self.entries.capacity() * size_of::<Entry<V>>()
@@ -322,7 +356,7 @@ impl<V: Copy> Table<V> {
     #[cold]
     fn grow(&mut self, more: usize) -> Result<(), TryReserveError> {
         if more > self.room() {
-            return self.rebuild(more);
+            return self.rebuild(more, MAX_BYTES);
         }
         // Only the list of entries is too short. That is so for a new small table
         // and for a clone, which has no spare memory.
@@ -335,24 +369,33 @@ impl<V: Copy> Table<V> {
         self.entries.try_reserve_exact(capacity - len)
     }
 
-    /// Drops the gaps and the removed slots, and chooses a new size.
-    fn rebuild(&mut self, more: usize) -> Result<(), TryReserveError> {
+    /// Drops the gaps and the removed slots, and chooses a new size of at most
+    /// `max_bytes`. Only tests use another limit than [`MAX_BYTES`].
+    fn rebuild(&mut self, more: usize, max_bytes: usize) -> Result<(), TryReserveError> {
         let live = self.len();
         let wanted = live.saturating_add(more);
-        if wanted > MAX_BYTES / size_of::<Entry<V>>() {
+        if wanted > max_bytes / size_of::<Entry<V>>() {
             return self.too_large();
         }
-        let (slots, capacity) = if wanted <= SMALL {
-            (0, SMALL)
-        } else {
-            // At least half of the room is free afterwards. So the next rebuild is
-            // far away, even if the program adds and removes entries in turn.
-            let slots = (live * 3).max((wanted * 3).div_ceil(2)).next_power_of_two();
-            (slots, usable(slots))
+        let fits = |&(slots, capacity): &(usize, usize)| {
+            slots * size_of::<u32>() + capacity * size_of::<Entry<V>>() <= max_bytes
         };
-        if slots * size_of::<u32>() + capacity * size_of::<Entry<V>>() > MAX_BYTES {
+        let size = if wanted <= SMALL {
+            Some((0, SMALL)).filter(fits)
+        } else {
+            let tight = (wanted * 3).div_ceil(2);
+            // At least half of the room is free afterwards. So the next rebuild is
+            // far away, even if the program adds and removes entries in turn. Near
+            // the limit, frequent rebuilds are better than a failure.
+            [tight.max(live * 3), tight]
+                .map(usize::next_power_of_two)
+                .map(|slots| (slots, usable(slots)))
+                .into_iter()
+                .find(fits)
+        };
+        let Some((slots, capacity)) = size else {
             return self.too_large();
-        }
+        };
 
         // Get all memory first, so that a failure changes nothing.
         let mut positions = Vec::new();
@@ -741,6 +784,51 @@ mod tests {
     }
 
     #[test]
+    fn a_table_near_the_limit_can_still_change() {
+        let mut table = Table::new();
+        for key in 0..42 {
+            add(&mut table, key);
+        }
+        // The table is full, and a larger one is not allowed.
+        let limit = table.owned_bytes();
+        assert_eq!(table.room(), 0);
+        assert!(table.rebuild(1, limit).is_err());
+        assert_eq!(keys(&table), (0..42).collect::<Vec<_>>());
+
+        for key in 42..60 {
+            table.remove(table.next_index(0).unwrap()).unwrap();
+            assert_eq!(table.room(), 0);
+            table.rebuild(1, limit).unwrap();
+            add(&mut table, key);
+            assert_eq!(table.owned_bytes(), limit);
+            assert_eq!(keys(&table), (key - 41..=key).collect::<Vec<_>>());
+            for key in key - 41..=key {
+                assert!(find(&table, key).is_some());
+            }
+        }
+    }
+
+    #[test]
+    fn replace_changes_the_version() {
+        let mut table = Table::new();
+        let mut other = Table::new();
+        for key in 0..20 {
+            add(&mut table, key);
+            add(&mut other, key + 100);
+        }
+        let version = table.version();
+        assert_eq!(other.version(), version);
+        table.replace(other);
+        assert_eq!(table.version(), version + 1);
+        assert_eq!(keys(&table), (100..120).collect::<Vec<_>>());
+        assert_eq!(find(&table, 105), Some(5));
+
+        // It continues from the version of the old table and not from the new one.
+        table.replace(Table::new());
+        assert_eq!((table.version(), table.len()), (version + 2, 0));
+    }
+
+    #[test]
     fn too_large_requests_fail() {
         let mut table = Table::new();
         for key in 0..20 {
@@ -763,7 +851,7 @@ mod tests {
                     add(&mut table, key);
                 }
                 // A clone has no spare memory of its own.
-                let mut table = table.clone();
+                let mut table = table.try_clone().unwrap();
                 table.try_reserve(usize::try_from(count).unwrap()).unwrap();
                 let bytes = table.owned_bytes();
                 for key in before..before + count {
@@ -820,7 +908,7 @@ mod tests {
             add(&mut table, key);
         }
         table.remove(10).unwrap();
-        let mut clone = table.clone();
+        let mut clone = table.try_clone().unwrap();
         table.remove(20).unwrap();
         add(&mut clone, 100);
         assert_eq!(find(&clone, 20), Some(20));
@@ -866,7 +954,7 @@ mod tests {
                     table.clear();
                     model.clear();
                 }
-                (15, ..) if key < 3 => table = table.clone(),
+                (15, ..) if key < 3 => table = table.try_clone().unwrap(),
                 _ => {}
             }
             assert_eq!(table.len(), model.len());
