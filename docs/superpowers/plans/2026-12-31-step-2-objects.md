@@ -583,7 +583,7 @@ pub enum Raised { Error { kind: ErrorKind, message: String }, Stopped }   // ste
 
 ### Task 12: Dictionaries and sets
 
-**Files:** `types/{dict,set}.rs`, `tests/cases/{dicts,sets}.py`
+**Files:** `types/{dict,set}.rs`, `table.rs`, `tests/cases/{dicts,sets}.py`
 
 **Interfaces:**
 - Consumes: Tasks 4, 9 and 10.
@@ -594,6 +594,7 @@ pub enum Raised { Error { kind: ErrorKind, message: String }, Stopped }   // ste
 - During iteration, another size raises `RuntimeError: dictionary changed size during iteration`. The iterator also counts down the entries that it still expects, starting with the size at its creation. If it finds an entry after the last expected one, it raises `RuntimeError: dictionary keys changed during iteration`. It never looks at `version`: CPython allows `del d[3]; d[4] = 4` inside a loop, and `try_reserve` may change the version. Sets only have the first error.
 - An operation that replaces the whole table, such as `s &= other`, uses `Table::replace`, which goes on from the old version. A plain assignment, `mem::take` or `mem::swap` could repeat a version, and a running lookup would then trust a stale result.
 - `set.pop()` takes the last entry (`last_index`). Taking the first one again and again needs quadratic time.
+- `Table::remove` leaves a gap at the end, and only taking the last entry (`popitem`, `set.pop`) drops such gaps, as in CPython. Today `remove` drops them too, so `for k in d: del d[k]; d[k + 1] = 1` ends without an error. This task may change `table.rs` for that. Taking all entries from the end still needs linear time.
 - `try_reserve` counts only new keys.
 - `dict.update` raises `RuntimeError: dict mutated during update` if the other dictionary changes during the update, also when its size stays the same.
 - `copy()` calls neither `__hash__` nor `__eq__`.
