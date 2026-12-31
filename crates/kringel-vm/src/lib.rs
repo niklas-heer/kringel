@@ -4,11 +4,41 @@ mod builtins;
 mod error;
 mod format;
 mod heap;
+#[allow(
+    clippy::needless_pass_by_ref_mut,
+    reason = "a change of `int_slot` to a shared reference can wait for the other operators"
+)]
 mod int;
 mod interpreter;
+#[cfg_attr(
+    not(test),
+    allow(dead_code, reason = "later instructions and types use the rest")
+)]
+mod native;
+#[cfg_attr(
+    not(test),
+    allow(dead_code, reason = "later instructions and types use the rest")
+)]
+mod protocol;
 mod table;
+#[cfg_attr(
+    not(test),
+    allow(dead_code, reason = "later instructions and types use the rest")
+)]
 mod types;
+#[allow(
+    unfulfilled_lint_expectations,
+    reason = "value.rs expects some constants to be unused, and that is no longer true"
+)]
 mod value;
+#[cfg_attr(
+    not(test),
+    allow(dead_code, reason = "later instructions and types use the rest")
+)]
+mod vm;
+
+#[cfg(test)]
+mod tests;
 
 use std::io::{self, Write};
 use std::sync::Arc;
@@ -17,18 +47,18 @@ use kringel_bytecode::VerifiedProgram;
 
 pub use error::{ErrorKind, PythonError, RunError, TraceEntry};
 use heap::Interrupt;
-use interpreter::{Interpreter, Options};
+use vm::{Options, Vm};
 
 /// Runs programs, one after another.
 ///
 /// Programs in one engine see the same global names. There is one limit: Kringel
 /// does not have all built-in functions yet, and the compiler rejects a program
-/// that reads a missing one, such as `len`, without assigning it. So a program
-/// cannot read a `len` that only an earlier program defined.
+/// that reads a missing one, such as `max`, without assigning it. So a program
+/// cannot read a `max` that only an earlier program defined.
 ///
 /// Several engines share nothing. An engine can move to another thread, but only one thread can use it
 /// at a time.
-pub struct Engine(Interpreter);
+pub struct Engine(Vm);
 
 impl Engine {
     #[must_use]
@@ -63,7 +93,7 @@ impl Engine {
     /// Creates a handle that can stop a running program from another thread.
     #[must_use]
     pub fn stop_handle(&self) -> StopHandle {
-        StopHandle(self.0.interrupt())
+        StopHandle(Arc::clone(self.0.interrupt()))
     }
 }
 
@@ -97,7 +127,7 @@ impl EngineBuilder {
 
     #[must_use]
     pub fn build(self) -> Engine {
-        Engine(Interpreter::new(self.0))
+        Engine(Vm::new(self.0))
     }
 }
 

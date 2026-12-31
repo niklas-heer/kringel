@@ -1,0 +1,810 @@
+//! Operations on all values, such as `len` and `==`. The messages come from `CPython` 3.12.
+
+use super::*;
+use crate::error::ErrorKind;
+use crate::types::{Comparison, Operator, Special, UnaryOperator};
+
+/// Returns the entry of the class that is stored as `result`.
+fn give_result(vm: &mut Vm, args: Args) -> Result<Value, Raised> {
+    let name = vm.intern("result");
+    let class = vm.type_of(args.rest(vm, 0).unwrap());
+    Ok(vm.types.lookup(class, name).unwrap())
+}
+
+/// Creates an object with one special method that returns `result`.
+fn returns(vm: &mut Vm, name: &str, result: Value) -> Value {
+    let give = method(vm, native!("give", ANY, give_result));
+    object(vm, &[(name, give), ("result", result)])
+}
+
+fn type_error(message: &str) -> String {
+    format!("TypeError: {message}")
+}
+
+fn as_value<T>(vm: &Vm, result: Result<T, Raised>) -> Result<Value, Raised>
+where
+    T: TryInto<i64>,
+{
+    result.map(|number| vm.int(number.try_into().unwrap_or_default()))
+}
+
+#[test]
+fn truth() {
+    let (mut vm, _) = new_vm(true);
+    let empty = (text(&vm, ""), list(&vm, vec![]));
+    let full = (text(&vm, "a"), list(&vm, vec![int(0)]));
+    let plain = object(&mut vm, &[]);
+    let class = vm.type_object(TypeId::INT).value;
+    for (value, expected) in [
+        (Value::NONE, false),
+        (Value::FALSE, false),
+        (Value::TRUE, true),
+        (int(0), false),
+        (int(-1), true),
+        (vm.int(1_i64 << 60), true),
+        (Value::float(0.0), false),
+        (Value::float(-0.0), false),
+        (Value::float(f64::NAN), true),
+        (empty.0, false),
+        (empty.1, false),
+        (full.0, true),
+        (full.1, true),
+        (Value::ELLIPSIS, true),
+        (class, true),
+        (plain, true),
+    ] {
+        assert_eq!(vm.truth(value), Ok(expected), "{value:?}");
+    }
+    for (name, result, expected) in [
+        ("__bool__", Value::FALSE, "False"),
+        ("__bool__", Value::TRUE, "True"),
+        (
+            "__bool__",
+            int(1),
+            "TypeError: __bool__ should return bool, returned int",
+        ),
+        ("__len__", int(0), "False"),
+        ("__len__", int(2), "True"),
+        (
+            "__len__",
+            int(-1),
+            "ValueError: __len__() should return >= 0",
+        ),
+    ] {
+        let object = returns(&mut vm, name, result);
+        let truth = vm.truth(object).map(Value::bool);
+        assert_eq!(show(&mut vm, truth), expected);
+    }
+    let disabled = object(&mut vm, &[("__bool__", Value::NONE)]);
+    let truth = vm.truth(disabled).map(Value::bool);
+    assert_eq!(
+        show(&mut vm, truth),
+        type_error("'NoneType' object is not callable")
+    );
+    assert!(vm.truth(Value::UNSET).is_err());
+}
+
+#[test]
+fn length() {
+    let (mut vm, _) = new_vm(true);
+    let a = text(&vm, "äö");
+    assert_eq!(vm.len(a), Ok(2));
+    let result = vm.len(int(5));
+    let result = as_value(&vm, result);
+    assert_eq!(
+        show(&mut vm, result),
+        type_error("object of type 'int' has no len()")
+    );
+    let index = returns(&mut vm, "__index__", int(3));
+    let huge = vm.int(u64::MAX);
+    for (result, expected) in [
+        (int(4), "4".to_owned()),
+        (Value::TRUE, "1".to_owned()),
+        (index, "3".to_owned()),
+        (
+            int(-1),
+            "ValueError: __len__() should return >= 0".to_owned(),
+        ),
+        (
+            a,
+            type_error("'str' object cannot be interpreted as an integer"),
+        ),
+        (
+            huge,
+            "OverflowError: cannot fit 'int' into an index-sized integer".to_owned(),
+        ),
+    ] {
+        let object = returns(&mut vm, "__len__", result);
+        let length = vm.len(object);
+        let length = as_value(&vm, length);
+        assert_eq!(show(&mut vm, length), expected);
+    }
+}
+
+#[test]
+fn iteration() {
+    let (mut vm, _) = new_vm(true);
+    let items = list(&vm, vec![int(1), int(2)]);
+    let iterator = vm.iter(items).unwrap();
+    assert_eq!(vm.iter(iterator), Ok(iterator));
+    assert_eq!(vm.next(iterator), Ok(Some(int(1))));
+    assert_eq!(vm.next(iterator), Ok(Some(int(2))));
+    assert_eq!(vm.next(iterator), Ok(None));
+    // An iterator that has ended stays so.
+    vm.heap.get_mut::<List>(items).unwrap().items.push(int(3));
+    assert_eq!(vm.next(iterator), Ok(None));
+
+    let returns_int = returns(&mut vm, "__iter__", int(1));
+    let disabled = object(
+        &mut vm,
+        &[("__iter__", Value::NONE), ("__getitem__", Value::NONE)],
+    );
+    let class = vm.type_object(TypeId::INT).value;
+    for (value, expected) in [
+        (int(5), "'int' object is not iterable"),
+        (class, "'type' object is not iterable"),
+        (disabled, "'C' object is not iterable"),
+        (returns_int, "iter() returned non-iterator of type 'int'"),
+    ] {
+        let result = vm.iter(value);
+        assert_eq!(show(&mut vm, result), type_error(expected));
+    }
+    let result = vm.next(items).map(Option::unwrap);
+    assert_eq!(
+        show(&mut vm, result),
+        type_error("'list' object is not an iterator")
+    );
+}
+
+/// Without `__iter__`, iteration calls `__getitem__` until `IndexError`.
+#[test]
+fn iteration_by_position() {
+    let (mut vm, _) = new_vm(true);
+    let get_item = native!("__getitem__", ANY, |vm, args| {
+        let index = argument(vm, args);
+        if index == int(3) {
+            return Err(Raised::new(ErrorKind::IndexError, "the end"));
+        }
+        vm.binary(Operator::Mul, index, int(10))
+    });
+    let get_item = method(&vm, get_item);
+    let sequence = object(&mut vm, &[("__getitem__", get_item)]);
+    let iterator = vm.iter(sequence).unwrap();
+    for expected in [Some(int(0)), Some(int(10)), Some(int(20)), None, None] {
+        assert_eq!(vm.next(iterator), Ok(expected));
+    }
+    assert_eq!(vm.contains(sequence, int(20)), Ok(true));
+    assert_eq!(vm.contains(sequence, int(30)), Ok(false));
+
+    let fail = native!("__getitem__", ANY, |_, _| Err(Raised::value_error(
+        "no item"
+    )));
+    let fail = method(&vm, fail);
+    let broken = object(&mut vm, &[("__getitem__", fail)]);
+    let result = vm.fold(broken, int(0), count);
+    assert_eq!(show(&mut vm, result), "ValueError: no item");
+}
+
+#[test]
+fn an_iterator_class_ends_with_stop_iteration() {
+    let (mut vm, _) = new_vm(true);
+    let itself = native!("__iter__", ANY, |vm, args| Ok(args.rest(vm, 0).unwrap()));
+    let next = native!("__next__", ANY, |vm, args| {
+        let itself = args.rest(vm, 0).unwrap();
+        let left = vm.intern("left");
+        let number = vm.get_attr(itself, left)?;
+        if number == int(0) {
+            return Err(Raised::new(ErrorKind::StopIteration, ""));
+        }
+        let less = vm.binary(Operator::Sub, number, int(1))?;
+        vm.set_attr(itself, left, less)?;
+        Ok(number)
+    });
+    let (itself, next) = (method(&vm, itself), method(&vm, next));
+    let countdown = object(&mut vm, &[("__iter__", itself), ("__next__", next)]);
+    let left = vm.intern("left");
+    vm.set_attr(countdown, left, int(5)).unwrap();
+    assert_eq!(vm.contains(countdown, int(4)), Ok(true));
+    assert_eq!(vm.fold(countdown, int(0), count), Ok(int(3)));
+    assert_eq!(vm.next(countdown), Ok(None));
+}
+
+#[test]
+fn containment() {
+    let (mut vm, _) = new_vm(true);
+    let disabled = object(&mut vm, &[("__contains__", Value::NONE)]);
+    let plain = object(&mut vm, &[]);
+    for (container, expected) in [
+        (int(5), "argument of type 'int' is not iterable"),
+        (plain, "argument of type 'C' is not iterable"),
+        (disabled, "'C' object is not a container"),
+    ] {
+        let result = vm.contains(container, int(1)).map(Value::bool);
+        assert_eq!(show(&mut vm, result), type_error(expected));
+    }
+    // Any result counts as a truth value.
+    for (result, expected) in [(int(0), false), (int(7), true)] {
+        let container = returns(&mut vm, "__contains__", result);
+        assert_eq!(vm.contains(container, int(1)), Ok(expected));
+    }
+}
+
+#[test]
+fn hashes() {
+    let (mut vm, _) = new_vm(true);
+    let big = |vm: &Vm, power: u32| vm.int(num_bigint::BigInt::from(2).pow(power).clone_small());
+    for (value, expected) in [
+        (int(5), 5),
+        (int(-1), -2),
+        (Value::TRUE, 1),
+        (vm.int((1_i64 << 61) - 1), 0),
+        (vm.int(1_i64 << 61), 1),
+        (vm.int(-(1_i64 << 61)), -2),
+        (vm.int(-(1_i64 << 62)), -2),
+        (big(&vm, 63), 4),
+    ] {
+        assert_eq!(vm.hash(value), Ok(expected));
+    }
+    let (first, second) = (text(&vm, "text"), text(&vm, "text"));
+    assert_eq!(vm.hash(first), vm.hash(second));
+
+    let items = list(&vm, vec![]);
+    let disabled = object(&mut vm, &[("__hash__", Value::NONE)]);
+    for (value, expected) in [(items, "list"), (disabled, "C")] {
+        let result = vm.hash(value);
+        let result = as_value(&vm, result);
+        let expected = type_error(&format!("unhashable type: '{expected}'"));
+        assert_eq!(show(&mut vm, result), expected);
+    }
+    // These are results of `__hash__`, and not numbers to hash.
+    for (result, expected) in [
+        (int(-1), -2),
+        (vm.int((1_i64 << 61) - 1), (1 << 61) - 1),
+        (vm.int(1_i64 << 62), 1 << 62),
+        (big(&vm, 63), 4),
+        (Value::TRUE, 1),
+    ] {
+        let object = returns(&mut vm, "__hash__", result);
+        assert_eq!(vm.hash(object), Ok(expected));
+    }
+    let object = returns(&mut vm, "__hash__", first);
+    let result = vm.hash(object);
+    let result = as_value(&vm, result);
+    let expected = type_error("__hash__ method should return an integer");
+    assert_eq!(show(&mut vm, result), expected);
+}
+
+trait CloneSmall {
+    fn clone_small(self) -> u64;
+}
+
+impl CloneSmall for num_bigint::BigInt {
+    fn clone_small(self) -> u64 {
+        self.try_into().unwrap()
+    }
+}
+
+#[test]
+fn texts() {
+    let (mut vm, _) = new_vm(true);
+    for (value, expected) in [
+        (Value::NONE, "None"),
+        (Value::TRUE, "True"),
+        (Value::ELLIPSIS, "Ellipsis"),
+        (Value::NOT_IMPLEMENTED, "NotImplemented"),
+        (int(-5), "-5"),
+        (vm.type_object(TypeId::INT).value, "<class 'int'>"),
+    ] {
+        let expected = format!("'{expected}'");
+        let result = vm.repr(value);
+        assert_eq!(show(&mut vm, result), expected);
+        let result = vm.str(value);
+        assert_eq!(show(&mut vm, result), expected);
+    }
+    let special = text(&vm, "aé€😀\n");
+    let ascii = returns(&mut vm, "__repr__", special);
+    let result = vm.ascii(ascii);
+    assert_eq!(show(&mut vm, result), "'a\\xe9\\u20ac\\U0001f600\n'");
+    // `str` uses `__repr__` if there is no `__str__`.
+    let result = vm.str(ascii);
+    assert_eq!(result, Ok(special));
+
+    let wrong_repr = returns(&mut vm, "__repr__", int(1));
+    let wrong_str = returns(&mut vm, "__str__", int(1));
+    let wrong_format = returns(&mut vm, "__format__", int(1));
+    let plain = object(&mut vm, &[]);
+    let (empty, spec) = (text(&vm, ""), text(&vm, "5"));
+    for (result, expected) in [
+        (
+            vm.repr(wrong_repr),
+            "__repr__ returned non-string (type int)",
+        ),
+        (vm.str(wrong_repr), "__str__ returned non-string (type int)"),
+        (vm.str(wrong_str), "__str__ returned non-string (type int)"),
+        (
+            vm.format(wrong_format, empty),
+            "__format__ must return a str, not int",
+        ),
+        (
+            vm.format(int(1), int(2)),
+            "format() argument 2 must be str, not int",
+        ),
+        (
+            vm.format(plain, spec),
+            "unsupported format string passed to C.__format__",
+        ),
+        (
+            vm.format(Value::NONE, spec),
+            "unsupported format string passed to NoneType.__format__",
+        ),
+    ] {
+        assert_eq!(show(&mut vm, result), type_error(expected));
+    }
+    let result = vm.format(Value::NONE, empty);
+    assert_eq!(show(&mut vm, result), "'None'");
+    let result = vm.repr(plain).unwrap();
+    let result = vm.heap.str(result).unwrap().as_str().to_owned();
+    assert!(
+        result.starts_with("<C object at 0x") && result.ends_with('>'),
+        "{result}"
+    );
+}
+
+/// A collection shows `[...]` instead of calling its own `repr` without an end.
+#[test]
+fn an_object_can_contain_itself() {
+    let (mut vm, _) = new_vm(true);
+    let repr = native!("__repr__", ANY, |vm, args| {
+        let itself = args.rest(vm, 0).unwrap();
+        if !vm.enter_repr(itself) {
+            return vm.heap.alloc_str("[...]");
+        }
+        let name = vm.intern("item");
+        let item = vm.get_attr(itself, name);
+        let item = item.and_then(|item| vm.repr(item));
+        vm.leave_repr(itself);
+        let item = vm.heap.str(item?).unwrap().as_str().to_owned();
+        vm.heap.alloc_str(&format!("[{item}]"))
+    });
+    let repr = method(&vm, repr);
+    let outer = object(&mut vm, &[("__repr__", repr)]);
+    let inner = instance(&vm, vm.type_of(outer));
+    let name = vm.intern("item");
+    vm.set_attr(outer, name, inner).unwrap();
+    vm.set_attr(inner, name, outer).unwrap();
+    let result = vm.repr(outer);
+    assert_eq!(show(&mut vm, result), "'[[[...]]]'");
+    vm.delete_attr(inner, name).unwrap();
+    assert!(vm.repr(outer).is_err());
+    assert_at_rest(&vm);
+}
+
+/// Special methods that call themselves through the operation.
+#[test]
+fn endless_recursion_in_a_special_method_raises_an_error() {
+    let (mut vm, _) = new_vm(false);
+    let repr = native!("__repr__", ANY, |vm, args| vm
+        .repr(args.rest(vm, 0).unwrap()));
+    let hash = native!("__hash__", ANY, |vm, args| {
+        let hash = vm.hash(args.rest(vm, 0).unwrap())?;
+        Ok(vm.int(hash))
+    });
+    let equal = native!("__eq__", ANY, |vm, args| {
+        let itself = args.rest(vm, 0).unwrap();
+        vm.compare(Comparison::Eq, itself, itself)
+    });
+    let (repr, hash, equal) = (method(&vm, repr), method(&vm, hash), method(&vm, equal));
+    let object = object(
+        &mut vm,
+        &[("__repr__", repr), ("__hash__", hash), ("__eq__", equal)],
+    );
+    let is_recursion = |result: Result<(), Raised>| {
+        assert!(result.unwrap_err().is(ErrorKind::RecursionError));
+    };
+    is_recursion(vm.repr(object).map(drop));
+    is_recursion(vm.hash(object).map(drop));
+    is_recursion(vm.equal(object, int(1)).map(drop));
+    assert_at_rest(&vm);
+}
+
+#[test]
+fn items() {
+    let (mut vm, _) = new_vm(true);
+    let object_class = vm.type_object(TypeId::INT).value;
+    let plain = object(&mut vm, &[]);
+    let any = method(&vm, native!("any", ANY, |vm, args| Ok(argument(vm, args))));
+    let only_set = object(&mut vm, &[("__setitem__", any)]);
+    let only_delete = object(&mut vm, &[("__delitem__", any)]);
+    let readable = object(&mut vm, &[("__getitem__", any)]);
+    assert_eq!(vm.get_item(readable, int(4)), Ok(int(4)));
+    assert_eq!(vm.set_item(only_set, int(1), int(2)), Ok(()));
+    assert_eq!(vm.delete_item(only_delete, int(1)), Ok(()));
+    let done = |result: Result<(), Raised>| result.map(|()| Value::NONE);
+    for (result, expected) in [
+        (
+            vm.get_item(int(5), int(0)),
+            "TypeError: 'int' object is not subscriptable",
+        ),
+        (
+            vm.get_item(plain, int(0)),
+            "TypeError: 'C' object is not subscriptable",
+        ),
+        (
+            vm.get_item(object_class, int(0)),
+            "TypeError: type 'int' is not subscriptable",
+        ),
+        (
+            done(vm.set_item(int(5), int(0), int(0))),
+            "TypeError: 'int' object does not support item assignment",
+        ),
+        (
+            done(vm.delete_item(plain, int(0))),
+            "TypeError: 'C' object doesn't support item deletion",
+        ),
+        (
+            done(vm.delete_item(plain, Value::NONE)),
+            "TypeError: 'C' object does not support item deletion",
+        ),
+        (
+            done(vm.delete_item(int(5), int(0))),
+            "TypeError: 'int' object does not support item deletion",
+        ),
+        (
+            done(vm.delete_item(only_set, int(0))),
+            "AttributeError: __delitem__",
+        ),
+        (
+            done(vm.set_item(only_delete, int(0), int(0))),
+            "AttributeError: __setitem__",
+        ),
+    ] {
+        assert_eq!(show(&mut vm, result), expected);
+    }
+    let generic = native!("__class_getitem__", ANY, |vm, args| {
+        Ok(args.rest(vm, 0).unwrap_or(Value::NONE))
+    });
+    let generic = function(&vm, generic);
+    let class = class(
+        &mut vm,
+        "G",
+        TypeId::OBJECT,
+        &[("__class_getitem__", generic)],
+    );
+    let class = vm.type_object(class).value;
+    assert_eq!(vm.get_item(class, int(7)), Ok(int(7)));
+}
+
+#[test]
+fn collections_treat_an_object_as_equal_to_itself() {
+    let (mut vm, _) = new_vm(true);
+    let nan = Value::float(f64::NAN);
+    assert_eq!(vm.equal(nan, nan), Ok(true));
+    assert_eq!(vm.compare(Comparison::Eq, nan, nan), Ok(Value::FALSE));
+    assert_eq!(vm.compare(Comparison::Ne, nan, nan), Ok(Value::TRUE));
+    assert_eq!(vm.compare(Comparison::Le, nan, nan), Ok(Value::FALSE));
+
+    let never = native!("__eq__", ANY, |_, _| Ok(Value::FALSE));
+    let never = method(&vm, never);
+    let object = object(&mut vm, &[("__eq__", never)]);
+    assert_eq!(vm.equal(object, object), Ok(true));
+    assert_eq!(vm.compare(Comparison::Eq, object, object), Ok(Value::FALSE));
+    // `object.__ne__` asks `__eq__`.
+    assert_eq!(vm.compare(Comparison::Ne, object, object), Ok(Value::TRUE));
+    // The result of an operator can be anything.
+    let strange = returns(&mut vm, "__lt__", int(5));
+    assert_eq!(vm.compare(Comparison::Lt, strange, int(1)), Ok(int(5)));
+    assert_eq!(vm.less(strange, int(1)), Ok(true));
+}
+
+/// Prints `<name of the class>.<method> ` and returns `NotImplemented`.
+macro_rules! logging {
+    ($($name:literal),+) => {
+        [$((
+            $name,
+            native!($name, ANY, |vm, args| {
+                let class = vm.type_name(args.rest(vm, 0).unwrap()).to_owned();
+                log(vm, &format!("{class}.{} ", $name));
+                Ok(Value::NOT_IMPLEMENTED)
+            }),
+        )),+]
+    };
+}
+
+fn logging_class(
+    vm: &mut Vm,
+    name: &str,
+    base: TypeId,
+    methods: &[(&'static str, &'static NativeSpec)],
+) -> TypeId {
+    let methods: Vec<_> = methods
+        .iter()
+        .map(|&(name, code)| (name, method(vm, code)))
+        .collect();
+    class(vm, name, base, &methods)
+}
+
+/// The expected orders come from running the same classes in `CPython` 3.12.
+#[test]
+fn operators_ask_both_operands_in_the_order_of_python() {
+    let (mut vm, output) = new_vm(true);
+    let all = logging!(
+        "__add__", "__radd__", "__iadd__", "__lt__", "__gt__", "__eq__"
+    );
+    let base = logging_class(&mut vm, "A", TypeId::OBJECT, &all);
+    let other = logging_class(&mut vm, "B", TypeId::OBJECT, &all);
+    let plain = logging_class(&mut vm, "P", base, &[]);
+    let reflecting = logging_class(&mut vm, "R", base, &logging!("__radd__"));
+    let [a, b, p, r] = [base, other, plain, reflecting].map(|class| instance(&vm, class));
+    let add = "TypeError: unsupported operand type(s) for +";
+    let less = "TypeError: '<' not supported between instances of";
+    for (left, right, expected_add, expected_less) in [
+        (a, b, "A.__add__ B.__radd__ ", "A.__lt__ B.__gt__ "),
+        // For arithmetic, equal types have no second try.
+        (a, a, "A.__add__ ", "A.__lt__ A.__gt__ "),
+        (a, p, "A.__add__ P.__radd__ ", "P.__gt__ A.__lt__ "),
+        (a, r, "R.__radd__ A.__add__ ", "R.__gt__ A.__lt__ "),
+        (r, a, "R.__add__ A.__radd__ ", "R.__lt__ A.__gt__ "),
+        (a, int(1), "A.__add__ ", "A.__lt__ "),
+        (int(1), a, "A.__radd__ ", "A.__gt__ "),
+    ] {
+        let names = [left, right].map(|value| vm.type_name(value).to_owned());
+        let names = names.each_ref();
+        let result = vm.binary(Operator::Add, left, right);
+        let message = format!("{add}: '{}' and '{}'", names[0], names[1]);
+        assert_eq!(show(&mut vm, result), message);
+        assert_eq!(output.take(), expected_add);
+
+        let result = vm.compare(Comparison::Lt, left, right);
+        let message = format!("{less} '{}' and '{}'", names[0], names[1]);
+        assert_eq!(show(&mut vm, result), message);
+        assert_eq!(output.take(), expected_less);
+    }
+    let result = vm.in_place(Operator::Add, a, b);
+    let message = "TypeError: unsupported operand type(s) for +=: 'A' and 'B'";
+    assert_eq!(show(&mut vm, result), message);
+    assert_eq!(output.take(), "A.__iadd__ A.__add__ B.__radd__ ");
+
+    assert_eq!(vm.compare(Comparison::Eq, a, b), Ok(Value::FALSE));
+    assert_eq!(output.take(), "A.__eq__ B.__eq__ ");
+    assert_eq!(vm.compare(Comparison::Eq, a, a), Ok(Value::TRUE));
+    assert_eq!(output.take(), "A.__eq__ A.__eq__ ");
+}
+
+#[test]
+#[allow(clippy::too_many_lines, reason = "this is a list")]
+fn unsupported_operands_raise_type_errors() {
+    use Operator::{Add, FloorDiv, MatMul, Mod, Mul, Pow, Sub};
+
+    let (mut vm, _) = new_vm(true);
+    let a = text(&vm, "a");
+    let bytes = vm.heap.alloc(crate::heap::Bytes {
+        data: Box::default(),
+    });
+    let items = list(&vm, vec![]);
+    let tuple = vm.heap.alloc_tuple(&[]).unwrap();
+    let plain = object(&mut vm, &[]);
+    let big = vm.int(1_i64 << 60);
+    for (op, left, right, expected) in [
+        (
+            Add,
+            Value::NONE,
+            int(1),
+            "unsupported operand type(s) for +: 'NoneType' and 'int'",
+        ),
+        (
+            Sub,
+            Value::TRUE,
+            Value::NONE,
+            "unsupported operand type(s) for -: 'bool' and 'NoneType'",
+        ),
+        (
+            Pow,
+            Value::NONE,
+            int(1),
+            "unsupported operand type(s) for ** or pow(): 'NoneType' and 'int'",
+        ),
+        (
+            MatMul,
+            int(1),
+            big,
+            "unsupported operand type(s) for @: 'int' and 'int'",
+        ),
+        (
+            FloorDiv,
+            items,
+            items,
+            "unsupported operand type(s) for //: 'list' and 'list'",
+        ),
+        (
+            Mod,
+            int(1),
+            a,
+            "unsupported operand type(s) for %: 'int' and 'str'",
+        ),
+        (
+            Add,
+            a,
+            int(1),
+            "can only concatenate str (not \"int\") to str",
+        ),
+        (
+            Add,
+            int(1),
+            a,
+            "unsupported operand type(s) for +: 'int' and 'str'",
+        ),
+        (
+            Add,
+            items,
+            plain,
+            "can only concatenate list (not \"C\") to list",
+        ),
+        (
+            Add,
+            tuple,
+            items,
+            "can only concatenate tuple (not \"list\") to tuple",
+        ),
+        (Add, bytes, int(1), "can't concat int to bytes"),
+        (
+            Mul,
+            a,
+            a,
+            "can't multiply sequence by non-int of type 'str'",
+        ),
+        (
+            Mul,
+            Value::NONE,
+            a,
+            "can't multiply sequence by non-int of type 'NoneType'",
+        ),
+        (
+            Mul,
+            plain,
+            items,
+            "can't multiply sequence by non-int of type 'C'",
+        ),
+    ] {
+        let result = vm.binary(op, left, right);
+        assert_eq!(show(&mut vm, result), type_error(expected));
+    }
+    let result = vm.in_place(Pow, Value::NONE, int(1));
+    let expected = "unsupported operand type(s) for **=: 'NoneType' and 'int'";
+    assert_eq!(show(&mut vm, result), type_error(expected));
+    for (op, value, expected) in [
+        (
+            UnaryOperator::Neg,
+            plain,
+            "bad operand type for unary -: 'C'",
+        ),
+        (UnaryOperator::Pos, a, "bad operand type for unary +: 'str'"),
+        (
+            UnaryOperator::Invert,
+            items,
+            "bad operand type for unary ~: 'list'",
+        ),
+    ] {
+        let result = vm.unary(op, value);
+        assert_eq!(show(&mut vm, result), type_error(expected));
+    }
+}
+
+#[test]
+fn integers() {
+    let (mut vm, _) = new_vm(true);
+    let huge = vm.int(1_i64 << 62);
+    let larger = vm.binary(Operator::Mul, huge, int(8)).unwrap();
+    let smaller = vm.unary(UnaryOperator::Neg, larger).unwrap();
+    let three = returns(&mut vm, "__index__", int(3));
+    let a = text(&vm, "a");
+    let wrong = returns(&mut vm, "__index__", a);
+    assert_eq!(vm.index(Value::TRUE), Ok(int(1)));
+    assert_eq!(vm.index(three), Ok(int(3)));
+    assert_eq!(vm.index(larger), Ok(larger));
+    assert_eq!(vm.index_clamped(three), Ok(3));
+    assert_eq!(vm.index_clamped(larger), Ok(i64::MAX));
+    assert_eq!(vm.index_clamped(smaller), Ok(i64::MIN));
+    assert_eq!(vm.index_or(three, ErrorKind::IndexError), Ok(3));
+    for (kind, name) in [
+        (ErrorKind::IndexError, "IndexError"),
+        (ErrorKind::OverflowError, "OverflowError"),
+    ] {
+        let result = vm.index_or(smaller, kind).map(|_| Value::NONE);
+        let expected = format!("{name}: cannot fit 'int' into an index-sized integer");
+        assert_eq!(show(&mut vm, result), expected);
+    }
+    let result = vm.index(a);
+    let expected = type_error("'str' object cannot be interpreted as an integer");
+    assert_eq!(show(&mut vm, result), expected);
+    let result = vm.index(wrong);
+    let expected = type_error("__index__ returned non-int (type str)");
+    assert_eq!(show(&mut vm, result), expected);
+    let result = vm.index_clamped(a).map(|_| Value::NONE);
+    let expected = type_error("slice indices must be integers or None or have an __index__ method");
+    assert_eq!(show(&mut vm, result), expected);
+}
+
+/// A subclass of `int` is an integer everywhere, but `index` returns a plain one.
+#[test]
+fn numbers_of_subclasses() {
+    let (mut vm, _) = new_vm(true);
+    let class = class(&mut vm, "I", TypeId::INT, &[]);
+    let five = vm.alloc_as(num_bigint::BigInt::from(5), class);
+    assert_eq!(vm.index(five), Ok(int(5)));
+    assert_eq!(vm.hash(five), Ok(5));
+    assert_eq!(vm.truth(five), Ok(true));
+    assert_eq!(vm.equal(five, int(5)), Ok(true));
+    assert_eq!(vm.less(int(4), five), Ok(true));
+    assert_eq!(vm.binary(Operator::Add, five, five), Ok(int(10)));
+    assert_eq!(vm.binary(Operator::Sub, int(7), five), Ok(int(2)));
+    assert_eq!(vm.unary(UnaryOperator::Neg, five), Ok(int(-5)));
+    let result = vm.str(five);
+    assert_eq!(show(&mut vm, result), "'5'");
+    let class = super::class(&mut vm, "F", TypeId::FLOAT, &[]);
+    let float = vm.alloc_as(crate::heap::Float { value: 1.5 }, class);
+    assert_eq!(vm.as_float(float), Some(1.5));
+    assert_eq!(vm.as_float(int(1)), None);
+}
+
+#[test]
+fn the_table_of_special_methods_follows_the_classes() {
+    let (mut vm, _) = new_vm(true);
+    let base = class(&mut vm, "A", TypeId::OBJECT, &[]);
+    let middle = class(&mut vm, "B", base, &[]);
+    let last = class(&mut vm, "C", middle, &[]);
+    let object = instance(&vm, last);
+    let name = Special::Len.symbol();
+    assert_eq!(vm.symbol_name(name), "__len__");
+    let [one, two] = [
+        native!("__len__", ANY, |_, _| Ok(int(1))),
+        native!("__len__", ANY, |_, _| Ok(int(2))),
+    ]
+    .map(|code| method(&vm, code));
+    assert!(vm.len(object).is_err());
+    vm.set_class_attribute(base, name, one).unwrap();
+    assert_eq!(vm.len(object), Ok(1));
+    vm.set_class_attribute(middle, name, two).unwrap();
+    assert_eq!(vm.len(object), Ok(2));
+    assert_eq!(vm.type_object(base).special(Special::Len), one);
+    vm.remove_class_attribute(middle, name).unwrap();
+    assert_eq!(vm.len(object), Ok(1));
+    assert_eq!(vm.remove_class_attribute(middle, name), None);
+    vm.remove_class_attribute(base, name).unwrap();
+    assert!(vm.len(object).is_err());
+}
+
+/// The numbers of the names must be those of the methods, also for a `None` entry.
+#[test]
+fn every_special_method_has_the_symbol_of_its_name() {
+    let (mut vm, _) = new_vm(false);
+    for special in Special::ALL {
+        assert_eq!(vm.intern(special.name()), special.symbol());
+    }
+    let list = vm.type_object(TypeId::LIST);
+    assert_eq!(list.special(Special::Hash), Value::NONE);
+    assert_eq!(list.special(Special::GetAttr), Value::UNSET);
+}
+
+#[test]
+fn texts_of_subclasses() {
+    let (mut vm, _) = new_vm(true);
+    let class = class(&mut vm, "S", TypeId::STR, &[]);
+    let subclass = vm.alloc_str_as("text", class).unwrap();
+    let plain = vm.alloc_str_as("text", TypeId::STR).unwrap();
+    assert_eq!(vm.type_of(subclass), class);
+    assert_eq!(vm.type_of(plain), TypeId::STR);
+    assert_eq!(vm.len(subclass), Ok(4));
+    assert_eq!(vm.hash(subclass), vm.hash(plain));
+    assert_eq!(vm.equal(subclass, plain), Ok(true));
+    // `str` gives a string without the class.
+    let result = vm.str(subclass).unwrap();
+    assert_eq!(vm.type_of(result), TypeId::STR);
+}
+
+#[test]
+fn an_object_has_a_largest_size() {
+    let (vm, _) = new_vm(false);
+    assert_eq!(vm.reserve(0xFFFF_FFFF), Ok(()));
+    let error = vm.reserve(usize::MAX).unwrap_err();
+    assert!(error.is(ErrorKind::MemoryError));
+}

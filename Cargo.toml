@@ -10,7 +10,7 @@ license = "MIT"
 publish = false
 
 [workspace.lints.rust]
-# Only the three kringel-vm files that need unsafe code allow it.
+# In kringel-vm, only `value.rs` and the files under `heap/` and `interpreter/` allow it.
 unsafe_code = "deny"
 unsafe_op_in_unsafe_fn = "deny"
 

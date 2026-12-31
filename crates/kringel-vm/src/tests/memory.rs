@@ -1,0 +1,321 @@
+//! Which values a collection keeps. Miri also reports every use of a freed one.
+
+use super::*;
+
+/// 2^60, which is too large for a small integer.
+fn big(vm: &Vm) -> Value {
+    vm.int(1_i64 << 60)
+}
+
+#[test]
+fn a_symbol_keeps_its_text() {
+    let (mut vm, _) = new_vm(false);
+    let symbol = vm.intern("a name that nothing else holds");
+    vm.collect();
+    let value = vm.symbol_value(symbol);
+    assert_eq!(show(&mut vm, Ok(value)), "'a name that nothing else holds'");
+    assert_eq!(vm.symbol_name(symbol), "a name that nothing else holds");
+    assert_eq!(vm.intern("a name that nothing else holds"), symbol);
+    assert_eq!(vm.find_symbol("another name"), None);
+}
+
+#[test]
+fn the_types_survive_a_collection() {
+    let (mut vm, _) = new_vm(false);
+    let built_in = vm.heap.live_objects();
+    vm.collect();
+    assert_eq!(vm.heap.live_objects(), built_in);
+    let value = text(&vm, "text");
+    let class = class(&mut vm, "C", TypeId::OBJECT, &[("name", value)]);
+    vm.collect();
+    let name = vm.intern("name");
+    let value = vm.types.lookup(class, name).unwrap();
+    assert_eq!(show(&mut vm, Ok(value)), "'text'");
+}
+
+/// The arguments are only in the registers of the call.
+#[test]
+fn arguments_survive_a_nested_call_and_a_collection() {
+    let (mut vm, _) = new_vm(true);
+    let keep = native!(
+        "keep",
+        Parameters::positional(&["function", "first"])
+            .rest()
+            .keyword_only(&["key"])
+            .extra_keywords(),
+        |vm, args| {
+            let function = args.required(vm, 0);
+            // This gets registers of its own and changes them.
+            vm.call(function, &[int(1), int(2)])?;
+            let before = vm.heap.live_objects();
+            text(vm, "garbage");
+            vm.maybe_collect();
+            assert!(vm.heap.live_objects() <= before);
+            let mut parts = vec![args.required(vm, 1), args.rest(vm, 0).unwrap()];
+            parts.push(args.get(vm, 2).unwrap());
+            let extra = args.extra_keywords(vm).unwrap();
+            let table = &vm.object::<crate::heap::Dict>(extra)?.table;
+            let (_, name, value) = table.entry(0).unwrap();
+            parts.extend([name, value]);
+            let parts: Vec<String> = parts.into_iter().map(|part| show(vm, Ok(part))).collect();
+            vm.heap.alloc_str(&parts.join(" "))
+        }
+    );
+    let keep = function(&vm, keep);
+    let subtract = vec![abc(Op::Sub, 0, 0, 1), abc(Op::Return, 0, 0, 0)];
+    let subtract = crate::interpreter::programs::function("f", 2, &["a", "b"], 2, subtract);
+    let subtract = python(&mut vm, vec![subtract]).remove(0);
+
+    let dict = vm.heap.alloc(crate::heap::Dict {
+        table: crate::table::Table::new(),
+    });
+    for name in ["key", "other"] {
+        let (key, value) = (text(&vm, name), text(&vm, "of a keyword"));
+        vm.add_keyword(dict, key, value).unwrap();
+    }
+    let arguments = [subtract, text(&vm, "first"), text(&vm, "rest")];
+    // Unlike `call`, this allows collections, as the main loop does.
+    let keywords = crate::native::Keywords::Dict(dict);
+    let result = vm.with_registers(1, [dict], |vm, _| {
+        vm.call_values(keep, None, &arguments, keywords)
+    });
+    assert_eq!(
+        show(&mut vm, result),
+        "''first' 'rest' 'of a keyword' 'other' 'of a keyword''"
+    );
+    assert_at_rest(&vm);
+}
+
+/// Adds a new object to the state, so each step creates one and leaves one behind.
+fn sum(vm: &mut Vm, state: Value, item: Value) -> Result<ControlFlow<Value, Value>, Raised> {
+    text(vm, "garbage");
+    let sum = vm.binary(crate::types::Operator::Add, state, item)?;
+    Ok(ControlFlow::Continue(sum))
+}
+
+#[test]
+fn fold_collects_between_two_items() {
+    let (mut vm, _) = new_vm(true);
+    let items = vec![big(&vm); 20];
+    let items = list(&vm, items);
+    let start = big(&vm);
+    let before = vm.heap.live_objects();
+    let result = vm.fold(items, start, sum).unwrap();
+    // The last collection ran before the end, so only the result and the iterator are
+    // new. Without collections there would be 40 more.
+    assert!(vm.heap.live_objects() <= before + 2);
+    assert_eq!(show(&mut vm, Ok(result)), (21_i128 << 60).to_string());
+    assert_at_rest(&vm);
+}
+
+#[test]
+fn fold_ends_early_with_a_break() {
+    let (mut vm, _) = new_vm(true);
+    let items = list(&vm, vec![int(1), int(2), int(3)]);
+    let result = vm.fold(items, int(0), |_, state, item| {
+        Ok(if item == int(2) {
+            ControlFlow::Break(state)
+        } else {
+            ControlFlow::Continue(item)
+        })
+    });
+    assert_eq!(result, Ok(int(1)));
+    let empty = list(&vm, vec![]);
+    assert_eq!(vm.fold(empty, int(7), count), Ok(int(7)));
+}
+
+/// This is the mistake that the documentation of `fold` warns about. With
+/// `collect_always` it always frees the value, so a test of such code fails.
+#[test]
+fn a_value_in_a_rust_variable_does_not_survive_a_fold() {
+    let (mut vm, _) = new_vm(true);
+    let items = list(&vm, vec![int(1)]);
+    vm.with_registers(1, [items], |vm, _| {
+        vm.maybe_collect();
+        let before = vm.heap.live_objects();
+        let _forgotten = text(vm, "forgotten");
+        vm.fold(items, int(0), count).unwrap();
+        vm.maybe_collect();
+        assert_eq!(vm.heap.live_objects(), before);
+
+        let kept = text(vm, "kept");
+        let kept = vm.with_roots(&[kept], |vm| {
+            vm.fold(items, int(0), count)?;
+            vm.maybe_collect();
+            assert_eq!(vm.heap.live_objects(), before + 1);
+            Ok(show(vm, Ok(kept)))
+        });
+        assert_eq!(kept, Ok("'kept'".to_owned()));
+
+        // The root ends with the body, also after an error.
+        let failed = text(vm, "failed");
+        let failed: Result<(), _> = vm.with_roots(&[failed], |_| Err(Raised::memory_error()));
+        assert!(failed.is_err());
+        vm.maybe_collect();
+        assert_eq!(vm.heap.live_objects(), before);
+    });
+    assert_at_rest(&vm);
+}
+
+/// The caller holds a value and calls a function that would collect if it could.
+#[test]
+fn nothing_is_collected_inside_a_call_from_rust() {
+    let (mut vm, _) = new_vm(true);
+    let folding = native!("folding", Parameters::positional(&["items"]), |vm, args| {
+        vm.maybe_collect();
+        vm.fold(args.required(vm, 0), int(0), count)
+    });
+    let holding = native!("holding", ANY, |vm, args| {
+        let (function, items) = (args.rest(vm, 0).unwrap(), args.rest(vm, 1).unwrap());
+        let held = text(vm, "held");
+        assert_eq!(vm.call(function, &[items])?, int(3));
+        let special = vm.call_special(items, crate::types::Special::Len, &[])?;
+        assert_eq!(special, Some(int(3)));
+        Ok(held)
+    });
+    let (folding, holding) = (function(&vm, folding), function(&vm, holding));
+    let items = list(&vm, vec![int(1), int(2), int(3)]);
+    let none = crate::native::Keywords::None;
+    let held = vm.call_values(holding, None, &[folding, items], none);
+    assert_eq!(show(&mut vm, held), "'held'");
+    assert_at_rest(&vm);
+    // The request was only put off.
+    assert!(vm.interrupt().is_collection_requested());
+}
+
+#[test]
+fn collections_are_allowed_again_after_an_error() {
+    let (mut vm, _) = new_vm(true);
+    let fail = native!("fail", ANY, |vm, _| {
+        vm.maybe_collect();
+        Err(Raised::value_error("from Rust"))
+    });
+    let fail = method(&vm, fail);
+    let names = [
+        "__len__", "__eq__", "__add__", "__iter__", "__repr__", "__hash__",
+    ];
+    let object = object(&mut vm, &names.map(|name| (name, fail)));
+    assert!(vm.call(fail, &[object]).is_err());
+    assert!(vm.len(object).is_err());
+    assert!(vm.equal(object, int(1)).is_err());
+    assert!(
+        vm.binary(crate::types::Operator::Add, object, int(1))
+            .is_err()
+    );
+    assert!(vm.fold(object, int(0), count).is_err());
+    assert!(vm.repr(object).is_err());
+    assert!(vm.hash(object).is_err());
+    let items = list(&vm, vec![int(1)]);
+    let result = vm.fold(items, int(0), |_, _, _| {
+        Err(Raised::value_error("from a step"))
+    });
+    assert_eq!(show(&mut vm, result), "ValueError: from a step");
+    assert_at_rest(&vm);
+    text(&vm, "garbage");
+    let before = vm.heap.live_objects();
+    vm.maybe_collect();
+    assert!(vm.heap.live_objects() < before);
+}
+
+/// The main loop has a pointer to its registers, and the function moves them.
+#[test]
+fn the_stack_can_move_during_a_call_from_the_main_loop() {
+    let (mut vm, output) = new_vm(true);
+    let grow = native!("grow", ANY, |vm, args| {
+        vm.with_registers(3_000, [], |vm, _| vm.maybe_collect());
+        Ok(args.rest(vm, 0).unwrap_or(Value::NONE))
+    });
+    vm.add_function(grow).unwrap();
+    // print(grow('a'), local), where `local` was set before the call
+    let main = vec![
+        wide(Op::LoadConst, 0, 0),
+        wide(Op::LoadGlobal, 1, 0),
+        wide(Op::LoadGlobal, 2, 1),
+        wide(Op::LoadConst, 3, 1),
+        abc(Op::Call, 2, 2, 1),
+        abc(Op::Move, 3, 0, 0),
+        abc(Op::Call, 1, 1, 2),
+        abc(Op::Return, 1, 0, 0),
+    ];
+    let constants = ["local", "a"].map(|text| kringel_bytecode::Constant::Str(text.to_owned()));
+    let main = program(
+        &["print", "grow"],
+        constants.to_vec(),
+        vec![module(4, main)],
+    );
+    assert_eq!(vm.run(&main), Ok(()));
+    assert_eq!(output.take(), "a local\n");
+}
+
+/// The same for operators and conditions, which call special methods.
+#[test]
+fn the_stack_can_move_during_an_operator() {
+    let (mut vm, output) = new_vm(true);
+    let grow = native!("grow", ANY, |vm, args| {
+        vm.with_registers(3_000, [], |vm, _| vm.maybe_collect());
+        Ok(match args.rest_len() {
+            1 => Value::TRUE,
+            _ => vm.int(1_i64 << 60),
+        })
+    });
+    let grow = method(&vm, grow);
+    let names = ["__add__", "__lt__", "__neg__", "__bool__", "__iadd__"];
+    let object = object(&mut vm, &names.map(|name| (name, grow)));
+    let name = vm.intern("x");
+    vm.interpreter.set_global(name, object).unwrap();
+    for op in [Op::Add, Op::InPlaceAdd, Op::Lt, Op::Neg, Op::Not] {
+        // The first run of each engine moves the stack, so every operator needs its own.
+        let main = vec![
+            wide(Op::LoadGlobal, 0, 1),
+            wide(Op::LoadConst, 1, 0),
+            wide(Op::LoadGlobal, 2, 0),
+            abc(op, 3, 0, 1),
+            abc(Op::Move, 4, 1, 0),
+            abc(Op::Call, 2, 2, 2),
+            abc(Op::Return, 2, 0, 0),
+        ];
+        let constants = vec![kringel_bytecode::Constant::Str("text".to_owned())];
+        let main = program(&["print", "x"], constants, vec![module(5, main)]);
+        vm.interpreter.shrink_stack();
+        assert_eq!(vm.run(&main), Ok(()));
+        let expected = match op {
+            Op::Neg => "True text\n",
+            Op::Not => "False text\n",
+            _ => "1152921504606846976 text\n",
+        };
+        assert_eq!(output.take(), expected, "{op:?}");
+    }
+}
+
+/// The method is only an attribute of the class, and it removes itself.
+#[test]
+fn a_special_method_can_disappear_while_it_runs() {
+    let (mut vm, _) = new_vm(true);
+    let vanish = native!("__call__", ANY, |vm, args| {
+        let itself = args.rest(vm, 0).unwrap();
+        let object = args.rest(vm, 1).unwrap();
+        let class = vm.type_of(object);
+        let name = vm.intern("__len__");
+        assert_eq!(vm.remove_class_attribute(class, name), Some(itself));
+        text(vm, "garbage");
+        vm.maybe_collect();
+        // Both are still here, because they are arguments.
+        assert_eq!(vm.type_name(args.rest(vm, 0).unwrap()), "C");
+        assert_eq!(vm.type_name(args.rest(vm, 1).unwrap()), "D");
+        Ok(int(3))
+    });
+    let vanish = method(&vm, vanish);
+    let callable = object(&mut vm, &[("__call__", vanish)]);
+    let object = class(&mut vm, "D", TypeId::OBJECT, &[]);
+    let instance = instance(&vm, object);
+    // A bound method passes the object, and nothing but the class holds it.
+    let name = vm.intern("__len__");
+    vm.set_class_attribute(object, name, callable).unwrap();
+    let result = vm.with_registers(1, [instance], |vm, _| {
+        vm.call_special_in_registers(instance, crate::types::Special::Len, &[instance])
+    });
+    assert_eq!(result, Ok(Some(int(3))));
+    let result = vm.len(instance);
+    assert!(result.is_err());
+    assert_at_rest(&vm);
+}

@@ -886,6 +886,18 @@ fn new_instructions_are_not_supported_yet() {
         if matches!(op, Op::CallKeywords | Op::KeywordNames) {
             continue;
         }
+        // These already work.
+        if matches!(
+            op,
+            Op::InPlaceAdd
+                | Op::InPlaceSub
+                | Op::InPlaceMul
+                | Op::InPlaceFloorDiv
+                | Op::InPlaceMod
+                | Op::InPlacePow
+        ) {
+            continue;
+        }
         let mut body = vec![abc(op, 1, 0, 0)];
         if op == Op::ForIter {
             body.push(wide(Op::Jump, 0, 0));
