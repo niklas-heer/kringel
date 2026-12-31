@@ -15,6 +15,7 @@ use std::str::Chars;
 use num_bigint::{BigInt, Sign as IntSign};
 
 use crate::error::{ErrorKind, Raised};
+use crate::types::str::characters::decimal_digit;
 
 /// One object has at most 4 GiB, so that text lengths fit into 32 bits.
 const MAX_BYTES: usize = 0xFFFF_FFFF;
@@ -133,7 +134,7 @@ impl FormatSpec {
         spec.z = take_char(&mut chars, 'z');
         spec.alternate = take_char(&mut chars, '#');
         spec.zero = spec.fill.is_none() && take_char(&mut chars, '0');
-        spec.width = take_number(&mut chars, MAX_WIDTH, TOO_LARGE)?;
+        spec.width = take_number(&mut chars, decimal_digit, MAX_WIDTH, TOO_LARGE)?;
 
         let has_comma = take_char(&mut chars, ',');
         let has_underscore = take_char(&mut chars, '_');
@@ -147,7 +148,7 @@ impl FormatSpec {
         };
 
         if take_char(&mut chars, '.') {
-            spec.precision = take_number(&mut chars, MAX_WIDTH, TOO_LARGE)?;
+            spec.precision = take_number(&mut chars, decimal_digit, MAX_WIDTH, TOO_LARGE)?;
             if spec.precision.is_none() {
                 return Err(value_error("Format specifier missing precision"));
             }
@@ -219,10 +220,15 @@ fn take_char(chars: &mut Chars<'_>, expected: char) -> bool {
     take(chars, |character| (character == expected).then_some(())).is_some()
 }
 
-/// Consumes decimal digits. A number above `max` raises a `ValueError`.
-fn take_number(chars: &mut Chars<'_>, max: usize, message: &str) -> Result<Option<usize>, Raised> {
+/// Consumes the digits that `read` accepts. A number above `max` raises a `ValueError`.
+fn take_number(
+    chars: &mut Chars<'_>,
+    read: fn(char) -> Option<u32>,
+    max: usize,
+    message: &str,
+) -> Result<Option<usize>, Raised> {
     let mut number = None;
-    while let Some(digit) = take(chars, |character| character.to_digit(10)) {
+    while let Some(digit) = take(chars, read) {
         let next = usize::try_from(digit)
             .ok()
             .and_then(|digit| {
@@ -247,7 +253,7 @@ fn text_with_capacity(bytes: usize) -> Result<String, Raised> {
 
 /// Appends `character` many times. This is much faster for large counts than to
 /// append single characters.
-fn push_repeated(text: &mut String, character: char, count: usize) {
+pub fn push_repeated(text: &mut String, character: char, count: usize) {
     const CHUNK: usize = 1024;
     let mut rest = count;
     if rest >= CHUNK {
@@ -825,54 +831,71 @@ pub struct PercentFlags {
 pub enum PercentPart<'a> {
     /// Text to copy. `%%` becomes the text `%`.
     Text(&'a str),
-    /// A place for an argument, such as `%(key)-5.2f`. The kind is one of
-    /// `diouxXeEfFgGcrsa`.
-    Value {
-        key: Option<&'a str>,
-        flags: PercentFlags,
-        kind: char,
-    },
+    Value(PercentValue<'a>),
 }
 
-/// Splits a format for the `%` operator. The iterator ends after the first error.
+/// A place for an argument, such as `%(key)-5.2f`.
+///
+/// `CPython` takes the arguments while it reads the format. So after a mistake, this has
+/// everything that was read before it, and the caller takes those arguments first.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PercentValue<'a> {
+    /// Whether there is a `(`. Only then can `key` be set.
+    pub has_key: bool,
+    pub key: Option<&'a str>,
+    pub flags: PercentFlags,
+    /// One of `diouxXeEfFgGcrsa`, except after a mistake.
+    pub kind: Option<char>,
+    pub mistake: Option<Raised>,
+}
+
+/// Splits a format for the `%` operator. The iterator ends after the first mistake.
 ///
 /// The caller must format each part before it asks for the next one. `CPython`
 /// does the same, so `'%d %y' % 'a'` complains about the argument for `%d` and
 /// never reaches the mistake in `%y`.
-///
-/// Within one part, a mistake in the format comes before one in its arguments.
-/// `CPython` takes the arguments for the key and for `*` while it reads the part.
-pub fn parse_percent(format: &str) -> impl Iterator<Item = Result<PercentPart<'_>, Raised>> {
+pub fn parse_percent(format: &str) -> impl Iterator<Item = PercentPart<'_>> {
     let mut rest = format;
     iter::from_fn(move || {
         let text_end = rest.find('%').unwrap_or(rest.len());
         let (text, others) = rest.split_at_checked(text_end)?;
         if !text.is_empty() {
             rest = others;
-            return Some(Ok(PercentPart::Text(text)));
+            return Some(PercentPart::Text(text));
         }
         let mut chars = others.chars();
         // This is the `%`, or the end of the format.
         chars.next()?;
-        let part = if take_char(&mut chars, '%') {
-            Ok(PercentPart::Text("%"))
+        if take_char(&mut chars, '%') {
+            rest = chars.as_str();
+            return Some(PercentPart::Text("%"));
+        }
+        let mut value = PercentValue::default();
+        value.mistake = read_percent_value(format, &mut chars, &mut value).err();
+        rest = if value.mistake.is_none() {
+            chars.as_str()
         } else {
-            parse_percent_value(format, &mut chars)
+            ""
         };
-        rest = if part.is_ok() { chars.as_str() } else { "" };
-        Some(part)
+        Some(PercentPart::Value(value))
     })
 }
 
 /// Reads what follows a `%`. `chars` is the end of `format`.
-fn parse_percent_value<'a>(format: &str, chars: &mut Chars<'a>) -> Result<PercentPart<'a>, Raised> {
-    let key = if take_char(chars, '(') {
-        Some(take_key(chars).ok_or_else(|| value_error("incomplete format key"))?)
-    } else {
-        None
-    };
+fn read_percent_value<'a>(
+    format: &str,
+    chars: &mut Chars<'a>,
+    value: &mut PercentValue<'a>,
+) -> Result<(), Raised> {
+    value.has_key = take_char(chars, '(');
+    if value.has_key {
+        value.key = take_key(chars);
+        if value.key.is_none() {
+            return Err(value_error("incomplete format key"));
+        }
+    }
 
-    let mut flags = PercentFlags::default();
+    let flags = &mut value.flags;
     while let Some(flag) = take(chars, |flag| "-+ #0".contains(flag).then_some(flag)) {
         match flag {
             '-' => flags.left = true,
@@ -894,6 +917,7 @@ fn parse_percent_value<'a>(format: &str, chars: &mut Chars<'a>) -> Result<Percen
     let kind = chars
         .next()
         .ok_or_else(|| value_error("incomplete format"))?;
+    value.kind = Some(kind);
     if !"diouxXeEfFgGcrsa".contains(kind) {
         let shown = if matches!(kind, '\u{1f}'..='~') {
             kind
@@ -909,7 +933,7 @@ fn parse_percent_value<'a>(format: &str, chars: &mut Chars<'a>) -> Result<Percen
             "unsupported format character '{shown}' ({code:#x}) at index {index}"
         )));
     }
-    Ok(PercentPart::Value { key, flags, kind })
+    Ok(())
 }
 
 /// Reads up to the parenthesis that closes the key. A key can contain pairs of
@@ -941,7 +965,9 @@ fn take_size(
     if take_char(chars, '*') {
         return Ok(Some(PercentSize::Argument));
     }
-    Ok(take_number(chars, max, message)?.map(PercentSize::Number))
+    // Unlike in a specification for `format`, only these ten digits count.
+    let ascii_digit = |character: char| character.to_digit(10);
+    Ok(take_number(chars, ascii_digit, max, message)?.map(PercentSize::Number))
 }
 
 #[cfg(test)]
@@ -1479,7 +1505,20 @@ def show(function, *arguments):
     }
 
     fn value(key: Option<&str>, flags: PercentFlags, kind: char) -> PercentPart<'_> {
-        PercentPart::Value { key, flags, kind }
+        PercentPart::Value(PercentValue {
+            has_key: key.is_some(),
+            key,
+            flags,
+            kind: Some(kind),
+            mistake: None,
+        })
+    }
+
+    fn mistake_of(part: PercentPart<'_>) -> Option<Raised> {
+        match part {
+            PercentPart::Text(_) => None,
+            PercentPart::Value(value) => value.mistake,
+        }
     }
 
     #[test]
@@ -1553,13 +1592,13 @@ def show(function, *arguments):
                 )],
             ),
         ] {
-            let parts: Result<Vec<_>, _> = parse_percent(format).collect();
-            assert_eq!(parts, Ok(expected), "{format:?}");
+            let parts: Vec<_> = parse_percent(format).collect();
+            assert_eq!(parts, expected, "{format:?}");
         }
         for kind in "diouxXeEfFgGcrsa".chars() {
             let format = format!("%{kind}");
             let mut parts = parse_percent(&format);
-            assert_eq!(parts.next(), Some(Ok(value(None, none, kind))));
+            assert_eq!(parts.next(), Some(value(None, none, kind)));
             assert_eq!(parts.next(), None);
         }
     }
@@ -1585,11 +1624,34 @@ def show(function, *arguments):
                 PercentPart::Text("%"),
                 PercentPart::Text(" "),
             ] {
-                assert_eq!(parts.next(), Some(Ok(expected)), "{format:?}");
+                assert_eq!(parts.next(), Some(expected), "{format:?}");
             }
-            assert_eq!(parts.next(), Some(Err(value_error(message))), "{format:?}");
+            let error = parts.next().and_then(mistake_of);
+            assert_eq!(error, Some(value_error(message)), "{format:?}");
             assert_eq!(parts.next(), None, "{format:?}");
             assert_eq!(parts.next(), None, "{format:?}");
+        }
+    }
+
+    /// `CPython` takes these arguments before it finds the mistake.
+    #[test]
+    fn a_percent_mistake_has_what_was_read_before_it() {
+        let star = Some(PercentSize::Argument);
+        for (format, key, width, precision, kind) in [
+            ("%(k)*.*y", Some("k"), star, star, Some('y')),
+            ("%*", None, star, None, None),
+            ("%*.99999999999d", None, star, None, None),
+            ("%(k", None, None, None, None),
+        ] {
+            let Some(PercentPart::Value(value)) = parse_percent(format).next() else {
+                panic!("{format:?} has no value");
+            };
+            assert!(value.mistake.is_some(), "{format:?}");
+            assert_eq!(value.has_key, format.contains('('), "{format:?}");
+            assert_eq!(value.key, key, "{format:?}");
+            assert_eq!(value.flags.width, width, "{format:?}");
+            assert_eq!(value.flags.precision, precision, "{format:?}");
+            assert_eq!(value.kind, kind, "{format:?}");
         }
     }
 
@@ -1639,8 +1701,8 @@ def show(function, *arguments):
         ));
         assert_eq!(expected.len(), formats.len());
         for (format, expected) in formats.iter().zip(expected) {
-            let parts: Result<Vec<_>, _> = parse_percent(format).collect();
-            let error = parts.map(|parts| format!("{parts:?}"));
+            let error = parse_percent(format).last().and_then(mistake_of);
+            let error = error.map_or_else(|| Ok("no mistake".to_owned()), Err);
             assert_eq!(show(error), expected, "{format:?}");
         }
     }
