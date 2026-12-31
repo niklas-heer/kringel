@@ -633,6 +633,7 @@ pub enum Raised { Error { kind: ErrorKind, message: String }, Stopped }   // ste
 **Rules:**
 - `**`, `<<` and `*` check the size of the result first. Above 2^33 bits they raise `MemoryError` without computing. Powers of large integers call `check_stop` between steps.
 - `10**400 / 10**400` is `1.0`. A quotient that does not fit into a float raises `OverflowError`.
+- `2 ** -1` and other missing results say "a float result is not supported yet" until they work, and `bytes % x` says that it is not supported yet.
 - `format(True, '')` is `'True'`, but `format(True, '>6')` is `'     1'`.
 - The method list of `float` names its operators, so that `F(1.0) + 1` and `I(2) * 1.5` work for subclasses of `float` and `int`.
 
@@ -653,6 +654,7 @@ pub enum Raised { Error { kind: ErrorKind, message: String }, Stopped }   // ste
 - A cache entry belongs to one instruction and holds the shape, the class epoch and the result: a position in the instance, a function from the class, or a change from one shape to the next. It never holds class data that is not a function. Exact built-in types have shapes too, so `items.append` is cached.
 - The class epoch is a `u64` for the engine. It changes when a class attribute is added or removed, or when the old or the new value is a Python or built-in function or has `__get__`, `__set__` or `__delete__`. So `Counter.total += 1` keeps all caches.
 - The collector does not look at caches. An entry with an old epoch is never used.
+- A cache lies in `Site`, inside the code that the main loop reads through a shared reference, so its fields are `Cell`s.
 
 **Rules for behaviour:**
 - `type.__new__` takes `__classcell__` out of the namespace and fills it, then calls `__set_name__` in order, then `__init_subclass__`. If a metaclass drops `__classcell__`, `MakeClass` raises `RuntimeError`.
@@ -662,6 +664,9 @@ pub enum Raised { Error { kind: ErrorKind, message: String }, Stopped }   // ste
 - `__slots__` may be one string and may contain `__dict__`. A subclass without `__slots__` has a `__dict__`. Private names in it are mangled at runtime. Two bases with slots of their own raise `TypeError: multiple bases have instance lay-out conflict`.
 - `cls.__dict__`, `x.__dict__` and `vars(x)` return a live view that rejects changes with a clear error.
 - Changing `__bases__` or `__class__` raises `NotImplementedError`.
+- `__new__` may be any descriptor, for example a `classmethod`. `class B(list): __new__ = object.__new__` works as in CPython.
+- A name in the class wins over a method of the metaclass with the same name.
+- `[].append` has the type `builtin_function_or_method`.
 
 - [ ] **Step 1: Write failing cases:** the class programs in `evidence/features.py`, the method resolution order of a diamond and of an impossible hierarchy, each descriptor kind against an instance attribute, subclasses of built-in types with only what row 4 provides, `super` in nested functions, class methods and `__init_subclass__`, a class attribute that changes after an instruction has cached it, a method that is replaced on the class, on a base class and on an instance, also after `del x.a`, and each rule above.
 - [ ] **Step 2: Implement.**
