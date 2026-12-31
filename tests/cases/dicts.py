@@ -910,3 +910,35 @@ for k in reversed(d):
     print(k)
     del d[k]
     d[k] = 1
+# ---
+# Loops inside each other over one dictionary do not disturb each other.
+for size in range(1, 13):
+    d = dict.fromkeys(range(size))
+    seen = []
+    for a in d:
+        d["x"] = 1
+        for b in d:
+            d["y"] = 1
+            del d["y"]
+        del d["x"]
+        seen.append(a)
+    print(len(d), seen)
+# ---
+# A search that adds a key, goes deeper and removes it again.
+def paths(d, depth, end):
+    if depth == 0:
+        return 1
+    n = 0
+    for k in d:
+        if k in [0, 3, 6] or k == 100 + depth + 1:
+            d[100 + depth] = 1
+            n += paths(d, depth - 1, end)
+            if end:
+                d.popitem()
+            else:
+                del d[100 + depth]
+    return n
+
+for size in [1, 4, 5, 6, 8, 12]:
+    d = dict.fromkeys(range(size))
+    print(paths(d, 4, True), paths(d, 4, False), len(d))

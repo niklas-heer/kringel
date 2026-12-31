@@ -1,6 +1,8 @@
 //! `dict`, its views, `set` and `frozenset`, where a program cannot see enough. The rules of
 //! Python are in `tests/cases/dicts.py` and `tests/cases/sets.py`.
 
+use std::cell::RefCell;
+
 use super::*;
 use crate::heap::{Dict, IteratorState, Set};
 use crate::types::{Comparison, Operator, dict, set};
@@ -519,4 +521,390 @@ fn a_new_size_is_still_the_first_error() {
 #[test]
 fn the_state_of_an_iterator_stays_small() {
     assert_eq!(size_of::<IteratorState>(), 32);
+}
+
+/// How [`backtrack`] adds and removes a key.
+#[derive(Clone, Copy, Debug)]
+enum Kind {
+    Set,
+    Dict,
+    Items,
+    PopItem,
+}
+
+/// Adds a key, calls itself and removes the key again, for some of the keys. This is how a
+/// program looks for a path.
+fn backtrack(vm: &mut Vm, kind: Kind, object: Value, depth: i64) -> i64 {
+    if depth == 0 {
+        return 1;
+    }
+    let iterable = match kind {
+        Kind::Set | Kind::Dict => object,
+        Kind::Items | Kind::PopItem => call_method(vm, object, "items", &[]),
+    };
+    let iterator = vm.iter(iterable).unwrap();
+    let size = i64::try_from(vm.len(object).unwrap()).unwrap();
+    let key = int(depth.strict_add(1000));
+    let mut paths = 0_i64;
+    for step in 0..size {
+        assert!(vm.next(iterator).unwrap().is_some());
+        if ![0, size / 2, size.strict_sub(1)].contains(&step) {
+            continue;
+        }
+        match kind {
+            Kind::Set => set::add(vm, object, key).unwrap(),
+            _ => dict::set_item(vm, object, key, key).unwrap(),
+        }
+        paths = paths.strict_add(backtrack(vm, kind, object, depth.strict_sub(1)));
+        match kind {
+            Kind::Set => drop(call_method(vm, object, "remove", &[key])),
+            Kind::PopItem => drop(call_method(vm, object, "popitem", &[])),
+            Kind::Dict | Kind::Items => dict::delete_item(vm, object, key).unwrap(),
+        }
+    }
+    assert_eq!(vm.next(iterator).unwrap(), None);
+    paths
+}
+
+#[test]
+fn loops_inside_each_other_do_not_disturb_each_other() {
+    let (mut vm, _) = new_vm(false);
+    for kind in [Kind::Set, Kind::Dict, Kind::Items, Kind::PopItem] {
+        for size in 1..=size(20, 7) {
+            for depth in [2, 3, if cfg!(miri) { 3 } else { 6 }] {
+                let paths = vm.without_collection(|vm| {
+                    let object = match kind {
+                        Kind::Set => set_of(vm, 0..size),
+                        _ => dict_of(vm, 0..size),
+                    };
+                    backtrack(vm, kind, object, depth)
+                });
+                assert!(paths > 0, "{kind:?} with {size} keys");
+            }
+        }
+    }
+}
+
+type Change = Box<dyn FnOnce(&mut Vm)>;
+
+thread_local! {
+    /// The code that the `__eq__` or `__repr__` of an [`items`] object runs once, after some
+    /// other calls.
+    static CHANGE: RefCell<Option<(usize, Change)>> = const { RefCell::new(None) };
+}
+
+fn run_change(vm: &mut Vm) {
+    let change = CHANGE.with_borrow_mut(|waiting| match waiting {
+        Some((0, _)) => waiting.take(),
+        Some((left, _)) => {
+            *left = left.strict_sub(1);
+            None
+        }
+        None => None,
+    });
+    if let Some((_, change)) = change {
+        change(vm);
+    }
+}
+
+/// Creates different objects with the same hash.
+fn items(vm: &mut Vm, count: usize) -> Vec<Value> {
+    let equal = native!("__eq__", ANY, |vm, _| {
+        run_change(vm);
+        Ok(Value::FALSE)
+    });
+    let hash = native!("__hash__", ANY, |_, _| Ok(int(1)));
+    let repr = native!("__repr__", ANY, |vm, args| {
+        run_change(vm);
+        // Every object has another text.
+        vm.heap.alloc_str(&format!("{:?}", args.receiver(vm)))
+    });
+    let methods = [
+        ("__eq__", method(vm, equal)),
+        ("__hash__", method(vm, hash)),
+        ("__repr__", method(vm, repr)),
+    ];
+    let class = class(vm, "Item", TypeId::OBJECT, &methods);
+    (0..count).map(|_| instance(vm, class)).collect()
+}
+
+/// Changes a `dict` or a `set` in one of several ways, so that it has the same items in the
+/// end, perhaps in another order.
+fn shuffle(vm: &mut Vm, owner: Value, way: usize, new: &[Value]) {
+    let is_set = vm.type_of(owner) == TypeId::SET;
+    let present = vm.list_from(owner).unwrap();
+    let present: Vec<Value> = vm.object::<List>(present).unwrap().items.clone();
+    let add = |vm: &mut Vm, key: Value| {
+        if is_set {
+            set::add(vm, owner, key).unwrap();
+        } else {
+            dict::set_item(vm, owner, key, int(1)).unwrap();
+        }
+    };
+    let remove = |vm: &mut Vm, key: Value| {
+        call_method(vm, owner, if is_set { "remove" } else { "pop" }, &[key]);
+    };
+    let (Some(&first), Some(&last)) = (present.first(), present.last()) else {
+        return;
+    };
+    match way {
+        0 | 1 => {
+            let key = [first, last][way];
+            remove(vm, key);
+            add(vm, key);
+        }
+        2 => present.iter().for_each(|&key| {
+            remove(vm, key);
+            add(vm, key);
+        }),
+        3 => (0..12).for_each(|_| {
+            add(vm, new[0]);
+            remove(vm, new[0]);
+        }),
+        4 => {
+            call_method(vm, owner, "clear", &[]);
+            for key in present {
+                add(vm, key);
+            }
+        }
+        5 => {
+            let name = if is_set { "pop" } else { "popitem" };
+            call_method(vm, owner, name, &[]);
+            add(vm, last);
+        }
+        _ => {
+            for &key in new {
+                add(vm, key);
+            }
+            for &key in new {
+                remove(vm, key);
+            }
+        }
+    }
+}
+
+/// The result of an operation as text. The items of a table come in a fixed order.
+fn describe(vm: &mut Vm, result: Value, all: &[Value]) -> String {
+    let place = |key: Value| all.iter().position(|&item| item == key);
+    let mut places = Vec::new();
+    if let Some(set) = vm.heap.get::<Set>(result) {
+        set.table.for_each_live(|key, ()| places.push(place(key)));
+    } else if let Some(dict) = vm.heap.get::<Dict>(result) {
+        dict.table.for_each_live(|key, _| places.push(place(key)));
+    } else {
+        return show(vm, Ok(result));
+    }
+    places.sort_unstable();
+    format!("{places:?}")
+}
+
+/// An operation with two sets or two dictionaries.
+type Operation = fn(&mut Vm, Value, Value) -> Result<Value, Raised>;
+
+/// Runs an operation. The left operand has `count` items, and the right one shares one of
+/// them. `change` says after how many calls of `__eq__` which operand changes, and how.
+fn run_operation(
+    vm: &mut Vm,
+    operation: Operation,
+    is_set: bool,
+    count: usize,
+    change: Option<(usize, bool, usize)>,
+) -> Result<String, String> {
+    vm.without_collection(|vm| {
+        let all = items(vm, count.strict_add(6));
+        let new = all[count.strict_add(1)..].to_vec();
+        let make = |vm: &mut Vm, items: &[Value]| {
+            let owner = if is_set { set::new(vm) } else { dict::new(vm) };
+            for &item in items {
+                if is_set {
+                    set::add(vm, owner, item).unwrap();
+                } else {
+                    dict::set_item(vm, owner, item, int(1)).unwrap();
+                }
+            }
+            owner
+        };
+        let (left, right) = (
+            make(vm, &all[..count]),
+            make(vm, &[all[count / 2], all[count]]),
+        );
+        if let Some((calls, is_left, way)) = change {
+            let owner = if is_left { left } else { right };
+            let change: Change = Box::new(move |vm| shuffle(vm, owner, way, &new));
+            CHANGE.set(Some((calls, change)));
+        }
+        let result = operation(vm, left, right);
+        CHANGE.set(None);
+        match result {
+            Ok(result) => Ok(describe(vm, result, &all)),
+            raised => Err(show(vm, raised)),
+        }
+    })
+}
+
+fn operator<const OP: usize, const IN_PLACE: bool>(
+    vm: &mut Vm,
+    left: Value,
+    right: Value,
+) -> Result<Value, Raised> {
+    let op = [Operator::And, Operator::Or, Operator::Sub, Operator::Xor][OP];
+    if IN_PLACE {
+        vm.in_place(op, left, right)
+    } else {
+        vm.binary(op, left, right)
+    }
+}
+
+/// An operator of two views, for example of `left.keys()` and `right.keys()`.
+fn view_operator<const OP: usize, const ITEMS: bool>(
+    vm: &mut Vm,
+    left: Value,
+    right: Value,
+) -> Result<Value, Raised> {
+    let name = if ITEMS { "items" } else { "keys" };
+    let (left, right) = (
+        call_method(vm, left, name, &[]),
+        call_method(vm, right, name, &[]),
+    );
+    let result = operator::<OP, false>(vm, left, right)?;
+    // The pairs are new, so only their number can be compared.
+    vm.len(result)
+        .map(|count| int(i64::try_from(count).unwrap()))
+}
+
+fn method_of<const NAME: usize>(vm: &mut Vm, left: Value, right: Value) -> Result<Value, Raised> {
+    let names = [
+        "issubset",
+        "issuperset",
+        "isdisjoint",
+        "update",
+        "symmetric_difference_update",
+    ];
+    let name = vm.intern(names[NAME]);
+    let method = vm.get_attr(left, name)?;
+    let result = vm.call(method, &[right])?;
+    Ok(if result == Value::NONE { left } else { result })
+}
+
+fn swapped<const OP: usize>(vm: &mut Vm, left: Value, right: Value) -> Result<Value, Raised> {
+    operator::<OP, true>(vm, right, left)
+}
+
+fn equals_copy(vm: &mut Vm, left: Value, _: Value) -> Result<Value, Raised> {
+    // The keys come in another order, so the search compares some of them.
+    let items = vm.list_from(left)?;
+    let copy = dict::new(vm);
+    for &key in vm.object::<List>(items)?.items.clone().iter().rev() {
+        dict::set_item(vm, copy, key, int(1))?;
+    }
+    vm.equal(left, copy).map(Value::bool)
+}
+
+/// Code that changes an operand must not make an operation lose or repeat an item. The
+/// operation gives the same result as without the change, or it raises an error.
+#[test]
+fn operands_that_change_never_give_a_wrong_result() {
+    let set_operations: [Operation; 16] = [
+        operator::<0, false>,
+        operator::<1, false>,
+        operator::<2, false>,
+        operator::<3, false>,
+        operator::<0, true>,
+        operator::<1, true>,
+        operator::<2, true>,
+        operator::<3, true>,
+        swapped::<1>,
+        swapped::<2>,
+        swapped::<3>,
+        method_of::<0>,
+        method_of::<1>,
+        method_of::<2>,
+        method_of::<3>,
+        method_of::<4>,
+    ];
+    let dict_operations: [Operation; 10] = [
+        operator::<1, false>,
+        operator::<1, true>,
+        swapped::<1>,
+        equals_copy,
+        view_operator::<0, false>,
+        view_operator::<1, false>,
+        view_operator::<2, false>,
+        view_operator::<3, false>,
+        view_operator::<3, true>,
+        method_of::<3>,
+    ];
+    let (mut vm, _) = new_vm(false);
+    let vm = &mut vm;
+    let (mut errors, mut right) = (0, 0);
+    let counts: &[usize] = if cfg!(miri) {
+        &[8]
+    } else {
+        &[1, 2, 5, 7, 8, 9, 12]
+    };
+    let calls: &[usize] = if cfg!(miri) {
+        &[0, 9]
+    } else {
+        &[0, 1, 2, 3, 5, 8, 13, 21, 30, 50]
+    };
+    let set_operations = set_operations.iter().map(|&operation| (operation, true));
+    let dict_operations = dict_operations.iter().map(|&operation| (operation, false));
+    for (number, (operation, is_set)) in set_operations.chain(dict_operations).enumerate() {
+        for &count in counts {
+            let expected = run_operation(vm, operation, is_set, count, None).unwrap();
+            for &calls in calls {
+                for way in 0..7 {
+                    for is_left in [true, false] {
+                        let case = number + way + calls + usize::from(is_left) * 3;
+                        if cfg!(miri) && case % 7 != 0 {
+                            continue;
+                        }
+                        let change = Some((calls, is_left, way));
+                        match run_operation(vm, operation, is_set, count, change) {
+                            Ok(result) => {
+                                right += 1;
+                                assert_eq!(result, expected, "{number}, {count} items, {change:?}");
+                            }
+                            Err(error) => {
+                                errors += 1;
+                                let place = error.find("RuntimeError: ").zip(error.find("dur"));
+                                assert!(place.is_some(), "{error}");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert!(
+        errors > 0 && right > errors,
+        "{errors} errors, {right} right"
+    );
+}
+
+/// A key that `__repr__` adds again comes a second time, as in `CPython`, but none is lost.
+#[test]
+fn the_text_of_a_changing_dictionary_loses_nothing() {
+    let (mut vm, _) = new_vm(false);
+    let mut errors = 0;
+    for count in if cfg!(miri) { 9..=9 } else { 1..=12 } {
+        for (calls, way) in (0..count).flat_map(|calls| (0..7).map(move |way| (calls, way))) {
+            let text = |vm: &mut Vm, dict: Value, _: Value| vm.repr(dict);
+            let change = Some((calls, true, way));
+            match run_operation(&mut vm, text, false, count, change) {
+                Ok(text) => {
+                    let mut entries: Vec<&str> = text.split(", ").collect();
+                    entries.sort_unstable();
+                    entries.dedup();
+                    assert!(entries.len() >= count, "{text}, {change:?}");
+                }
+                Err(error) => {
+                    errors += 1;
+                    let expected = "RuntimeError: dictionary keys changed during iteration";
+                    assert_eq!(error, expected);
+                }
+            }
+        }
+    }
+    assert!(errors > 0);
 }

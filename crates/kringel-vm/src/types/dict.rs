@@ -193,6 +193,9 @@ pub trait Hashed: HeapType {
     /// has changed the table. `CPython` does this for sets, and not for dictionaries.
     const ADD_TRUSTS_EQUAL: bool;
 
+    /// The error of a loop over a table that has moved its entries.
+    const MOVED: &'static str;
+
     fn table(&self) -> &Table<Self::Item>;
     fn table_mut(&mut self) -> &mut Table<Self::Item>;
 }
@@ -201,6 +204,7 @@ impl Hashed for Dict {
     type Item = Value;
 
     const ADD_TRUSTS_EQUAL: bool = false;
+    const MOVED: &'static str = "dictionary keys changed during iteration";
 
     fn table(&self) -> &Table<Value> {
         &self.table
@@ -215,6 +219,7 @@ impl Hashed for Set {
     type Item = ();
 
     const ADD_TRUSTS_EQUAL: bool = true;
+    const MOVED: &'static str = "Set changed during iteration";
 
     fn table(&self) -> &Table<()> {
         &self.table
@@ -312,9 +317,15 @@ fn insert_new<T: Hashed>(
     key: Value,
     item: T::Item,
 ) -> Result<(), Raised> {
-    let added = vm.change(owner, |owner: &mut T| {
-        owner.table_mut().insert_new(hash, key, item)
-    })?;
+    let table = vm.object_mut::<T>(owner)?.table_mut();
+    let added = if table.has_room() {
+        // This is faster, because the memory stays the same.
+        table.insert_new(hash, key, item)
+    } else {
+        vm.change(owner, |owner: &mut T| {
+            owner.table_mut().insert_new(hash, key, item)
+        })?
+    };
     added.map_err(|_| Raised::memory_error())
 }
 
@@ -334,7 +345,7 @@ pub fn remove_entry<T: Hashed>(
 
 /// Returns the entry at `index`, or the next one after a gap.
 ///
-/// Read each entry with this, because the code between two entries can change the table.
+/// If Python code can run between two entries, use a [`Walk`].
 pub fn next_entry<T: Hashed>(
     vm: &Vm,
     owner: Value,
@@ -359,10 +370,65 @@ pub struct Entry<V> {
     pub next: usize,
 }
 
+/// Goes through a table by index while Python code can change it.
+///
+/// It sees every entry, also a new one, because that comes last. If the table has moved
+/// entries that it has seen, it could miss others. Then it ends with an error.
+pub struct Walk {
+    owner: Value,
+    index: usize,
+    /// [`Table::watch`] at the last entry.
+    moves: u32,
+}
+
+impl Walk {
+    pub fn new<T: Hashed>(vm: &mut Vm, owner: Value) -> Result<Self, Raised> {
+        let moves = vm.object_mut::<T>(owner)?.table_mut().watch();
+        let index = 0;
+        Ok(Self {
+            owner,
+            index,
+            moves,
+        })
+    }
+
+    #[inline]
+    pub fn next<T: Hashed>(&mut self, vm: &mut Vm) -> Result<Option<Entry<T::Item>>, Raised> {
+        let table = vm.object::<T>(self.owner)?.table();
+        if table.moves() != self.moves {
+            self.check_moves::<T>(vm)?;
+            return self.next::<T>(vm);
+        }
+        let Some((index, hash, key, item)) = table.next_entry(self.index) else {
+            return Ok(None);
+        };
+        let next = index.saturating_add(1);
+        self.index = next;
+        vm.check_stop()?;
+        Ok(Some(Entry {
+            hash,
+            key,
+            item,
+            next,
+        }))
+    }
+
+    #[cold]
+    fn check_moves<T: Hashed>(&mut self, vm: &mut Vm) -> Result<(), Raised> {
+        let table = vm.object_mut::<T>(self.owner)?.table_mut();
+        if table.has_moved(self.index, self.moves) {
+            return Err(changed(T::MOVED));
+        }
+        self.moves = table.watch();
+        Ok(())
+    }
+}
+
 /// What [`each_entry`] calls with each entry. It returns whether to go on.
 type Visit<'a, V> = dyn FnMut(&mut Vm, &Entry<V>) -> Result<bool, Raised> + 'a;
 
-/// Calls `visit` with each entry, until it returns `false`. `visit` can change the table.
+/// Calls `visit` with each entry, until it returns `false`. `visit` can change the table, as
+/// for a [`Walk`]. If it removes an entry and adds it again, it gets the entry a second time.
 ///
 /// No collection can happen between two entries, so `visit` can use values that only Rust
 /// variables hold.
@@ -371,13 +437,34 @@ pub fn each_entry<T: Hashed>(
     owner: Value,
     visit: &mut Visit<'_, T::Item>,
 ) -> Result<(), Raised> {
-    let mut index = 0;
-    while let Some(entry) = next_entry::<T>(vm, owner, index)? {
-        index = entry.next;
-        vm.check_stop()?;
+    let mut walk = Walk::new::<T>(vm, owner)?;
+    while let Some(entry) = walk.next::<T>(vm)? {
         if !visit(vm, &entry)? {
             break;
         }
+    }
+    Ok(())
+}
+
+/// What [`each_entry_once`] calls with each entry.
+type VisitOnce<'a, V> = dyn FnMut(&mut Vm, &Entry<V>) -> Result<(), Raised> + 'a;
+
+/// Like [`each_entry`], but never gets an entry twice. If it could, it raises the error of
+/// the type. This is for operations where a second time would undo the first one.
+pub fn each_entry_once<T: Hashed>(
+    vm: &mut Vm,
+    owner: Value,
+    visit: &mut VisitOnce<'_, T::Item>,
+) -> Result<(), Raised> {
+    let mut walk = Walk::new::<T>(vm, owner)?;
+    let moves = walk.moves;
+    let end = vm.object::<T>(owner)?.table().end();
+    while let Some(entry) = walk.next::<T>(vm)? {
+        // After a move, new entries look like old ones.
+        if walk.moves != moves || entry.next > end {
+            return Err(changed(T::MOVED));
+        }
+        visit(vm, &entry)?;
     }
     Ok(())
 }
@@ -562,11 +649,9 @@ fn merge_dict<const UNIQUE: bool>(
         vm.change(dict, |dict: &mut Dict| dict.table.replace(copy))?;
         return Ok(None);
     }
-    let mut before = progress(table);
-    let mut index = 0;
-    while let Some(entry) = next_entry::<Dict>(vm, other, index)? {
-        index = entry.next;
-        vm.check_stop()?;
+    let mut walk = Walk::new::<Dict>(vm, other)?;
+    let mut before = progress(&vm.object::<Dict>(other)?.table);
+    while let Some(entry) = walk.next::<Dict>(vm)? {
         if !merge_entry::<UNIQUE>(vm, dict, entry.hash, entry.key, entry.item)? {
             return Ok(Some(entry.key));
         }
@@ -574,7 +659,8 @@ fn merge_dict<const UNIQUE: bool>(
         // accepts that an entry was removed, but only if nothing else has happened.
         let now = progress(&vm.object::<Dict>(other)?.table);
         let ((end, len, version), (old_end, old_len, old_version)) = (now, before);
-        if end != old_end || (version != old_version && len >= old_len) {
+        let has_moved = vm.object::<Dict>(other)?.table.moves() != walk.moves;
+        if has_moved || end != old_end || (version != old_version && len >= old_len) {
             return Err(changed("dict mutated during update"));
         }
         before = now;
@@ -749,10 +835,8 @@ fn is_equal(vm: &mut Vm, left: Value, right: Value) -> Result<bool, Raised> {
     if len(vm, left)? != len(vm, right)? {
         return Ok(false);
     }
-    let mut index = 0;
-    while let Some(entry) = next_entry::<Dict>(vm, left, index)? {
-        index = entry.next;
-        vm.check_stop()?;
+    let mut walk = Walk::new::<Dict>(vm, left)?;
+    while let Some(entry) = walk.next::<Dict>(vm)? {
         let Some(other) = find::<Dict>(vm, right, entry.hash, entry.key)? else {
             return Ok(false);
         };
@@ -872,21 +956,20 @@ fn different_items(vm: &mut Vm, left: Value, right: Value) -> Result<Value, Rais
     let result = set::new(vm);
     let add_pair = |vm: &mut Vm, entry: &Entry<Value>| {
         let pair = vm.heap.alloc_tuple(&[entry.key, entry.item])?;
-        set::add(vm, result, pair)?;
-        Ok(true)
+        set::add(vm, result, pair)
     };
-    each_entry::<Dict>(vm, right, &mut |vm, entry| {
+    each_entry_once::<Dict>(vm, right, &mut |vm, entry| {
         if let Some(index) = find::<Dict>(vm, rest, entry.hash, entry.key)?
             && let Some((_, _, value)) = vm.object::<Dict>(rest)?.table.entry(index)
             && vm.equal(value, entry.item)?
         {
             // No program knows `rest`, so the index is still right.
             vm.object_mut::<Dict>(rest)?.table.remove(index);
-            return Ok(true);
+            return Ok(());
         }
         add_pair(vm, entry)
     })?;
-    each_entry::<Dict>(vm, rest, &mut |vm, entry| add_pair(vm, entry))?;
+    each_entry_once::<Dict>(vm, rest, &mut |vm, entry| add_pair(vm, entry))?;
     Ok(result)
 }
 
@@ -994,13 +1077,13 @@ pub fn write_repr(vm: &mut Vm, text: &mut TextBuilder, dict: Value) -> Result<()
 
 fn write_entries(vm: &mut Vm, text: &mut TextBuilder, dict: Value) -> Result<(), Raised> {
     text.push(vm, "{")?;
-    let mut index = 0;
-    while let Some(entry) = next_entry::<Dict>(vm, dict, index)? {
-        if index > 0 {
+    let mut walk = Walk::new::<Dict>(vm, dict)?;
+    let mut is_first = true;
+    while let Some(entry) = walk.next::<Dict>(vm)? {
+        if !is_first {
             text.push(vm, ", ")?;
         }
-        index = entry.next;
-        vm.check_stop()?;
+        is_first = false;
         text.push_repr(vm, entry.key)?;
         text.push(vm, ": ")?;
         text.push_repr(vm, entry.item)?;
@@ -1081,8 +1164,6 @@ fn write_view_items(vm: &mut Vm, text: &mut TextBuilder, view: Value) -> Result<
     text.push(vm, ")")
 }
 
-const KEYS_CHANGED: &str = "dictionary keys changed during iteration";
-
 /// The next item of an iterator over a dictionary or a view, or `None` at the end.
 ///
 /// A new size is always an error. A loop may replace an entry, but then the table can move
@@ -1105,7 +1186,7 @@ pub fn step(vm: &mut Vm, iterator: Value) -> Result<Option<Value>, Raised> {
         return Err(size_changed(vm, iterator));
     }
     if table.moves() != moves {
-        check_moves::<Dict>(vm, iterator, dict, index, moves, KEYS_CHANGED)?;
+        check_moves::<Dict>(vm, iterator, dict, index, moves)?;
         return step(vm, iterator);
     }
     let Some((found, _, key, value)) = table.next_entry(to_usize(index)) else {
@@ -1113,7 +1194,7 @@ pub fn step(vm: &mut Vm, iterator: Value) -> Result<Option<Value>, Raised> {
     };
     let Some(still_expected) = remaining.checked_sub(1) else {
         iterators::end(vm, iterator)?;
-        return Err(changed(KEYS_CHANGED));
+        return Err(changed(Dict::MOVED));
     };
     let next = to_u32(found)?.saturating_add(1);
     // Writing only what changes is faster than a new state.
@@ -1137,13 +1218,12 @@ pub fn check_moves<T: Hashed>(
     owner: Value,
     index: u32,
     since: u32,
-    message: &str,
 ) -> Result<(), Raised> {
     let table = vm.object_mut::<T>(owner)?.table_mut();
     let now = table.watch();
     if table.has_moved(to_usize(index), since) {
         iterators::end(vm, iterator)?;
-        return Err(changed(message));
+        return Err(changed(T::MOVED));
     }
     if let IteratorState::Dict { moves, .. }
     | IteratorState::DictReversed { moves, .. }
@@ -1185,7 +1265,7 @@ fn step_back(vm: &mut Vm, iterator: Value) -> Result<Option<Value>, Raised> {
         return Err(size_changed(vm, iterator));
     }
     if table.moves() != moves {
-        check_moves::<Dict>(vm, iterator, dict, index, moves, KEYS_CHANGED)?;
+        check_moves::<Dict>(vm, iterator, dict, index, moves)?;
         return step_back(vm, iterator);
     }
     let previous = table.previous_index(to_usize(index));

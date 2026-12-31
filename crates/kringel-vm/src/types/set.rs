@@ -7,7 +7,8 @@ use crate::heap::{Dict, IteratorObject, IteratorState, Set, TypeId};
 use crate::native::{Args, NativeSpec, Parameters};
 use crate::table::Table;
 use crate::types::dict::{
-    self, check_moves, each_entry, each_item, find, insert_entry, next_entry, remove_entry,
+    self, check_moves, each_entry, each_entry_once, each_item, find, insert_entry, next_entry,
+    remove_entry,
 };
 use crate::types::iterators::{SIZE_CHANGED, to_u32, to_usize};
 use crate::types::str::{TextBuilder, repr_with};
@@ -313,7 +314,7 @@ pub fn toggle_all(vm: &mut Vm, set: Value, iterable: Value) -> Result<(), Raised
         return clear(vm, set);
     }
     if vm.type_of(iterable) == TypeId::DICT {
-        return each_entry::<Dict>(vm, iterable, &mut |vm, entry| {
+        return each_entry_once::<Dict>(vm, iterable, &mut |vm, entry| {
             toggle(vm, set, entry.hash, entry.key)
         });
     }
@@ -325,17 +326,17 @@ pub fn toggle_all(vm: &mut Vm, set: Value, iterable: Value) -> Result<(), Raised
         vm.with_roots(&[other], |vm| update(vm, other, iterable))?;
         other
     };
-    each_entry::<Set>(vm, other, &mut |vm, entry| {
+    each_entry_once::<Set>(vm, other, &mut |vm, entry| {
         toggle(vm, set, entry.hash, entry.key)
     })
 }
 
-/// Always returns `true`, so that [`each_entry`] goes on.
-fn toggle(vm: &mut Vm, set: Value, hash: i64, item: Value) -> Result<bool, Raised> {
+/// Removes an item that is there, and adds one that is not.
+fn toggle(vm: &mut Vm, set: Value, hash: i64, item: Value) -> Result<(), Raised> {
     if remove_entry::<Set>(vm, set, hash, item)?.is_none() {
         insert_entry::<Set>(vm, set, hash, item, ())?;
     }
-    Ok(true)
+    Ok(())
 }
 
 /// Whether this is a `set`, a `frozenset` or a subclass.
@@ -751,8 +752,7 @@ pub fn step(vm: &mut Vm, iterator: Value) -> Result<Option<Value>, Raised> {
         return iterators::end(vm, iterator);
     };
     if table.moves() != moves {
-        let message = "Set changed during iteration";
-        check_moves::<Set>(vm, iterator, set, index, moves, message)?;
+        check_moves::<Set>(vm, iterator, set, index, moves)?;
         return step(vm, iterator);
     }
     let Some(entry) = next_entry::<Set>(vm, set, to_usize(index))? else {

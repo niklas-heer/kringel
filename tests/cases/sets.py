@@ -565,3 +565,19 @@ for size in [1, 5, 7, 8, 9, 10, 20]:
         s.add("new")
         s.discard("new")
     print(sorted(seen), len(s))
+# ---
+# Loops inside each other over one set do not disturb each other.
+def paths(s, depth):
+    if depth == 0:
+        return 1
+    n = 0
+    for k in s:
+        if k in [0, 3, 6]:
+            s.add(100 + depth)
+            n += paths(s, depth - 1)
+            s.remove(100 + depth)
+    return n
+
+for size in [1, 4, 5, 6, 8, 12]:
+    s = set(range(size))
+    print(paths(s, 4), sorted(s))

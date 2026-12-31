@@ -6,8 +6,9 @@
 //! faster there and saves memory.
 //!
 //! A removed entry stays in the list as a gap, so the other entries keep their
-//! indexes. Gaps go away when the table needs room. Those at the end also go away when
-//! [`pop_last`](Table::pop_last) takes the last entry.
+//! indexes. Gaps go away when the table needs room. Only the entry at the very end leaves
+//! no gap. A loop that remembers an index finds out with [`has_moved`](Table::has_moved)
+//! whether it can go on.
 
 #![allow(
     clippy::arithmetic_side_effects,
@@ -28,9 +29,9 @@ const EMPTY: u32 = u32::MAX;
 /// Marks a slot whose entry was removed. A search goes on.
 const REMOVED: u32 = u32::MAX - 1;
 
-/// Set in [`Table::first_moved`] if a loop has read [`Table::watch`] since the last move.
-/// No index is that large.
-const WATCHED: u32 = 1 << 31;
+/// The lowest bit of [`Table::moves`]. It is set if a loop has started or gone on since the
+/// last move.
+const WATCHED: u32 = 1;
 
 /// One object is at most 4 GiB. An entry has at least 16 bytes, so an index is
 /// always far below [`REMOVED`].
@@ -54,12 +55,10 @@ pub struct Table<V> {
     /// be rebuilt. A small table has no slots, and this is never 0 there.
     free_slots: u32,
     version: u32,
-    /// How often entries have moved.
+    /// Two for each move that a loop can notice, and [`WATCHED`].
     moves: u32,
-    /// No entry before this index has moved in the moves from number `calm_since` on. The
-    /// highest bit is [`WATCHED`].
-    first_moved: u32,
-    calm_since: u32,
+    /// `None` if no loop was running at any move.
+    history: Option<Box<History>>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -73,6 +72,43 @@ struct Entry<V> {
 impl<V> Entry<V> {
     fn is_live(&self) -> bool {
         self.key != Value::UNSET
+    }
+}
+
+/// The first index that has moved since any time in the past.
+///
+/// Both numbers of a move are larger than those of the move before it in the list. So the
+/// first move after some time has the smallest index of all moves since then. A move with a
+/// smaller index replaces those at the end of the list.
+#[derive(Debug, Default)]
+struct History(Vec<Move>);
+
+#[derive(Debug, Clone, Copy)]
+struct Move {
+    /// [`Table::moves`] just after it.
+    number: u32,
+    /// The entries before this index stayed in their places.
+    first: u32,
+}
+
+impl History {
+    fn add(&mut self, new: Move) {
+        while self.0.last().is_some_and(|last| last.first >= new.first) {
+            self.0.pop();
+        }
+        if self.0.try_reserve(1).is_ok() {
+            self.0.push(new);
+        } else if let Some(oldest) = self.0.first_mut() {
+            // Without memory, one move stands for all. That can only cause an error too many.
+            oldest.number = new.number;
+            self.0.truncate(1);
+        }
+    }
+
+    /// Returns the smallest index of all moves after `since`.
+    fn first_since(&self, since: u32) -> usize {
+        let index = self.0.partition_point(|old| old.number <= since);
+        self.0.get(index).map_or(0, |old| old.first as usize)
     }
 }
 
@@ -149,8 +185,7 @@ impl<V> Table<V> {
             free_slots: SMALL as u32,
             version: 0,
             moves: 0,
-            first_moved: 0,
-            calm_since: 0,
+            history: None,
         }
     }
 }
@@ -210,6 +245,13 @@ impl<V: Copy> Table<V> {
         }
     }
 
+    /// Whether one more entry fits. Adding it then changes neither the memory of the table nor
+    /// the place of another entry.
+    #[inline]
+    pub const fn has_room(&self) -> bool {
+        self.entries.len() < self.entries.capacity() && self.free_slots > 0
+    }
+
     /// Adds an entry at the end. The caller knows that no equal key is there.
     ///
     /// # Errors
@@ -218,7 +260,7 @@ impl<V: Copy> Table<V> {
     #[inline]
     pub fn insert_new(&mut self, hash: i64, key: Value, value: V) -> Result<(), TryReserveError> {
         debug_assert!(key != Value::UNSET, "this key marks a gap");
-        if self.entries.len() == self.entries.capacity() || self.free_slots == 0 {
+        if !self.has_room() {
             self.grow(1)?;
         }
         if let Some(positions) = &mut self.positions {
@@ -251,8 +293,9 @@ impl<V: Copy> Table<V> {
 
     /// Removes an entry and returns its key and value. Other entries do not move.
     ///
-    /// This leaves a gap, also at the end. So an entry that is added later always has a
-    /// larger index, and a loop over the table still reaches it, as in `CPython`.
+    /// This leaves a gap, except for the entry at the very end. So a key that comes and goes
+    /// leaves nothing behind, and loops inside each other can do this at any depth. The next
+    /// new entry gets the same index, so this counts as a move for a loop that is past it.
     pub fn remove(&mut self, index: usize) -> Option<(Value, V)> {
         let entry = self
             .entries
@@ -266,19 +309,24 @@ impl<V: Copy> Table<V> {
         }
         self.live -= 1;
         self.changed();
+        if index + 1 == self.entries.len() {
+            self.entries.pop();
+            self.moved(index);
+        }
         Some(removed)
     }
 
     /// Removes the last entry and returns its key and value.
     ///
-    /// It also drops the gaps at the end. Otherwise, emptying a table with this would
-    /// search through more and more gaps. The next new entry gets the index of the removed
-    /// one, so this counts as a move for a loop that is past it.
+    /// It also drops the gaps after it. Otherwise, emptying a table with this could search
+    /// through more and more gaps.
     pub fn pop_last(&mut self) -> Option<(Value, V)> {
         let last = self.last_index()?;
         let removed = self.remove(last);
-        self.entries.truncate(last);
-        self.moved(last);
+        if self.entries.len() > last {
+            self.entries.truncate(last);
+            self.moved(last);
+        }
         removed
     }
 
@@ -341,7 +389,7 @@ impl<V: Copy> Table<V> {
         self.version
     }
 
-    /// Returns how often entries have moved.
+    /// Returns a number that changes when entries move and a loop can notice it.
     ///
     /// They move when the table drops gaps or gets other entries. Growing without a gap
     /// moves nothing.
@@ -352,7 +400,7 @@ impl<V: Copy> Table<V> {
     /// Returns [`moves`](Self::moves) for a loop that remembers an index from now on. If the
     /// number changes, the loop asks [`has_moved`](Self::has_moved) and calls this again.
     pub const fn watch(&mut self) -> u32 {
-        self.first_moved |= WATCHED;
+        self.moves |= WATCHED;
         self.moves
     }
 
@@ -361,28 +409,44 @@ impl<V: Copy> Table<V> {
     ///
     /// Entries before the first dropped gap stay where they are. That matters for a loop
     /// that adds a key and removes it again in every step: only the gaps at the end go.
-    /// The table remembers one such index for all loops. So with several loops at once, the
-    /// answer can rarely be true for one that is still right.
-    pub const fn has_moved(&self, index: usize, since: u32) -> bool {
-        let count = self.moves.wrapping_sub(since);
-        let calm = self.moves.wrapping_sub(self.calm_since);
-        count > 0 && (count - 1 > calm || index > (self.first_moved & !WATCHED) as usize)
+    pub fn has_moved(&self, index: usize, since: u32) -> bool {
+        if self.moves == since {
+            return false;
+        }
+        let history = self.history.as_ref();
+        let first = history.map_or(0, |history| history.first_since(since));
+        // An entry between the two has moved to this place, or it is new.
+        first < index && self.next_index(first).is_some_and(|found| found < index)
     }
 
     /// Notes that the entries from `first` on are not where they were.
-    const fn moved(&mut self, first: usize) {
-        self.moves = self.moves.wrapping_add(1);
-        let is_watched = self.first_moved & WATCHED > 0;
-        self.first_moved &= !WATCHED;
+    fn moved(&mut self, first: usize) {
         let first = first as u32;
-        if first < self.first_moved {
-            self.first_moved = first;
-        } else if first > self.first_moved && is_watched {
-            // The older moves reached further down. A loop from before them must not trust
-            // the new index, but the loop that watches now does not know them.
-            self.first_moved = first;
-            self.calm_since = self.moves;
+        if self.moves & WATCHED == 0 {
+            // Every loop has missed the last move too. So only a smaller index is news.
+            if let Some(history) = &mut self.history
+                && history.0.last().is_some_and(|last| first < last.first)
+            {
+                let number = self.moves;
+                history.add(Move { number, first });
+            }
+            return;
         }
+        self.moves = self.moves.wrapping_add(1);
+        let number = self.moves;
+        if number == 0 {
+            // The numbers start again. For a loop from before, everything has moved.
+            self.history = None;
+        }
+        let history = self.history.get_or_insert_with(|| {
+            // An older move is only missing here if there was no memory for it.
+            let first = 0;
+            let number = number.saturating_sub(2);
+            let mut history = Box::<History>::default();
+            history.add(Move { number, first });
+            history
+        });
+        history.add(Move { number, first });
     }
 
     /// Removes all entries and frees their memory.
@@ -419,7 +483,11 @@ impl<V: Copy> Table<V> {
         Ok(Self {
             entries,
             positions,
-            ..*self
+            live: self.live,
+            free_slots: self.free_slots,
+            version: self.version,
+            moves: 0,
+            history: None,
         })
     }
 
@@ -460,16 +528,18 @@ impl<V: Copy> Table<V> {
         *self = Self {
             version: self.version,
             moves: self.moves,
-            first_moved: self.first_moved,
-            calm_since: self.calm_since,
+            history: self.history.take(),
             ..new
         };
         self.changed();
     }
 
     /// Returns how many bytes the table has allocated.
-    pub const fn owned_bytes(&self) -> usize {
-        self.entries.capacity() * size_of::<Entry<V>>() + self.slots() * size_of::<u32>()
+    pub fn owned_bytes(&self) -> usize {
+        let history = self.history.as_ref().map_or(0, |history| {
+            size_of::<History>() + history.0.capacity() * size_of::<Move>()
+        });
+        self.entries.capacity() * size_of::<Entry<V>>() + self.slots() * size_of::<u32>() + history
     }
 
     /// Returns the number of positions, which is 0 for a small table.
@@ -978,48 +1048,173 @@ mod tests {
         for key in 0..100 {
             add(&mut table, key);
         }
+        let start = table.watch();
         table.try_reserve(1000).unwrap();
         table.remove(60);
         table.remove(40);
         // Neither growing nor a new gap moves an entry.
-        assert_eq!(table.watch(), 0);
-        assert!(!table.has_moved(100, 0));
+        assert_eq!(table.watch(), start);
+        assert!(!table.has_moved(100, start));
 
         table.rebuild(1, MAX_BYTES).unwrap();
-        assert_eq!(table.watch(), 1);
-        assert!(!table.has_moved(40, 0));
-        assert!(table.has_moved(41, 0));
-        assert!(!table.has_moved(100, 1));
+        let later = table.watch();
+        assert_ne!(later, start);
+        assert!(!table.has_moved(40, start));
+        assert!(table.has_moved(41, start));
+        assert!(!table.has_moved(100, later));
 
-        // 98 entries are left. The gap at the end concerns only a loop that is past it.
+        // 98 entries are left. A key that comes and goes concerns only a loop past it.
         for _ in 0..3 {
             add(&mut table, 200);
             table.remove(98);
-            table.rebuild(1, MAX_BYTES).unwrap();
+            table.watch();
         }
-        assert_eq!(table.watch(), 4);
-        assert!(!table.has_moved(98, 1));
-        assert!(table.has_moved(99, 1));
-        // A loop from before the first move cannot be sure any more.
-        assert!(table.has_moved(41, 0));
+        add(&mut table, 200);
+        assert!(!table.has_moved(98, later));
+        assert!(table.has_moved(99, later));
+        // Every loop has its own answer.
+        assert!(!table.has_moved(40, start));
+        assert!(table.has_moved(41, start));
 
-        assert!(table.pop_last().is_some());
-        assert!(!table.has_moved(97, 4));
-        assert!(table.has_moved(98, 4));
-        assert!(!table.has_moved(97, 1));
+        for change in [Table::clear, |table: &mut Table<i64>| {
+            let copy = table.try_compact_clone().unwrap();
+            table.replace(copy);
+        }] {
+            let since = table.watch();
+            change(&mut table);
+            add(&mut table, 1);
+            assert!(table.has_moved(1, since));
+            assert!(!table.has_moved(0, since));
+            assert!(!table.has_moved(1, table.moves()));
+        }
+    }
 
-        let since = table.watch();
-        table.replace(Table::new());
-        assert!(table.has_moved(1, since));
-        let since = table.watch();
+    /// Without a loop, a table remembers nothing. With loops, it remembers only what one of
+    /// them could ask.
+    #[test]
+    fn the_history_stays_short() {
+        let mut table = Table::new();
+        let churn = |table: &mut Table<i64>| {
+            for key in 0..1000 {
+                add(table, key);
+                if key % 3 > 0 {
+                    table.remove(table.next_index(0).unwrap());
+                    table.pop_last();
+                }
+            }
+        };
+        churn(&mut table);
+        assert!(table.history.is_none());
+        table.watch();
+        churn(&mut table);
+        let length = |table: &Table<i64>| table.history.as_ref().unwrap().0.len();
+        assert!(length(&table) <= 2);
+        for _ in 0..1000 {
+            table.watch();
+            add(&mut table, 5000);
+            table.pop_last();
+        }
+        assert!(length(&table) <= 3);
+        assert!(table.owned_bytes() > size_of::<History>());
+        table.watch();
         table.clear();
-        assert_eq!(table.moves(), since);
-        add(&mut table, 1);
-        table.remove(0);
-        table.clear();
-        assert!(table.has_moved(1, since));
+        assert_eq!(length(&table), 1);
+    }
+
+    /// The number of moves starts again at 0 one day.
+    #[test]
+    fn a_wrapped_number_means_that_everything_has_moved() {
+        let mut table = Table::new();
+        for key in 0..5 {
+            add(&mut table, key);
+        }
+        table.moves = u32::MAX - 2;
+        let since = table.watch();
+        for _ in 0..3 {
+            table.pop_last();
+            add(&mut table, 9);
+            assert!(!table.has_moved(4, table.moves()));
+            table.watch();
+        }
+        assert!(table.has_moved(4, since));
         assert!(!table.has_moved(0, since));
-        assert!(!table.has_moved(1, table.moves()));
+    }
+
+    /// Several loops remember an index at different times. For each of them, the table must
+    /// know exactly whether an entry before its index has moved or is new.
+    #[test]
+    fn every_loop_learns_exactly_what_has_moved() {
+        struct Loop {
+            index: usize,
+            since: u32,
+            /// The entries before the index. No key ever comes back.
+            seen: Vec<(usize, Value)>,
+        }
+        let before = |table: &Table<i64>, index: usize| -> Vec<(usize, Value)> {
+            (0..index)
+                .filter_map(|at| table.entry(at).map(|(_, key, _)| (at, key)))
+                .collect()
+        };
+        let mut random = 7_u64;
+        let mut random = |limit: usize| {
+            random ^= random << 13;
+            random ^= random >> 7;
+            random ^= random << 17;
+            usize::try_from(random >> 8).unwrap() % limit
+        };
+        let (mut moved, mut same) = (0, 0);
+        for round in 0..size(3_000, 20) {
+            let mut table = Table::new();
+            let mut loops: Vec<Loop> = Vec::new();
+            let mut next_key = 0;
+            let most = [6, 12, 40][random(3)];
+            for step in 0..60 {
+                let end = table.end();
+                match random(20) {
+                    0..7 if table.len() < most => {
+                        add(&mut table, next_key);
+                        next_key += 1;
+                    }
+                    0..11 if end > 0 => {
+                        table.remove(random(end));
+                    }
+                    11 | 12 => {
+                        table.pop_last();
+                    }
+                    13 if random(6) == 0 => table.clear(),
+                    13 if random(3) == 0 => {
+                        let copy = table.try_compact_clone().unwrap();
+                        table.replace(copy);
+                        // These are other entries, even if they are equal.
+                        for old in &mut loops {
+                            old.seen.clear();
+                        }
+                    }
+                    14 => table.try_reserve(random(20)).unwrap(),
+                    15..18 if loops.len() < 5 => {
+                        let index = random(end + 1);
+                        let seen = before(&table, index);
+                        let since = table.watch();
+                        loops.push(Loop { index, since, seen });
+                    }
+                    18 if !loops.is_empty() => {
+                        loops.remove(random(loops.len()));
+                    }
+                    _ => {}
+                }
+                for Loop { index, since, seen } in &loops {
+                    let now = before(&table, *index);
+                    let expected = now.iter().any(|entry| !seen.contains(entry));
+                    let answer = table.has_moved(*index, *since);
+                    assert_eq!(
+                        answer, expected,
+                        "round {round}, step {step}, index {index}"
+                    );
+                    *(if answer { &mut moved } else { &mut same }) += 1;
+                }
+            }
+        }
+        assert!(moved > size(1_000, 5) && same > size(1_000, 5));
     }
 
     #[test]
@@ -1118,25 +1313,35 @@ mod tests {
     }
 
     #[test]
-    fn a_removed_last_entry_leaves_a_gap() {
-        for count in [1, 6, 100] {
+    fn a_removed_last_entry_leaves_no_gap() {
+        for count in [2, 6, 100] {
             let mut table = Table::new();
             for key in 0..count {
                 add(&mut table, key);
             }
             let last = table.last_index().unwrap();
-            table.remove(last).unwrap();
+            let since = table.watch();
+            table.remove(last - 1).unwrap();
             assert_eq!(table.end(), last + 1);
-            // So the new entry comes after the place of the old one.
+            assert_eq!(table.moves(), since);
+            table.remove(last).unwrap();
+            // The gap before it stays.
+            assert_eq!(table.end(), last);
+            assert!(!table.has_moved(last + 1, since));
             add(&mut table, count);
-            assert_eq!(table.next_index(last), Some(last + 1));
+            assert_eq!(table.next_index(last - 1), Some(last));
+            // Only a loop that is past this place misses the new entry.
+            assert!(table.has_moved(last + 1, since));
+            assert!(!table.has_moved(last, since));
 
             // Taking an entry also drops all gaps after it.
-            assert_eq!(table.pop_last(), Some((int(count), -count)));
+            add(&mut table, count + 1);
+            table.remove(last).unwrap();
+            assert_eq!(table.pop_last(), Some((int(count + 1), -count - 1)));
             assert_eq!(table.end(), last + 1);
-            let expected = (count > 1).then(|| (int(count - 2), 2 - count));
+            let expected = (count > 2).then(|| (int(count - 3), 3 - count));
             assert_eq!(table.pop_last(), expected);
-            assert!(table.end() <= last.max(1));
+            assert!(count == 2 || table.end() < last);
         }
     }
 
