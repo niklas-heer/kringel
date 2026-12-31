@@ -132,35 +132,55 @@ impl Parameters {
 /// runs. Reading one again costs little, so do that instead of keeping values across
 /// [`Vm::fold`].
 //
-// The registers are, in this order: the positional parameters, the additional positional
-// arguments, the keyword-only parameters and the dictionary. If a call has no keywords,
-// the last two are missing.
+// Packed into two words so calls pass `Args` in two processor registers instead of through
+// the stack. The registers are, in this order: the positional parameters, the additional
+// positional arguments, the keyword-only parameters and the dictionary. If a call has no
+// keywords, the last two are missing.
 #[derive(Debug, Clone, Copy)]
 pub struct Args {
     start: usize,
-    /// The number of registers for positional arguments, with the additional ones. The
-    /// registers of parameters without an argument are unset.
-    count: u32,
-    /// The number of positional parameters.
-    named: u8,
-    /// The number of keyword-only parameters that have a register.
-    keyword_only: u8,
-    has_dict: bool,
+    /// Bits `0..32`: `count` (registers for positional arguments, including additional ones).
+    /// Bits `32..40`: `named` (positional parameters).
+    /// Bits `40..48`: `keyword_only` (keyword-only parameters that have a register).
+    /// Bit `48`: `has_dict`.
+    meta: u64,
 }
 
 const _: () = assert!(size_of::<Args>() == 16);
+const _: () = assert!(size_of::<usize>() >= size_of::<u32>());
 
 impl Args {
+    #[allow(
+        clippy::as_conversions,
+        reason = "small integers and bool widen cleanly into packed u64 fields"
+    )]
+    #[inline]
+    const fn new(start: usize, count: u32, named: u8, keyword_only: u8, has_dict: bool) -> Self {
+        let meta = (count as u64)
+            | ((named as u64) << 32)
+            | ((keyword_only as u64) << 40)
+            | ((has_dict as u64) << 48);
+        Self { start, meta }
+    }
+
+    #[inline]
+    const fn with_start(self, start: usize) -> Self {
+        Self {
+            start,
+            meta: self.meta,
+        }
+    }
+
     /// The argument of the parameter with this index. The positional parameters come
     /// first, then the keyword-only ones. Returns `None` if the call did not give it.
-    #[inline]
+    #[inline(never)]
     pub fn get(self, vm: &Vm, index: usize) -> Option<Value> {
-        let named = to_usize(self.named);
+        let named = self.named();
         let position = if index < named {
             (index < self.count()).then_some(index)?
         } else {
             let index = index - named;
-            (index < to_usize(self.keyword_only)).then(|| self.keyword_start() + index)?
+            (index < self.keyword_only()).then(|| self.keyword_start() + index)?
         };
         let value = vm.interpreter.register(self.start + position);
         (value != Value::UNSET).then_some(value)
@@ -175,29 +195,28 @@ impl Args {
     /// The argument of a parameter that needs one.
     #[inline]
     pub fn required(self, vm: &Vm, index: usize) -> Value {
-        // `call_native` has checked that it exists.
-        self.get(vm, index).unwrap_or(Value::NONE)
+        // `call_native` has checked that every required positional parameter is present.
+        debug_assert!(index < self.named() && index < self.count());
+        vm.interpreter.register(self.start + index)
     }
 
     /// The number of additional positional arguments.
     #[inline]
-    pub fn rest_len(self) -> usize {
-        self.count().saturating_sub(to_usize(self.named))
+    pub const fn rest_len(self) -> usize {
+        self.count().saturating_sub(self.named())
     }
 
     /// One of the additional positional arguments. Counts from 0.
     #[inline]
     pub fn rest(self, vm: &Vm, index: usize) -> Option<Value> {
-        (index < self.rest_len()).then(|| {
-            vm.interpreter
-                .register(self.start + to_usize(self.named) + index)
-        })
+        (index < self.rest_len())
+            .then(|| vm.interpreter.register(self.start + self.named() + index))
     }
 
     /// The keywords that belong to no parameter, or `None` if the call has no keywords.
     pub fn extra_keywords(self, vm: &Vm) -> Option<Value> {
-        self.has_dict.then(|| {
-            let position = self.keyword_start() + to_usize(self.keyword_only);
+        self.has_dict().then(|| {
+            let position = self.keyword_start() + self.keyword_only();
             vm.interpreter.register(self.start + position)
         })
     }
@@ -223,15 +242,48 @@ impl Args {
     }
 
     /// The register of the first argument.
+    #[inline]
     pub const fn start(self) -> usize {
         self.start
     }
 
-    fn count(self) -> usize {
-        usize::try_from(self.count).unwrap_or(usize::MAX)
+    #[allow(
+        clippy::as_conversions,
+        clippy::cast_possible_truncation,
+        reason = "masked to 32 bits, and usize is at least 32 bits (asserted above)"
+    )]
+    #[inline]
+    const fn count(self) -> usize {
+        (self.meta & 0xFFFF_FFFF) as usize
     }
 
-    fn keyword_start(self) -> usize {
+    #[allow(
+        clippy::as_conversions,
+        clippy::cast_possible_truncation,
+        reason = "masked to 8 bits"
+    )]
+    #[inline]
+    const fn named(self) -> usize {
+        ((self.meta >> 32) & 0xFF) as usize
+    }
+
+    #[allow(
+        clippy::as_conversions,
+        clippy::cast_possible_truncation,
+        reason = "masked to 8 bits"
+    )]
+    #[inline]
+    const fn keyword_only(self) -> usize {
+        ((self.meta >> 40) & 0xFF) as usize
+    }
+
+    #[inline]
+    const fn has_dict(self) -> bool {
+        ((self.meta >> 48) & 1) != 0
+    }
+
+    #[inline]
+    const fn keyword_start(self) -> usize {
         self.count()
     }
 }
@@ -261,7 +313,7 @@ impl Keywords {
 
     #[inline]
     pub fn is_empty(self, vm: &Vm) -> bool {
-        self.len(vm) == 0
+        matches!(self, Self::None) || self.len(vm) == 0
     }
 
     /// Returns the name and the value of the first keyword from `index` on, and the index
@@ -300,13 +352,7 @@ impl Vm {
         let named = parameters.positional.len();
         let fits = count >= to_usize(parameters.required) && (count <= named || parameters.rest);
         if fits && keywords.is_empty(self) {
-            let args = Args {
-                start,
-                count: to_count(count)?,
-                named: to_small(named),
-                keyword_only: 0,
-                has_dict: false,
-            };
+            let args = Args::new(start, to_count(count)?, to_small(named), 0, false);
             return (function.code)(self, args);
         }
         self.bind_and_call(function, kind, start, count, keywords)
@@ -332,23 +378,23 @@ impl Vm {
         call.check_counts(self)?;
         let parameters = &function.parameters;
         let named = parameters.positional.len();
-        let args = Args {
-            start: 0,
+        let args = Args::new(
+            0,
             // A keyword can fill any of the positional parameters.
-            count: to_count(count.max(named))?,
-            named: to_small(named),
-            keyword_only: to_small(parameters.keyword_only.len()),
-            has_dict: parameters.extra_keywords,
-        };
+            to_count(count.max(named))?,
+            to_small(named),
+            to_small(parameters.keyword_only.len()),
+            parameters.extra_keywords,
+        );
         let dict_position = args.keyword_start() + parameters.keyword_only.len();
-        let size = dict_position + usize::from(args.has_dict);
+        let size = dict_position + usize::from(args.has_dict());
         self.with_registers(size, [], |vm, new| {
-            let args = Args { start: new, ..args };
+            let args = args.with_start(new);
             for index in 0..count {
                 let value = vm.interpreter.register(start + index);
                 vm.interpreter.set_register(new + index, value);
             }
-            if args.has_dict {
+            if args.has_dict() {
                 let table = Table::new();
                 let dict = vm.heap.alloc(Dict { table });
                 vm.interpreter.set_register(new + dict_position, dict);
@@ -690,4 +736,29 @@ fn to_small(number: usize) -> u8 {
 
 fn to_count(count: usize) -> Result<u32, Raised> {
     u32::try_from(count).map_err(|_| Raised::memory_error())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Args;
+
+    #[test]
+    fn packed_args_round_trip() {
+        for (start, count, named, keyword_only, has_dict) in [
+            (0, 0, 0, 0, false),
+            (7, 3, 2, 1, true),
+            (usize::MAX, u32::MAX, u8::MAX, u8::MAX, true),
+            (42, u32::MAX, 0, u8::MAX, false),
+            (1024, 5, u8::MAX, 0, true),
+        ] {
+            let args = Args::new(start, count, named, keyword_only, has_dict);
+            assert_eq!(args.start(), start);
+            assert_eq!(args.count(), usize::try_from(count).unwrap());
+            assert_eq!(args.named(), usize::from(named));
+            assert_eq!(args.keyword_only(), usize::from(keyword_only));
+            assert_eq!(args.has_dict(), has_dict);
+            assert_eq!(args.with_start(99).start(), 99);
+            assert_eq!(args.with_start(99).meta, args.meta);
+        }
+    }
 }
