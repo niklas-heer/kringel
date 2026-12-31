@@ -6,16 +6,34 @@ fn sample() -> Program {
     Program {
         file_name: "größe.py".to_owned(),
         globals: vec!["print".to_owned(), "add".to_owned()],
+        names: vec!["append".to_owned(), "größe".to_owned()],
         constants: vec![
+            Constant::None,
+            Constant::False,
+            Constant::True,
+            Constant::Ellipsis,
             Constant::Str("hello\n".to_owned()),
-            Constant::Int("-1267650600228229401496703205376".to_owned()),
+            Constant::Bytes(vec![0, 0xff, b'a']),
+            Constant::Int("-ffffffffffffffffffffffffff".to_owned()),
+            Constant::Float((-0.0_f64).to_bits()),
+            Constant::Tuple(Vec::new()),
+            Constant::Tuple(vec![8, 0, 4]),
         ],
         functions: vec![
             Function {
                 name: "<module>".to_owned(),
-                parameters: 0,
+                qualified_name: "<module>".to_owned(),
+                doc: Some(String::new()),
+                positional_only: 0,
+                positional: 0,
+                keyword_only: 0,
+                has_rest: false,
+                has_keywords: false,
                 registers: 3,
                 locals: Vec::new(),
+                first_free: 0,
+                free: Vec::new(),
+                sites: Vec::new(),
                 instructions: vec![
                     Instruction::wide(Op::MakeFunction, 0, 1),
                     Instruction::wide(Op::StoreGlobal, 0, 1),
@@ -29,9 +47,18 @@ fn sample() -> Program {
             },
             Function {
                 name: "add".to_owned(),
-                parameters: 2,
-                registers: 3,
+                qualified_name: "Größe.add".to_owned(),
+                doc: None,
+                positional_only: 1,
+                positional: 2,
+                keyword_only: 3,
+                has_rest: false,
+                has_keywords: true,
+                registers: 9,
                 locals: vec!["left".to_owned(), "right".to_owned()],
+                first_free: 7,
+                free: vec!["outer".to_owned(), "other".to_owned()],
+                sites: vec![1, 0, 1],
                 instructions: vec![
                     Instruction::abc(Op::Add, 2, 0, 1),
                     Instruction::abc(Op::Return, 2, 0, 0),
@@ -47,12 +74,32 @@ fn one_instruction() -> Program {
     Program {
         file_name: "a".to_owned(),
         globals: vec!["g".to_owned()],
-        constants: vec![Constant::Str("s".to_owned()), Constant::Int("7".to_owned())],
+        names: vec!["n".to_owned()],
+        constants: vec![
+            Constant::None,
+            Constant::False,
+            Constant::True,
+            Constant::Ellipsis,
+            Constant::Str("s".to_owned()),
+            Constant::Bytes(vec![0xff]),
+            Constant::Int("7".to_owned()),
+            Constant::Float(0x0102_0304_0506_0708),
+            Constant::Tuple(vec![4]),
+        ],
         functions: vec![Function {
             name: "f".to_owned(),
-            parameters: 1,
+            qualified_name: "q".to_owned(),
+            doc: Some("d".to_owned()),
+            positional_only: 1,
+            positional: 2,
+            keyword_only: 3,
+            has_rest: true,
+            has_keywords: false,
             registers: 0x0203,
             locals: vec!["x".to_owned()],
+            first_free: 0x0405,
+            free: vec!["y".to_owned()],
+            sites: vec![0x0102_0304],
             instructions: vec![Instruction::abc(Op::Return, 0x0405, 0x0607, 0x0809)],
             lines: vec![LineEntry {
                 start: 0,
@@ -64,6 +111,35 @@ fn one_instruction() -> Program {
 
 #[rustfmt::skip]
 const ONE_INSTRUCTION: &[u8] = &[
+    b'K', b'R', b'N', 0, 2, 0,              // magic and version
+    1, 0, 0, 0, b'a',                       // file name
+    1, 0, 0, 0, 1, 0, 0, 0, b'g',           // globals
+    1, 0, 0, 0, 1, 0, 0, 0, b'n',           // names
+    9, 0, 0, 0,                             // constants
+    0, 1, 2, 3,                             // None, False, True, Ellipsis
+    4, 1, 0, 0, 0, b's',                    // text
+    5, 1, 0, 0, 0, 0xff,                    // bytes
+    6, 1, 0, 0, 0, b'7',                    // integer
+    7, 8, 7, 6, 5, 4, 3, 2, 1,              // float
+    8, 1, 0, 0, 0, 4, 0, 0, 0,              // tuple
+    1, 0, 0, 0,                             // functions
+    1, 0, 0, 0, b'f',                       // name
+    1, 0, 0, 0, b'q',                       // qualified name
+    1, 1, 0, 0, 0, b'd',                    // doc string
+    1, 0, 2, 0, 3, 0,                       // positional-only, positional, keyword-only
+    1, 0,                                   // *args and **kwargs
+    3, 2,                                   // registers
+    1, 0, 0, 0, 1, 0, 0, 0, b'x',           // locals
+    5, 4,                                   // first free
+    1, 0, 0, 0, 1, 0, 0, 0, b'y',           // free
+    1, 0, 0, 0, 4, 3, 2, 1,                 // sites
+    1, 0, 0, 0, 26, 5, 4, 7, 6, 9, 8,       // instructions
+    1, 0, 0, 0, 0, 0, 0, 0, 13, 12, 11, 10, // lines
+];
+
+/// A complete file from before the format changed.
+#[rustfmt::skip]
+const VERSION_1_FILE: &[u8] = &[
     b'K', b'R', b'N', 0, 1, 0,              // magic and version
     1, 0, 0, 0, b'a',                       // file name
     1, 0, 0, 0, 1, 0, 0, 0, b'g',           // globals
@@ -72,10 +148,10 @@ const ONE_INSTRUCTION: &[u8] = &[
     1, 1, 0, 0, 0, b'7',                    // integer
     1, 0, 0, 0,                             // functions
     1, 0, 0, 0, b'f',                       // name
-    1, 0, 3, 2,                             // parameters and registers
-    1, 0, 0, 0, 1, 0, 0, 0, b'x',           // locals
-    1, 0, 0, 0, 26, 5, 4, 7, 6, 9, 8,       // instructions
-    1, 0, 0, 0, 0, 0, 0, 0, 13, 12, 11, 10, // lines
+    0, 0, 1, 0,                             // parameters and registers
+    0, 0, 0, 0,                             // locals
+    1, 0, 0, 0, 26, 0, 0, 0, 0, 0, 0,       // instructions
+    1, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0,     // lines
 ];
 
 // Positions in ONE_INSTRUCTION.
@@ -83,9 +159,16 @@ const VERSION: usize = 4;
 const FILE_NAME_LENGTH: usize = 6;
 const FILE_NAME: usize = 10;
 const GLOBAL_COUNT: usize = 11;
-const CONSTANT_COUNT: usize = 20;
-const CONSTANT_KIND: usize = 24;
-const OP: usize = 62;
+const NAME_COUNT: usize = 20;
+const CONSTANT_COUNT: usize = 29;
+const CONSTANT_KIND: usize = 33;
+const BYTES_LENGTH: usize = 44;
+const TUPLE_LENGTH: usize = 65;
+const HAS_DOC: usize = 87;
+const HAS_REST: usize = 99;
+const HAS_KEYWORDS: usize = 100;
+const SITE_COUNT: usize = 123;
+const OP: usize = 135;
 
 /// `ONE_INSTRUCTION` with some bytes replaced, starting at `position`.
 fn damaged(position: usize, replacement: &[u8]) -> Vec<u8> {
@@ -129,11 +212,17 @@ fn other_files_are_rejected() {
 
 #[test]
 fn other_versions_are_rejected() {
-    let error = Program::from_bytes(&damaged(VERSION, &[2, 0])).unwrap_err();
-    assert_eq!(error, LoadError::Version { found: 2 });
+    let error = Program::from_bytes(&damaged(VERSION, &[3, 0])).unwrap_err();
+    assert_eq!(error, LoadError::Version { found: 3 });
+}
+
+#[test]
+fn version_1_files_are_rejected() {
+    let error = Program::from_bytes(VERSION_1_FILE).unwrap_err();
+    assert_eq!(error, LoadError::Version { found: 1 });
     assert_eq!(
         error.to_string(),
-        "this file was compiled for Kringel format 2, but this engine reads format 1; compile it again"
+        "this file was compiled for Kringel format 1, but this engine reads format 2; compile it again"
     );
 }
 
@@ -160,7 +249,14 @@ fn extra_bytes_are_rejected() {
 
 #[test]
 fn huge_length_does_not_allocate() {
-    for position in [FILE_NAME_LENGTH, GLOBAL_COUNT] {
+    for position in [
+        FILE_NAME_LENGTH,
+        GLOBAL_COUNT,
+        NAME_COUNT,
+        BYTES_LENGTH,
+        TUPLE_LENGTH,
+        SITE_COUNT,
+    ] {
         assert_eq!(
             Program::from_bytes(&damaged(position, &u32::MAX.to_le_bytes())),
             Err(LoadError::Truncated)
@@ -169,7 +265,7 @@ fn huge_length_does_not_allocate() {
     // The unknown constant kind after the count shows that nothing reads the
     // entries: reading one would give `Invalid`.
     assert_eq!(
-        Program::from_bytes(&damaged(CONSTANT_COUNT, &[255, 255, 255, 255, 2])),
+        Program::from_bytes(&damaged(CONSTANT_COUNT, &[255, 255, 255, 255, 9])),
         Err(LoadError::Truncated)
     );
 }
@@ -185,7 +281,7 @@ fn unknown_op_is_rejected() {
 #[test]
 fn unknown_constant_kind_is_rejected() {
     assert!(matches!(
-        Program::from_bytes(&damaged(CONSTANT_KIND, &[2])),
+        Program::from_bytes(&damaged(CONSTANT_KIND, &[9])),
         Err(LoadError::Invalid(_))
     ));
 }
@@ -196,4 +292,39 @@ fn text_that_is_not_utf8_is_rejected() {
         Program::from_bytes(&damaged(FILE_NAME, &[0xff])),
         Err(LoadError::Invalid(_))
     ));
+}
+
+#[test]
+fn a_flag_is_0_or_1() {
+    for position in [HAS_DOC, HAS_REST, HAS_KEYWORDS] {
+        for flag in [2, 255] {
+            assert_eq!(
+                Program::from_bytes(&damaged(position, &[flag])),
+                Err(LoadError::Invalid(format!("{flag} is not a flag")))
+            );
+        }
+    }
+}
+
+/// These constants take one byte each, so the check of the length must allow that.
+#[test]
+fn constants_can_be_one_byte_long() {
+    let program = Program {
+        file_name: String::new(),
+        globals: Vec::new(),
+        names: Vec::new(),
+        constants: vec![Constant::Ellipsis; 100],
+        functions: Vec::new(),
+    };
+    assert_eq!(Program::from_bytes(&program.to_bytes()), Ok(program));
+}
+
+#[test]
+fn every_operation_survives_a_round_trip() {
+    let mut program = one_instruction();
+    program.functions[0].instructions = Op::ALL
+        .iter()
+        .map(|&op| Instruction::abc(op, 1, 2, 3))
+        .collect();
+    assert_eq!(Program::from_bytes(&program.to_bytes()), Ok(program));
 }

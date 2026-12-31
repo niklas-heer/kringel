@@ -1,14 +1,16 @@
 //! Reads a program from bytes. The bytes may be damaged in any way.
 
 use crate::{
-    Constant, Function, INT_CONSTANT, Instruction, LineEntry, LoadError, MAGIC, Op, Program,
-    STR_CONSTANT, VERSION,
+    BYTES_CONSTANT, Constant, ELLIPSIS_CONSTANT, FALSE_CONSTANT, FLOAT_CONSTANT, Function,
+    INT_CONSTANT, Instruction, LineEntry, LoadError, MAGIC, NONE_CONSTANT, Op, Program,
+    STR_CONSTANT, TRUE_CONSTANT, TUPLE_CONSTANT, VERSION,
 };
 
 // The fewest bytes that one list entry can take.
 const TEXT_SIZE: usize = 4;
-const CONSTANT_SIZE: usize = 5;
-const FUNCTION_SIZE: usize = 20;
+const INDEX_SIZE: usize = 4;
+const CONSTANT_SIZE: usize = 1;
+const FUNCTION_SIZE: usize = 41;
 const INSTRUCTION_SIZE: usize = 7;
 const LINE_SIZE: usize = 8;
 
@@ -32,6 +34,7 @@ impl Program {
         let program = Self {
             file_name: reader.text()?,
             globals: reader.list(TEXT_SIZE, Reader::text)?,
+            names: reader.list(TEXT_SIZE, Reader::text)?,
             constants: reader.list(CONSTANT_SIZE, Reader::constant)?,
             functions: reader.list(FUNCTION_SIZE, Reader::function)?,
         };
@@ -53,8 +56,18 @@ struct Reader<'a> {
 impl<'a> Reader<'a> {
     fn constant(&mut self) -> Result<Constant, LoadError> {
         match self.u8()? {
+            NONE_CONSTANT => Ok(Constant::None),
+            FALSE_CONSTANT => Ok(Constant::False),
+            TRUE_CONSTANT => Ok(Constant::True),
+            ELLIPSIS_CONSTANT => Ok(Constant::Ellipsis),
             STR_CONSTANT => Ok(Constant::Str(self.text()?)),
+            BYTES_CONSTANT => {
+                let length = self.length()?;
+                Ok(Constant::Bytes(self.bytes(length)?.to_vec()))
+            }
             INT_CONSTANT => Ok(Constant::Int(self.text()?)),
+            FLOAT_CONSTANT => Ok(Constant::Float(self.array().map(u64::from_le_bytes)?)),
+            TUPLE_CONSTANT => Ok(Constant::Tuple(self.list(INDEX_SIZE, Self::u32)?)),
             kind => Err(LoadError::Invalid(format!("unknown constant kind {kind}"))),
         }
     }
@@ -62,9 +75,22 @@ impl<'a> Reader<'a> {
     fn function(&mut self) -> Result<Function, LoadError> {
         Ok(Function {
             name: self.text()?,
-            parameters: self.u16()?,
+            qualified_name: self.text()?,
+            doc: if self.flag()? {
+                Some(self.text()?)
+            } else {
+                None
+            },
+            positional_only: self.u16()?,
+            positional: self.u16()?,
+            keyword_only: self.u16()?,
+            has_rest: self.flag()?,
+            has_keywords: self.flag()?,
             registers: self.u16()?,
             locals: self.list(TEXT_SIZE, Self::text)?,
+            first_free: self.u16()?,
+            free: self.list(TEXT_SIZE, Self::text)?,
+            sites: self.list(INDEX_SIZE, Self::u32)?,
             instructions: self.list(INSTRUCTION_SIZE, Self::instruction)?,
             lines: self.list(LINE_SIZE, Self::line)?,
         })
@@ -112,6 +138,14 @@ impl<'a> Reader<'a> {
 
     fn length(&mut self) -> Result<usize, LoadError> {
         usize::try_from(self.u32()?).map_err(|_| LoadError::Truncated)
+    }
+
+    fn flag(&mut self) -> Result<bool, LoadError> {
+        match self.u8()? {
+            0 => Ok(false),
+            1 => Ok(true),
+            byte => Err(LoadError::Invalid(format!("{byte} is not a flag"))),
+        }
     }
 
     fn u8(&mut self) -> Result<u8, LoadError> {

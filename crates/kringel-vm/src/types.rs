@@ -280,7 +280,10 @@ pub mod testing {
                 "None" => Value::NONE,
                 "False" => Value::FALSE,
                 "True" => Value::TRUE,
-                digits => parse_int(&mut self.heap, digits),
+                digits => {
+                    let number: BigInt = digits.parse().unwrap();
+                    parse_int(&mut self.heap, &number.to_str_radix(16))
+                }
             }
         }
 
@@ -360,7 +363,6 @@ for line in sys.stdin.read().splitlines():
 mod tests {
     use super::testing::{ALL_OPS, Sandbox, cpython, expression};
     use super::*;
-    use crate::int::parse_int;
 
     #[test]
     fn built_in_types_have_their_fixed_ids() {
@@ -574,23 +576,13 @@ mod tests {
     }
 
     #[allow(clippy::unnecessary_wraps, reason = "slots have this signature")]
-    fn answer_100(
-        heap: &mut Heap,
-        _: BinaryOp,
-        _: Value,
-        _: Value,
-    ) -> Result<Option<Value>, Raised> {
-        Ok(Some(parse_int(heap, "100")))
+    fn answer_100(_: &mut Heap, _: BinaryOp, _: Value, _: Value) -> Result<Option<Value>, Raised> {
+        Ok(Value::small_int(100))
     }
 
     #[allow(clippy::unnecessary_wraps, reason = "slots have this signature")]
-    fn answer_200(
-        heap: &mut Heap,
-        _: BinaryOp,
-        _: Value,
-        _: Value,
-    ) -> Result<Option<Value>, Raised> {
-        Ok(Some(parse_int(heap, "200")))
+    fn answer_200(_: &mut Heap, _: BinaryOp, _: Value, _: Value) -> Result<Option<Value>, Raised> {
+        Ok(Value::small_int(200))
     }
 
     fn fails(_: &mut Heap, _: BinaryOp, _: Value, _: Value) -> Result<Option<Value>, Raised> {

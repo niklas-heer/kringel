@@ -14,74 +14,279 @@ use kringel_bytecode::{Constant, Function, Instruction, LineEntry, LoadError, Op
 // Sizes of the function that `with_instructions` changes.
 const REGISTERS: u16 = 5;
 const LOCALS: u16 = 3;
+const SITES: u16 = 2;
+
+// Positions in the constants of `valid`.
+const INTEGER: usize = 1;
+const TUPLE: usize = 2;
+const KEYWORD_NAMES: i32 = 3;
+const KEYWORD_NAMES_AND_NUMBER: i32 = 4;
+
+fn texts(texts: &[&str]) -> Vec<String> {
+    texts.iter().map(|&text| text.to_owned()).collect()
+}
+
+/// A function without parameters.
+fn function(name: &str, registers: u16, instructions: Vec<Instruction>) -> Function {
+    Function {
+        name: name.to_owned(),
+        qualified_name: name.to_owned(),
+        doc: None,
+        positional_only: 0,
+        positional: 0,
+        keyword_only: 0,
+        has_rest: false,
+        has_keywords: false,
+        registers,
+        locals: Vec::new(),
+        first_free: 0,
+        free: Vec::new(),
+        sites: Vec::new(),
+        instructions,
+        lines: vec![LineEntry { start: 0, line: 1 }],
+    }
+}
 
 /// A valid program that uses every instruction.
 fn valid() -> Program {
     Program {
         file_name: "valid.py".to_owned(),
-        globals: vec!["print".to_owned(), "f".to_owned()],
+        globals: texts(&["print", "f"]),
+        names: texts(&["x", "y"]),
         constants: vec![
             Constant::Str("hello".to_owned()),
-            Constant::Int("-1267650600228229401496703205376".to_owned()),
+            Constant::Int("-100000000000000000000000000".to_owned()),
+            Constant::Tuple(vec![1, 0]),
+            Constant::Tuple(vec![0, 0]),
+            Constant::Tuple(vec![0, 1]),
+            Constant::Bytes(vec![0xff]),
+            Constant::Float(f64::NAN.to_bits()),
+            Constant::Ellipsis,
         ],
         functions: vec![
             Function {
-                name: "<module>".to_owned(),
-                parameters: 0,
-                registers: 4,
-                locals: Vec::new(),
-                instructions: vec![
-                    Instruction::wide(Op::MakeFunction, 0, 1),
-                    Instruction::wide(Op::StoreGlobal, 0, 1),
-                    Instruction::wide(Op::LoadGlobal, 1, 0),
-                    Instruction::wide(Op::LoadConst, 2, 1),
-                    Instruction::wide(Op::LoadInt, 3, -5),
-                    Instruction::abc(Op::Call, 0, 1, 2),
-                    Instruction::wide(Op::LoadSpecial, 0, 2),
-                    Instruction::wide(Op::JumpIfTrue, 0, -8),
-                    Instruction::abc(Op::Return, 0, 0, 0),
-                ],
                 lines: vec![
                     LineEntry { start: 0, line: 1 },
                     LineEntry { start: 2, line: 7 },
                     LineEntry { start: 8, line: 9 },
                 ],
+                ..function(
+                    "<module>",
+                    4,
+                    vec![
+                        Instruction::wide(Op::MakeFunction, 0, 1),
+                        Instruction::wide(Op::StoreGlobal, 0, 1),
+                        Instruction::wide(Op::LoadGlobal, 1, 0),
+                        Instruction::wide(Op::LoadConst, 2, 1),
+                        Instruction::wide(Op::LoadInt, 3, -5),
+                        Instruction::abc(Op::Call, 0, 1, 2),
+                        Instruction::wide(Op::LoadSpecial, 0, 2),
+                        Instruction::wide(Op::JumpIfTrue, 0, -8),
+                        Instruction::abc(Op::Return, 0, 0, 0),
+                    ],
+                )
             },
             Function {
-                name: "f".to_owned(),
-                parameters: 2,
-                registers: REGISTERS,
-                locals: vec!["a".to_owned(), "b".to_owned(), "c".to_owned()],
-                instructions: vec![
-                    Instruction::abc(Op::CheckLocal, 2, 0, 0),
-                    Instruction::abc(Op::Move, 3, 0, 0),
-                    Instruction::abc(Op::Add, 4, 0, 1),
-                    Instruction::abc(Op::Sub, 4, 4, 1),
-                    Instruction::abc(Op::Mul, 4, 4, 1),
-                    Instruction::abc(Op::FloorDiv, 4, 4, 1),
-                    Instruction::abc(Op::Mod, 4, 4, 1),
-                    Instruction::abc(Op::Pow, 4, 4, 1),
-                    Instruction::abc(Op::Eq, 4, 4, 1),
-                    Instruction::abc(Op::Ne, 4, 4, 1),
-                    Instruction::abc(Op::Lt, 4, 4, 1),
-                    Instruction::abc(Op::Le, 4, 4, 1),
-                    Instruction::abc(Op::Gt, 4, 4, 1),
-                    Instruction::abc(Op::Ge, 4, 4, 1),
-                    Instruction::abc(Op::Neg, 4, 4, 0),
-                    Instruction::abc(Op::Not, 4, 4, 0),
-                    Instruction::wide(Op::JumpIfFalse, 4, 1),
-                    Instruction::abc(Op::Return, 4, 0, 0),
-                    Instruction::wide(Op::Jump, 0, -19),
-                ],
-                lines: vec![LineEntry { start: 0, line: 2 }],
+                positional: 2,
+                locals: texts(&["a", "b", "c"]),
+                first_free: LOCALS,
+                free: texts(&["outer"]),
+                sites: vec![0, 1],
+                ..function(
+                    "f",
+                    REGISTERS,
+                    vec![
+                        Instruction::abc(Op::CheckLocal, 2, 0, 0),
+                        Instruction::abc(Op::Move, 3, 0, 0),
+                        Instruction::abc(Op::Add, 4, 0, 1),
+                        Instruction::abc(Op::Sub, 4, 4, 1),
+                        Instruction::abc(Op::Mul, 4, 4, 1),
+                        Instruction::abc(Op::FloorDiv, 4, 4, 1),
+                        Instruction::abc(Op::Mod, 4, 4, 1),
+                        Instruction::abc(Op::Pow, 4, 4, 1),
+                        Instruction::abc(Op::Eq, 4, 4, 1),
+                        Instruction::abc(Op::Ne, 4, 4, 1),
+                        Instruction::abc(Op::Lt, 4, 4, 1),
+                        Instruction::abc(Op::Le, 4, 4, 1),
+                        Instruction::abc(Op::Gt, 4, 4, 1),
+                        Instruction::abc(Op::Ge, 4, 4, 1),
+                        Instruction::abc(Op::Neg, 4, 4, 0),
+                        Instruction::abc(Op::Not, 4, 4, 0),
+                        Instruction::wide(Op::JumpIfFalse, 4, 1),
+                        Instruction::abc(Op::Return, 4, 0, 0),
+                        Instruction::wide(Op::Jump, 0, -19),
+                    ],
+                )
             },
+            Function {
+                doc: Some("Uses the instructions for objects.".to_owned()),
+                positional_only: 1,
+                positional: 2,
+                keyword_only: 1,
+                has_rest: true,
+                has_keywords: true,
+                locals: texts(&["a", "b", "c", "rest", "keywords", "other"]),
+                first_free: 7,
+                free: texts(&["outer"]),
+                sites: vec![1, 0, 1],
+                ..function("objects", 12, object_instructions())
+            },
+            class_body_function(),
         ],
     }
 }
 
+fn class_body_function() -> Function {
+    Function {
+        positional: 1,
+        locals: texts(&["namespace"]),
+        first_free: 1,
+        ..function(
+            "C",
+            2,
+            vec![
+                Instruction::wide(Op::LoadNamespace, 1, 0),
+                Instruction::wide(Op::JumpIfSet, 1, 1),
+                Instruction::wide(Op::LoadGlobal, 1, 0),
+                Instruction::wide(Op::StoreNamespace, 1, 1),
+                Instruction::wide(Op::DeleteNamespace, 0, 1),
+                Instruction::abc(Op::Return, 1, 0, 0),
+            ],
+        )
+    }
+}
+
+/// Every instruction of format 2 that does not need a class body.
+fn object_instructions() -> Vec<Instruction> {
+    let mut instructions = vec![
+        Instruction::wide(Op::LoadSpecial, 8, 4),
+        Instruction::wide(Op::StoreGlobal, 8, 0),
+        Instruction::wide(Op::DeleteGlobal, 0, 0),
+        Instruction::abc(Op::DeleteLocal, 5, 0, 0),
+        Instruction::abc(Op::MakeCell, 5, 0, 0),
+        Instruction::abc(Op::MakeCell, 0, 1, 0),
+        Instruction::abc(Op::LoadCell, 8, 7, 0),
+        Instruction::abc(Op::StoreCell, 5, 8, 0),
+        Instruction::abc(Op::DeleteCell, 5, 0, 0),
+        Instruction::abc(Op::GetIter, 8, 1, 0),
+        Instruction::abc(Op::ForIter, 9, 8, 0),
+        Instruction::wide(Op::Jump, 0, 3),
+        Instruction::abc(Op::Unpack, 9, 9, 3),
+        Instruction::abc(Op::UnpackRest, 9, 9, 0x0101),
+        Instruction::wide(Op::Jump, 0, -5),
+        Instruction::abc(Op::BuildSlice, 8, 9, 0),
+        Instruction::abc(Op::FormatValue, 8, 9, 0b110),
+        Instruction::abc(Op::GetAttr, 8, 1, 0),
+        Instruction::abc(Op::SetAttr, 8, 1, 1),
+        Instruction::wide(Op::DeleteAttr, 8, 1),
+        Instruction::abc(Op::LoadMethod, 8, 1, 2),
+        Instruction::abc(Op::CallMethod, 8, 8, 2),
+        Instruction::abc(Op::CallKeywords, 8, 8, 3),
+        Instruction::wide(Op::KeywordNames, 0, KEYWORD_NAMES),
+        Instruction::abc(Op::CallSpread, 8, 8, 1),
+        Instruction::abc(Op::SetClosure, 8, 7, 1),
+        Instruction::abc(Op::MakeClass, 8, 8, 1),
+        Instruction::abc(Op::RaiseAssertion, 8, 1, 0),
+    ];
+    instructions.extend(
+        TWO_REGISTERS
+            .into_iter()
+            .chain(THREE_REGISTERS)
+            .chain(BUILD)
+            .chain([Op::BuildDict])
+            .map(|op| Instruction::abc(op, 8, 9, 1)),
+    );
+    instructions.push(Instruction::abc(Op::Return, 8, 0, 0));
+    instructions
+}
+
+/// Instructions that use only the registers `a` and `b`.
+const TWO_REGISTERS: [Op; 20] = [
+    Op::Move,
+    Op::Neg,
+    Op::Not,
+    Op::LoadCell,
+    Op::StoreCell,
+    Op::Pos,
+    Op::Invert,
+    Op::GetIter,
+    Op::ListAppend,
+    Op::SetAdd,
+    Op::ListExtend,
+    Op::SetUpdate,
+    Op::DictUpdate,
+    Op::KeywordsUpdate,
+    Op::ListToTuple,
+    Op::DeleteItem,
+    Op::SetDefaults,
+    Op::SetKeywordDefaults,
+    Op::SetAnnotations,
+    // With `c = 0`, this uses no other register.
+    Op::FormatValue,
+];
+
+/// Instructions that use the registers `a`, `b` and `c`.
+const THREE_REGISTERS: [Op; 39] = [
+    Op::Add,
+    Op::Sub,
+    Op::Mul,
+    Op::FloorDiv,
+    Op::Mod,
+    Op::Pow,
+    Op::TrueDiv,
+    Op::MatMul,
+    Op::LShift,
+    Op::RShift,
+    Op::And,
+    Op::Or,
+    Op::Xor,
+    Op::InPlaceAdd,
+    Op::InPlaceSub,
+    Op::InPlaceMul,
+    Op::InPlaceFloorDiv,
+    Op::InPlaceMod,
+    Op::InPlacePow,
+    Op::InPlaceTrueDiv,
+    Op::InPlaceMatMul,
+    Op::InPlaceLShift,
+    Op::InPlaceRShift,
+    Op::InPlaceAnd,
+    Op::InPlaceOr,
+    Op::InPlaceXor,
+    Op::Eq,
+    Op::Ne,
+    Op::Lt,
+    Op::Le,
+    Op::Gt,
+    Op::Ge,
+    Op::Is,
+    Op::IsNot,
+    Op::In,
+    Op::NotIn,
+    Op::DictSet,
+    Op::GetItem,
+    Op::SetItem,
+];
+
+/// Instructions that use the register `a` and `c` registers from `b` on.
+const BUILD: [Op; 5] = [
+    Op::BuildList,
+    Op::BuildTuple,
+    Op::BuildSet,
+    Op::BuildString,
+    Op::SetClosure,
+];
+
 /// `valid` with other instructions in its second function.
+///
+/// The other functions only return, because Miri takes long to check all of
+/// `valid` for each test case.
 fn with_instructions(instructions: Vec<Instruction>) -> Program {
     let mut program = valid();
+    for function in &mut program.functions {
+        function.instructions = vec![Instruction::abc(Op::Return, 0, 0, 0)];
+        function.lines = vec![LineEntry { start: 0, line: 1 }];
+    }
     program.functions[1].instructions = instructions;
     program
 }
@@ -148,35 +353,165 @@ fn module_body_must_exist() {
 }
 
 #[test]
+fn valid_program_uses_every_instruction() {
+    let program = valid();
+    let used: Vec<Op> = program
+        .functions
+        .iter()
+        .flat_map(|function| &function.instructions)
+        .map(|instruction| instruction.op)
+        .collect();
+    for op in Op::ALL {
+        assert!(used.contains(op), "{op:?} is missing");
+    }
+}
+
+#[test]
 fn module_body_takes_no_parameters() {
+    let changes: [fn(&mut Function); 4] = [
+        |module| module.positional = 1,
+        |module| module.keyword_only = 1,
+        |module| module.has_rest = true,
+        |module| module.has_keywords = true,
+    ];
+    for change in changes {
+        let mut program = valid();
+        let module = &mut program.functions[0];
+        module.locals = texts(&["a"]);
+        module.first_free = 1;
+        assert_accepted(&program);
+        change(&mut program.functions[0]);
+        assert_rejected(&program, "module body has parameters");
+    }
+}
+
+#[test]
+fn module_body_has_no_free_names() {
     let mut program = valid();
-    program.functions[0].parameters = 1;
-    program.functions[0].locals = vec!["a".to_owned()];
-    assert_rejected(&program, "module body has parameters");
+    program.functions[0].free = texts(&["a"]);
+    assert_rejected(&program, "module body has free names");
+}
+
+#[test]
+fn positional_only_parameters_are_positional() {
+    let mut program = valid();
+    program.functions[1].positional_only = 2;
+    assert_accepted(&program);
+    program.functions[1].positional_only = 3;
+    assert_rejected(
+        &program,
+        "more positional-only parameters than positional ones",
+    );
 }
 
 #[test]
 fn parameters_are_locals() {
+    // Positional, keyword-only, `*args` and `**kwargs`, for three locals.
+    let with_parameters = |(positional, keyword_only, has_rest, has_keywords)| {
+        let mut program = valid();
+        let function = &mut program.functions[1];
+        function.positional = positional;
+        function.keyword_only = keyword_only;
+        function.has_rest = has_rest;
+        function.has_keywords = has_keywords;
+        program
+    };
+    for parameters in [
+        (LOCALS, 0, false, false),
+        (0, LOCALS, false, false),
+        (1, 1, true, false),
+        (1, 1, false, true),
+        (1, 0, true, true),
+    ] {
+        assert_accepted(&with_parameters(parameters));
+    }
+    // The sums of the last three do not fit in 16 bits.
+    for parameters in [
+        (LOCALS + 1, 0, false, false),
+        (0, LOCALS + 1, false, false),
+        (LOCALS, 0, true, false),
+        (LOCALS, 0, false, true),
+        (1, 1, true, true),
+        (u16::MAX, 1, false, false),
+        (u16::MAX, u16::MAX, true, true),
+        (u16::MAX, 0, true, true),
+    ] {
+        assert_rejected(&with_parameters(parameters), "more parameters than locals");
+    }
+}
+
+#[test]
+fn locals_come_before_free_names() {
     let mut program = valid();
-    program.functions[1].parameters = LOCALS;
+    program.functions[1].first_free = LOCALS + 1;
     assert_accepted(&program);
-    program.functions[1].parameters = LOCALS + 1;
-    assert_rejected(&program, "more parameters than locals");
+    program.functions[1].first_free = LOCALS - 1;
+    assert_rejected(&program, "more locals than registers before the free names");
+}
+
+#[test]
+fn free_names_are_registers() {
+    let with_free = |first_free: u16, count: usize| {
+        let mut program = valid();
+        program.functions[1].first_free = first_free;
+        program.functions[1].free = vec!["outer".to_owned(); count];
+        program
+    };
+    assert_accepted(&with_free(LOCALS, 2));
+    assert_accepted(&with_free(REGISTERS, 0));
+    // The last sum does not fit in 16 bits.
+    for (first_free, count) in [
+        (LOCALS, 3),
+        (REGISTERS, 1),
+        (REGISTERS + 1, 0),
+        (u16::MAX, 5),
+    ] {
+        assert_rejected(
+            &with_free(first_free, count),
+            "more free names than registers",
+        );
+    }
 }
 
 #[test]
 fn locals_are_registers() {
     let mut program = with_instruction(Instruction::abc(Op::Return, 0, 0, 0));
+    program.functions[1].free.clear();
     program.functions[1].registers = LOCALS;
     assert_accepted(&program);
     program.functions[1].registers = LOCALS - 1;
-    assert_rejected(&program, "more locals than registers");
+    assert_rejected(&program, "more free names than registers");
+}
+
+#[test]
+fn sites_name_attributes() {
+    let mut program = valid();
+    program.functions[1].sites = vec![1, 2];
+    assert_rejected(&program, "name 2 is out of range");
+    program.functions[1].sites = vec![u32::MAX];
+    assert_rejected(&program, "name 4294967295 is out of range");
+}
+
+/// The engine keeps what an instruction has found at its site.
+#[test]
+fn attribute_instructions_do_not_share_sites() {
+    let with_sites = |first, second| {
+        with_instructions(vec![
+            Instruction::abc(Op::GetAttr, 0, 0, first),
+            Instruction::abc(Op::SetAttr, 0, 0, second),
+            Instruction::abc(Op::Return, 0, 0, 0),
+        ])
+    };
+    assert_accepted(&with_sites(0, 1));
+    assert_accepted(&with_sites(1, 0));
+    assert_rejected(&with_sites(1, 1), "another instruction uses site 1");
 }
 
 #[test]
 fn registers_are_in_range() {
     let last = REGISTERS - 1;
-    let a = [
+    // Their other operands are 0, which is valid for each of them.
+    let one_register = [
         Op::LoadConst,
         Op::LoadInt,
         Op::LoadSpecial,
@@ -184,53 +519,447 @@ fn registers_are_in_range() {
         Op::StoreGlobal,
         Op::JumpIfFalse,
         Op::JumpIfTrue,
+        Op::JumpIfSet,
         Op::MakeFunction,
+        Op::MakeCell,
+        Op::DeleteCell,
+        Op::DeleteAttr,
         Op::Return,
     ];
-    let a_and_b = [Op::Move, Op::Neg, Op::Not];
-    let a_b_and_c = [
-        Op::Add,
-        Op::Sub,
-        Op::Mul,
-        Op::FloorDiv,
-        Op::Mod,
-        Op::Pow,
-        Op::Eq,
-        Op::Ne,
-        Op::Lt,
-        Op::Le,
-        Op::Gt,
-        Op::Ge,
+    let attributes = [Op::GetAttr, Op::SetAttr];
+    let two_registers = TWO_REGISTERS.into_iter().chain(attributes);
+    let calls = [
+        Op::Call,
+        Op::CallMethod,
+        Op::CallSpread,
+        Op::MakeClass,
+        Op::BuildSlice,
+        Op::BuildDict,
     ];
-    for op in a.into_iter().chain(a_and_b).chain(a_b_and_c) {
-        assert_accepted(&with_instruction(Instruction::abc(op, last, 0, 0)));
-        for register in [REGISTERS, u16::MAX] {
-            let instruction = Instruction::abc(op, register, 0, 0);
+    let a = one_register
+        .into_iter()
+        .chain(two_registers.clone())
+        .chain(THREE_REGISTERS)
+        .chain(BUILD)
+        .chain(calls);
+    // These write to registers from `a` on.
+    let b = two_registers
+        .chain(THREE_REGISTERS)
+        .chain([Op::Unpack, Op::LoadMethod]);
+    for (operand, ops) in [
+        (0, a.collect::<Vec<_>>()),
+        (1, b.collect()),
+        (2, THREE_REGISTERS.to_vec()),
+    ] {
+        let instruction = |op, register| {
+            let mut operands = [0; 3];
+            operands[operand] = register;
+            let [a, b, c] = operands;
+            Instruction::abc(op, a, b, c)
+        };
+        for op in ops {
+            assert_accepted(&with_instruction(instruction(op, last)));
+            for register in [REGISTERS, u16::MAX] {
+                assert_rejected(
+                    &with_instruction(instruction(op, register)),
+                    &format!("{op:?}: register {register} is out of range"),
+                );
+            }
+        }
+    }
+}
+
+/// Checks instructions with several registers in a row. The reason names the
+/// highest one.
+#[track_caller]
+fn assert_highest_register(op: Op, accepted: &[[u16; 3]], rejected: &[([u16; 3], u32)]) {
+    for &[a, b, c] in accepted {
+        assert_accepted(&with_instruction(Instruction::abc(op, a, b, c)));
+    }
+    for &([a, b, c], register) in rejected {
+        assert_rejected(
+            &with_instruction(Instruction::abc(op, a, b, c)),
+            &format!("{op:?}: register {register} is out of range"),
+        );
+    }
+}
+
+/// Checks instructions with a counted range, which may be empty.
+#[track_caller]
+fn assert_range(op: Op, accepted: &[[u16; 3]], rejected: &[([u16; 3], u32)]) {
+    for &[a, b, c] in accepted {
+        assert_accepted(&with_instruction(Instruction::abc(op, a, b, c)));
+    }
+    for &([a, b, c], end) in rejected {
+        assert_rejected(
+            &with_instruction(Instruction::abc(op, a, b, c)),
+            &format!("{op:?}: the registers up to {end} are out of range"),
+        );
+    }
+}
+
+#[test]
+fn unpack_targets_are_in_range() {
+    assert_range(
+        Op::Unpack,
+        &[[0, 0, 5], [4, 0, 1], [5, 0, 0]],
+        // The sum of the last one does not fit in 16 bits.
+        &[
+            ([0, 0, 6], 6),
+            ([4, 0, 2], 6),
+            ([6, 0, 0], 6),
+            ([u16::MAX, 0, u16::MAX], 131_070),
+        ],
+    );
+}
+
+#[test]
+fn unpack_rest_targets_are_in_range() {
+    // The high byte of `c` counts the targets before the star.
+    assert_range(
+        Op::UnpackRest,
+        &[[4, 0, 0], [0, 0, 0x0400], [0, 0, 0x0004], [1, 0, 0x0102]],
+        &[
+            ([5, 0, 0], 6),
+            ([0, 0, 0x0500], 6),
+            ([0, 0, 0x0005], 6),
+            ([1, 0, 0x0202], 6),
+            ([u16::MAX, 0, u16::MAX], 66_046),
+        ],
+    );
+    assert_highest_register(Op::UnpackRest, &[[0, 4, 0]], &[([0, 5, 0], 5)]);
+}
+
+#[test]
+fn build_ranges_are_in_range() {
+    for op in BUILD {
+        assert_range(
+            op,
+            &[[0, 0, 5], [4, 4, 1], [0, 5, 0]],
+            &[
+                ([0, 0, 6], 6),
+                ([0, 4, 2], 6),
+                ([0, 6, 0], 6),
+                ([0, u16::MAX, u16::MAX], 131_070),
+            ],
+        );
+    }
+    // Each entry takes two registers.
+    assert_range(
+        Op::BuildDict,
+        &[[0, 1, 2], [4, 3, 1], [0, 5, 0]],
+        &[
+            ([0, 0, 3], 6),
+            ([0, 4, 1], 6),
+            ([0, 6, 0], 6),
+            ([0, u16::MAX, u16::MAX], 196_605),
+        ],
+    );
+}
+
+#[test]
+fn build_slice_reads_three_registers() {
+    assert_highest_register(
+        Op::BuildSlice,
+        &[[4, 2, 0]],
+        &[([0, 3, 0], 5), ([0, u16::MAX, 0], 65_537)],
+    );
+}
+
+#[test]
+fn format_value_reads_a_specification_only_if_there_is_one() {
+    assert_highest_register(
+        Op::FormatValue,
+        &[[0, 4, 0], [0, 4, 3], [0, 3, 4], [0, 3, 7]],
+        &[
+            ([0, 5, 0], 5),
+            ([0, 4, 4], 5),
+            ([0, 4, 7], 5),
+            ([0, u16::MAX, 4], 65_536),
+        ],
+    );
+    for c in [8, u16::MAX] {
+        assert_rejected(
+            &with_instruction(Instruction::abc(Op::FormatValue, 0, 0, c)),
+            &format!("format option {c} is out of range"),
+        );
+    }
+}
+
+#[test]
+fn load_method_writes_two_registers() {
+    assert_highest_register(
+        Op::LoadMethod,
+        &[[3, 4, 1]],
+        &[([4, 0, 0], 5), ([u16::MAX, 0, 0], 65_536)],
+    );
+}
+
+#[test]
+fn call_method_registers_are_in_range() {
+    assert_highest_register(
+        Op::CallMethod,
+        &[[4, 0, 3], [0, 3, 0], [0, 1, 2]],
+        &[
+            ([0, 4, 0], 5),
+            ([0, 0, 4], 5),
+            ([0, 2, 2], 5),
+            ([0, u16::MAX, u16::MAX], 131_071),
+        ],
+    );
+}
+
+#[test]
+fn call_spread_registers_are_in_range() {
+    assert_highest_register(
+        Op::CallSpread,
+        &[[4, 3, 0], [4, 2, 1]],
+        &[([0, 4, 0], 5), ([0, 3, 1], 5), ([0, u16::MAX, 1], 65_537)],
+    );
+}
+
+#[test]
+fn make_class_registers_are_in_range() {
+    assert_highest_register(
+        Op::MakeClass,
+        &[[4, 2, 0], [4, 1, 1]],
+        &[([0, 3, 0], 5), ([0, 2, 1], 5), ([0, u16::MAX, 1], 65_538)],
+    );
+}
+
+#[test]
+fn flags_are_0_or_1() {
+    for op in [Op::CallSpread, Op::MakeClass] {
+        for c in [2, u16::MAX] {
             assert_rejected(
-                &with_instruction(instruction),
-                &format!("register {register} is out of range"),
+                &with_instruction(Instruction::abc(op, 0, 0, c)),
+                &format!("flag {c} is out of range"),
             );
         }
     }
-    for op in a_and_b.into_iter().chain(a_b_and_c) {
-        assert_accepted(&with_instruction(Instruction::abc(op, 0, last, 0)));
-        for register in [REGISTERS, u16::MAX] {
-            let instruction = Instruction::abc(op, 0, register, 0);
+    for op in [Op::MakeCell, Op::RaiseAssertion] {
+        for b in [0, 1] {
+            assert_accepted(&with_instruction(Instruction::abc(op, 0, b, 0)));
+        }
+        for b in [2, u16::MAX] {
             assert_rejected(
-                &with_instruction(instruction),
-                &format!("register {register} is out of range"),
+                &with_instruction(Instruction::abc(op, 0, b, 0)),
+                &format!("flag {b} is out of range"),
             );
         }
     }
-    for op in a_b_and_c {
-        assert_accepted(&with_instruction(Instruction::abc(op, 0, 0, last)));
-        for register in [REGISTERS, u16::MAX] {
-            let instruction = Instruction::abc(op, 0, 0, register);
+}
+
+#[test]
+fn assertion_message_is_a_register() {
+    assert_highest_register(
+        Op::RaiseAssertion,
+        // Without a message, `a` is not used.
+        &[[4, 1, 0], [5, 0, 0]],
+        &[([5, 1, 0], 5), ([u16::MAX, 1, 0], 65_535)],
+    );
+}
+
+#[test]
+fn attribute_sites_are_in_range() {
+    for op in [Op::GetAttr, Op::SetAttr, Op::LoadMethod] {
+        assert_accepted(&with_instruction(Instruction::abc(op, 0, 0, SITES - 1)));
+        for site in [SITES, u16::MAX] {
             assert_rejected(
-                &with_instruction(instruction),
-                &format!("register {register} is out of range"),
+                &with_instruction(Instruction::abc(op, 0, 0, site)),
+                &format!("site {site} is out of range"),
             );
         }
+    }
+}
+
+/// A call with keywords, and the instruction after it.
+fn keyword_call(count: u16, names: Instruction) -> Program {
+    with_instructions(vec![
+        Instruction::abc(Op::CallKeywords, 0, 0, count),
+        names,
+        Instruction::abc(Op::Return, 0, 0, 0),
+    ])
+}
+
+const fn keyword_names(constant: i32) -> Instruction {
+    Instruction::wide(Op::KeywordNames, 0, constant)
+}
+
+#[test]
+fn call_keywords_registers_are_in_range() {
+    let with_registers = |a, b, c| {
+        let mut program = keyword_call(0, keyword_names(KEYWORD_NAMES));
+        program.functions[1].instructions[0] = Instruction::abc(Op::CallKeywords, a, b, c);
+        program
+    };
+    assert_accepted(&with_registers(4, 0, 4));
+    assert_accepted(&with_registers(0, 2, 2));
+    for (a, b, c, register) in [
+        (5, 0, 2, 5),
+        (0, 0, 5, 5),
+        (0, 3, 2, 5),
+        (0, u16::MAX, u16::MAX, 131_070),
+    ] {
+        assert_rejected(
+            &with_registers(a, b, c),
+            &format!("CallKeywords: register {register} is out of range"),
+        );
+    }
+}
+
+#[test]
+fn keyword_names_follow_their_call() {
+    assert_accepted(&keyword_call(2, keyword_names(KEYWORD_NAMES)));
+    assert_rejected(
+        &keyword_call(2, Instruction::wide(Op::LoadConst, 0, KEYWORD_NAMES)),
+        "CallKeywords: KeywordNames does not follow",
+    );
+    let alone = "KeywordNames: there is no CallKeywords before it";
+    assert_rejected(&with_instruction(keyword_names(KEYWORD_NAMES)), alone);
+    let mut program = keyword_call(2, keyword_names(KEYWORD_NAMES));
+    program.functions[1]
+        .instructions
+        .insert(2, keyword_names(KEYWORD_NAMES));
+    assert_rejected(&program, alone);
+}
+
+#[test]
+fn keyword_names_are_a_tuple_of_strings() {
+    for (constant, reason) in [
+        (0, "constant 0 is not a tuple of strings"),
+        (1, "constant 1 is not a tuple of strings"),
+        (
+            KEYWORD_NAMES_AND_NUMBER,
+            "constant 4 is not a tuple of strings",
+        ),
+        (8, "constant 8 is out of range"),
+        (-1, "constant -1 is out of range"),
+    ] {
+        assert_rejected(&keyword_call(2, keyword_names(constant)), reason);
+    }
+}
+
+#[test]
+fn keyword_names_are_not_more_than_the_arguments() {
+    for count in [2, 3] {
+        assert_accepted(&keyword_call(count, keyword_names(KEYWORD_NAMES)));
+    }
+    for count in [0, 1] {
+        assert_rejected(
+            &keyword_call(count, keyword_names(KEYWORD_NAMES)),
+            "more keyword names than arguments",
+        );
+    }
+}
+
+#[test]
+fn keyword_names_have_no_register() {
+    for a in [1, u16::MAX] {
+        assert_rejected(
+            &keyword_call(2, Instruction::wide(Op::KeywordNames, a, KEYWORD_NAMES)),
+            "operand a is not 0",
+        );
+    }
+}
+
+#[test]
+fn no_jump_lands_on_keyword_names() {
+    for op in [Op::Jump, Op::JumpIfFalse, Op::JumpIfTrue, Op::JumpIfSet] {
+        let with_jumps = |forward, backward| {
+            with_instructions(vec![
+                Instruction::wide(op, 0, forward),
+                Instruction::abc(Op::CallKeywords, 0, 0, 2),
+                keyword_names(KEYWORD_NAMES),
+                Instruction::wide(op, 0, backward),
+                Instruction::abc(Op::Return, 0, 0, 0),
+            ])
+        };
+        assert_accepted(&with_jumps(0, -3));
+        assert_accepted(&with_jumps(2, 0));
+        assert_rejected(&with_jumps(1, 0), "the jump goes to KeywordNames");
+        assert_rejected(&with_jumps(0, -2), "the jump goes to KeywordNames");
+    }
+}
+
+#[test]
+fn a_jump_and_another_instruction_follow_for_iter() {
+    let for_iter = Instruction::abc(Op::ForIter, 0, 1, 0);
+    let jump = Instruction::wide(Op::Jump, 0, -2);
+    let end = Instruction::abc(Op::Return, 0, 0, 0);
+    assert_accepted(&with_instructions(vec![for_iter, jump, end]));
+    assert_rejected(
+        &with_instructions(vec![for_iter, end, end]),
+        "ForIter: Jump does not follow",
+    );
+    assert_rejected(
+        &with_instructions(vec![
+            for_iter,
+            Instruction::wide(Op::JumpIfTrue, 0, -2),
+            end,
+        ]),
+        "ForIter: Jump does not follow",
+    );
+    // Without this rule, the engine would skip past the end.
+    assert_rejected(
+        &with_instructions(vec![for_iter, jump]),
+        "ForIter: nothing follows the Jump",
+    );
+    for (a, b) in [(REGISTERS, 0), (0, REGISTERS)] {
+        assert_rejected(
+            &with_instructions(vec![Instruction::abc(Op::ForIter, a, b, 0), jump, end]),
+            "ForIter: register 5 is out of range",
+        );
+    }
+}
+
+/// A function that could be a class body, with one instruction and a `Return`.
+fn class_body(instruction: Instruction) -> Program {
+    let mut program = with_instruction(instruction);
+    program.functions[1].positional = 1;
+    program
+}
+
+#[test]
+fn only_class_bodies_have_a_namespace() {
+    let changes: [fn(&mut Function); 6] = [
+        |function| function.positional = 0,
+        |function| {
+            function.positional = 0;
+            function.keyword_only = 1;
+        },
+        |function| function.positional = 2,
+        |function| function.keyword_only = 1,
+        |function| function.has_rest = true,
+        |function| function.has_keywords = true,
+    ];
+    for op in [Op::LoadNamespace, Op::StoreNamespace, Op::DeleteNamespace] {
+        let program = class_body(Instruction::wide(op, 0, 0));
+        assert_accepted(&program);
+        for change in changes {
+            let mut program = program.clone();
+            change(&mut program.functions[1]);
+            assert_rejected(&program, "the function is not a class body");
+        }
+    }
+}
+
+#[test]
+fn namespace_operands_are_in_range() {
+    for op in [Op::LoadNamespace, Op::StoreNamespace, Op::DeleteNamespace] {
+        assert_accepted(&class_body(Instruction::wide(op, REGISTERS - 1, 1)));
+        for name in [2, -1, i32::MIN, i32::MAX] {
+            assert_rejected(
+                &class_body(Instruction::wide(op, 0, name)),
+                &format!("name {name} is out of range"),
+            );
+        }
+    }
+    for op in [Op::LoadNamespace, Op::StoreNamespace] {
+        assert_rejected(
+            &class_body(Instruction::wide(op, REGISTERS, 0)),
+            "register 5 is out of range",
+        );
     }
 }
 
@@ -258,17 +987,19 @@ fn call_registers_are_in_range() {
 
 #[test]
 fn indexes_are_in_range() {
-    for (op, table) in [
-        (Op::LoadConst, "constant"),
-        (Op::LoadGlobal, "global"),
-        (Op::StoreGlobal, "global"),
-        (Op::MakeFunction, "function"),
+    // Each table with its length in `valid`.
+    for (op, table, length) in [
+        (Op::LoadConst, "constant", 8),
+        (Op::LoadGlobal, "global", 2),
+        (Op::StoreGlobal, "global", 2),
+        (Op::DeleteGlobal, "global", 2),
+        (Op::DeleteAttr, "name", 2),
+        (Op::MakeFunction, "function", 4),
     ] {
-        // Each table in `valid` has two entries.
-        for index in [0, 1] {
+        for index in [0, length - 1] {
             assert_accepted(&with_instruction(Instruction::wide(op, 0, index)));
         }
-        for index in [2, -1, i32::MIN, i32::MAX] {
+        for index in [length, -1, i32::MIN, i32::MAX] {
             assert_rejected(
                 &with_instruction(Instruction::wide(op, 0, index)),
                 &format!("{table} {index} is out of range"),
@@ -279,14 +1010,14 @@ fn indexes_are_in_range() {
 
 #[test]
 fn special_values_are_known() {
-    for value in 0..=2 {
+    for value in 0..=4 {
         assert_accepted(&with_instruction(Instruction::wide(
             Op::LoadSpecial,
             0,
             value,
         )));
     }
-    for value in [3, -1, i32::MIN, i32::MAX] {
+    for value in [5, -1, i32::MIN, i32::MAX] {
         assert_rejected(
             &with_instruction(Instruction::wide(Op::LoadSpecial, 0, value)),
             "special value",
@@ -295,23 +1026,20 @@ fn special_values_are_known() {
 }
 
 #[test]
-fn check_local_names_a_local() {
-    assert_accepted(&with_instruction(Instruction::abc(
-        Op::CheckLocal,
-        LOCALS - 1,
-        0,
-        0,
-    )));
-    // This register exists, but it is not a local.
-    assert_rejected(
-        &with_instruction(Instruction::abc(Op::CheckLocal, LOCALS, 0, 0)),
-        "local 3 is out of range",
-    );
+fn local_operands_name_a_local() {
+    for op in [Op::CheckLocal, Op::DeleteLocal] {
+        assert_accepted(&with_instruction(Instruction::abc(op, LOCALS - 1, 0, 0)));
+        // This register exists, but it is not a local.
+        assert_rejected(
+            &with_instruction(Instruction::abc(op, LOCALS, 0, 0)),
+            "local 3 is out of range",
+        );
+    }
 }
 
 #[test]
 fn jumps_stay_in_the_function() {
-    for op in [Op::Jump, Op::JumpIfFalse, Op::JumpIfTrue] {
+    for op in [Op::Jump, Op::JumpIfFalse, Op::JumpIfTrue, Op::JumpIfSet] {
         let jump_in_the_middle = |value| {
             with_instructions(vec![
                 Instruction::wide(Op::LoadInt, 0, 0),
@@ -329,8 +1057,15 @@ fn jumps_stay_in_the_function() {
 }
 
 #[test]
-fn jump_operand_a_is_not_a_register() {
-    assert_accepted(&with_instruction(Instruction::wide(Op::Jump, u16::MAX, 0)));
+fn operand_a_is_not_always_a_register() {
+    for op in [Op::Jump, Op::DeleteGlobal] {
+        assert_accepted(&with_instruction(Instruction::wide(op, u16::MAX, 0)));
+    }
+    assert_accepted(&class_body(Instruction::wide(
+        Op::DeleteNamespace,
+        u16::MAX,
+        0,
+    )));
 }
 
 #[test]
@@ -342,6 +1077,8 @@ fn last_instruction_does_not_fall_through() {
         Instruction::abc(Op::Add, 0, 0, 0),
         Instruction::wide(Op::JumpIfFalse, 0, -1),
         Instruction::wide(Op::JumpIfTrue, 0, -1),
+        Instruction::wide(Op::JumpIfSet, 0, -1),
+        Instruction::abc(Op::RaiseAssertion, 0, 0, 0),
     ] {
         assert_rejected(&with_instructions(vec![instruction]), after);
     }
@@ -367,17 +1104,39 @@ fn lines_cover_the_function_in_order() {
 }
 
 #[test]
-fn integers_are_decimal() {
+fn integers_are_hexadecimal() {
     let with_digits = |digits: &str| {
         let mut program = valid();
-        program.constants[1] = Constant::Int(digits.to_owned());
+        program.constants[INTEGER] = Constant::Int(digits.to_owned());
         program
     };
-    for digits in ["0", "-1", "12345678901234567890"] {
+    for digits in ["0", "-1", "1234567890abcdef", "-ABCDEF"] {
         assert_accepted(&with_digits(digits));
     }
-    for digits in ["", "-", "--1", "+1", "1-", "1_000", " 1", "0x1", "1.0", "٣"] {
+    for digits in [
+        "", "-", "--1", "+1", "1-", "1_000", " 1", "0x1", "1.0", "g", "٣",
+    ] {
         assert_rejected(&with_digits(digits), "constant 1 is not an integer");
+    }
+}
+
+/// So a tuple cannot contain itself.
+#[test]
+fn tuples_contain_only_earlier_constants() {
+    let with_entries = |entries: &[u32]| {
+        let mut program = valid();
+        program.constants[TUPLE] = Constant::Tuple(entries.to_vec());
+        program
+    };
+    for entries in [&[][..], &[0], &[1, 0, 1]] {
+        assert_accepted(&with_entries(entries));
+    }
+    // The tuple itself, a later constant and no constant.
+    for index in [2, 3, 8, u32::MAX] {
+        assert_rejected(
+            &with_entries(&[0, index]),
+            &format!("constant 2 contains constant {index}, which does not come before it"),
+        );
     }
 }
 

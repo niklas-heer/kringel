@@ -27,8 +27,7 @@ pub fn lower(source: &Source<'_>, body: &[Stmt]) -> Result<Program, CompileError
         globals: Table::default(),
         stored_globals: HashSet::new(),
         missing_built_ins: Vec::new(),
-        strings: HashMap::new(),
-        integers: HashMap::new(),
+        constant_indexes: HashMap::new(),
         constants: Vec::new(),
         functions: Vec::new(),
     };
@@ -40,6 +39,7 @@ pub fn lower(source: &Source<'_>, body: &[Stmt]) -> Result<Program, CompileError
     Ok(Program {
         file_name: source.file_name.to_owned(),
         globals: module.globals.names,
+        names: Vec::new(),
         constants: module.constants,
         functions,
     })
@@ -73,8 +73,7 @@ struct Module<'source> {
     stored_globals: HashSet<String>,
     /// Built-in names that the program reads and Kringel does not have.
     missing_built_ins: Vec<(String, TextSize)>,
-    strings: HashMap<String, usize>,
-    integers: HashMap<String, usize>,
+    constant_indexes: HashMap<Constant, usize>,
     constants: Vec<Constant>,
     /// Without the module body, which becomes the first function.
     functions: Vec<Function>,
@@ -82,15 +81,11 @@ struct Module<'source> {
 
 impl Module<'_> {
     fn constant(&mut self, constant: Constant) -> usize {
-        let (indexes, text) = match &constant {
-            Constant::Str(text) => (&mut self.strings, text),
-            Constant::Int(digits) => (&mut self.integers, digits),
-        };
-        if let Some(&index) = indexes.get(text) {
+        if let Some(&index) = self.constant_indexes.get(&constant) {
             return index;
         }
         let index = self.constants.len();
-        indexes.insert(text.clone(), index);
+        self.constant_indexes.insert(constant.clone(), index);
         self.constants.push(constant);
         index
     }
@@ -188,11 +183,22 @@ impl<'module, 'source> Lowering<'module, 'source> {
             self.emit(end, Instruction::wide(Op::LoadSpecial, none, NONE))?;
             self.emit(end, Instruction::abc(Op::Return, none, 0, 0))?;
         }
+        let locals = self.locals.as_ref().map_or(0, HashMap::len);
+        let first_free = self.register(locals, start)?;
         Ok(Function {
             name: name.to_owned(),
-            parameters,
+            qualified_name: name.to_owned(),
+            doc: None,
+            positional_only: 0,
+            positional: parameters,
+            keyword_only: 0,
+            has_rest: false,
+            has_keywords: false,
             registers: self.register(self.registers, start)?,
             locals: Vec::new(),
+            first_free,
+            free: Vec::new(),
+            sites: Vec::new(),
             instructions: self.instructions,
             lines: self.lines,
         })

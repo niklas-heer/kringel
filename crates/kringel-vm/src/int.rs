@@ -348,13 +348,13 @@ pub fn int_to_string(heap: &Heap, value: Value) -> Result<String, Raised> {
     ))
 }
 
-/// Reads decimal digits with an optional `-`, of any length.
+/// Reads hexadecimal digits with an optional `-`, of any length.
 ///
 /// The caller must check the format, as the loader of compiled programs does.
 /// Other text gives 0.
 pub fn parse_int(heap: &mut Heap, digits: &str) -> Value {
-    let number = digits.parse::<BigInt>();
-    debug_assert!(number.is_ok(), "{digits:?} is not an integer");
+    let number = BigInt::parse_bytes(digits.as_bytes(), 16);
+    debug_assert!(number.is_some(), "{digits:?} is not an integer");
     Number::Big(number.unwrap_or_default()).store(heap)
 }
 

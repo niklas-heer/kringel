@@ -343,21 +343,18 @@ fn locals_are_checked_only_if_they_can_be_unset() {
 }
 
 #[test]
-fn integers_are_stored_as_decimal_digits() {
+fn integers_are_stored_as_hexadecimal_digits() {
     for (literal, digits) in [
-        ("0xFFFFFFFFFFFFFFFFFFFF", "1208925819614629174706175"),
-        ("0Xffff_ffff_ffff_ffff_ffff", "1208925819614629174706175"),
-        (
-            "0o7_777_777_777_777_777_777_777_777",
-            "37778931862957161709567",
-        ),
+        ("0xFFFFFFFFFFFFFFFFFFFF", "ffffffffffffffffffff"),
+        ("0Xffff_ffff_ffff_ffff_ffff", "ffffffffffffffffffff"),
+        ("0o7_777_777_777_777_777_777_777_777", "7ffffffffffffffffff"),
         (
             "0B1_0000000000000000000000000000000000000000000000000000000000000000",
-            "18446744073709551616",
+            "10000000000000000",
         ),
-        ("2147483648", "2147483648"),
-        ("-2147483649", "-2147483649"),
-        ("-18_446_744_073_709_551_616", "-18446744073709551616"),
+        ("2147483648", "80000000"),
+        ("-2147483649", "-80000001"),
+        ("-18_446_744_073_709_551_616", "-10000000000000000"),
     ] {
         let constants = program(&format!("x = {literal}")).constants;
         assert_eq!(constants, [Constant::Int(digits.to_owned())], "{literal}");

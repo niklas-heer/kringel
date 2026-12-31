@@ -17,7 +17,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use kringel_bytecode::{Constant, Function, Instruction, LineEntry, Op, VerifiedProgram};
+use kringel_bytecode::{Constant, Function, Instruction, LineEntry, Op, Program, VerifiedProgram};
 use kringel_vm::{Engine, ErrorKind, PythonError, RunError, StopHandle, TraceEntry};
 use programs::{Output, abc, fib, function, module, program, wide};
 
@@ -124,7 +124,7 @@ fn print_joins_with_spaces() {
     ];
     let constants = vec![
         text("x"),
-        Constant::Int("-1267650600228229401496703205376".to_owned()),
+        Constant::Int("-10000000000000000000000000".to_owned()),
     ];
     assert_prints(
         &print_after(load, 6, constants),
@@ -148,7 +148,8 @@ fn print_shows_functions() {
 /// `CPython` writes each argument separately, so it prints the ones before the error.
 #[test]
 fn print_writes_the_arguments_before_an_error() {
-    let digits = Constant::Int("9".repeat(4301));
+    // This number has more than 4300 decimal digits.
+    let digits = Constant::Int("f".repeat(3600));
     let load = vec![wide(Op::LoadInt, 1, 1), wide(Op::LoadConst, 2, 0)];
     let (result, output) = run(&print_after(load, 2, vec![digits]));
     let error = python_error(result);
@@ -243,7 +244,7 @@ fn conditions_use_python_truth() {
         vec![
             text(""),
             text("a"),
-            Constant::Int("1267650600228229401496703205376".to_owned()),
+            Constant::Int("10000000000000000000000000".to_owned()),
         ]
     };
     for (load, truth) in [
@@ -873,5 +874,106 @@ fn a_panic_in_the_output_leaves_no_frames() {
         let result = panic::catch_unwind(AssertUnwindSafe(|| engine.run(&print)));
         assert!(result.is_err());
         assert_eq!(engine.run(&nothing), Ok(()));
+    }
+}
+
+/// A compiled file can contain these before the engine can run them.
+#[test]
+fn new_instructions_are_not_supported_yet() {
+    let first = Op::ALL.iter().position(|&op| op == Op::DeleteGlobal);
+    for &op in Op::ALL.iter().skip(first.unwrap()) {
+        // These need a tuple constant, which the engine rejects while loading.
+        if matches!(op, Op::CallKeywords | Op::KeywordNames) {
+            continue;
+        }
+        let mut body = vec![abc(op, 1, 0, 0)];
+        if op == Op::ForIter {
+            body.push(wide(Op::Jump, 0, 0));
+        }
+        body.push(abc(Op::Return, 0, 0, 0));
+        // With one parameter, this can be a class body too.
+        let mut function = function("f", 1, &["a", "b"], 3, body);
+        function.sites = vec![0];
+        let main = vec![
+            wide(Op::MakeFunction, 0, 1),
+            wide(Op::LoadInt, 1, 1),
+            abc(Op::Call, 0, 0, 1),
+            abc(Op::Return, 0, 0, 0),
+        ];
+        let program = Program {
+            file_name: "app.py".to_owned(),
+            globals: vec!["x".to_owned()],
+            names: vec!["x".to_owned()],
+            constants: vec![],
+            functions: vec![module(2, main), function],
+        };
+        assert_raises(
+            &program.verify().unwrap(),
+            ErrorKind::NotImplementedError,
+            &format!("the instruction {op:?} is not supported yet"),
+        );
+    }
+}
+
+#[test]
+fn new_constants_are_not_supported_yet() {
+    for (constant, name) in [
+        (Constant::Ellipsis, "the constant '...'"),
+        (Constant::Bytes(vec![0xff]), "a bytes constant"),
+        (Constant::Float(0), "a float constant"),
+        (Constant::Tuple(vec![]), "a tuple constant"),
+    ] {
+        assert_raises(
+            &print_after(vec![], 0, vec![constant]),
+            ErrorKind::NotImplementedError,
+            &format!("{name} is not supported yet"),
+        );
+    }
+    for value in [3, 4] {
+        assert_raises(
+            &print_after(vec![wide(Op::LoadSpecial, 1, value)], 1, vec![]),
+            ErrorKind::NotImplementedError,
+            "this special value is not supported yet",
+        );
+    }
+}
+
+#[test]
+fn simple_constants_are_loaded() {
+    let load = (0..3)
+        .map(|index: u16| wide(Op::LoadConst, index + 1, index.into()))
+        .collect();
+    let constants = vec![Constant::None, Constant::False, Constant::True];
+    assert_prints(&print_after(load, 3, constants), "None False True\n");
+}
+
+/// Without these errors, a call would silently ignore a part of the function.
+#[test]
+fn special_parameters_and_free_names_are_not_supported_yet() {
+    type Edit = fn(&mut Function);
+    let edits: [(Edit, &str); 4] = [
+        (|function| function.keyword_only = 1, "special parameters"),
+        (|function| function.has_rest = true, "special parameters"),
+        (
+            |function| function.has_keywords = true,
+            "special parameters",
+        ),
+        (
+            |function| {
+                function.first_free = 1;
+                function.free = vec!["outer".to_owned()];
+            },
+            "free names",
+        ),
+    ];
+    for (edit, name) in edits {
+        let mut special = function("f", 0, &["a"], 2, vec![abc(Op::Return, 0, 0, 0)]);
+        edit(&mut special);
+        let main = module(1, vec![abc(Op::Return, 0, 0, 0)]);
+        assert_raises(
+            &program(&[], vec![], vec![main, special]),
+            ErrorKind::NotImplementedError,
+            &format!("a function with {name} is not supported yet"),
+        );
     }
 }

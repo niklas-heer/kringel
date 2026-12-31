@@ -1,6 +1,10 @@
 //! Writes a program to bytes.
 
-use crate::{Constant, Function, INT_CONSTANT, Instruction, MAGIC, Program, STR_CONSTANT, VERSION};
+use crate::{
+    BYTES_CONSTANT, Constant, ELLIPSIS_CONSTANT, FALSE_CONSTANT, FLOAT_CONSTANT, Function,
+    INT_CONSTANT, Instruction, MAGIC, NONE_CONSTANT, Program, STR_CONSTANT, TRUE_CONSTANT,
+    TUPLE_CONSTANT, VERSION,
+};
 
 impl Program {
     /// Writes the compiled file.
@@ -14,6 +18,7 @@ impl Program {
         write_u16(&mut out, VERSION);
         write_text(&mut out, &self.file_name);
         write_texts(&mut out, &self.globals);
+        write_texts(&mut out, &self.names);
         write_length(&mut out, self.constants.len());
         for constant in &self.constants {
             write_constant(&mut out, constant);
@@ -27,19 +32,51 @@ impl Program {
 }
 
 fn write_constant(out: &mut Vec<u8>, constant: &Constant) {
-    let (kind, text) = match constant {
-        Constant::Str(text) => (STR_CONSTANT, text),
-        Constant::Int(digits) => (INT_CONSTANT, digits),
-    };
-    out.push(kind);
-    write_text(out, text);
+    match constant {
+        Constant::None => out.push(NONE_CONSTANT),
+        Constant::False => out.push(FALSE_CONSTANT),
+        Constant::True => out.push(TRUE_CONSTANT),
+        Constant::Ellipsis => out.push(ELLIPSIS_CONSTANT),
+        Constant::Str(text) => {
+            out.push(STR_CONSTANT);
+            write_text(out, text);
+        }
+        Constant::Bytes(bytes) => {
+            out.push(BYTES_CONSTANT);
+            write_bytes(out, bytes);
+        }
+        Constant::Int(digits) => {
+            out.push(INT_CONSTANT);
+            write_text(out, digits);
+        }
+        Constant::Float(bits) => {
+            out.push(FLOAT_CONSTANT);
+            out.extend_from_slice(&bits.to_le_bytes());
+        }
+        Constant::Tuple(indexes) => {
+            out.push(TUPLE_CONSTANT);
+            write_indexes(out, indexes);
+        }
+    }
 }
 
 fn write_function(out: &mut Vec<u8>, function: &Function) {
     write_text(out, &function.name);
-    write_u16(out, function.parameters);
+    write_text(out, &function.qualified_name);
+    write_flag(out, function.doc.is_some());
+    if let Some(doc) = &function.doc {
+        write_text(out, doc);
+    }
+    write_u16(out, function.positional_only);
+    write_u16(out, function.positional);
+    write_u16(out, function.keyword_only);
+    write_flag(out, function.has_rest);
+    write_flag(out, function.has_keywords);
     write_u16(out, function.registers);
     write_texts(out, &function.locals);
+    write_u16(out, function.first_free);
+    write_texts(out, &function.free);
+    write_indexes(out, &function.sites);
     write_length(out, function.instructions.len());
     for instruction in &function.instructions {
         write_instruction(out, *instruction);
@@ -66,8 +103,23 @@ fn write_texts(out: &mut Vec<u8>, texts: &[String]) {
 }
 
 fn write_text(out: &mut Vec<u8>, text: &str) {
-    write_length(out, text.len());
-    out.extend_from_slice(text.as_bytes());
+    write_bytes(out, text.as_bytes());
+}
+
+fn write_bytes(out: &mut Vec<u8>, bytes: &[u8]) {
+    write_length(out, bytes.len());
+    out.extend_from_slice(bytes);
+}
+
+fn write_indexes(out: &mut Vec<u8>, indexes: &[u32]) {
+    write_length(out, indexes.len());
+    for index in indexes {
+        write_u32(out, *index);
+    }
+}
+
+fn write_flag(out: &mut Vec<u8>, flag: bool) {
+    out.push(flag.into());
 }
 
 fn write_length(out: &mut Vec<u8>, length: usize) {

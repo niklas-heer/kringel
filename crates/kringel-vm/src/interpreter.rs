@@ -296,18 +296,32 @@ impl Interpreter {
         };
         for constant in &program.constants {
             let value = match constant {
+                Constant::None => Value::NONE,
+                Constant::False => Value::FALSE,
+                Constant::True => Value::TRUE,
                 Constant::Str(text) => self.heap.alloc(text.clone()),
                 Constant::Int(digits) => parse_int(&mut self.heap, digits),
+                Constant::Ellipsis => return Err(unsupported("the constant '...'")),
+                Constant::Bytes(_) => return Err(unsupported("a bytes constant")),
+                Constant::Float(_) => return Err(unsupported("a float constant")),
+                Constant::Tuple(_) => return Err(unsupported("a tuple constant")),
             };
             self.constants.push(value);
         }
         let file: Arc<str> = program.file_name.as_str().into();
         for function in &program.functions {
+            // A call would ignore these.
+            if function.keyword_only > 0 || function.has_rest || function.has_keywords {
+                return Err(unsupported("a function with special parameters"));
+            }
+            if !function.free.is_empty() {
+                return Err(unsupported("a function with free names"));
+            }
             let instructions = function.instructions.iter();
             let code = Code {
                 name: function.name.clone(),
                 file: Arc::clone(&file),
-                parameters: function.parameters,
+                parameters: function.positional,
                 registers: function.registers,
                 locals: function.locals.clone(),
                 instructions: instructions
@@ -352,15 +366,19 @@ struct Tables {
 
 impl Tables {
     /// Changes an index into a table of the program to one of the engine.
+    #[allow(
+        clippy::too_many_lines,
+        reason = "one list shows that every instruction has been considered"
+    )]
     fn link(&self, instruction: Instruction) -> Result<Instruction, Raised> {
         let Instruction { op, a, .. } = instruction;
         let index = || usize::try_from(instruction.value()).ok();
         // Do not add a `_` arm. An index that stays unchanged here leads to
         // invalid memory access.
         let index = match op {
-            Op::LoadConst => index().map(|index| self.first_constant + index),
+            Op::LoadConst | Op::KeywordNames => index().map(|index| self.first_constant + index),
             Op::MakeFunction => index().map(|index| self.first_code + index),
-            Op::LoadGlobal | Op::StoreGlobal => {
+            Op::LoadGlobal | Op::StoreGlobal | Op::DeleteGlobal => {
                 index().and_then(|index| self.globals.get(index)).copied()
             }
             Op::LoadInt
@@ -385,7 +403,78 @@ impl Tables {
             | Op::JumpIfFalse
             | Op::JumpIfTrue
             | Op::Call
-            | Op::Return => return Ok(instruction),
+            | Op::Return
+            | Op::DeleteLocal
+            | Op::MakeCell
+            | Op::LoadCell
+            | Op::StoreCell
+            | Op::DeleteCell
+            | Op::TrueDiv
+            | Op::MatMul
+            | Op::LShift
+            | Op::RShift
+            | Op::And
+            | Op::Or
+            | Op::Xor
+            | Op::InPlaceAdd
+            | Op::InPlaceSub
+            | Op::InPlaceMul
+            | Op::InPlaceFloorDiv
+            | Op::InPlaceMod
+            | Op::InPlacePow
+            | Op::InPlaceTrueDiv
+            | Op::InPlaceMatMul
+            | Op::InPlaceLShift
+            | Op::InPlaceRShift
+            | Op::InPlaceAnd
+            | Op::InPlaceOr
+            | Op::InPlaceXor
+            | Op::Is
+            | Op::IsNot
+            | Op::In
+            | Op::NotIn
+            | Op::Pos
+            | Op::Invert
+            | Op::GetIter
+            | Op::ForIter
+            | Op::Unpack
+            | Op::UnpackRest
+            | Op::BuildList
+            | Op::BuildTuple
+            | Op::BuildSet
+            | Op::BuildString
+            | Op::BuildDict
+            | Op::ListAppend
+            | Op::SetAdd
+            | Op::DictSet
+            | Op::ListExtend
+            | Op::SetUpdate
+            | Op::DictUpdate
+            | Op::KeywordsUpdate
+            | Op::ListToTuple
+            | Op::FormatValue
+            | Op::BuildSlice
+            | Op::GetItem
+            | Op::SetItem
+            | Op::DeleteItem
+            | Op::GetAttr
+            | Op::SetAttr
+            | Op::LoadMethod
+            | Op::CallMethod
+            | Op::CallKeywords
+            | Op::CallSpread
+            | Op::SetDefaults
+            | Op::SetKeywordDefaults
+            | Op::SetAnnotations
+            | Op::SetClosure
+            | Op::MakeClass
+            | Op::JumpIfSet
+            | Op::RaiseAssertion => return Ok(instruction),
+            // The engine has no table for these names yet. The main loop rejects
+            // the instructions, so nothing uses the index.
+            Op::DeleteAttr | Op::LoadNamespace | Op::StoreNamespace | Op::DeleteNamespace => {
+                return Ok(instruction);
+            }
         };
         index
             .and_then(|index| i32::try_from(index).ok())
@@ -623,7 +712,8 @@ impl Interpreter {
                     match instruction.value() {
                         0 => Value::NONE,
                         1 => Value::FALSE,
-                        _ => Value::TRUE,
+                        2 => Value::TRUE,
+                        _ => break unsupported("this special value"),
                     }
                 ),
                 Op::Move => {
@@ -776,6 +866,7 @@ impl Interpreter {
                     let call = unsafe { *next.sub(1) };
                     set!(call.a, value);
                 }
+                _ => break unsupported_instruction(op),
             }
         };
         Err(RunError::Python(self.unwind(raised, next)))
@@ -948,6 +1039,22 @@ pub fn unset_error() -> Raised {
     )
 }
 
+/// Creates the error for a part of the file format that the engine cannot run yet.
+#[cold]
+#[inline(never)]
+fn unsupported(feature: &str) -> Raised {
+    Raised::new(
+        ErrorKind::NotImplementedError,
+        format!("{feature} is not supported yet"),
+    )
+}
+
+#[cold]
+#[inline(never)]
+fn unsupported_instruction(op: Op) -> Raised {
+    unsupported(&format!("the instruction {op:?}"))
+}
+
 /// The instructions can only address about two billion entries in each table.
 fn too_many_programs() -> Raised {
     Raised::new(
@@ -965,8 +1072,8 @@ mod tests {
     use super::programs::{Output, abc, fib, function, module, program, wide};
     use super::*;
 
-    /// Too large for a small integer, so it lives on the heap.
-    const BIG: &str = "1152921504606846976";
+    /// 2^60 is too large for a small integer, so it lives on the heap.
+    const BIG: &str = "1000000000000000";
 
     fn interpreter(collect_always: bool) -> (Interpreter, Output) {
         let output = Output::default();

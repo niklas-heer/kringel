@@ -9,15 +9,21 @@ use crate::{Constant, Function, Instruction, LineEntry, LoadError, Op, Program};
 ///
 /// Only [`Program::verify`] and [`load`] create one.
 ///
-/// The checks leave four things to the engine:
+/// The checks leave these things to the engine:
 ///
 /// - A register can be read before anything sets it.
+/// - A register can hold any value. So the engine must check that it is a cell, a
+///   list, a function or the namespace of a class body if the instruction needs that.
 /// - An operand that an instruction does not use can have any value. Do not
-///   turn it into a register or an index.
-/// - For a [`Op::Call`] without arguments, `b + 1` can equal `registers`. There
-///   is no register to read at that position.
-/// - The number of arguments in a [`Op::Call`] is not compared with the
-///   parameters of the called function, which is only known at run time.
+///   turn it into a register or an index. An optional operand is unused if its bit
+///   is not set. The one exception is [`Op::KeywordNames`], whose `a` is 0.
+/// - A range without registers can start at `registers`. There is no register to
+///   read at that position. This holds for the arguments of a call too.
+/// - The arguments of a call are not compared with the parameters of the called
+///   function, which is only known at run time. The same is true for the cells of
+///   [`Op::SetClosure`] and the free names of the function.
+/// - The names in [`Op::KeywordNames`] can repeat.
+/// - Constant tuples can be nested deeply.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VerifiedProgram(Program);
 
@@ -64,9 +70,13 @@ type Check = Result<(), String>;
 
 fn check_program(program: &Program) -> Check {
     let module = program.functions.first().ok_or("there is no module body")?;
-    ensure(module.parameters == 0, "the module body has parameters")?;
+    ensure(
+        parameter_count(module) == 0,
+        "the module body has parameters",
+    )?;
+    ensure(module.free.is_empty(), "the module body has free names")?;
     for (index, constant) in program.constants.iter().enumerate() {
-        check_constant(constant).map_err(|reason| format!("constant {index} {reason}"))?;
+        check_constant(index, constant).map_err(|reason| format!("constant {index} {reason}"))?;
     }
     for (index, function) in program.functions.iter().enumerate() {
         check_function(program, function)
@@ -75,39 +85,79 @@ fn check_program(program: &Program) -> Check {
     Ok(())
 }
 
-fn check_constant(constant: &Constant) -> Check {
+fn check_constant(index: usize, constant: &Constant) -> Check {
     match constant {
-        Constant::Str(_) => Ok(()),
+        Constant::None
+        | Constant::False
+        | Constant::True
+        | Constant::Ellipsis
+        | Constant::Str(_)
+        | Constant::Bytes(_)
+        | Constant::Float(_) => Ok(()),
         Constant::Int(text) => {
             let digits = text.strip_prefix('-').unwrap_or(text);
             ensure(
-                !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit()),
+                !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_hexdigit()),
                 "is not an integer",
             )
         }
+        Constant::Tuple(entries) => entries
+            .iter()
+            .find(|&&entry| !is_index(entry, index))
+            .map_or(Ok(()), |entry| {
+                Err(format!(
+                    "contains constant {entry}, which does not come before it"
+                ))
+            }),
     }
 }
 
 fn check_function(program: &Program, function: &Function) -> Check {
-    check_layout(function).map_err(|reason| format!(": {reason}"))?;
+    check_layout(program, function).map_err(|reason| format!(": {reason}"))?;
+    let mut checker = InstructionChecker {
+        program,
+        function,
+        used_sites: vec![false; function.sites.len()],
+    };
     for (index, instruction) in function.instructions.iter().enumerate() {
-        check_instruction(program, function, index, *instruction)
+        checker
+            .check(index, *instruction)
             .map_err(|reason| format!(", instruction {index} {:?}: {reason}", instruction.op))?;
     }
     Ok(())
 }
 
+/// The number of all parameters. The sum may not fit in 16 bits.
+fn parameter_count(function: &Function) -> u32 {
+    u32::from(function.positional)
+        .saturating_add(function.keyword_only.into())
+        .saturating_add(function.has_rest.into())
+        .saturating_add(function.has_keywords.into())
+}
+
 /// Checks everything in a function except its single instructions.
-fn check_layout(function: &Function) -> Check {
-    let locals = function.locals.len();
+fn check_layout(program: &Program, function: &Function) -> Check {
+    let first_free = usize::from(function.first_free);
     ensure(
-        usize::from(function.parameters) <= locals,
+        function.positional_only <= function.positional,
+        "there are more positional-only parameters than positional ones",
+    )?;
+    ensure(
+        usize::try_from(parameter_count(function))
+            .is_ok_and(|count| count <= function.locals.len()),
         "there are more parameters than locals",
     )?;
     ensure(
-        locals <= usize::from(function.registers),
-        "there are more locals than registers",
+        function.locals.len() <= first_free,
+        "there are more locals than registers before the free names",
     )?;
+    ensure(
+        first_free.saturating_add(function.free.len()) <= usize::from(function.registers),
+        "there are more free names than registers",
+    )?;
+    for name in &function.sites {
+        ensure_index("name", *name, program.names.len())?;
+    }
     // Without this, the engine would run past the end of the function.
     ensure(
         function
@@ -136,83 +186,318 @@ fn check_lines(lines: &[LineEntry], instructions: usize) -> Check {
     )
 }
 
-fn check_instruction(
-    program: &Program,
-    function: &Function,
-    index: usize,
-    instruction: Instruction,
-) -> Check {
-    let Instruction { op, a, b, c } = instruction;
-    let value = instruction.value();
-    let register =
-        |register: u32| ensure_index("register", register, usize::from(function.registers));
-    let jump = || check_jump(index, value, function.instructions.len());
+/// Checks the instructions of one function.
+struct InstructionChecker<'program> {
+    program: &'program Program,
+    function: &'program Function,
+    /// For each site, if an earlier instruction uses it.
+    used_sites: Vec<bool>,
+}
 
-    // Do not add a `_` arm. A new instruction needs its own decision here.
-    match op {
-        Op::LoadConst => {
-            register(a.into())?;
-            ensure_index("constant", value, program.constants.len())
-        }
-        Op::LoadInt | Op::Return => register(a.into()),
-        Op::LoadSpecial => {
-            register(a.into())?;
-            ensure_index("special value", value, 3)
-        }
-        Op::Move | Op::Neg | Op::Not => {
-            register(a.into())?;
-            register(b.into())
-        }
-        Op::LoadGlobal | Op::StoreGlobal => {
-            register(a.into())?;
-            ensure_index("global", value, program.globals.len())
-        }
-        // Locals are registers too, so this also covers the register.
-        Op::CheckLocal => ensure_index("local", a, function.locals.len()),
-        Op::Add
-        | Op::Sub
-        | Op::Mul
-        | Op::FloorDiv
-        | Op::Mod
-        | Op::Pow
-        | Op::Eq
-        | Op::Ne
-        | Op::Lt
-        | Op::Le
-        | Op::Gt
-        | Op::Ge => {
-            register(a.into())?;
-            register(b.into())?;
-            register(c.into())
-        }
-        Op::Jump => jump(),
-        Op::JumpIfFalse | Op::JumpIfTrue => {
-            register(a.into())?;
-            jump()
-        }
-        Op::MakeFunction => {
-            register(a.into())?;
-            ensure_index("function", value, program.functions.len())
-        }
-        Op::Call => {
-            register(a.into())?;
+impl InstructionChecker<'_> {
+    #[allow(
+        clippy::too_many_lines,
+        reason = "one list shows that every instruction has its check"
+    )]
+    fn check(&mut self, index: usize, instruction: Instruction) -> Check {
+        let Instruction { op, a, b, c } = instruction;
+        let value = instruction.value();
+
+        // Do not add a `_` arm. A new instruction needs its own decision here.
+        match op {
+            Op::LoadConst => {
+                self.registers([a])?;
+                ensure_index("constant", value, self.program.constants.len())
+            }
+            Op::LoadInt | Op::Return | Op::DeleteCell => self.registers([a]),
+            Op::LoadSpecial => {
+                self.registers([a])?;
+                ensure_index("special value", value, 5)
+            }
+            Op::Move
+            | Op::Neg
+            | Op::Not
+            | Op::LoadCell
+            | Op::StoreCell
+            | Op::Pos
+            | Op::Invert
+            | Op::GetIter
+            | Op::ListAppend
+            | Op::SetAdd
+            | Op::ListExtend
+            | Op::SetUpdate
+            | Op::DictUpdate
+            | Op::KeywordsUpdate
+            | Op::ListToTuple
+            | Op::DeleteItem
+            | Op::SetDefaults
+            | Op::SetKeywordDefaults
+            | Op::SetAnnotations => self.registers([a, b]),
+            Op::LoadGlobal | Op::StoreGlobal => {
+                self.registers([a])?;
+                ensure_index("global", value, self.program.globals.len())
+            }
+            Op::DeleteGlobal => ensure_index("global", value, self.program.globals.len()),
+            // Locals are registers too, so this also covers the register.
+            Op::CheckLocal | Op::DeleteLocal => {
+                ensure_index("local", a, self.function.locals.len())
+            }
+            Op::Add
+            | Op::Sub
+            | Op::Mul
+            | Op::FloorDiv
+            | Op::Mod
+            | Op::Pow
+            | Op::TrueDiv
+            | Op::MatMul
+            | Op::LShift
+            | Op::RShift
+            | Op::And
+            | Op::Or
+            | Op::Xor
+            | Op::InPlaceAdd
+            | Op::InPlaceSub
+            | Op::InPlaceMul
+            | Op::InPlaceFloorDiv
+            | Op::InPlaceMod
+            | Op::InPlacePow
+            | Op::InPlaceTrueDiv
+            | Op::InPlaceMatMul
+            | Op::InPlaceLShift
+            | Op::InPlaceRShift
+            | Op::InPlaceAnd
+            | Op::InPlaceOr
+            | Op::InPlaceXor
+            | Op::Eq
+            | Op::Ne
+            | Op::Lt
+            | Op::Le
+            | Op::Gt
+            | Op::Ge
+            | Op::Is
+            | Op::IsNot
+            | Op::In
+            | Op::NotIn
+            | Op::DictSet
+            | Op::GetItem
+            | Op::SetItem => self.registers([a, b, c]),
+            Op::Jump => self.jump(index, value),
+            Op::JumpIfFalse | Op::JumpIfTrue | Op::JumpIfSet => {
+                self.registers([a])?;
+                self.jump(index, value)
+            }
+            Op::MakeFunction => {
+                self.registers([a])?;
+                ensure_index("function", value, self.program.functions.len())
+            }
+            Op::MakeCell => {
+                self.registers([a])?;
+                ensure_flag(b)
+            }
+            Op::ForIter => {
+                self.registers([a, b])?;
+                self.jump_follows(index)
+            }
+            Op::Unpack => {
+                self.registers([b])?;
+                self.range(a, c.into())
+            }
+            Op::UnpackRest => {
+                self.registers([b])?;
+                let [before, after] = c.to_be_bytes();
+                let others = u32::from(before).saturating_add(after.into());
+                self.range(a, others.saturating_add(1))
+            }
+            Op::BuildList | Op::BuildTuple | Op::BuildSet | Op::BuildString | Op::SetClosure => {
+                self.registers([a])?;
+                self.range(b, c.into())
+            }
+            Op::BuildDict => {
+                self.registers([a])?;
+                self.range(b, u32::from(c).saturating_mul(2))
+            }
+            Op::FormatValue => {
+                self.registers([a])?;
+                ensure_index("format option", c, 8)?;
+                let has_specification = c & 0b100 != 0;
+                self.register_after(b, has_specification.into())
+            }
+            Op::BuildSlice => {
+                self.registers([a])?;
+                self.register_after(b, 2)
+            }
+            Op::GetAttr | Op::SetAttr => {
+                self.registers([a, b])?;
+                self.site(c)
+            }
+            Op::DeleteAttr => {
+                self.registers([a])?;
+                self.name(value)
+            }
+            Op::LoadMethod => {
+                self.registers([b])?;
+                self.register_after(a, 1)?;
+                self.site(c)
+            }
             // The last argument is the highest register, or the called value if
-            // there are no arguments. The sum may not fit in 16 bits.
-            register(u32::from(b).saturating_add(c.into()))
+            // there are no arguments.
+            Op::Call => {
+                self.registers([a])?;
+                self.register_after(b, c.into())
+            }
+            // As for `Call`, but the first argument of a method comes before the
+            // others, in a register of its own.
+            Op::CallMethod => {
+                self.registers([a])?;
+                self.register_after(b, u32::from(c).saturating_add(1))
+            }
+            Op::CallKeywords => {
+                self.registers([a])?;
+                self.register_after(b, c.into())?;
+                ensure(
+                    self.op_after(index, 1) == Some(Op::KeywordNames),
+                    "KeywordNames does not follow",
+                )
+            }
+            Op::KeywordNames => self.keyword_names(index, instruction),
+            Op::CallSpread => {
+                self.registers([a])?;
+                ensure_flag(c)?;
+                self.register_after(b, u32::from(c).saturating_add(1))
+            }
+            Op::MakeClass => {
+                self.registers([a])?;
+                ensure_flag(c)?;
+                self.register_after(b, u32::from(c).saturating_add(2))
+            }
+            Op::LoadNamespace | Op::StoreNamespace => {
+                self.registers([a])?;
+                self.namespace_name(value)
+            }
+            Op::DeleteNamespace => self.namespace_name(value),
+            Op::RaiseAssertion => {
+                ensure_flag(b)?;
+                if b == 0 { Ok(()) } else { self.registers([a]) }
+            }
+        }
+    }
+
+    fn registers<const N: usize>(&self, registers: [u16; N]) -> Check {
+        registers
+            .into_iter()
+            .try_for_each(|register| self.register_after(register, 0))
+    }
+
+    /// Checks the register `first + distance`. The sum may not fit in 16 bits.
+    fn register_after(&self, first: u16, distance: u32) -> Check {
+        let register = u32::from(first).saturating_add(distance);
+        ensure_index("register", register, self.function.registers.into())
+    }
+
+    /// Checks `count` registers from `first` on. Without any, `first` can be the
+    /// position after the last register, but not a later one.
+    fn range(&self, first: u16, count: u32) -> Check {
+        let end = u32::from(first).saturating_add(count);
+        if end <= self.function.registers.into() {
+            Ok(())
+        } else {
+            Err(format!("the registers up to {end} are out of range"))
+        }
+    }
+
+    fn name(&self, index: i32) -> Check {
+        ensure_index("name", index, self.program.names.len())
+    }
+
+    /// Checks a name that belongs to the namespace of a class body.
+    fn namespace_name(&self, index: i32) -> Check {
+        // The namespace is the only argument, so it is in register 0.
+        ensure(
+            self.function.positional == 1 && parameter_count(self.function) == 1,
+            "the function is not a class body",
+        )?;
+        self.name(index)
+    }
+
+    /// Checks a site and marks it as used.
+    fn site(&mut self, site: u16) -> Check {
+        ensure_index("site", site, self.used_sites.len())?;
+        if let Some(is_used) = self.used_sites.get_mut(usize::from(site)) {
+            // A cache is only right for the instruction that filled it.
+            if *is_used {
+                return Err(format!("another instruction uses site {site}"));
+            }
+            *is_used = true;
+        }
+        Ok(())
+    }
+
+    fn op_after(&self, index: usize, distance: usize) -> Option<Op> {
+        let instruction = self.function.instructions.get(index.checked_add(distance)?);
+        instruction.map(|instruction| instruction.op)
+    }
+
+    /// Checks that the engine can run the next instruction or skip it.
+    fn jump_follows(&self, index: usize) -> Check {
+        ensure(
+            self.op_after(index, 1) == Some(Op::Jump),
+            "Jump does not follow",
+        )?;
+        ensure(
+            self.op_after(index, 2).is_some(),
+            "nothing follows the Jump",
+        )
+    }
+
+    /// Checks that `index + 1 + value` is an instruction that can run on its own.
+    fn jump(&self, index: usize, value: i32) -> Check {
+        let target = i64::try_from(index)
+            .ok()
+            .and_then(|index| index.checked_add(1))
+            .and_then(|next| next.checked_add(value.into()))
+            .and_then(|target| usize::try_from(target).ok())
+            .and_then(|target| self.function.instructions.get(target))
+            .ok_or("the jump leaves the function")?;
+        ensure(
+            target.op != Op::KeywordNames,
+            "the jump goes to KeywordNames",
+        )
+    }
+
+    fn keyword_names(&self, index: usize, instruction: Instruction) -> Check {
+        let call = index
+            .checked_sub(1)
+            .and_then(|before| self.function.instructions.get(before))
+            .filter(|before| before.op == Op::CallKeywords)
+            .ok_or("there is no CallKeywords before it")?;
+        ensure(instruction.a == 0, "operand a is not 0")?;
+
+        let constants = &self.program.constants;
+        let value = instruction.value();
+        ensure_index("constant", value, constants.len())?;
+        let not_names = || format!("constant {value} is not a tuple of strings");
+        let constant = usize::try_from(value).ok().and_then(|at| constants.get(at));
+        let Some(Constant::Tuple(names)) = constant else {
+            return Err(not_names());
+        };
+        ensure(
+            names.len() <= usize::from(call.c),
+            "there are more keyword names than arguments",
+        )?;
+        let is_text = |name: &u32| {
+            let name = usize::try_from(*name).ok().and_then(|at| constants.get(at));
+            matches!(name, Some(Constant::Str(_)))
+        };
+        if names.iter().all(is_text) {
+            Ok(())
+        } else {
+            Err(not_names())
         }
     }
 }
 
-/// Checks that `index + 1 + value` is an instruction.
-fn check_jump(index: usize, value: i32, instructions: usize) -> Check {
-    let target = i64::try_from(index)
-        .ok()
-        .and_then(|index| index.checked_add(1))
-        .and_then(|next| next.checked_add(value.into()));
-    ensure(
-        target.is_some_and(|target| is_index(target, instructions)),
-        "the jump leaves the function",
-    )
+fn ensure_flag(flag: u16) -> Check {
+    ensure_index("flag", flag, 2)
 }
 
 fn ensure_index<T>(kind: &str, index: T, length: usize) -> Check

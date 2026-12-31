@@ -30,9 +30,18 @@ pub fn function(
 ) -> Function {
     Function {
         name: name.to_owned(),
-        parameters,
+        qualified_name: name.to_owned(),
+        doc: None,
+        positional_only: 0,
+        positional: parameters,
+        keyword_only: 0,
+        has_rest: false,
+        has_keywords: false,
         registers,
         locals: locals.iter().map(|&local| local.to_owned()).collect(),
+        first_free: registers,
+        free: Vec::new(),
+        sites: Vec::new(),
         instructions,
         lines: vec![LineEntry { start: 0, line: 1 }],
     }
@@ -51,6 +60,7 @@ pub fn program(
     let program = Program {
         file_name: "app.py".to_owned(),
         globals: globals.iter().map(|&name| name.to_owned()).collect(),
+        names: Vec::new(),
         constants,
         functions,
     };
