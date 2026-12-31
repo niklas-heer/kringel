@@ -3,22 +3,46 @@
 use std::error::Error;
 use std::fmt;
 
-/// The built-in exception types that Kringel can raise.
+/// The built-in exception types of Python that Kringel knows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[allow(
     clippy::enum_variant_names,
     reason = "these are the names of the Python classes"
 )]
 pub enum ErrorKind {
-    TypeError,
-    NameError,
-    UnboundLocalError,
-    ZeroDivisionError,
-    ValueError,
-    RecursionError,
-    NotImplementedError,
+    ArithmeticError,
+    AssertionError,
+    AttributeError,
+    BaseException,
     BrokenPipeError,
+    BufferError,
+    EOFError,
+    Exception,
+    FloatingPointError,
+    GeneratorExit,
+    ImportError,
+    IndexError,
+    KeyError,
+    KeyboardInterrupt,
+    LookupError,
+    MemoryError,
+    ModuleNotFoundError,
+    NameError,
+    NotImplementedError,
     OSError,
+    OverflowError,
+    RecursionError,
+    RuntimeError,
+    StopAsyncIteration,
+    StopIteration,
+    SystemExit,
+    TypeError,
+    UnboundLocalError,
+    UnicodeDecodeError,
+    UnicodeEncodeError,
+    UnicodeError,
+    ValueError,
+    ZeroDivisionError,
 }
 
 impl ErrorKind {
@@ -26,15 +50,39 @@ impl ErrorKind {
     #[must_use]
     pub const fn class_name(self) -> &'static str {
         match self {
-            Self::TypeError => "TypeError",
-            Self::NameError => "NameError",
-            Self::UnboundLocalError => "UnboundLocalError",
-            Self::ZeroDivisionError => "ZeroDivisionError",
-            Self::ValueError => "ValueError",
-            Self::RecursionError => "RecursionError",
-            Self::NotImplementedError => "NotImplementedError",
+            Self::ArithmeticError => "ArithmeticError",
+            Self::AssertionError => "AssertionError",
+            Self::AttributeError => "AttributeError",
+            Self::BaseException => "BaseException",
             Self::BrokenPipeError => "BrokenPipeError",
+            Self::BufferError => "BufferError",
+            Self::EOFError => "EOFError",
+            Self::Exception => "Exception",
+            Self::FloatingPointError => "FloatingPointError",
+            Self::GeneratorExit => "GeneratorExit",
+            Self::ImportError => "ImportError",
+            Self::IndexError => "IndexError",
+            Self::KeyError => "KeyError",
+            Self::KeyboardInterrupt => "KeyboardInterrupt",
+            Self::LookupError => "LookupError",
+            Self::MemoryError => "MemoryError",
+            Self::ModuleNotFoundError => "ModuleNotFoundError",
+            Self::NameError => "NameError",
+            Self::NotImplementedError => "NotImplementedError",
             Self::OSError => "OSError",
+            Self::OverflowError => "OverflowError",
+            Self::RecursionError => "RecursionError",
+            Self::RuntimeError => "RuntimeError",
+            Self::StopAsyncIteration => "StopAsyncIteration",
+            Self::StopIteration => "StopIteration",
+            Self::SystemExit => "SystemExit",
+            Self::TypeError => "TypeError",
+            Self::UnboundLocalError => "UnboundLocalError",
+            Self::UnicodeDecodeError => "UnicodeDecodeError",
+            Self::UnicodeEncodeError => "UnicodeEncodeError",
+            Self::UnicodeError => "UnicodeError",
+            Self::ValueError => "ValueError",
+            Self::ZeroDivisionError => "ZeroDivisionError",
         }
     }
 }

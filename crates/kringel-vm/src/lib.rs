@@ -2,9 +2,11 @@
 
 mod builtins;
 mod error;
+mod format;
 mod heap;
 mod int;
 mod interpreter;
+mod table;
 mod types;
 mod value;
 
