@@ -748,6 +748,11 @@ fn locals_are_checked_only_if_they_can_be_unset() {
             " for y in a:\n  x = 1\n  if y: break\n else: x = 1\n return x",
             0,
         ),
+        // Only the first `break` has the value.
+        (
+            " for y in a:\n  if y:\n   x = 1\n   break\n  if a: break\n else: x = 1\n return x",
+            1,
+        ),
         (
             " for y in a:\n  if y: continue\n  x = 1\n  print(x)\n return x",
             1,
