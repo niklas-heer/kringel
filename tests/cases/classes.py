@@ -734,3 +734,37 @@ A().f()
 # raises: RuntimeError
 class A:
     x = super()
+# ---
+# Reading an attribute can replace `__getattr__`. The old one runs then.
+class A:
+    def __getattr__(self, name): return "old " + name
+    def __getattribute__(self, name):
+        A.__getattr__ = lambda self, name: "new " + name
+        return object.__getattribute__(self, name)
+print(A().x, A().x)
+# ---
+class A:
+    @property
+    def p(self):
+        A.__getattr__ = lambda self, name: "new " + name
+        return self.nope
+a = A()
+print(a.p)
+# ---
+class A:
+    def __getattr__(self, name): return "old " + name
+    @property
+    def p(self):
+        del A.__getattr__
+        [str(i) * 9 for i in range(50)]
+        return object.__getattribute__(self, "nope")
+a = A()
+print(a.p)
+# ---
+# raises: AttributeError
+class A:
+    def __getattribute__(self, name):
+        A.__getattr__ = lambda self, name: "new " + name
+        return object.__getattribute__(self, name)
+a = A()
+a.p

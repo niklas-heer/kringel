@@ -946,3 +946,37 @@ a = CM(len); a.extra = 1
 b = CM(print); b.extra = 2
 for m in [a, b, a, b]:
     print(m.names(), m.extra, m.__name__)
+# ---
+# A static method shows the docstring of its function, whatever the class has. All of these have
+# the same shape, with and without a function.
+class SM(staticmethod):
+    def __doc__(self): return "from SM"
+    def other(self): return "other"
+def g(): pass
+g.__doc__ = lambda: "from g"
+g.other = lambda: "g.other"
+def call(x): return x.__doc__(), x.other()
+empty = SM.__new__(SM)
+for x in [empty, SM(g), empty, SM(g), empty]: print(call(x))
+# ---
+# raises: TypeError
+class SM2(staticmethod):
+    def __doc__(self): return "from SM2"
+def h(): "hello"
+def call_doc(x): return x.__doc__()
+print(call_doc(SM2.__new__(SM2)), call_doc(SM2.__new__(SM2)))
+call_doc(SM2(h))
+# ---
+# Objects of several classes at an instruction that remembers nothing for the first ones.
+class A:
+    k = 1
+    @property
+    def p(self): return "A"
+class B:
+    k = 2
+    def __init__(self): self.p = "B"
+class C:
+    def __init__(self): self.k = 3; self.p = "C"
+def read(x): return x.k, x.p
+def write(x, value): x.k = value
+for x in [A(), B(), A(), B()] * 12 + [C()] * 20 + [A(), B()] * 3: write(x, read(x)); print(read(x))

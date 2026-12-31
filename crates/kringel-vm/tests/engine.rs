@@ -811,6 +811,75 @@ fn two_engines_share_nothing() {
     assert_eq!(second.run(&fib(3)), Ok(()));
 }
 
+/// Both engines load the same program, but their objects have the attribute `a` at different
+/// places. What the instructions of one engine remember must not reach the other one.
+#[test]
+fn two_engines_with_one_program_share_no_caches() {
+    let read = Function {
+        sites: vec![0],
+        ..function(
+            "read",
+            1,
+            &["object"],
+            2,
+            vec![abc(Op::GetAttr, 1, 0, 0), abc(Op::Return, 1, 0, 0)],
+        )
+    };
+    let main = vec![
+        // class C: pass
+        wide(Op::MakeFunction, 0, 2),
+        wide(Op::LoadConst, 1, 0),
+        wide(Op::LoadConst, 2, 1),
+        abc(Op::MakeClass, 0, 0, 0),
+        abc(Op::Call, 0, 0, 0),
+        // if x: object.b = 7
+        wide(Op::LoadGlobal, 1, 1),
+        wide(Op::JumpIfFalse, 1, 2),
+        wide(Op::LoadInt, 2, 7),
+        abc(Op::SetAttr, 0, 2, 0),
+        // object.a = x
+        abc(Op::SetAttr, 0, 1, 1),
+        // read(object); print(read(object))
+        wide(Op::MakeFunction, 1, 1),
+        abc(Op::Move, 2, 1, 0),
+        abc(Op::Move, 3, 0, 0),
+        abc(Op::Call, 2, 2, 1),
+        abc(Op::Move, 2, 1, 0),
+        abc(Op::Move, 3, 0, 0),
+        abc(Op::Call, 2, 2, 1),
+        wide(Op::LoadGlobal, 1, 0),
+        abc(Op::Call, 1, 1, 1),
+        abc(Op::Return, 1, 0, 0),
+    ];
+    let main = Function {
+        sites: vec![1, 0],
+        ..module(4, main)
+    };
+    let body = vec![wide(Op::LoadInt, 0, 0), abc(Op::Return, 0, 0, 0)];
+    let shared = Program {
+        file_name: "app.py".to_owned(),
+        globals: ["print", "x"].map(str::to_owned).to_vec(),
+        names: ["a", "b"].map(str::to_owned).to_vec(),
+        constants: vec![text("C"), Constant::Tuple(vec![])],
+        functions: vec![main, read, function("C", 1, &["namespace"], 1, body)],
+    };
+    let shared = kringel_bytecode::load(&shared.to_bytes()).unwrap();
+    let mut engines = [engine(), engine()];
+    for (value, (engine, _)) in (0..).zip(&mut engines) {
+        assert_eq!(engine.run(&set_global(value)), Ok(()));
+    }
+    for _ in 0..3 {
+        for (engine, _) in &mut engines {
+            assert_eq!(engine.run(&shared), Ok(()));
+        }
+    }
+    let [first, second] = engines.map(|(_, output)| output.take());
+    assert_eq!(
+        [first.as_str(), second.as_str()],
+        ["0\n0\n0\n", "1\n1\n1\n"]
+    );
+}
+
 #[test]
 fn engine_moves_between_threads() {
     fn assert_send<T: Send>() {}

@@ -40,8 +40,9 @@ pub struct CachedObjectMut<'heap> {
 /// object with the same shape.
 #[inline]
 unsafe fn inline_slot(object: *mut Header, slot: u8) -> *mut Value {
-    // SAFETY: Objects with the same shape have the same class, see `Shapes::add_root`, so this
-    // is a plain instance with attributes too. They start here, and the first field of
+    // SAFETY: Objects with the same shape have the same class, see `Shapes::add_root`. A class
+    // has either only plain instances or none, because its layout decides, see `Vm::alloc_as`.
+    // So this is a plain instance with attributes too. They start here, and the first field of
     // `Attributes` is an array with a value for each inline slot.
     unsafe {
         let first = object.byte_add(ATTRIBUTES).cast::<Value>();

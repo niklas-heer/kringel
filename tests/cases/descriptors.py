@@ -713,3 +713,141 @@ class CM(classmethod): pass
 m = CM(len)
 m.foo = 3
 print(m.foo)
+# ---
+# Reading and calling give the same.
+class CM(classmethod):
+    def __doc__(self): return "from CM"
+def f(cls): pass
+f.__doc__ = lambda: "from wrapped"
+cm = CM(f)
+fn = cm.__doc__
+print(fn(), cm.__doc__())
+# ---
+# raises: TypeError
+class SM(staticmethod):
+    def __name__(self): return "from SM"
+def g(): pass
+sm = SM(g)
+sm.__name__()
+# ---
+# raises: TypeError
+# A method of a built-in type works only with objects of that type.
+class A: append = list.append
+m = A().append
+# ---
+# raises: TypeError
+class Base: append = list.append
+class Sub(Base):
+    def f(self): return super().append(1 // 0)
+Sub().f()
+# ---
+# raises: ZeroDivisionError
+class A: append = list.append
+A().append(1 // 0)
+# ---
+# raises: TypeError
+class A: append = list.append
+A().append(1)
+# ---
+# raises: TypeError
+class A:
+    append = list.append
+    def __getattr__(self, name): return name
+A().append(1 // 0)
+# ---
+# raises: TypeError
+class A:
+    append = list.append
+    def __getattribute__(self, name): return object.__getattribute__(self, name)
+A().append(1 // 0)
+# ---
+# raises: TypeError
+class M(type): append = list.append
+class A(metaclass=M): pass
+A.append(1 // 0)
+# ---
+# raises: TypeError
+class M(type): append = list.append
+class A(metaclass=M): pass
+A.append
+# ---
+# raises: TypeError
+class A: size = list.__len__
+A().size
+# ---
+# raises: ZeroDivisionError
+class A: size = list.__len__
+A().size(1 // 0)
+# ---
+# raises: TypeError
+class A: make = dict.__dict__["fromkeys"]
+A.make
+# ---
+# raises: TypeError
+class A: make = dict.__dict__["fromkeys"]
+A().make(1 // 0)
+# ---
+# raises: TypeError
+class A: make = dict.__dict__["fromkeys"]
+A.make([1])
+# ---
+class D(dict): make = dict.__dict__["fromkeys"]
+print(D.make([1]), type(D().make([1])))
+# ---
+class A: make = dict.fromkeys
+print(A.make([1]), A().make([1]))
+# ---
+class A: new = list.__new__
+print(A().new(list))
+# ---
+class A: real = int.__dict__["__class__"] if "__class__" in int.__dict__ else 1
+print(A().real)
+# ---
+# raises: TypeError
+class A: name = type.__dict__["__name__"]
+A().name
+# ---
+# raises: TypeError
+class A: name = type.__dict__["__mro__"]
+A().name()
+# ---
+# raises: TypeError
+class S: __slots__ = "a",
+class B: a = S.a
+B().a
+# ---
+# raises: TypeError
+class S: __slots__ = "a",
+class B: a = S.a
+B().a()
+# ---
+# raises: TypeError
+class S: __slots__ = "a",
+class B: a = S.a
+B().a = 1
+# ---
+class L(list): add = list.append
+x = L(); x.add(1); m = x.add; m(2); print(x)
+# ---
+# raises: TypeError
+list.append.__get__(5)
+# ---
+# raises: AttributeError
+sm = staticmethod(len)
+del sm.foo
+# ---
+# raises: AttributeError
+cm = classmethod(len)
+del cm.foo
+# ---
+# raises: AttributeError
+class SM(staticmethod): pass
+s = SM(len)
+s.foo = 1
+del s.foo
+del s.foo
+# ---
+# waits for: deleting '__doc__' of a 'staticmethod' object
+sm = staticmethod(len)
+del sm.__doc__
+print(sm.__name__)

@@ -63,11 +63,28 @@ use crate::types::shape::{ShapeId, Symbol};
 use crate::value::Value;
 use crate::vm::Vm;
 
+/// After so many other shapes, an instruction without an entry searches for one again.
+const SEARCH_AGAIN: u8 = 16;
+
 impl Site {
     /// Whether the entry is right for the current epoch and the shape of the object.
     #[inline]
     fn fits(&self, epoch: u64, shape: ShapeId) -> bool {
         self.epoch.get() == epoch && self.shape.get() == shape
+    }
+
+    /// Whether the instruction found nothing to remember for the last object, so that another
+    /// search is probably useless too. An instruction that reads a property of objects of several
+    /// classes is an example. But the next class can be a better one, so this says `false` now
+    /// and then.
+    fn gives_up(&self, epoch: u64) -> bool {
+        if self.epoch.get() != epoch || self.kind.get() != CacheKind::Nothing {
+            return false;
+        }
+        // An entry without a place does not need the slot, so it counts here.
+        let count = self.slot.get().wrapping_add(1) % SEARCH_AGAIN;
+        self.slot.set(count);
+        count != 0
     }
 
     /// Replaces the entry as a whole, or keeps the old one as a whole. A part of an old entry
@@ -183,8 +200,7 @@ impl Vm {
                 return Ok(value);
             }
         }
-        // An instruction that reads a property, for example, tries this once for each shape.
-        if !is_known && shape != ShapeId::IN_TABLE {
+        if !is_known && !site.gives_up(epoch) && shape != ShapeId::IN_TABLE {
             let place = self.readable_place(object, site.name)?;
             if let Some(slot) = place.and_then(|place| self.shapes.position(shape, place)) {
                 self.remember_place(object, slot, site);
@@ -226,7 +242,7 @@ impl Vm {
                 return Ok(object);
             }
         }
-        if is_known || shape == ShapeId::IN_TABLE {
+        if is_known || shape == ShapeId::IN_TABLE || site.gives_up(epoch) {
             self.set_attr_in_registers(object, site.name, value)?;
             return Ok(object);
         }

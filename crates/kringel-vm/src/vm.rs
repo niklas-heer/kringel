@@ -403,7 +403,13 @@ impl Vm {
     /// Integers, floats and strings have functions of their own for this:
     /// [`Vm::int`], `Value::float` and [`Vm::alloc_str_as`].
     pub fn alloc_as<T: HeapType>(&self, object: T, id: TypeId) -> Value {
-        match self.type_object(id).root_shape {
+        let class = self.type_object(id);
+        // The caches of the main loop rely on this, see `heap/cached.rs`.
+        debug_assert!(
+            (class.layout == TypeId::OBJECT) == (T::TYPE == TypeId::OBJECT),
+            "a class has either only plain instances or none"
+        );
+        match class.root_shape {
             None => self.heap.alloc_with_type(object, id),
             Some(root_shape) => self.heap.alloc_subclass(object, id, root_shape),
         }

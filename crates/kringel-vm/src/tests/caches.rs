@@ -307,11 +307,14 @@ fn every_number_of_other_attributes() {
             assert_eq!(e.write(objects[0], int(number)), Ok(int(number)));
             assert_eq!(e.read(objects[0]), Ok(int(number)));
         }
-        // An attribute in front of it moves it down.
+        // An attribute in front of it moves it down. After the failed read, the instruction
+        // searches only now and then.
         if count > 0 {
             let first = e.vm.intern(names[0]);
             assert_eq!(e.vm.delete_attr(objects[0], first), Ok(()));
-            assert_eq!(e.read(objects[0]), Ok(int(301)));
+            for _ in 0..16 {
+                assert_eq!(e.read(objects[0]), Ok(int(301)));
+            }
             e.expect(
                 e.read,
                 objects[0],
@@ -433,9 +436,11 @@ fn plain_values_in_a_class_keep_the_entries() {
         assert_eq!(e.read(x), Ok(int(number)));
         e.expect(e.read, x, Some(("Nothing", 0)));
     }
-    // It does not hide an attribute of the object, which gets an entry.
+    // It does not hide an attribute of the object, which gets an entry after a few tries.
     assert_eq!(e.write(x, int(8)), Ok(int(8)));
-    assert_eq!(e.read(x), Ok(int(8)));
+    for _ in 0..16 {
+        assert_eq!(e.read(x), Ok(int(8)));
+    }
     e.set_in_class(id, "a", int(9));
     e.expect(e.read, x, Some(("Inline", 0)));
     assert_eq!(e.read(x), Ok(int(8)));
@@ -650,4 +655,52 @@ fn random_changes_agree_with_the_slow_way() {
             }
         }
     }
+}
+
+/// A static method shows some attributes of its function. The shape does not say whether it has
+/// a function already.
+#[test]
+fn attributes_that_a_static_method_gets_from_its_function() {
+    let mut e = Engine::new();
+    let own = method(&e.vm, native!("own", SELF, |_, _| Ok(int(1))));
+    let methods = [("__doc__", own), ("a", own)];
+    let id = e.class(TypeId::STATIC_METHOD, &methods);
+    // The instructions use the name `a`, so this checks the search behind the entries.
+    let doc = e.vm.intern("__doc__");
+    let class = e.vm.type_value(id);
+    let new = e.vm.intern("__new__");
+    let new = e.vm.get_attr(class, new).unwrap();
+    let empty = e.vm.call(new, &[class]).unwrap();
+    e.keep(empty);
+    let wrapped = e.class(TypeId::OBJECT, &[("__doc__", int(5))]);
+    let wrapped = e.instance(wrapped);
+    let full = e.vm.call(class, &[wrapped]).unwrap();
+    e.keep(full);
+    assert_eq!(e.vm.heap.shape(empty), e.vm.heap.shape(full));
+    for object in [empty, full] {
+        let found = e.vm.find_method(object, doc).unwrap();
+        assert!(!found.is_plain);
+        assert_eq!(e.call(object), Ok(int(1)));
+        e.expect(e.call, full, Some(("Method", 0)));
+    }
+    assert_eq!(e.vm.get_attr(full, doc), Ok(int(5)));
+}
+
+/// An instruction without an entry does not search for each new shape, but finds the attribute
+/// of a later object in the end.
+#[test]
+fn an_instruction_without_an_entry_searches_now_and_then() {
+    let mut e = Engine::new();
+    let plain = e.class(TypeId::OBJECT, &[("a", int(1))]);
+    let other = e.class(TypeId::OBJECT, &[]);
+    let [x, y] = [plain, other].map(|class| e.instance(class));
+    assert_eq!(e.write(y, int(2)), Ok(int(2)));
+    assert_eq!(e.read(x), Ok(int(1)));
+    let mut tries = 0;
+    while e.vm.remembered(e.read, y).is_none() {
+        assert_eq!(e.read(y), Ok(int(2)));
+        tries += 1;
+    }
+    assert_eq!(tries, 16);
+    e.expect(e.read, y, Some(("Inline", 0)));
 }

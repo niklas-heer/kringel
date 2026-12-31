@@ -5,11 +5,11 @@
 
 use crate::error::{ErrorKind, Raised};
 use crate::heap::{
-    BoundMethod, ClassMethod, Dict, NativeFunction, NativeKind, Super, Type, TypeId,
+    BoundMethod, ClassMethod, Dict, NativeFunction, NativeKind, StaticMethod, Super, Type, TypeId,
 };
 use crate::native::{Args, Keywords, NativeSpec, Parameters};
 use crate::table::Search;
-use crate::types::function::is_slot_wrapper;
+use crate::types::function::{is_slot_wrapper, owner_and_name};
 use crate::types::shape::Symbol;
 use crate::types::super_type::Inherited;
 use crate::types::{Special, is_built_in, is_missing, proxy};
@@ -61,13 +61,6 @@ impl Vm {
         self.heap.get_attr(object, &self.shapes, name)
     }
 
-    /// Whether the object can have attributes of its own.
-    pub fn has_own_attributes(&self, object: Value) -> bool {
-        self.type_of(object) == TypeId::FUNCTION
-            || self.heap.attributes(object).is_some()
-                && self.type_object(self.type_of(object)).instances.has_dict
-    }
-
     /// Returns the old value, or `None` if the object does not have the attribute.
     pub fn remove_own_attribute(
         &mut self,
@@ -85,27 +78,43 @@ impl Vm {
 impl Vm {
     /// Like [`Vm::get_attr`], but allows collections. The object must be in a register.
     pub fn get_attr_in_registers(&mut self, object: Value, name: Symbol) -> Result<Value, Raised> {
-        let flags = self.type_object(self.type_of(object)).flags;
-        let found = if flags.has_custom_getattribute() {
-            let name = self.symbol_value(name);
-            self.call_special_in_registers(object, Special::GetAttribute, &[name])
+        let owner = self.type_of(object);
+        let flags = self.type_object(owner).flags;
+        let found = if flags.has_getattr() || flags.has_custom_getattribute() {
+            self.ask_class(object, name, owner)?
         } else {
-            self.read_attr(object, name)
+            self.read_attr(object, name)?
         };
-        match found {
-            Ok(value) if value.is_some() => return Ok(value.unwrap_or(Value::NONE)),
-            Err(raised) if !raised.is(ErrorKind::AttributeError) => return Err(raised),
-            _ => {}
-        }
-        // A class can compute the attributes that are missing.
+        found.ok_or_else(|| self.no_attribute(object, name))
+    }
+
+    /// Reads an attribute of an object whose class has `__getattribute__` or `__getattr__`.
+    #[inline(never)]
+    fn ask_class(
+        &mut self,
+        object: Value,
+        name: Symbol,
+        owner: TypeId,
+    ) -> Result<MaybeValue, Raised> {
         let name_value = self.symbol_value(name);
-        if let Some(value) = self
-            .call_special_in_registers(object, Special::GetAttr, &[name_value])?
-            .into_option()
-        {
-            return Ok(value);
-        }
-        found?.ok_or_else(|| self.no_attribute(object, name))
+        // Reading can replace this method, and `CPython` calls the old one then.
+        let fallback = self.special_value_of(owner, Special::GetAttr)?;
+        self.with_roots(&[fallback], |vm| {
+            let found = if vm.type_object(owner).flags.has_custom_getattribute() {
+                vm.call_special_in_registers(object, Special::GetAttribute, &[name_value])
+            } else {
+                vm.read_attr(object, name)
+            };
+            let is_missing = match &found {
+                Ok(value) => !value.is_some(),
+                Err(raised) => raised.is(ErrorKind::AttributeError),
+            };
+            if !is_missing || fallback == Value::UNSET {
+                return found;
+            }
+            vm.call_special_entry(owner, object, fallback, &[name_value])
+                .map(MaybeValue::some)
+        })
     }
 
     /// Like [`Vm::find_attr`], but allows collections. The object must be in a register.
@@ -170,12 +179,7 @@ impl Vm {
         mut from_type: MaybeValue,
     ) -> Result<MaybeValue, Raised> {
         let wrapped = self.wrapped_function(object);
-        if wrapped != Value::UNSET
-            && matches!(
-                self.symbol_name(name),
-                "__name__" | "__qualname__" | "__doc__" | "__module__" | "__annotations__"
-            )
-        {
+        if wrapped != Value::UNSET && self.is_copied_name(name) {
             // `CPython` copies these from the function when it creates the class method. The
             // method can lose its function while this runs.
             let found = self.with_roots(&[wrapped], |vm| {
@@ -200,6 +204,22 @@ impl Vm {
         }
         self.check_known(object, name)?;
         Ok(MaybeValue::NONE)
+    }
+
+    /// Whether a class method or a static method gets this attribute from its function.
+    fn is_copied_name(&self, name: Symbol) -> bool {
+        matches!(
+            self.symbol_name(name),
+            "__name__" | "__qualname__" | "__doc__" | "__module__" | "__annotations__"
+        )
+    }
+
+    /// Whether the object is a class method or a static method, and has or can get this
+    /// attribute from its function. The shape does not say if there is a function already.
+    fn copies_attribute(&self, object: Value, name: Symbol) -> bool {
+        (self.heap.get::<ClassMethod>(object).is_some()
+            || self.heap.get::<StaticMethod>(object).is_some())
+            && self.is_copied_name(name)
     }
 
     /// `object.__getattribute__` for a class or a `super` object, which have other ways to
@@ -246,7 +266,8 @@ impl Vm {
     }
 
     /// Returns the function that `object.name(...)` calls with the object in front of the
-    /// arguments, or `None` if it is not that simple.
+    /// arguments, or `None` if it is not that simple. That includes everything that fails:
+    /// then the program sees the error of reading the attribute.
     fn find_function(
         &mut self,
         object: Value,
@@ -256,13 +277,22 @@ impl Vm {
         if owner == TypeId::SUPER {
             let found = self.find_inherited(object, name)?;
             return Ok(found
-                .filter(|found| found.object != Value::UNSET && self.takes_object(found.attribute))
+                .filter(|found| {
+                    found.object != Value::UNSET
+                        && self.binds_to(found.attribute, self.type_of(found.object))
+                })
                 .map(|found| found.attribute));
         }
         let from_type = self.lookup_type(owner, name)?.into_option();
         let Some(class) = self.heap.get::<Type>(object).map(|class| class.id) else {
+            // `CPython` checks the object of a method that is written in C only after the
+            // arguments, except for classes with `__getattr__`.
+            let checks = self.type_object(owner).flags.has_getattr();
             return Ok(from_type.filter(|&attribute| {
-                self.takes_object(attribute) && self.own_attribute(object, name).is_none()
+                self.takes_object(attribute)
+                    && (!checks || self.binds_to(attribute, owner))
+                    && self.own_attribute(object, name).is_none()
+                    && !self.copies_attribute(object, name)
             }));
         };
         if from_type.is_some_and(|attribute| self.reads_first(attribute)) {
@@ -270,7 +300,7 @@ impl Vm {
         }
         // An attribute of the class wins over a method of its metaclass.
         let Some(attribute) = self.lookup_type(class, name)?.into_option() else {
-            return Ok(from_type.filter(|&attribute| self.takes_object(attribute)));
+            return Ok(from_type.filter(|&attribute| self.binds_to(attribute, owner)));
         };
         if self.type_of(attribute) != TypeId::CLASS_METHOD {
             return Ok(None);
@@ -302,6 +332,19 @@ impl Vm {
         )
     }
 
+    /// Whether this attribute becomes a method of objects with this class. A method of a
+    /// built-in type can be in any class, but works only with objects of its own type.
+    fn binds_to(&self, attribute: Value, owner: TypeId) -> bool {
+        self.takes_object(attribute)
+            && self
+                .heap
+                .get::<NativeFunction>(attribute)
+                .is_none_or(|function| match function.kind {
+                    NativeKind::Method(class) => self.is_subclass(owner, class),
+                    _ => true,
+                })
+    }
+
     /// Returns what a program gets when it reads an attribute that a class has.
     ///
     /// `object` is [`Value::UNSET`] if the attribute was read from the class. `owner` is the
@@ -313,10 +356,11 @@ impl Vm {
         owner: TypeId,
     ) -> Result<Value, Raised> {
         match self.type_of(attribute) {
-            TypeId::FUNCTION | TypeId::METHOD_DESCRIPTOR => {
-                if object == Value::UNSET {
-                    return Ok(attribute);
-                }
+            TypeId::FUNCTION | TypeId::METHOD_DESCRIPTOR if object == Value::UNSET => Ok(attribute),
+            TypeId::FUNCTION => Ok(self.bound_method(attribute, object)),
+            TypeId::METHOD_DESCRIPTOR => {
+                let (class, name) = owner_and_name(self, attribute)?;
+                self.check_member_object(class, name, object)?;
                 Ok(self.bound_method(attribute, object))
             }
             TypeId::MEMBER_DESCRIPTOR | TypeId::GETSET_DESCRIPTOR => {
@@ -327,8 +371,15 @@ impl Vm {
             }
             TypeId::BUILT_IN_FUNCTION => {
                 let function = self.object::<NativeFunction>(attribute)?;
-                if !matches!(function.kind, NativeKind::ClassMethod(_)) {
+                let NativeKind::ClassMethod(class) = function.kind else {
                     return Ok(attribute);
+                };
+                if !self.is_subclass(owner, class) {
+                    let name = function.function.name;
+                    let [class, given] = [class, owner].map(|id| &self.type_object(id).name);
+                    return Err(Raised::type_error(format!(
+                        "descriptor '{name}' requires a subtype of '{class}' but received '{given}'"
+                    )));
                 }
                 Ok(self.bound_method(attribute, self.type_value(owner)))
             }
@@ -480,6 +531,12 @@ impl Vm {
         if owner == TypeId::FUNCTION {
             self.check_function_name(name, None)?;
         }
+        if self.copies_attribute(object, name) {
+            let (name, class) = (self.symbol_name(name), &self.type_object(owner).name);
+            return Err(Raised::not_supported(&format!(
+                "deleting '{name}' of a '{class}' object"
+            )));
+        }
         let is_removed = match class {
             Some(class) => self.remove_class_attribute(class, name).is_some(),
             None => self.remove_own_attribute(object, name)?.is_some(),
@@ -487,7 +544,7 @@ impl Vm {
         if is_removed {
             return Ok(());
         }
-        if class.is_some() || self.has_own_attributes(object) {
+        if class.is_some() || self.type_object(owner).instances.has_dict {
             self.check_known(object, name)?;
             return Err(self.no_attribute(object, name));
         }

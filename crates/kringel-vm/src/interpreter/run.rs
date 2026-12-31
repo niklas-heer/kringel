@@ -512,11 +512,12 @@ impl Vm {
                         handle_interrupts!();
                         continue;
                     } else {
-                        let (object, init_code) = self.new_instance(callee, first, count);
+                        let (object, init_code) = self.new_instance(callee, count);
                         if init_code.is_null() {
                             begin!(a, 1, self.begin_local_call(callee, first, count, a))
                         }
-                        // `new_instance` placed `object` at `first - 1` instead of the class.
+                        // The object takes the place of the class, but only when nothing can
+                        // fail any more.
                         new_object = object;
                         first -= 1;
                         count += 1;
@@ -558,6 +559,8 @@ impl Vm {
                     let kind = if new_object == Value::UNSET {
                         FrameKind::Call
                     } else {
+                        // SAFETY: This is `self`, the first register of the new frame.
+                        unsafe { registers.write(new_object) };
                         self.interpreter.new_objects.push(new_object);
                         FrameKind::Init
                     };
@@ -797,6 +800,9 @@ impl Vm {
             });
             // `try` belongs here: if this function has a handler for the
             // instruction that failed, keep the frame and continue the main loop at the handler.
+            // The loop must then read `sites` again from the code of this frame, like `next` and
+            // `registers`. A direct call of a native function does not store `frame.next`. So
+            // while such a function runs, only the local variable of the loop has the position.
             if frame.kind == FrameKind::Entry {
                 break;
             }
@@ -916,10 +922,10 @@ impl Vm {
     }
 
     /// Creates an object if `callee` is a class that needs only that and a frame for its
-    /// `__init__`. The object takes the place of the class, before the arguments, and
-    /// returns it together with the code of `__init__` (or null otherwise, in two registers).
+    /// `__init__`. Returns it together with the code of `__init__` (or null otherwise, in two
+    /// registers). The object must get the place of the class, before the arguments.
     #[inline(never)]
-    fn new_instance(&mut self, callee: Value, first: usize, count: usize) -> (Value, *const Code) {
+    fn new_instance(&self, callee: Value, count: usize) -> (Value, *const Code) {
         let Some(id) = self.heap.get_exact::<Type>(callee).map(|class| class.id) else {
             return (Value::UNSET, ptr::null());
         };
@@ -931,10 +937,7 @@ impl Vm {
         let Some(code) = self.plain_code(init, count + 1) else {
             return (Value::UNSET, ptr::null());
         };
-        let object = self.alloc_as(Instance {}, id);
-        let position = self.interpreter.base() + first - 1;
-        self.interpreter.set_register(position, object);
-        (object, code)
+        (self.alloc_as(Instance {}, id), code)
     }
 
     /// Calls any value with the `count` registers of the running function from `first` on.
