@@ -16,7 +16,8 @@ use std::collections::{HashMap, HashSet};
 use kringel_bytecode::{
     Constant, Function, Instruction, LineEntry, Op, Program, is_missing_built_in,
 };
-use ruff_python_ast::Stmt;
+use ruff_python_ast::visitor::{Visitor, walk_expr};
+use ruff_python_ast::{Expr, ExprContext, Stmt};
 use ruff_text_size::{Ranged, TextRange, TextSize};
 
 use crate::literals::NONE;
@@ -26,7 +27,7 @@ use statements::Loop;
 
 pub fn lower(source: &Source<'_>, body: &[Stmt]) -> Result<Program, CompileError> {
     let scopes = Scopes::new(source, body)?;
-    let mut lowering = Lowering::new(source, &scopes);
+    let mut lowering = Lowering::new(source, &scopes, body);
     lowering.statements(body)?;
     let end = body.last().map_or(TextSize::new(0), Ranged::start);
     let main = lowering.finish_scope(end)?;
@@ -64,10 +65,50 @@ impl Table {
     }
 }
 
+/// Every place in a file where a statement or `:=` assigns a name, in order.
+///
+/// An operand can stay in the register of a local only if nothing assigns that local
+/// before the operand is used.
+#[derive(Default)]
+struct Assignments<'ast>(Vec<(TextSize, &'ast str)>);
+
+impl<'ast> Assignments<'ast> {
+    fn new(body: &'ast [Stmt]) -> Self {
+        let mut assignments = Self::default();
+        assignments.visit_body(body);
+        assignments.0.sort_unstable();
+        assignments
+    }
+
+    /// Returns true if something in the range assigns the name. This can also be a
+    /// variable of an inner scope with the same name.
+    fn contain(&self, range: TextRange, name: &str) -> bool {
+        let first = self
+            .0
+            .partition_point(|&(position, _)| position < range.start());
+        let later = self.0.iter().skip(first);
+        later
+            .take_while(|(position, _)| *position < range.end())
+            .any(|&(_, assigned)| assigned == name)
+    }
+}
+
+impl<'ast> Visitor<'ast> for Assignments<'ast> {
+    fn visit_expr(&mut self, expression: &'ast Expr) {
+        if let Expr::Name(name) = expression
+            && name.ctx == ExprContext::Store
+        {
+            self.0.push((name.start(), &name.id));
+        }
+        walk_expr(self, expression);
+    }
+}
+
 /// What the functions of a program share.
 struct Module<'source> {
     source: &'source Source<'source>,
     scopes: &'source Scopes<'source>,
+    assignments: Assignments<'source>,
     globals: Table,
     /// The names of attributes and of variables in class bodies.
     names: Table,
@@ -176,12 +217,17 @@ struct Lowering<'source> {
 
 impl<'source> Lowering<'source> {
     /// Starts with the module body.
-    fn new(source: &'source Source<'source>, scopes: &'source Scopes<'source>) -> Self {
+    fn new(
+        source: &'source Source<'source>,
+        scopes: &'source Scopes<'source>,
+        body: &'source [Stmt],
+    ) -> Self {
         let name = scopes.get(ScopeId::MODULE).name;
         Self {
             module: Module {
                 source,
                 scopes,
+                assignments: Assignments::new(body),
                 globals: Table::default(),
                 names: Table::default(),
                 stored_globals: HashSet::new(),
@@ -457,8 +503,9 @@ impl Lowering<'_> {
     /// Puts the label for the start of a loop after the last instruction. The range is
     /// the whole loop.
     fn bind_loop(&mut self, loop_range: TextRange, label: &mut Label) -> Lowered {
-        // A `del` in the loop can already have run in an earlier round. Nothing else
-        // unsets a local.
+        // A `del` in the loop can already have run in an earlier round. Only
+        // `Preparation::Unset` unsets a local too, and such a variable is read only
+        // after its comprehension has started again.
         let scopes = self.module.scopes;
         for (position, name) in &scopes.get(self.body.scope).deletions {
             if loop_range.contains(*position)
@@ -468,6 +515,26 @@ impl Lowering<'_> {
             }
         }
         self.bind(loop_range.start(), label)
+    }
+
+    /// Writes the next item to a register, or jumps to `done` if there is none. Then the
+    /// register keeps its value, so it can be the one of a local.
+    ///
+    /// Bind the start of the loop before this, and assign the item after it.
+    #[expect(dead_code, reason = "Tasks 7 and 8 use this")]
+    pub fn for_iter(
+        &mut self,
+        position: TextSize,
+        iterator: u16,
+        target: u16,
+        done: &mut Label,
+    ) -> Lowered {
+        self.emit(position, Instruction::abc(Op::ForIter, target, iterator, 0))?;
+        // `ForIter` skips this jump if there is an item. So the program continues.
+        let state = self.body.state.clone();
+        self.jump(position, Op::Jump, 0, done)?;
+        self.body.state = state;
+        Ok(())
     }
 
     fn set_target(&mut self, position: TextSize, jump: usize, target: usize) -> Lowered {
@@ -653,7 +720,6 @@ impl Lowering<'_> {
 
     /// Returns a new site for an attribute instruction. Two instructions can never use
     /// the same one, not even for the same name.
-    #[cfg_attr(not(test), expect(dead_code, reason = "Task 7 uses this"))]
     fn site(&mut self, position: TextSize, name: &str) -> Result<u16, CompileError> {
         let index = self.name_index(name);
         let index = self.operand_value(index, position)?.unsigned_abs();

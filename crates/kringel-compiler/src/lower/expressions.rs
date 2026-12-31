@@ -5,7 +5,7 @@ use ruff_python_ast::{
     BoolOp, CmpOp, Expr, ExprBinOp, ExprBoolOp, ExprCall, ExprCompare, ExprIf, ExprUnaryOp,
     Operator, UnaryOp,
 };
-use ruff_text_size::{Ranged, TextSize};
+use ruff_text_size::{Ranged, TextRange, TextSize};
 
 use super::{Label, Lowered, Lowering};
 use crate::CompileError;
@@ -14,10 +14,8 @@ use crate::literals::{Literal, literal};
 impl Lowering<'_> {
     /// Returns a register with the value of an expression.
     ///
-    /// For a local, this is its own register and not a copy. That is only correct
-    /// because no expression can change a local while another operand is
-    /// evaluated. `:=` will break this: `x + (x := 1)` must add the old value.
-    /// Inner functions cannot, because their variables are in cells.
+    /// For a local, this is its own register and not a copy. If another expression
+    /// runs before the value is used, call [`Lowering::operand_before`] instead.
     pub fn operand(&mut self, expression: &Expr) -> Result<u16, CompileError> {
         if let Expr::Name(name) = expression {
             return self.read_name(name.start(), &name.id);
@@ -25,8 +23,33 @@ impl Lowering<'_> {
         self.push(expression)
     }
 
+    /// Like [`Lowering::operand`], if the code in another range runs before the value is
+    /// used.
+    ///
+    /// `x + (x := 1)` must add the old value. So this copies a local if that code
+    /// assigns it. Inner functions cannot do that, because their variables are in
+    /// cells.
+    pub fn operand_before(
+        &mut self,
+        expression: &Expr,
+        later: TextRange,
+    ) -> Result<u16, CompileError> {
+        if let Some((name, _)) = self.local_of(expression)
+            && self.module.assignments.contain(later, name)
+        {
+            return self.push(expression);
+        }
+        self.operand(expression)
+    }
+
+    /// Returns the local whose register [`Lowering::operand`] would return.
+    fn local_of<'ast>(&self, expression: &'ast Expr) -> Option<(&'ast str, u16)> {
+        let name = expression.as_name_expr()?;
+        Some((name.id.as_str(), self.local(&name.id)?))
+    }
+
     /// Writes the value of an expression to the next register and takes it.
-    fn push(&mut self, expression: &Expr) -> Result<u16, CompileError> {
+    pub fn push(&mut self, expression: &Expr) -> Result<u16, CompileError> {
         let target = self.register(self.body.next_register, expression.start())?;
         self.evaluate(expression, target)?;
         self.push_register(expression.start())
@@ -133,7 +156,7 @@ impl Lowering<'_> {
         target: u16,
     ) -> Lowered {
         let mark = self.body.next_register;
-        let left = self.operand(left)?;
+        let left = self.operand_before(left, right.range())?;
         let right = self.operand(right)?;
         self.body.next_register = mark;
         self.emit(node.start(), Instruction::abc(op, target, left, right))

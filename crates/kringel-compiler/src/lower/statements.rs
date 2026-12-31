@@ -11,6 +11,9 @@ use crate::literals::{NONE, is_always_true, literal};
 
 /// The limit of `CPython`.
 const MAX_NESTED_LOOPS: usize = 21;
+/// How many targets can be before or after one with a star. Both counts share an
+/// operand of [`Op::UnpackRest`].
+const MAX_TARGETS_BESIDE_STAR: usize = 255;
 
 /// Where `break` and `continue` go.
 #[derive(Default)]
@@ -93,6 +96,86 @@ impl Lowering<'_> {
         };
         self.body.next_register = mark;
         self.store_name(target.start(), name, value)
+    }
+
+    /// Assigns the value in a register to a target.
+    ///
+    /// The register must not belong to a local that the target changes before it uses
+    /// the value.
+    #[expect(dead_code, reason = "Tasks 7 and 8 use this")]
+    pub fn assign_target(&mut self, target: &Expr, value: u16) -> Lowered {
+        let position = target.start();
+        let mark = self.body.next_register;
+        match target {
+            Expr::Name(name) => self.store_name(position, &name.id, value)?,
+            Expr::Attribute(node) => {
+                let position = node.attr.start();
+                self.check_assignable(position, &node.attr)?;
+                let object = self.operand(&node.value)?;
+                let site = self.site(position, &node.attr)?;
+                self.emit(position, Instruction::abc(Op::SetAttr, object, value, site))?;
+            }
+            Expr::Subscript(node) => {
+                let object = self.operand_before(&node.value, node.slice.range())?;
+                let index = self.operand(&node.slice)?;
+                self.emit(
+                    position,
+                    Instruction::abc(Op::SetItem, object, index, value),
+                )?;
+            }
+            Expr::Tuple(tuple) => self.unpack(position, &tuple.elts, value)?,
+            Expr::List(list) => self.unpack(position, &list.elts, value)?,
+            Expr::Starred(_) => {
+                let message = "starred assignment target must be in a list or tuple";
+                return Err(self.syntax(target, message));
+            }
+            // The parser has already rejected everything else.
+            _ => return Err(self.unsupported(target, "this assignment target")),
+        }
+        self.body.next_register = mark;
+        Ok(())
+    }
+
+    /// Assigns the items of a value to targets.
+    fn unpack(&mut self, position: TextSize, targets: &[Expr], value: u16) -> Lowered {
+        let first = self.register(self.body.next_register, position)?;
+        let count = self.register(targets.len(), position)?;
+        let instruction = match targets.iter().position(Expr::is_starred_expr) {
+            None => Instruction::abc(Op::Unpack, first, value, count),
+            Some(before) => {
+                let source = self.module.source;
+                if before > MAX_TARGETS_BESIDE_STAR {
+                    let message = "too many expressions in star-unpacking assignment";
+                    return Err(source.syntax(position, message));
+                }
+                let mut others = targets.iter().skip(before.saturating_add(1));
+                if others.clone().any(Expr::is_starred_expr) {
+                    let message = "multiple starred expressions in assignment";
+                    return Err(source.syntax(position, message));
+                }
+                // CPython has a much higher limit here.
+                if others.nth(MAX_TARGETS_BESIDE_STAR).is_some() {
+                    let feature = "a starred target with more than 255 targets after it";
+                    return Err(source.unsupported(position, feature));
+                }
+                let after = targets.len().saturating_sub(before).saturating_sub(1);
+                let counts = before.saturating_mul(256).saturating_add(after);
+                let counts = self.register(counts, position)?;
+                Instruction::abc(Op::UnpackRest, first, value, counts)
+            }
+        };
+        for _ in targets {
+            self.push_register(position)?;
+        }
+        self.emit(position, instruction)?;
+        for (item, target) in (first..).zip(targets) {
+            let target = match target {
+                Expr::Starred(starred) => &starred.value,
+                _ => target,
+            };
+            self.assign_target(target, item)?;
+        }
+        Ok(())
     }
 
     fn augmented_assign(&mut self, assign: &StmtAugAssign) -> Lowered {

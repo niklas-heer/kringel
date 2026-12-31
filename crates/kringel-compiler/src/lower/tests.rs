@@ -20,7 +20,7 @@ fn compile(source: &str) -> Result<Program, CompileError> {
     let source = Source::new(source, "app.py");
     let module = check_and_parse(&source).unwrap();
     let scopes = Scopes::new(&source, module.suite()).unwrap();
-    let mut lowering = Lowering::new(&source, &scopes);
+    let mut lowering = Lowering::new(&source, &scopes, module.suite());
     walk(&mut lowering, module.suite())?;
     let main = lowering.finish_scope(TextSize::new(0))?;
     lowering.module.check_built_ins()?;
