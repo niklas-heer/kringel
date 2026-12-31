@@ -1,9 +1,10 @@
 #!/bin/sh
-# Build PocketPy 2.2.1, the engine that step1.py compares Kringel with.
+# Build PocketPy 2.2.1, the engine that measure.py compares Kringel with.
 #
 # Usage: evidence/build_pocketpy.sh OUTPUT
 #
-# Needs a C compiler. Kringel itself does not.
+# Needs a C compiler. Kringel itself does not. -DNDEBUG turns off the internal
+# checks of PocketPy (C assertions), as in the release build of Kringel.
 set -eu
 
 if [ $# -ne 1 ]; then
@@ -26,7 +27,11 @@ done
 4a761b5891bcdb88a4caba735e05a830ea7db1579e5facd398c155796a0e80a4  pocketpy.h
 SUMS
 
+# macOS writes the file name into the program. Building under a fixed name keeps
+# the SHA-256 the same for every OUTPUT.
+program=$folder/pocketpy
+cc -O2 -DNDEBUG -std=c11 -I "$folder" "$host_program" "$folder/pocketpy.c" -o "$program"
+strip "$program"
 mkdir -p "$(dirname "$output")"
-cc -O2 -std=c11 -I "$folder" "$host_program" "$folder/pocketpy.c" -o "$output"
-strip "$output"
+mv "$program" "$output"
 echo "$output: $(wc -c < "$output" | tr -d ' ') bytes"

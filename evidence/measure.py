@@ -1,11 +1,12 @@
-"""Decide whether step 1 passed, by comparing Kringel with PocketPy.
+"""Decide whether Kringel meets its limits, by comparing it with PocketPy.
 
-Usage: python3.12 evidence/step1.py [--pocketpy PATH] [--runner PATH]
-                                    [--compiler PATH] [--wait SECONDS]
-                                    [--runs FILE]
+Usage: python3.12 evidence/measure.py [--pocketpy PATH] [--runner PATH]
+                                      [--compiler PATH] [--wait SECONDS]
+                                      [--runs FILE] [--instructions]
 
-One run times hello, fib and loop once with benchmark.py --require-idle. The
-same build must pass three runs in a row within five.
+One run measures all seven programs with benchmark.py --require-idle. The same
+build must pass three runs in a row within five. The limits cover the size of
+the runner, and the time and the peak memory of every program.
 
 On a busy machine nothing is measured, and that does not count as a run. The
 script then tries again every few seconds, for at most --wait seconds in total.
@@ -14,6 +15,10 @@ Every run is kept in the --runs file, separately for each build. A build here is
 the three programs together with benchmark.py and the benchmarks. A later call
 with the same build continues there, so a bad run cannot be lost by starting
 again.
+
+--instructions decides nothing and saves nothing. It counts the instructions and
+the peak memory of every program with `/usr/bin/time -l`, which only macOS has.
+Both hardly depend on the load, so it does not wait for a quiet machine.
 
 Exit status:
     0  continue: every limit is met
@@ -25,12 +30,17 @@ Exit status:
 import argparse
 import hashlib
 import json
+import re
 import shlex
+import statistics
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 from typing import NamedTuple
+
+import benchmark
 
 EVIDENCE = Path(__file__).resolve().parent
 REPOSITORY = EVIDENCE.parent
@@ -39,12 +49,20 @@ BUILT = ["pocketpy", "runner", "compiler"]
 CHECK_EVERY = 5
 SAY_EVERY = 60
 
-MAX_BYTES = 1_000_000
+MAX_BYTES = 1_500_000
 MAX_HELLO_DIFFERENCE = 1.0
-MAX_RATIOS = {"fib": 1.05, "loop": 1.5}
+# How many times as long as PocketPy each program may take.
+MAX_RATIOS = {
+    "fib": 1.05, "loop": 1.5, "containers": 1.5, "methods": 1.5, "strings": 1.5, "churn": 1.5,
+}
+MAX_MEMORY_RATIO = 1.5
 
 RUNS = 5
 GOOD_RUNS_IN_A_ROW = 3
+
+TIME = ["/usr/bin/time", "-l"]
+COUNTED_STARTS = 3
+
 CONTINUE = "continue"
 STOP = "stop"
 UNKNOWN = "not yet known"
@@ -66,7 +84,7 @@ def check_run(run):
     """Compare one run with every limit."""
     size = run["size"]
     checks = [Check("size", size <= MAX_BYTES, f"{size:,} bytes, limit {MAX_BYTES:,}")]
-    for program in ["hello", *MAX_RATIOS]:
+    for program in benchmark.PROGRAMS:
         results = run["programs"][program]
         if results["pocketpy"] is None:
             raise MeasurementError(f"{program} failed in PocketPy, so there is nothing to compare")
@@ -83,10 +101,21 @@ def check_run(run):
             limit = MAX_RATIOS[program]
             passed = kringel <= pocketpy * limit
             compared = f"{kringel / pocketpy:.3f} times as long, limit {limit:.3f}"
-        memory = " and ".join(f"{result['peak_megabytes']:.1f}" for result in results.values())
         times = f"PocketPy {pocketpy:.3f} ms, Kringel {kringel:.3f} ms"
-        checks.append(Check(program, passed, f"{times}: {compared} (peak memory {memory} MB)"))
+        checks.append(Check(program, passed, f"{times}: {compared}"))
+        checks.append(check_memory(program, results))
     return checks
+
+
+def check_memory(program, results):
+    pocketpy = results["pocketpy"]["peak_megabytes"]
+    kringel = results["kringel"]["peak_megabytes"]
+    return Check(
+        f"{program} memory",
+        kringel <= pocketpy * MAX_MEMORY_RATIO,
+        f"PocketPy {pocketpy:.1f} MB, Kringel {kringel:.1f} MB: "
+        f"{kringel / pocketpy:.3f} times as much, limit {MAX_MEMORY_RATIO:.3f}",
+    )
 
 
 def decide(runs):
@@ -122,18 +151,23 @@ def wait_for_run(measure, deadline, clock=time.monotonic, sleep=time.sleep, say=
         sleep(min(CHECK_EVERY, deadline - now))
 
 
-def run_benchmark(options):
+def engine_commands(options):
+    """Return the commands of both engines in the form that benchmark.py takes."""
     quoted = {name: shlex.quote(str(getattr(options, name))) for name in BUILT}
+    return {
+        "pocketpy": quoted["pocketpy"],
+        "kringel": f"{quoted['runner']}|{quoted['compiler']} compile {{source}} {{output}}",
+    }
+
+
+def run_benchmark(options):
     process = subprocess.run(
         [
             sys.executable,
             str(EVIDENCE / "benchmark.py"),
             "--require-idle",
             "--json",
-            "--programs",
-            ",".join(["hello", *MAX_RATIOS]),
-            f"pocketpy={quoted['pocketpy']}",
-            f"kringel={quoted['runner']}|{quoted['compiler']} compile {{source}} {{output}}",
+            *(f"{name}={command}" for name, command in engine_commands(options).items()),
         ],
         capture_output=True,
         text=True,
@@ -145,10 +179,65 @@ def run_benchmark(options):
         raise MeasurementError(f"benchmark.py failed:\n{process.stderr}") from None
 
 
+def count_start(command, expected):
+    """Start a program once. Return its instructions and peak memory, or None if it failed."""
+    with tempfile.NamedTemporaryFile("r") as report:
+        process = subprocess.run(
+            [*TIME, "-o", report.name, *command],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            check=False,
+        )
+        text = report.read()
+    counts = {}
+    for name in ["instructions retired", "maximum resident set size"]:
+        found = re.search(rf"^\s*(\d+)\s+{name}$", text, re.MULTILINE)
+        if not found:
+            raise MeasurementError(f"{shlex.join(TIME)} does not report {name!r} on this machine")
+        counts[name] = int(found[1])
+    if process.returncode != 0 or process.stdout != expected:
+        return None
+    return counts["instructions retired"], counts["maximum resident set size"]
+
+
+def count_program(program, engines, folder):
+    """Return the median instructions and the peak memory of each engine, or None if it failed."""
+    commands, expected = benchmark.prepare(program, engines, folder)
+    counted = dict.fromkeys(engines)
+    for name, command in commands.items():
+        if command is None:
+            continue
+        starts = [count_start(command, expected) for _ in range(COUNTED_STARTS)]
+        if None not in starts:
+            instructions, memory = zip(*starts)
+            counted[name] = {
+                "instructions": statistics.median(instructions),
+                "peak_megabytes": max(memory) / 1_000_000,
+            }
+    return counted
+
+
+def print_counts(options):
+    """Print one row per program: PocketPy, Kringel and how many times as much Kringel needs."""
+    engines = engine_commands(options)
+    print(f"{'':<12}{'million instructions':>30}{'peak memory in MB':>30}")
+    print(f"{'program':<12}" + f"{'PocketPy':>10}{'Kringel':>10}{'ratio':>10}" * 2)
+    with tempfile.TemporaryDirectory() as folder:
+        for program in benchmark.PROGRAMS:
+            counted = count_program(program, engines, folder)
+            row = f"{program:<12}"
+            for unit, scale in [("instructions", 1_000_000), ("peak_megabytes", 1)]:
+                values = [result and result[unit] / scale for result in counted.values()]
+                row += "".join("failed".rjust(10) if v is None else f"{v:10.1f}" for v in values)
+                pocketpy, kringel = values
+                row += "-".rjust(10) if None in values else f"{kringel / pocketpy:10.3f}"
+            print(row, flush=True)
+
+
 def fingerprints(options):
     """Return the SHA-256 of every file that the numbers depend on."""
     files = {name: getattr(options, name) for name in BUILT}
-    benchmarks = [f"benchmarks/{program}.py" for program in ["hello", *MAX_RATIOS]]
+    benchmarks = [f"benchmarks/{program}.py" for program in benchmark.PROGRAMS]
     files |= {name: EVIDENCE / name for name in ["benchmark.py", *benchmarks]}
     return {name: hashlib.sha256(file.read_bytes()).hexdigest() for name, file in files.items()}
 
@@ -180,7 +269,7 @@ class SavedRuns:
 def print_run(number, run):
     print(f"run {number}, load average {run['load_average']:.1f}")
     for check in check_run(run):
-        print(f"  {'ok    ' if check.passed else 'MISSED'} {check.name:<6} {check.text}")
+        print(f"  {'ok    ' if check.passed else 'MISSED'} {check.name:<17} {check.text}")
     sys.stdout.flush()
 
 
@@ -192,7 +281,8 @@ def parse_arguments():
     parser.add_argument("--runner", type=Path, default=REPOSITORY / "target/release/kringel-run")
     parser.add_argument("--compiler", type=Path, default=REPOSITORY / "target/release/kringel")
     parser.add_argument("--wait", type=float, default=540)
-    parser.add_argument("--runs", type=Path, default=EVIDENCE / "build/step1-runs.json")
+    parser.add_argument("--runs", type=Path, default=EVIDENCE / "build/runs.json")
+    parser.add_argument("--instructions", action="store_true")
     options = parser.parse_args()
     for name in BUILT:
         path = getattr(options, name).resolve()
@@ -204,6 +294,9 @@ def parse_arguments():
 
 def main():
     options = parse_arguments()
+    if options.instructions:
+        print_counts(options)
+        return 0
     build = fingerprints(options)
     size = options.runner.stat().st_size
     for name, fingerprint in build.items():

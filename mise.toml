@@ -28,13 +28,13 @@ run = [
 description = "Build PocketPy for the comparison; needs a C compiler"
 run = "evidence/build_pocketpy.sh evidence/build/pocketpy"
 
-[tasks.step1]
-description = "Compare Kringel with PocketPy on a quiet machine and decide"
+[tasks.measure]
+description = "Compare Kringel with PocketPy on a quiet machine and decide, or only count with --instructions"
 run = [
   # Two commands, so that the runner does not get the compiler feature.
   "cargo build --locked --release -p kringel-runner",
   "cargo build --locked --release -p kringel-cli",
-  "python3.12 evidence/step1.py",
+  "python3.12 evidence/measure.py",
 ]
 
 [tasks.clean-debug]

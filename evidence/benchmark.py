@@ -13,7 +13,8 @@ the peak memory in MB. --require-idle refuses to run on a busy machine.
 
 --programs takes names separated by commas and leaves out all others. --json
 prints one JSON object with unrounded numbers instead of the table. In it, null
-means that the program failed or printed something else than CPython.
+means that the program did not compile, failed or printed something else than
+CPython.
 """
 import argparse
 import json
@@ -33,9 +34,9 @@ MEMORY_UNIT = 1 if sys.platform == "darwin" else 1024
 
 
 def compile_program(command, source, output):
+    """Return whether the program compiled. The compiler itself says why not."""
     parts = [part.format(source=source, output=output) for part in shlex.split(command)]
-    subprocess.run(parts, check=True)
-    return output
+    return subprocess.run(parts, check=False).returncode == 0
 
 
 def launch(command):
@@ -73,25 +74,36 @@ def parse_arguments():
     return options
 
 
-def measure(program, engines, folder):
-    """Return the median time and peak memory of each engine, or None if it failed."""
+def prepare(program, engines, folder):
+    """Return the command of each engine and the output of CPython.
+
+    The command is None if the program did not compile.
+    """
     source = Path(__file__).parent / "benchmarks" / f"{program}.py"
     commands = {}
     for name, value in engines.items():
         command, _, compiler = value.partition("|")
         path = source
         if compiler:
-            path = compile_program(compiler, source, Path(folder) / f"{name}-{program}")
+            path = Path(folder) / f"{name}-{program}"
+            if not compile_program(compiler, source, path):
+                commands[name] = None
+                continue
         commands[name] = [*shlex.split(command), str(path)]
     expected = subprocess.run([sys.executable, str(source)], capture_output=True, check=True).stdout
-    results = {name: [] for name in engines}
+    return commands, expected
+
+
+def measure(program, engines, folder):
+    """Return the median time and peak memory of each engine, or None if it failed."""
+    commands, expected = prepare(program, engines, folder)
+    results = {name: [] for name, command in commands.items() if command}
     for _ in range(PROGRAMS[program] + 1):
-        for name, command in commands.items():
-            results[name].append(launch(command))
-    measured = {}
-    for name in engines:
+        for name in results:
+            results[name].append(launch(commands[name]))
+    measured = dict.fromkeys(engines)
+    for name in results:
         if any(text != expected for _, _, text in results[name]):
-            measured[name] = None
             continue
         measured[name] = {
             "milliseconds": statistics.median(elapsed for elapsed, _, _ in results[name][1:]),
@@ -132,4 +144,5 @@ def main():
         print(json.dumps(report))
 
 
-main()
+if __name__ == "__main__":
+    main()

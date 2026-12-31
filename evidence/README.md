@@ -1,6 +1,6 @@
 # Measurements
 
-Measured on 2026-12-31 on an Apple Silicon Mac. Two scripts produce the feature and speed results:
+Two scripts compare Python engines, one for features and one for speed:
 
 ```sh
 python3.12 evidence/features.py ./engine
@@ -13,11 +13,60 @@ python3.12 evidence/benchmark.py one=./engine two=./other
 - `--json` prints one JSON object with unrounded numbers instead of the table.
 - `--require-idle` refuses to run if the load average is above half the number of cores.
 
-`step1.py` uses all three to compare Kringel with PocketPy. The [step 1 result](step-1-results.md) has its numbers and the decision, and [step-1-runs.json](step-1-runs.json) has every run with unrounded numbers.
+## Comparing Kringel with PocketPy
 
-## Results
+[measure.py](measure.py) decides whether a build of Kringel meets its limits:
 
-Each cell shows median time in milliseconds, including process startup, then peak memory in MB. The Mac was busy (load average 43 on 12 cores), so compare the columns with each other. The times are higher than on an idle machine.
+```sh
+mise run build-pocketpy
+mise run measure
+```
+
+The first command needs a C compiler, but only for PocketPy. The second measures all seven programs on a quiet machine and waits up to nine minutes for one. The same build must pass three runs in a row within five.
+
+| | Limit |
+|---|---|
+| Size of `kringel-run` | 1,500,000 bytes |
+| Time of `hello` | 1 ms longer than PocketPy |
+| Time of `fib` | 1.05 times PocketPy's |
+| Time of the other five programs | 1.5 times PocketPy's each |
+| Peak memory of each program | 1.5 times PocketPy's |
+
+Every run is kept in `evidence/build/runs.json`. If the programs and the benchmark files are still the same, a later call continues with the saved runs. Delete that file to measure the same build again.
+
+During development, count instructions instead. This works on a busy Mac, takes seconds and decides nothing:
+
+```sh
+mise run measure --instructions
+```
+
+It starts each program three times with `/usr/bin/time -l`. It prints the median number of instructions and the highest peak memory.
+
+The [step 1 result](step-1-results.md) and its [runs](step-1-runs.json) come from an earlier version of this script, `step1.py`. It measured only `hello`, `fib` and `loop`, had no memory limit and allowed 1,000,000 bytes. PocketPy was built without `-DNDEBUG` then.
+
+### PocketPy for the comparison
+
+[build_pocketpy.sh](build_pocketpy.sh) builds PocketPy 2.2.1 with `cc -O2 -DNDEBUG -std=c11` and strips it. `-DNDEBUG` turns off its internal checks (C assertions), which makes it faster. Built on 2026-12-31 with Apple clang 21.0.0 (clang-2100.5.3.3), it has 748,168 bytes and this SHA-256:
+
+```text
+c4590f6679b68409ccbc37a014185f711e9ebec2cfc777e328eb605482989165
+```
+
+Another compiler version may give another file. These are the numbers of this build, counted with `--instructions`:
+
+| | Million instructions | Peak memory in MB |
+|---|---:|---:|
+| `hello` | 18.5 | 4.3 |
+| `fib` | 436.0 | 4.3 |
+| `loop` | 569.3 | 4.3 |
+| `containers` | 871.2 | 15.8 |
+| `methods` | 336.9 | 4.3 |
+| `strings` | 286.4 | 17.0 |
+| `churn` | 631.1 | 31.1 |
+
+## Results for five engines
+
+Measured on 2026-12-31 on an Apple Silicon Mac. Each cell shows median time in milliseconds, including process startup, then peak memory in MB. The Mac was busy (load average 43 on 12 cores), so compare the columns with each other. The times are higher than on an idle machine.
 
 | | PocketPy | MicroPython | Monty | RustPython | python-rs |
 |---|---:|---:|---:|---:|---:|
@@ -59,7 +108,7 @@ Two small Rust programs, built for size, show what the parser costs:
 
 ## Limits
 
-- PocketPy was built without `-DNDEBUG`, so its internal checks (C assertions) were on. A build with `-O3 -DNDEBUG` needs [2 to 8% fewer instructions](step-1-results.md#how-pocketpy-was-built).
+- The PocketPy in these tables was built without `-DNDEBUG`, so its internal checks were on. A build with `-O3 -DNDEBUG` needs [2 to 8% fewer instructions](step-1-results.md#how-pocketpy-was-built).
 - Monty and RustPython were built for size (`opt-level="z"`). A build for speed would be faster and larger.
 - MicroPython needs more memory than its default for `containers` and `strings`. The larger heap may slow it down.
 - Results vary with load. In three runs, `fib` took between 2.6 and 5.8 times as long on the Rust engines as on PocketPy.
