@@ -72,9 +72,7 @@ impl Value {
     pub const NONE: Self = Self(ptr::without_provenance_mut(1));
     pub const FALSE: Self = Self(ptr::without_provenance_mut(2));
     pub const TRUE: Self = Self(ptr::without_provenance_mut(3));
-    #[cfg_attr(not(test), expect(dead_code, reason = "Task 10 loads this constant"))]
     pub const ELLIPSIS: Self = Self(ptr::without_provenance_mut(4));
-    #[cfg_attr(not(test), expect(dead_code, reason = "Task 10 loads this constant"))]
     pub const NOT_IMPLEMENTED: Self = Self(ptr::without_provenance_mut(5));
 
     /// Returns `None` unless `value` is in `-2^47 ..= 2^47 - 1`.
@@ -127,7 +125,6 @@ impl Value {
 
     /// Every float fits. All NaNs become the same value, so `is` cannot tell two of
     /// them apart. This is a known difference to `CPython`.
-    #[cfg_attr(not(test), expect(dead_code, reason = "float operators will use this"))]
     #[inline]
     pub const fn float(value: f64) -> Self {
         let bits = if value.is_nan() {
@@ -138,7 +135,6 @@ impl Value {
         Self(ptr::without_provenance_mut(bits as usize + FLOAT_OFFSET))
     }
 
-    #[cfg_attr(not(test), expect(dead_code, reason = "float operators will use this"))]
     #[inline]
     pub fn as_float(self) -> Option<f64> {
         // One comparison covers both ends of the range.
