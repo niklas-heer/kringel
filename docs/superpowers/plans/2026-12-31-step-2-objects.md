@@ -251,6 +251,14 @@ enum Overflow { Slots(Vec<Value>), Table(Table<Value>) }
 pub struct ShapeId(pub u32);     // below 256: an exact built-in type. u32::MAX: attributes in a table, never cached.
 ```
 
+**Changed after the review by Neon.** These rules replace the older text here and in later tasks:
+- `shape` sits in the header, `type_id` is a `u16`, and the mark is one bit. `Attributes` has no shape. Class number 65,536 raises `MemoryError`.
+- Tuples are one allocation, like strings: `alloc_tuple`, `alloc_tuple_subclass`, `tuple`, `tuple_exact`. There is no `Tuple` type for `alloc` and `get`.
+- Fast paths for exact built-in types use `get_exact`, `get_exact_mut`, `str_exact` and `tuple_exact`.
+- Caches use `heap.shape(value)` with `get_cached_slot`, `set_cached_slot` and `push_cached_slot`. Everything else uses `get_attr`, `set_attr` and `remove_attr` of `Heap`. Classes, functions and `Super` are never cached by shape alone.
+- Strings: `alloc_str_ascii` for digits and parts of ASCII text, `alloc_str_concat` for `a + b`, `alloc_str_with` for `join` and `repr`.
+- `alloc*` and `grew` take `&self`.
+
 **Rules:**
 - `objects.rs` defines all heap types that this step needs, with their final fields, so that later tasks do not change each other's data. `heap_type!` traces every field and adds up `owned_bytes`. Later files need no `unsafe`.
 - An instance of a subclass of a built-in type holds the same data at the same place, then `Attributes`. A flag in the header says that they are there.
