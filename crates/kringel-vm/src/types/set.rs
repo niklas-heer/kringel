@@ -1,12 +1,14 @@
 //! `set` and `frozenset`.
 
-use std::ops::ControlFlow;
+use std::mem;
 
 use crate::error::{ErrorKind, Raised};
-use crate::heap::{IteratorState, Set, TypeId};
+use crate::heap::{Dict, IteratorState, Set, TypeId};
 use crate::native::{Args, NativeSpec, Parameters};
 use crate::table::Table;
-use crate::types::dict::{find, insert_entry, next_entry};
+use crate::types::dict::{
+    self, each_entry, each_item, find, insert_entry, next_entry, remove_entry,
+};
 use crate::types::iterators::{SIZE_CHANGED, to_u32, to_usize};
 use crate::types::str::{TextBuilder, repr_with};
 use crate::types::{Comparison, Operator, TypeSpec, iterators, list, methods};
@@ -42,6 +44,49 @@ pub static TYPE: TypeSpec = TypeSpec {
             Parameters::positional(&["self", "iterable"]).optional(1),
             init,
         ),
+        &COPY,
+        &DIFFERENCE,
+        &INTERSECTION,
+        &IS_DISJOINT,
+        &IS_SUBSET,
+        &IS_SUPERSET,
+        &SYMMETRIC_DIFFERENCE,
+        &UNION,
+        &NativeSpec::new("add", ITEM, |vm, args| {
+            add(vm, args.receiver(vm), args.required(vm, 1))?;
+            Ok(Value::NONE)
+        }),
+        &NativeSpec::new("clear", Parameters::SELF, |vm, args| {
+            clear(vm, args.receiver(vm))?;
+            Ok(Value::NONE)
+        }),
+        &NativeSpec::new("discard", ITEM, |vm, args| {
+            discard(vm, args.receiver(vm), args.required(vm, 1))?;
+            Ok(Value::NONE)
+        }),
+        &NativeSpec::new("pop", Parameters::SELF, pop),
+        &NativeSpec::new("remove", ITEM, |vm, args| {
+            let item = args.required(vm, 1);
+            if !discard(vm, args.receiver(vm), item)? {
+                return Err(Raised::key_error(vm, item));
+            }
+            Ok(Value::NONE)
+        }),
+        &NativeSpec::new("difference_update", OTHERS, |vm, args| {
+            change_with_each(vm, args, remove_all)
+        }),
+        &NativeSpec::new("intersection_update", OTHERS, |vm, args| {
+            let result = intersection_with_each(vm, args)?;
+            take_items(vm, args.receiver(vm), result)?;
+            Ok(Value::NONE)
+        }),
+        &NativeSpec::new("symmetric_difference_update", OTHER, |vm, args| {
+            toggle_all(vm, args.receiver(vm), args.required(vm, 1))?;
+            Ok(Value::NONE)
+        }),
+        &NativeSpec::new("update", OTHERS, |vm, args| {
+            change_with_each(vm, args, update)
+        }),
     ],
     // `__init__` reads the arguments.
     new: Some(NativeSpec::new(
@@ -55,9 +100,7 @@ pub static TYPE: TypeSpec = TypeSpec {
     )),
     can_be_base: true,
     hashable: false,
-    missing: "__class_getitem__ add clear copy difference difference_update discard intersection \
-              intersection_update isdisjoint issubset issuperset pop remove symmetric_difference \
-              symmetric_difference_update union update",
+    missing: "__class_getitem__",
     ..TypeSpec::built_in(TypeId::SET)
 };
 
@@ -82,6 +125,14 @@ pub static FROZEN_SET: TypeSpec = TypeSpec {
         &methods::RSUB,
         &methods::XOR,
         &methods::RXOR,
+        &COPY,
+        &DIFFERENCE,
+        &INTERSECTION,
+        &IS_DISJOINT,
+        &IS_SUBSET,
+        &IS_SUPERSET,
+        &SYMMETRIC_DIFFERENCE,
+        &UNION,
     ],
     new: Some(NativeSpec::new(
         "__new__",
@@ -89,10 +140,108 @@ pub static FROZEN_SET: TypeSpec = TypeSpec {
         new_frozen,
     )),
     can_be_base: true,
-    missing: "__class_getitem__ copy difference intersection isdisjoint issubset issuperset \
-              symmetric_difference union",
+    missing: "__class_getitem__",
     ..TypeSpec::built_in(TypeId::FROZEN_SET)
 };
+
+const ITEM: Parameters = Parameters::positional(&["self", "item"]);
+const OTHER: Parameters = Parameters::positional(&["self", "other"]);
+/// For any number of other iterables.
+const OTHERS: Parameters = Parameters::SELF.rest();
+
+// `set` and `frozenset` share these methods. Unlike the operators, they accept any iterable.
+
+static COPY: NativeSpec = NativeSpec::new("copy", Parameters::SELF, |vm, args| {
+    let set = args.receiver(vm);
+    if vm.type_of(set) == TypeId::FROZEN_SET {
+        return Ok(set);
+    }
+    duplicate(vm, set)
+});
+
+static UNION: NativeSpec = NativeSpec::new("union", OTHERS, |vm, args| {
+    let set = args.receiver(vm);
+    let result = duplicate(vm, set)?;
+    vm.with_roots(&[result], |vm| {
+        for index in 0..args.rest_len() {
+            if let Some(other) = args.rest(vm, index)
+                && other != set
+            {
+                update(vm, result, other)?;
+            }
+        }
+        Ok(result)
+    })
+});
+
+static INTERSECTION: NativeSpec = NativeSpec::new("intersection", OTHERS, intersection_with_each);
+
+static DIFFERENCE: NativeSpec = NativeSpec::new("difference", OTHERS, |vm, args| {
+    let set = args.receiver(vm);
+    let Some(first) = args.rest(vm, 0) else {
+        return duplicate(vm, set);
+    };
+    let result = difference(vm, set, first)?;
+    vm.with_roots(&[result], |vm| {
+        for index in 1..args.rest_len() {
+            if let Some(other) = args.rest(vm, index) {
+                remove_all(vm, result, other)?;
+            }
+        }
+        Ok(result)
+    })
+});
+
+static SYMMETRIC_DIFFERENCE: NativeSpec =
+    NativeSpec::new("symmetric_difference", OTHER, |vm, args| {
+        symmetric_difference(vm, args.receiver(vm), args.required(vm, 1))
+    });
+
+static IS_SUBSET: NativeSpec = NativeSpec::new("issubset", OTHER, |vm, args| {
+    let (set, other) = (args.receiver(vm), args.required(vm, 1));
+    if is_set(vm, other) {
+        return is_subset(vm, set, other).map(Value::bool);
+    }
+    let common = intersection(vm, set, other)?;
+    Ok(Value::bool(len(vm, common)? == len(vm, set)?))
+});
+
+static IS_SUPERSET: NativeSpec = NativeSpec::new("issuperset", OTHER, |vm, args| {
+    let (set, other) = (args.receiver(vm), args.required(vm, 1));
+    if is_set(vm, other) {
+        return is_subset(vm, other, set).map(Value::bool);
+    }
+    let mut has_all = true;
+    each_item(vm, other, &mut |vm, item| {
+        let hash = vm.hash(item)?;
+        has_all = find::<Set>(vm, set, hash, item)?.is_some();
+        Ok(has_all)
+    })?;
+    Ok(Value::bool(has_all))
+});
+
+static IS_DISJOINT: NativeSpec = NativeSpec::new("isdisjoint", OTHER, |vm, args| {
+    let (set, other) = (args.receiver(vm), args.required(vm, 1));
+    if set == other {
+        return Ok(Value::bool(len(vm, set)? == 0));
+    }
+    let mut is_disjoint = true;
+    // Like `CPython`, this uses the `__iter__` of a subclass.
+    if matches!(vm.type_of(other), TypeId::SET | TypeId::FROZEN_SET) {
+        let (small, large) = by_size(vm, set, other)?;
+        each_entry::<Set>(vm, small, &mut |vm, entry| {
+            is_disjoint = find::<Set>(vm, large, entry.hash, entry.key)?.is_none();
+            Ok(is_disjoint)
+        })?;
+    } else {
+        each_item(vm, other, &mut |vm, item| {
+            let hash = vm.hash(item)?;
+            is_disjoint = find::<Set>(vm, set, hash, item)?.is_none();
+            Ok(is_disjoint)
+        })?;
+    }
+    Ok(Value::bool(is_disjoint))
+});
 
 /// Creates an empty `set`.
 pub fn new(vm: &Vm) -> Value {
@@ -111,21 +260,256 @@ pub fn add(vm: &mut Vm, set: Value, item: Value) -> Result<(), Raised> {
 /// **A collection can happen inside.** Values that only a Rust variable holds are lost after
 /// this. Both arguments must be roots.
 pub fn update(vm: &mut Vm, set: Value, iterable: Value) -> Result<(), Raised> {
-    fill(vm, set, iterable).map(drop)
+    if is_set(vm, iterable) {
+        if set == iterable {
+            return Ok(());
+        }
+        if len(vm, set)? == 0 {
+            // All items are different already, so none of them must be compared.
+            let table = clone_table(vm, iterable)?;
+            return vm.change(set, |set: &mut Set| set.table.replace(table));
+        }
+        return each_entry::<Set>(vm, iterable, &mut |vm, entry| {
+            insert_entry::<Set>(vm, set, entry.hash, entry.key, ())?;
+            Ok(true)
+        });
+    }
+    if vm.type_of(iterable) == TypeId::DICT {
+        return each_entry::<Dict>(vm, iterable, &mut |vm, entry| {
+            insert_entry::<Set>(vm, set, entry.hash, entry.key, ())?;
+            Ok(true)
+        });
+    }
+    each_item(vm, iterable, &mut |vm, item| {
+        add(vm, set, item)?;
+        Ok(true)
+    })
 }
 
-/// Adds all items and returns the set, which does not have to be a root here.
-fn fill(vm: &mut Vm, set: Value, iterable: Value) -> Result<Value, Raised> {
-    vm.fold(iterable, set, |vm, set, item| {
-        add(vm, set, item)?;
-        Ok(ControlFlow::Continue(set))
+/// `set.difference_update(iterable)`. The rules about collections are those of [`update`].
+pub fn remove_all(vm: &mut Vm, set: Value, iterable: Value) -> Result<(), Raised> {
+    if set == iterable {
+        return clear(vm, set);
+    }
+    if !is_set(vm, iterable) {
+        return each_item(vm, iterable, &mut |vm, item| {
+            let hash = vm.hash(item)?;
+            remove_entry::<Set>(vm, set, hash, item)?;
+            Ok(true)
+        });
+    }
+    // For a much larger set, it is faster to look for the few common items first.
+    let other = if len(vm, iterable)? / 8 > len(vm, set)? {
+        intersection(vm, set, iterable)?
+    } else {
+        iterable
+    };
+    each_entry::<Set>(vm, other, &mut |vm, entry| {
+        remove_entry::<Set>(vm, set, entry.hash, entry.key)?;
+        Ok(true)
     })
+}
+
+/// `set.symmetric_difference_update(iterable)`: removes the items that the set has, and adds
+/// the others. The rules about collections are those of [`update`].
+pub fn toggle_all(vm: &mut Vm, set: Value, iterable: Value) -> Result<(), Raised> {
+    if set == iterable {
+        return clear(vm, set);
+    }
+    if vm.type_of(iterable) == TypeId::DICT {
+        return each_entry::<Dict>(vm, iterable, &mut |vm, entry| {
+            toggle(vm, set, entry.hash, entry.key)
+        });
+    }
+    // An item that comes twice must count once.
+    let other = if is_set(vm, iterable) {
+        iterable
+    } else {
+        let other = new(vm);
+        vm.with_roots(&[other], |vm| update(vm, other, iterable))?;
+        other
+    };
+    each_entry::<Set>(vm, other, &mut |vm, entry| {
+        toggle(vm, set, entry.hash, entry.key)
+    })
+}
+
+/// Always returns `true`, so that [`each_entry`] goes on.
+fn toggle(vm: &mut Vm, set: Value, hash: i64, item: Value) -> Result<bool, Raised> {
+    if remove_entry::<Set>(vm, set, hash, item)?.is_none() {
+        insert_entry::<Set>(vm, set, hash, item, ())?;
+    }
+    Ok(true)
+}
+
+/// Whether this is a `set`, a `frozenset` or a subclass.
+fn is_set(vm: &Vm, value: Value) -> bool {
+    vm.heap.get::<Set>(value).is_some()
+}
+
+/// Creates a `set` or a `frozenset`, like `model`, but never a subclass.
+fn new_like(vm: &Vm, model: Value, table: Table<()>) -> Value {
+    vm.heap.alloc_with_type(Set { table }, vm.layout_of(model))
+}
+
+fn clone_table(vm: &Vm, set: Value) -> Result<Table<()>, Raised> {
+    let table = vm.object::<Set>(set)?.table.try_compact_clone();
+    table.map_err(|_| Raised::memory_error())
+}
+
+fn duplicate(vm: &Vm, set: Value) -> Result<Value, Raised> {
+    Ok(new_like(vm, set, clone_table(vm, set)?))
+}
+
+fn clear(vm: &mut Vm, set: Value) -> Result<(), Raised> {
+    vm.object_mut::<Set>(set)?.table.clear();
+    Ok(())
+}
+
+/// Moves all items of a new set, which nothing else uses, to an old one. A lookup in the
+/// old set can be running, so this needs [`Table::replace`].
+fn take_items(vm: &mut Vm, set: Value, new: Value) -> Result<(), Raised> {
+    let table = mem::take(&mut vm.object_mut::<Set>(new)?.table);
+    vm.change(set, |set: &mut Set| set.table.replace(table))
+}
+
+/// Returns the smaller set first. For two of the same size, that is `right`, as in
+/// `CPython`. This decides which one of two equal items a result has.
+fn by_size(vm: &Vm, left: Value, right: Value) -> Result<(Value, Value), Raised> {
+    let right_is_larger = len(vm, right)? > len(vm, left)?;
+    Ok(if right_is_larger {
+        (left, right)
+    } else {
+        (right, left)
+    })
+}
+
+/// `set.intersection(other)`. The result has the built-in type of `set`.
+///
+/// **A collection can happen inside** if `other` is no set. Both arguments must be roots.
+pub fn intersection(vm: &mut Vm, set: Value, other: Value) -> Result<Value, Raised> {
+    if set == other {
+        return duplicate(vm, set);
+    }
+    let result = new_like(vm, set, Table::new());
+    if is_set(vm, other) {
+        let (small, large) = by_size(vm, set, other)?;
+        each_entry::<Set>(vm, small, &mut |vm, entry| {
+            if find::<Set>(vm, large, entry.hash, entry.key)?.is_some() {
+                insert_entry::<Set>(vm, result, entry.hash, entry.key, ())?;
+            }
+            Ok(true)
+        })?;
+        return Ok(result);
+    }
+    vm.with_roots(&[result], |vm| {
+        each_item(vm, other, &mut |vm, item| {
+            let hash = vm.hash(item)?;
+            if find::<Set>(vm, set, hash, item)?.is_none() {
+                return Ok(true);
+            }
+            insert_entry::<Set>(vm, result, hash, item, ())?;
+            // With all items found, the rest of the iterable does not matter.
+            Ok(len(vm, result)? < len(vm, set)?)
+        })
+    })?;
+    Ok(result)
+}
+
+/// `set.intersection(*others)`
+fn intersection_with_each(vm: &mut Vm, args: Args) -> Result<Value, Raised> {
+    let set = args.receiver(vm);
+    let Some(first) = args.rest(vm, 0) else {
+        return duplicate(vm, set);
+    };
+    let mut result = intersection(vm, set, first)?;
+    for index in 1..args.rest_len() {
+        if let Some(other) = args.rest(vm, index) {
+            result = vm.with_roots(&[result], |vm| intersection(vm, result, other))?;
+        }
+    }
+    Ok(result)
+}
+
+/// `set.difference(other)`. The rules are those of [`intersection`].
+fn difference(vm: &mut Vm, set: Value, other: Value) -> Result<Value, Raised> {
+    let is_dict = vm.type_of(other) == TypeId::DICT;
+    let other_size = if is_dict {
+        Some(dict::len(vm, other)?)
+    } else if is_set(vm, other) {
+        Some(len(vm, other)?)
+    } else {
+        None
+    };
+    // It is faster to remove a few items from a copy than to look at all of them.
+    let size = len(vm, set)?;
+    if other_size.is_none_or(|other_size| size / 4 > other_size) {
+        let result = duplicate(vm, set)?;
+        vm.with_roots(&[result], |vm| remove_all(vm, result, other))?;
+        return Ok(result);
+    }
+    let result = new_like(vm, set, Table::new());
+    each_entry::<Set>(vm, set, &mut |vm, entry| {
+        let found = if is_dict {
+            find::<Dict>(vm, other, entry.hash, entry.key)?
+        } else {
+            find::<Set>(vm, other, entry.hash, entry.key)?
+        };
+        if found.is_none() {
+            insert_entry::<Set>(vm, result, entry.hash, entry.key, ())?;
+        }
+        Ok(true)
+    })?;
+    Ok(result)
+}
+
+/// `set.symmetric_difference(other)`. The rules are those of [`intersection`].
+fn symmetric_difference(vm: &mut Vm, set: Value, other: Value) -> Result<Value, Raised> {
+    // `CPython` starts with the other items too.
+    let result = new_like(vm, set, Table::new());
+    vm.with_roots(&[result], |vm| {
+        update(vm, result, other)?;
+        toggle_all(vm, result, set)
+    })?;
+    Ok(result)
+}
+
+/// Runs a change of the set for each of the other arguments.
+fn change_with_each(
+    vm: &mut Vm,
+    args: Args,
+    change: fn(&mut Vm, Value, Value) -> Result<(), Raised>,
+) -> Result<Value, Raised> {
+    for index in 0..args.rest_len() {
+        if let Some(other) = args.rest(vm, index) {
+            change(vm, args.receiver(vm), other)?;
+        }
+    }
+    Ok(Value::NONE)
+}
+
+/// Removes an item, and returns whether it was there.
+fn discard(vm: &mut Vm, set: Value, item: Value) -> Result<bool, Raised> {
+    let Some(index) = find_item(vm, set, item)? else {
+        return Ok(false);
+    };
+    let removed = vm.object_mut::<Set>(set)?.table.remove(index);
+    Ok(removed.is_some())
+}
+
+/// `set.pop`. It takes the last item, because taking the first one again and again needs
+/// quadratic time.
+fn pop(vm: &mut Vm, args: Args) -> Result<Value, Raised> {
+    let set = args.receiver(vm);
+    let last = vm.object_mut::<Set>(set)?.table.pop_last();
+    let last = last.map(|(item, ())| item);
+    last.ok_or_else(|| Raised::new(ErrorKind::KeyError, "'pop from an empty set'"))
 }
 
 /// `set.__init__`, which drops the old items.
 fn init(vm: &mut Vm, args: Args) -> Result<Value, Raised> {
     let set = args.receiver(vm);
-    vm.object_mut::<Set>(set)?.table.clear();
+    clear(vm, set)?;
     if let Some(iterable) = args.get(vm, 1) {
         update(vm, set, iterable)?;
     }
@@ -144,7 +528,10 @@ fn new_frozen(vm: &mut Vm, args: Args) -> Result<Value, Raised> {
     }
     let table = Table::new();
     let set = vm.alloc_as(Set { table }, class);
-    iterable.map_or(Ok(set), |iterable| fill(vm, set, iterable))
+    if let Some(iterable) = iterable {
+        vm.with_roots(&[set], |vm| update(vm, set, iterable))?;
+    }
+    Ok(set)
 }
 
 pub fn len(vm: &Vm, value: Value) -> Result<usize, Raised> {
@@ -157,57 +544,71 @@ pub fn compare(
     left: Value,
     right: Value,
 ) -> Result<MaybeBool, Raised> {
-    if !(vm.heap.get::<Set>(left).is_some() && vm.heap.get::<Set>(right).is_some()) {
+    if !is_set(vm, left) || !is_set(vm, right) {
         return Ok(MaybeBool::NONE);
     }
-    if !matches!(op, Comparison::Eq | Comparison::Ne) {
-        return Err(Raised::not_supported("the order of two sets"));
-    }
-    is_equal(vm, left, right).map(|is_equal| MaybeBool::some(is_equal == (op == Comparison::Eq)))
+    let (size, other_size) = (len(vm, left)?, len(vm, right)?);
+    let answer = match op {
+        Comparison::Eq => size == other_size && is_subset(vm, left, right)?,
+        Comparison::Ne => !(size == other_size && is_subset(vm, left, right)?),
+        Comparison::Lt => size < other_size && is_subset(vm, left, right)?,
+        Comparison::Le => is_subset(vm, left, right)?,
+        Comparison::Gt => size > other_size && is_subset(vm, right, left)?,
+        Comparison::Ge => is_subset(vm, right, left)?,
+    };
+    Ok(MaybeBool::some(answer))
 }
 
-fn is_equal(vm: &mut Vm, left: Value, right: Value) -> Result<bool, Raised> {
-    if len(vm, left)? != len(vm, right)? {
+/// Whether every item of one set is in another set.
+fn is_subset(vm: &mut Vm, set: Value, other: Value) -> Result<bool, Raised> {
+    if len(vm, set)? > len(vm, other)? {
         return Ok(false);
     }
-    let mut index = 0;
-    while let Some(entry) = next_entry::<Set>(vm, left, index)? {
-        index = entry.next;
-        vm.check_stop()?;
-        if find::<Set>(vm, right, entry.hash, entry.key)?.is_none() {
-            return Ok(false);
-        }
-    }
-    Ok(true)
-}
-
-const fn is_set_operator(op: Operator) -> bool {
-    matches!(
-        op,
-        Operator::And | Operator::Or | Operator::Sub | Operator::Xor
-    )
+    let mut has_all = true;
+    each_entry::<Set>(vm, set, &mut |vm, entry| {
+        has_all = find::<Set>(vm, other, entry.hash, entry.key)?.is_some();
+        Ok(has_all)
+    })?;
+    Ok(has_all)
 }
 
 /// Unlike the methods with the same meaning, the operators need two sets.
 pub fn binary(vm: &mut Vm, op: Operator, left: Value, right: Value) -> Result<MaybeValue, Raised> {
-    let is_set = |value| vm.heap.get::<Set>(value).is_some();
-    if !is_set_operator(op) || !is_set(left) || !is_set(right) {
+    if !is_set(vm, left) || !is_set(vm, right) {
         return Ok(MaybeValue::NONE);
     }
-    Err(Raised::not_supported("calculating with a 'set'"))
+    let result = match op {
+        Operator::And => intersection(vm, left, right)?,
+        Operator::Sub => difference(vm, left, right)?,
+        Operator::Xor => symmetric_difference(vm, left, right)?,
+        Operator::Or => {
+            let result = duplicate(vm, left)?;
+            if left != right {
+                update(vm, result, right)?;
+            }
+            result
+        }
+        _ => return Ok(MaybeValue::NONE),
+    };
+    Ok(MaybeValue::some(result))
 }
 
 /// Changes the set itself, for `|=` and the others.
-pub fn in_place(
-    vm: &mut Vm,
-    op: Operator,
-    _set: Value,
-    other: Value,
-) -> Result<MaybeValue, Raised> {
-    if !is_set_operator(op) || vm.heap.get::<Set>(other).is_none() {
+pub fn in_place(vm: &mut Vm, op: Operator, set: Value, other: Value) -> Result<MaybeValue, Raised> {
+    if !is_set(vm, other) {
         return Ok(MaybeValue::NONE);
     }
-    Err(Raised::not_supported("changing a 'set' with an operator"))
+    match op {
+        Operator::And => {
+            let result = intersection(vm, set, other)?;
+            take_items(vm, set, result)?;
+        }
+        Operator::Or => update(vm, set, other)?,
+        Operator::Sub => remove_all(vm, set, other)?,
+        Operator::Xor => toggle_all(vm, set, other)?,
+        _ => return Ok(MaybeValue::NONE),
+    }
+    Ok(MaybeValue::some(set))
 }
 
 pub fn iter(vm: &mut Vm, set: Value) -> Result<Value, Raised> {
@@ -218,8 +619,35 @@ pub fn iter(vm: &mut Vm, set: Value) -> Result<Value, Raised> {
         .alloc_iterator(IteratorState::Set { set, index, size }))
 }
 
-pub fn hash(_vm: &mut Vm, _set: Value) -> Result<i64, Raised> {
-    Err(Raised::not_supported("the hash of a 'frozenset'"))
+/// The hash of a `frozenset`. It is that of `CPython`, which does not depend on the order.
+///
+/// The table has the hashes of the items, so this calls no other code and needs no care for
+/// deep nesting.
+pub fn hash(vm: &mut Vm, set: Value) -> Result<i64, Raised> {
+    let table = &vm.object::<Set>(set)?.table;
+    let mut mixed = 0;
+    let mut index = 0;
+    while let Some(next) = table.next_index(index) {
+        if let Some((hash, _, ())) = table.entry(next) {
+            mixed ^= shuffle_bits(hash.cast_unsigned());
+        }
+        index = next.saturating_add(1);
+    }
+    let count = u64::try_from(table.len()).unwrap_or(u64::MAX);
+    mixed ^= count.wrapping_add(1).wrapping_mul(1_927_868_237);
+    mixed ^= (mixed >> 11) ^ (mixed >> 25);
+    mixed = mixed.wrapping_mul(69069).wrapping_add(907_133_923);
+    // `CPython` uses -1 for errors.
+    Ok(if mixed == u64::MAX {
+        590_923_713
+    } else {
+        mixed.cast_signed()
+    })
+}
+
+/// Spreads hashes that are close to each other, before they are combined with `^`.
+const fn shuffle_bits(hash: u64) -> u64 {
+    ((hash ^ 0x055B_4DB3) ^ (hash << 16)).wrapping_mul(3_644_798_167)
 }
 
 pub fn repr(vm: &mut Vm, value: Value) -> Result<Value, Raised> {
@@ -269,8 +697,7 @@ pub fn find_item(vm: &mut Vm, set: Value, item: Value) -> Result<Option<usize>, 
             if !is_set || !raised.is(ErrorKind::TypeError) {
                 return Err(raised);
             }
-            let table = vm.object::<Set>(item)?.table.try_clone();
-            let table = table.map_err(|_| Raised::memory_error())?;
+            let table = clone_table(vm, item)?;
             let item = vm.heap.alloc_with_type(Set { table }, TypeId::FROZEN_SET);
             let hash = vm.hash(item)?;
             return find::<Set>(vm, set, hash, item);

@@ -6,12 +6,9 @@
 //! faster there and saves memory.
 //!
 //! A removed entry stays in the list as a gap, so the other entries keep their
-//! indexes. Gaps go away when the table needs room. The last entry is never a gap.
+//! indexes. Gaps go away when the table needs room. Those at the end also go away when
+//! [`pop_last`](Table::pop_last) takes the last entry.
 
-#![allow(
-    dead_code,
-    reason = "dictionaries and sets do not exist yet, so nothing uses the table"
-)]
 #![allow(
     clippy::arithmetic_side_effects,
     clippy::as_conversions,
@@ -237,6 +234,9 @@ impl<V: Copy> Table<V> {
     }
 
     /// Removes an entry and returns its key and value. Other entries do not move.
+    ///
+    /// This leaves a gap, also at the end. So an entry that is added later always has a
+    /// larger index, and a loop over the table still reaches it, as in `CPython`.
     pub fn remove(&mut self, index: usize) -> Option<(Value, V)> {
         let entry = self
             .entries
@@ -246,12 +246,20 @@ impl<V: Copy> Table<V> {
         entry.key = Value::UNSET;
         let hash = entry.hash;
         release(&mut self.positions, hash, index as u32);
-        // Gaps at the end go away at once. Otherwise removing the last entry again
-        // and again would search through more and more gaps.
-        while self.entries.pop_if(|entry| !entry.is_live()).is_some() {}
         self.live -= 1;
         self.changed();
         Some(removed)
+    }
+
+    /// Removes the last entry and returns its key and value.
+    ///
+    /// It also drops the gaps at the end. Otherwise, emptying a table with this would
+    /// search through more and more gaps.
+    pub fn pop_last(&mut self) -> Option<(Value, V)> {
+        let last = self.last_index()?;
+        let removed = self.remove(last);
+        self.entries.truncate(last);
+        removed
     }
 
     /// Visits every live entry in insertion order, skipping removed gaps.
@@ -268,11 +276,17 @@ impl<V: Copy> Table<V> {
     ///
     /// This walks over the gaps before that entry. So removing the first entry again
     /// and again takes quadratic time. To empty a table step by step, as `set.pop()`
-    /// does, use [`last_index`](Self::last_index).
+    /// does, use [`pop_last`](Self::pop_last).
     #[inline]
     pub fn next_index(&self, from: usize) -> Option<usize> {
         let gaps = self.entries.get(from..)?.iter().position(Entry::is_live)?;
         Some(from + gaps)
+    }
+
+    /// Returns the index that the next new entry gets if the table is not rebuilt. This
+    /// is the number of entries with the gaps.
+    pub const fn end(&self) -> usize {
+        self.entries.len()
     }
 
     /// Returns the last entry.
@@ -322,6 +336,32 @@ impl<V: Copy> Table<V> {
             positions,
             ..*self
         })
+    }
+
+    /// Copies the table without its gaps, so entries can get other indexes.
+    ///
+    /// # Errors
+    ///
+    /// Fails if there is not enough memory.
+    pub fn try_compact_clone(&self) -> Result<Self, TryReserveError> {
+        if self.live == 0 {
+            return Ok(Self::new());
+        }
+        // A table can have far more slots than it needs after many entries were taken.
+        if self.end() == self.len() && self.positions.len() / 8 <= self.len() {
+            return self.try_clone();
+        }
+        let mut entries = Vec::new();
+        entries.try_reserve_exact(self.len())?;
+        entries.extend(self.entries.iter().filter(|entry| entry.is_live()));
+        let mut clone = Self {
+            entries,
+            live: self.live,
+            ..Self::new()
+        };
+        // This only creates the positions, because there are no gaps.
+        clone.rebuild(0, MAX_BYTES)?;
+        Ok(clone)
     }
 
     /// Puts another table in place of this one and changes the version.
@@ -746,8 +786,8 @@ mod tests {
 
     #[test]
     fn a_full_position_array_is_rebuilt() {
-        // Removing the last entry leaves no gap, but its slot stays in use. So the
-        // slots run out although the list of entries has room.
+        // Taking the last entry leaves no gap, but its slot stays in use. So the slots
+        // run out although the list of entries has room.
         let mut table = Table::new();
         for key in 0..20 {
             add(&mut table, key);
@@ -757,7 +797,7 @@ mod tests {
             was_full |= table.room() == 0 && table.entries.len() < table.limit();
             add(&mut table, key);
             assert!(table.positions.contains(&EMPTY), "a search would not end");
-            table.remove(table.last_index().unwrap()).unwrap();
+            assert_eq!(table.pop_last(), Some((int(key), -key)));
         }
         assert!(was_full, "the test does not reach the rebuild");
         assert_eq!(keys(&table), (0..20).collect::<Vec<_>>());
@@ -873,7 +913,7 @@ mod tests {
     }
 
     #[test]
-    fn removing_the_last_entry_takes_linear_time() {
+    fn taking_the_last_entry_takes_linear_time() {
         // With a scan over the gaps this would need 5 billion steps.
         let count = size(100_000, 300);
         let mut table = Table::new();
@@ -886,15 +926,91 @@ mod tests {
         }
         let start = Instant::now();
         let mut previous = count;
-        while let Some(index) = table.last_index() {
-            let key = table.remove(index).unwrap().0.as_small_int().unwrap();
+        while let Some((key, _)) = table.pop_last() {
+            let key = key.as_small_int().unwrap();
             assert!(key < previous && key % 3 != 0);
             previous = key;
         }
         assert!(cfg!(miri) || start.elapsed() < Duration::from_secs(2));
         assert_eq!((table.len(), previous), (0, 1));
+        assert!(table.end() <= 1);
         add(&mut table, 5);
         assert_eq!(keys(&table), [5]);
+    }
+
+    #[test]
+    fn removing_every_key_from_the_end_takes_linear_time() {
+        let count = size(100_000, 300);
+        let mut table = Table::new();
+        for key in 0..count {
+            add(&mut table, key);
+        }
+        let start = Instant::now();
+        for key in (0..count).rev() {
+            table.remove(find(&table, key).unwrap()).unwrap();
+        }
+        assert!(cfg!(miri) || start.elapsed() < Duration::from_secs(2));
+        assert_eq!((table.len(), table.last_index()), (0, None));
+    }
+
+    #[test]
+    fn a_removed_last_entry_leaves_a_gap() {
+        for count in [1, 6, 100] {
+            let mut table = Table::new();
+            for key in 0..count {
+                add(&mut table, key);
+            }
+            let last = table.last_index().unwrap();
+            table.remove(last).unwrap();
+            assert_eq!(table.end(), last + 1);
+            // So the new entry comes after the place of the old one.
+            add(&mut table, count);
+            assert_eq!(table.next_index(last), Some(last + 1));
+
+            // Taking an entry also drops all gaps after it.
+            assert_eq!(table.pop_last(), Some((int(count), -count)));
+            assert_eq!(table.end(), last + 1);
+            let expected = (count > 1).then(|| (int(count - 2), 2 - count));
+            assert_eq!(table.pop_last(), expected);
+            assert!(table.end() <= last.max(1));
+        }
+    }
+
+    #[test]
+    fn a_compact_clone_has_no_gaps() {
+        for count in [0, 6, 100] {
+            let mut table = Table::new();
+            for key in 0..count {
+                add(&mut table, key);
+            }
+            for key in (0..count).step_by(3) {
+                table.remove(find(&table, key).unwrap()).unwrap();
+            }
+            let clone = table.try_compact_clone().unwrap();
+            assert_eq!((clone.len(), clone.end()), (table.len(), table.len()));
+            assert_eq!(keys(&clone), keys(&table));
+            assert!(clone.owned_bytes() <= table.owned_bytes().max(8 * 24));
+            for key in 0..count {
+                let value = find(&clone, key).map(|index| clone.entry(index).unwrap().2);
+                assert_eq!(value, (key % 3 != 0).then_some(-key));
+            }
+        }
+    }
+
+    #[test]
+    fn a_compact_clone_of_an_emptied_table_is_small() {
+        let mut table = Table::new();
+        for key in 0..1000 {
+            add(&mut table, key);
+        }
+        while table.len() > 10 {
+            table.pop_last();
+        }
+        let clone = table.try_compact_clone().unwrap();
+        assert_eq!(keys(&clone), (0..10).collect::<Vec<_>>());
+        assert!(clone.owned_bytes() < 1000, "{}", clone.owned_bytes());
+        while table.pop_last().is_some() {}
+        assert_eq!(table.try_compact_clone().unwrap().owned_bytes(), 0);
     }
 
     #[test]
@@ -953,7 +1069,7 @@ mod tests {
                     assert_eq!(table.remove(index), Some((int(key), value)));
                 }
                 (12..14, ..) => {
-                    let removed = table.last_index().and_then(|index| table.remove(index));
+                    let removed = table.pop_last();
                     let expected = model.pop().map(|(key, value)| (int(key), value));
                     assert_eq!(removed, expected);
                 }
@@ -965,9 +1081,11 @@ mod tests {
                     model.clear();
                 }
                 (15, ..) if key < 3 => table = table.try_clone().unwrap(),
+                (15, ..) if key < 6 => table = table.try_compact_clone().unwrap(),
                 _ => {}
             }
             assert_eq!(table.len(), model.len());
+            assert!(table.end() >= table.len());
             if step % 16 == 0 {
                 let mut from = 0;
                 for &(key, value) in &model {
