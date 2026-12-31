@@ -7,6 +7,7 @@
 use crate::error::{ErrorKind, Raised};
 use crate::heap::TypeId;
 use crate::native::{Args, NativeSpec, Parameters};
+use crate::protocol::is_sequence;
 use crate::types::{Comparison, Operator, Special, UnaryOperator};
 use crate::value::{Truth, Value};
 use crate::vm::Vm;
@@ -58,7 +59,9 @@ fn binary_method(vm: &mut Vm, args: Args, op: Operator, reflected: bool) -> Resu
         (object, other)
     };
     let answer = vm.built_in_binary(id, op, left, right)?;
-    Ok(answer.unwrap_or(Value::NOT_IMPLEMENTED))
+    answer
+        .into_option()
+        .map_or_else(|| not_handled(vm, id, op, object, other), Ok)
 }
 
 #[inline(never)]
@@ -66,7 +69,31 @@ fn in_place_method(vm: &mut Vm, args: Args, op: Operator) -> Result<Value, Raise
     let (id, left) = receiver(vm, args);
     let right = args.required(vm, 1);
     let answer = vm.built_in_in_place(id, op, left, right)?;
-    Ok(answer.unwrap_or(Value::NOT_IMPLEMENTED))
+    answer
+        .into_option()
+        .map_or_else(|| not_handled(vm, id, op, left, right), Ok)
+}
+
+/// The result of an operator that a type cannot do. In `CPython`, `+` and `*` of a sequence
+/// raise an error here, and the others leave it to the other operand.
+#[cold]
+fn not_handled(
+    vm: &Vm,
+    id: TypeId,
+    op: Operator,
+    object: Value,
+    other: Value,
+) -> Result<Value, Raised> {
+    match op {
+        Operator::Add if is_sequence(id) => Err(vm.no_concatenation(object, other)),
+        Operator::Mul if is_sequence(id) => {
+            let name = vm.type_name(other);
+            Err(Raised::type_error(format!(
+                "'{name}' object cannot be interpreted as an integer"
+            )))
+        }
+        _ => Ok(Value::NOT_IMPLEMENTED),
+    }
 }
 
 #[inline(never)]

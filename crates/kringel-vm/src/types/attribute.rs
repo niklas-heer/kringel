@@ -418,7 +418,9 @@ impl Vm {
                 // Only deleting it comes here.
                 return Err(Raised::type_error("can't delete __class__ attribute"));
             }
-            if matches!(name, "__closure__" | "__self__" | "__func__") {
+            if matches!(name, "__closure__" | "__self__" | "__func__")
+                || matches!(class, TypeId::RANGE | TypeId::SLICE)
+            {
                 return Err(Raised::attribute_error("readonly attribute"));
             }
             let class = &self.type_object(class).name;

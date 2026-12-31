@@ -28,7 +28,7 @@ use crate::value::{MaybeBool, MaybeLen, MaybeValue, Truth, Value};
 use crate::vm::Vm;
 
 /// The `CPython` suffix for a `RecursionError` while formatting a nested collection.
-const REPR_RECURSION: &str = " while getting the repr of an object";
+pub const REPR_RECURSION: &str = " while getting the repr of an object";
 
 /// The `CPython` suffix for a `RecursionError` while comparing nested collections.
 const COMPARE_RECURSION: &str = " in comparison";
@@ -920,7 +920,7 @@ impl Vm {
 }
 
 /// The types that do `+` and `*` as sequences.
-const fn is_sequence(layout: TypeId) -> bool {
+pub const fn is_sequence(layout: TypeId) -> bool {
     matches!(
         layout,
         TypeId::STR | TypeId::BYTES | TypeId::LIST | TypeId::TUPLE
@@ -1244,7 +1244,7 @@ impl Vm {
     }
 
     #[cold]
-    fn no_concatenation(&self, left: Value, right: Value) -> Raised {
+    pub fn no_concatenation(&self, left: Value, right: Value) -> Raised {
         let name = self.type_name(right);
         let layout = self.layout_of(left);
         if layout == TypeId::BYTES {

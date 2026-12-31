@@ -8,6 +8,7 @@ use std::fmt::Write;
 use crate::error::{ErrorKind, Raised};
 use crate::heap::{IteratorState, Str, TypeId};
 use crate::native::{NativeSpec, Parameters};
+use crate::protocol::REPR_RECURSION;
 use crate::types::slice::Sequence;
 use crate::types::{
     Comparison, Operator, Special, TypeSpec, bool, bytes, dict, float, int, is_built_in, iterators,
@@ -124,15 +125,23 @@ impl TextBuilder {
             TypeId::BYTES => bytes::write_repr(vm, self, value),
             TypeId::RANGE => range::write_repr(vm, self, value),
             // These contain other values, which can contain them again.
-            TypeId::LIST => vm.with_stack(|vm| list::write_repr(vm, self, value)),
-            TypeId::TUPLE => vm.with_stack(|vm| tuple::write_repr(vm, self, value)),
-            TypeId::SLICE => vm.with_stack(|vm| slice::write_repr(vm, self, value)),
-            TypeId::DICT => vm.with_stack(|vm| dict::write_repr(vm, self, value)),
+            TypeId::LIST => {
+                vm.with_stack_in(REPR_RECURSION, |vm| list::write_repr(vm, self, value))
+            }
+            TypeId::TUPLE => {
+                vm.with_stack_in(REPR_RECURSION, |vm| tuple::write_repr(vm, self, value))
+            }
+            TypeId::SLICE => {
+                vm.with_stack_in(REPR_RECURSION, |vm| slice::write_repr(vm, self, value))
+            }
+            TypeId::DICT => {
+                vm.with_stack_in(REPR_RECURSION, |vm| dict::write_repr(vm, self, value))
+            }
             TypeId::SET | TypeId::FROZEN_SET => {
-                vm.with_stack(|vm| set::write_repr(vm, self, value))
+                vm.with_stack_in(REPR_RECURSION, |vm| set::write_repr(vm, self, value))
             }
             TypeId::DICT_KEYS | TypeId::DICT_VALUES | TypeId::DICT_ITEMS => {
-                vm.with_stack(|vm| dict::write_view_repr(vm, self, value))
+                vm.with_stack_in(REPR_RECURSION, |vm| dict::write_view_repr(vm, self, value))
             }
             _ => {
                 let text = vm.repr(value)?;
