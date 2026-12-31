@@ -17,7 +17,7 @@ use std::thread;
 
 use kringel_bytecode::VerifiedProgram;
 use ruff_python_ast::{ModModule, PythonVersion};
-use ruff_python_parser::{Mode, ParseOptions, Parsed, parse};
+use ruff_python_parser::{Mode, ParseOptions, Parsed, parse_unchecked};
 use ruff_text_size::{Ranged, TextSize};
 use scope::Scopes;
 
@@ -137,8 +137,10 @@ pub fn scope_names(source: &str, file_name: &str) -> Result<Vec<ScopeNames>, Com
 fn parse_module(source: &Source<'_>) -> Result<Parsed<ModModule>, CompileError> {
     nesting::check(source)?;
     let options = ParseOptions::from(Mode::Module).with_target_version(PythonVersion::PY312);
-    let parsed =
-        parse(&source.text, options).map_err(|error| messages::from_ruff(source, &error))?;
+    let parsed = parse_unchecked(&source.text, options);
+    if let Some(error) = messages::from_ruff(source, &parsed) {
+        return Err(error);
+    }
     // Ruff parses newer syntax without an error.
     if let Some(error) = parsed.unsupported_syntax_errors().first() {
         return Err(source.error(
