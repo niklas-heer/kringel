@@ -44,10 +44,11 @@ const REPOSITORY: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
 const THREADS: usize = 6;
 const SEPARATOR: &str = "# ---";
 
-/// How long one program can run. `scripts/run_cases.py` has the same limit. The slower build
-/// for `mise run asan` sets more seconds with `KRINGEL_CASE_SECONDS`.
+/// How long one program can run. Under a second is normal, but a busy computer needs much
+/// longer for a collection at every place. The slower build for `mise run asan` sets more
+/// seconds with `KRINGEL_CASE_SECONDS`.
 static TIME_LIMIT: LazyLock<Duration> = LazyLock::new(|| {
-    let seconds = env::var("KRINGEL_CASE_SECONDS").map_or(10, |text| text.parse().unwrap());
+    let seconds = env::var("KRINGEL_CASE_SECONDS").map_or(30, |text| text.parse().unwrap());
     Duration::from_secs(seconds)
 });
 

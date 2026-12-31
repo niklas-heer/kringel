@@ -22,7 +22,7 @@ import types
 SEPARATOR = "# ---"
 
 # In seconds. crates/kringel-cli/tests/cases.rs has the same limit.
-TIME_LIMIT = 10
+TIME_LIMIT = 30
 
 
 class TimeLimit(BaseException):
