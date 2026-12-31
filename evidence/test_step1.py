@@ -1,5 +1,11 @@
-"""Tests for the decision that step1.py makes, with made-up results."""
+"""Tests for step1.py, with made-up results."""
+import contextlib
+import io
+import json
+import tempfile
 import unittest
+from pathlib import Path
+from unittest import mock
 
 import step1
 
@@ -104,6 +110,73 @@ class Waiting(unittest.TestCase):
         found, _, now = self.wait([busy], 60)
         self.assertIsNone(found)
         self.assertEqual(now, 60)
+
+
+class Saving(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.folder = Path(folder.name)
+        self.file = self.folder / "new" / "runs.json"
+
+    def test_a_later_call_finds_the_runs_of_its_build(self):
+        saved = step1.SavedRuns(self.file, {"runner": "a"})
+        self.assertEqual(saved.runs, [])
+        saved.add(GOOD)
+        saved.add(BAD)
+        self.assertEqual(step1.SavedRuns(self.file, {"runner": "a"}).runs, [GOOD, BAD])
+
+    def test_another_build_does_not_replace_the_first_one(self):
+        step1.SavedRuns(self.file, {"runner": "a"}).add(BAD)
+        other = step1.SavedRuns(self.file, {"runner": "b"})
+        self.assertEqual(other.runs, [])
+        other.add(GOOD)
+        self.assertEqual(step1.SavedRuns(self.file, {"runner": "a"}).runs, [BAD])
+        self.assertEqual(step1.SavedRuns(self.file, {"runner": "b"}).runs, [GOOD])
+        self.assertEqual(len(json.loads(self.file.read_text())), 2)
+
+    def test_a_run_that_decides_nothing_is_not_saved(self):
+        unusable = run()
+        unusable["programs"]["fib"]["pocketpy"] = None
+        saved = step1.SavedRuns(self.file, {"runner": "a"})
+        with self.assertRaises(step1.MeasurementError):
+            saved.add(unusable)
+        self.assertEqual(saved.runs, [])
+        self.assertFalse(self.file.exists())
+
+    def call_main(self, **replaced):
+        """Call main() with made-up programs and return its exit code."""
+        arguments = ["step1.py", "--runs", str(self.file)]
+        for name in step1.BUILT:
+            path = self.folder / name
+            path.write_text(name)
+            arguments += [f"--{name}", str(path)]
+        with (
+            mock.patch("sys.argv", arguments),
+            mock.patch.multiple(step1, **replaced),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            return step1.main()
+
+    def test_a_run_is_saved_before_it_is_printed(self):
+        measure = mock.Mock(return_value=GOOD)
+        broken = mock.Mock(side_effect=BrokenPipeError)
+        with self.assertRaises(BrokenPipeError):
+            self.call_main(run_benchmark=measure, print_run=broken)
+        [entry] = json.loads(self.file.read_text())
+        self.assertEqual(len(entry["runs"]), 1)
+
+        # The next call needs only two more runs.
+        self.assertEqual(self.call_main(run_benchmark=measure), 0)
+        self.assertEqual(measure.call_count, 3)
+
+    def test_the_benchmark_belongs_to_the_build(self):
+        paths = {name: self.folder / name for name in step1.BUILT}
+        for path in paths.values():
+            path.write_text("")
+        names = step1.fingerprints(mock.Mock(**paths)).keys()
+        for name in ["runner", "benchmark.py", "benchmarks/hello.py", "benchmarks/fib.py"]:
+            self.assertIn(name, names)
 
 
 if __name__ == "__main__":

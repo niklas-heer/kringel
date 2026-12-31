@@ -10,8 +10,10 @@ same build must pass three runs in a row within five.
 On a busy machine nothing is measured, and that does not count as a run. The
 script then tries again every few seconds, for at most --wait seconds in total.
 
-Every run is kept in the --runs file. A later call with the same three programs
-continues there, so a bad run cannot be lost by starting again.
+Every run is kept in the --runs file, separately for each build. A build here is
+the three programs together with benchmark.py and the benchmarks. A later call
+with the same build continues there, so a bad run cannot be lost by starting
+again.
 
 Exit status:
     0  continue: every limit is met
@@ -144,17 +146,35 @@ def run_benchmark(options):
 
 
 def fingerprints(options):
-    return {
-        name: hashlib.sha256(getattr(options, name).read_bytes()).hexdigest()
-        for name in BUILT
-    }
+    """Return the SHA-256 of every file that the numbers depend on."""
+    files = {name: getattr(options, name) for name in BUILT}
+    benchmarks = [f"benchmarks/{program}.py" for program in ["hello", *MAX_RATIOS]]
+    files |= {name: EVIDENCE / name for name in ["benchmark.py", *benchmarks]}
+    return {name: hashlib.sha256(file.read_bytes()).hexdigest() for name, file in files.items()}
 
 
-def earlier_runs(file, build):
-    if not file.exists():
-        return []
-    saved = json.loads(file.read_text())
-    return saved["runs"] if saved["build"] == build else []
+class SavedRuns:
+    """The runs of one build, in a file that also keeps those of other builds."""
+
+    def __init__(self, file, build):
+        self.file = file
+        self.entries = json.loads(file.read_text()) if file.exists() else []
+        for entry in self.entries:
+            if entry["build"] == build:
+                self.runs = entry["runs"]
+                return
+        self.runs = []
+        self.entries.append({"build": build, "runs": self.runs})
+
+    def add(self, run):
+        # This fails if the run decides nothing. It must not count then.
+        check_run(run)
+        self.runs.append(run)
+        self.file.parent.mkdir(parents=True, exist_ok=True)
+        # An interrupted write must not damage the earlier runs.
+        new_file = self.file.with_suffix(".new")
+        new_file.write_text(json.dumps(self.entries, indent=2) + "\n")
+        new_file.replace(self.file)
 
 
 def print_run(number, run):
@@ -187,8 +207,9 @@ def main():
     build = fingerprints(options)
     size = options.runner.stat().st_size
     for name, fingerprint in build.items():
-        print(f"{name:<9} SHA-256 {fingerprint}")
-    runs = earlier_runs(options.runs, build)
+        print(f"{name:<19} SHA-256 {fingerprint}")
+    saved = SavedRuns(options.runs, build)
+    runs = saved.runs
     for number, run in enumerate(runs, start=1):
         print("from an earlier call: ", end="")
         print_run(number, run)
@@ -202,11 +223,9 @@ def main():
         if run is None:
             break
         if fingerprints(options) != build:
-            raise MeasurementError("a program was rebuilt during the run")
-        runs.append({"size": size, **run})
+            raise MeasurementError("a file of this build changed during the run")
+        saved.add({"size": size, **run})
         print_run(len(runs), runs[-1])
-        options.runs.parent.mkdir(parents=True, exist_ok=True)
-        options.runs.write_text(json.dumps({"build": build, "runs": runs}, indent=2))
 
     decision = decide(runs)
     print(f"decision after {len(runs)} runs: {decision}")

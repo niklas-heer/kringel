@@ -13,7 +13,7 @@ python3.12 evidence/benchmark.py one=./engine two=./other
 - `--json` prints one JSON object with unrounded numbers instead of the table.
 - `--require-idle` refuses to run if the load average is above half the number of cores.
 
-`step1.py` uses all three to compare Kringel with PocketPy. The [step 1 result](step-1-results.md) has its numbers and the decision.
+`step1.py` uses all three to compare Kringel with PocketPy. The [step 1 result](step-1-results.md) has its numbers and the decision, and [step-1-runs.json](step-1-runs.json) has every run with unrounded numbers.
 
 ## Results
 
@@ -59,6 +59,7 @@ Two small Rust programs, built for size, show what the parser costs:
 
 ## Limits
 
+- PocketPy was built without `-DNDEBUG`, so its internal checks (C assertions) were on. A build with `-O3 -DNDEBUG` needs [2 to 8% fewer instructions](step-1-results.md#how-pocketpy-was-built).
 - Monty and RustPython were built for size (`opt-level="z"`). A build for speed would be faster and larger.
 - MicroPython needs more memory than its default for `containers` and `strings`. The larger heap may slow it down.
 - Results vary with load. In three runs, `fib` took between 2.6 and 5.8 times as long on the Rust engines as on PocketPy.

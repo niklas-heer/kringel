@@ -1,6 +1,6 @@
 # Kringel prototype design
 
-Status: approved by Niklas on 2026-12-31, including the limits and the later cleanup. No engine code exists yet. The first build plan covers [step 1](../plans/2026-12-31-step-1-speed.md).
+Status: approved by Niklas on 2026-12-31, including the limits and the later cleanup. [Step 1](../plans/2026-12-31-step-1-speed.md) passed on 2026-12-31, and its [results](../../../evidence/step-1-results.md) have the numbers.
 
 ## Summary
 
