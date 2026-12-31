@@ -1,10 +1,10 @@
-# Teig prototype design
+# Kringel prototype design
 
 Status: approved by Niklas on 2026-12-31, including the limits and the later cleanup. No engine code exists yet. The first build plan covers [step 1](../plans/2026-12-31-step-1-speed.md).
 
 ## Summary
 
-Teig would be a small Python engine that Rust programs add as a normal dependency. The prototype answers one question: can a Rust engine be as small and fast as PocketPy while supporting far more of Python?
+Kringel would be a small Python engine that Rust programs add as a normal dependency. The prototype answers one question: can a Rust engine be as small and fast as PocketPy while supporting far more of Python?
 
 I expect speed to be the hard part, so the prototype tests it first. If the first step misses its limits, the work stops there.
 
@@ -34,7 +34,7 @@ The [measurements](../../../evidence/README.md) show three things:
 These stay out for good:
 
 - **CPython extension modules**, such as NumPy. They need CPython's C interface.
-- **A sandbox for untrusted Python.** Monty already does this. Teig must not corrupt memory, but it does not promise to contain hostile code.
+- **A sandbox for untrusted Python.** Monty already does this. Kringel must not corrupt memory, but it does not promise to contain hostile code.
 - **A just-in-time compiler.** It would add size and startup time.
 - **CPython internals**, such as its bytecode, `ctypes` and reference counts.
 
@@ -61,7 +61,7 @@ Niklas chose the first on 2026-12-31. MicroPython is the fallback for Kipferl if
 ## How it works
 
 ```text
-app.py ──> compiler ──> app.teig ──> engine ──> output
+app.py ──> compiler ──> app.kringel ──> engine ──> output
            (Ruff parser)  (bytecode)   (no parser)
 ```
 
@@ -69,11 +69,11 @@ app.py ──> compiler ──> app.teig ──> engine ──> output
 
 | Crate | Purpose |
 |---|---|
-| `teig-bytecode` | Bytecode format, reader, writer and checks. Shared by the other two. |
-| `teig-compiler` | Turns Python source into bytecode. |
-| `teig-vm` | Values, memory, the interpreter loop and built-in types. |
-| `teig` | The public API. The `compiler` feature adds the compiler. |
-| `teig-cli` | Development tool with `compile` and `run`. Not published. |
+| `kringel-bytecode` | Bytecode format, reader, writer and checks. Shared by the other two. |
+| `kringel-compiler` | Turns Python source into bytecode. |
+| `kringel-vm` | Values, memory, the interpreter loop and built-in types. |
+| `kringel` | The public API. The `compiler` feature adds the compiler. |
+| `kringel-cli` | Development tool with `compile` and `run`. Not published. |
 
 ### Compiler
 
@@ -85,7 +85,7 @@ Leave the parser's `stacker` feature off, because it needs a C compiler. The com
 
 ### Bytecode
 
-Files start with a format version. Teig refuses other versions and asks the user to rebuild. There is no compatibility promise between versions yet.
+Files start with a format version. Kringel refuses other versions and asks the user to rebuild. There is no compatibility promise between versions yet.
 
 The engine checks a file once while loading it: instructions, jump targets, table indexes and stack depth. A damaged file must produce a Rust error and must never cause invalid memory access. After that check, the interpreter loop can skip repeated bounds checks. It must still check the type of every value, and unset variables must hold a marker that is safe to read.
 
@@ -99,8 +99,8 @@ Start with a mark-and-sweep garbage collector. Reference counting adds work to e
 
 This makes cleanup later than in CPython in two cases:
 
-- **Abandoned generators.** After `for x in items(): break`, CPython runs the generator's `finally` block immediately. Teig runs it at the next collection, or when the engine shuts down.
-- **Unreachable files.** They stay open until the next collection. `with` still closes them immediately. When Teig gains files, it must also flush them at shutdown.
+- **Abandoned generators.** After `for x in items(): break`, CPython runs the generator's `finally` block immediately. Kringel runs it at the next collection, or when the engine shuts down.
+- **Unreachable files.** They stay open until the next collection. `with` still closes them immediately. When Kringel gains files, it must also flush them at shutdown.
 
 PocketPy also collects later, so Kipferl scripts already live with this for files. `__del__` is not supported.
 
@@ -115,13 +115,13 @@ Python frames live on the engine's own stack, and Python-to-Python calls do not 
 This shows the intended shape. Names can change.
 
 ```rust
-use teig::{Engine, Module};
+use kringel::{Engine, Module};
 
 let mut tools = Module::new("tools");
 tools.function("shout", |text: String| text.to_uppercase());
 
 let mut engine = Engine::builder().module(tools).build();
-let code = teig::compile(
+let code = kringel::compile(
     "import tools\ndef greet(name): return tools.shout(name)",
     "greet.py",
 )?;
@@ -142,7 +142,7 @@ The API follows these rules:
 
 ## Python support
 
-Teig follows CPython 3.12 for everything it accepts, except for the later cleanup described above. Unsupported code must fail with a clear error. It must never return a wrong result silently.
+Kringel follows CPython 3.12 for everything it accepts, except for the later cleanup described above. Unsupported code must fail with a clear error. It must never return a wrong result silently.
 
 The prototype includes:
 
@@ -216,10 +216,10 @@ All limits apply to one program, called the runner. It loads a compiled file, ru
 | Matching CPython | Every item under [Python support](#python-support) has a normal, an edge and an error test. All pass. |
 | Embedding | An example runs two engines in one program, calls in both directions, and handles an exception. |
 | Rust only | With the `compiler` feature on, no dependency uses `cc`, `cmake` or `bindgen`. The example also builds with `CC` and `CXX` set to a command that fails. The system linker is allowed. |
-| Memory safety | The Rust tests in `teig-vm` and `teig-bytecode` pass under Miri, including small stored bytecode programs. |
+| Memory safety | The Rust tests in `kringel-vm` and `kringel-bytecode` pass under Miri, including small stored bytecode programs. |
 | Damaged files | Two fuzzers run for 10 minutes each. One feeds random bytes to the loader. The other changes valid programs and runs those that load, with step and memory limits. No panic, abort or invalid memory access is allowed. |
 
-Measure speed with `evidence/benchmark.py --require-idle`, which refuses to run on a busy machine. It compiles the programs first, outside the measured time, and takes turns between PocketPy and Teig. The same build must pass three runs in a row, within five runs.
+Measure speed with `evidence/benchmark.py --require-idle`, which refuses to run on a busy machine. It compiles the programs first, outside the measured time, and takes turns between PocketPy and Kringel. The same build must pass three runs in a row, within five runs.
 
 Report these results without a limit:
 
@@ -230,15 +230,15 @@ Report these results without a limit:
 
 ## Tests
 
-Each feature gets small Python programs that run on both Teig and CPython 3.12. The output and exception type must match. The 25 checks are too few to serve as the test suite.
+Each feature gets small Python programs that run on both Kringel and CPython 3.12. The output and exception type must match. The 25 checks are too few to serve as the test suite.
 
 Kipferl's 1,725 compatibility checks mostly cover standard library modules, so they come later.
 
 ## Risks
 
 - **Speed.** Step 1 exists to find this out cheaply.
-- **Scope.** Python has many small rules. Monty has about 178,000 lines of Rust in its core crate. If Teig passes 30,000 lines before step 4, stop and ask Niklas whether to continue.
-- **Parser changes.** Ruff's parser is at version 0.0.23 and may change often. Pin the exact version and use it only in `teig-compiler`.
+- **Scope.** Python has many small rules. Monty has about 178,000 lines of Rust in its core crate. If Kringel passes 30,000 lines before step 4, stop and ask Niklas whether to continue.
+- **Parser changes.** Ruff's parser is at version 0.0.23 and may change often. Pin the exact version and use it only in `kringel-compiler`.
 - **Moving Kipferl.** Only about 1,700 of the 15,900 lines in Kipferl's Rust modules are separate from PocketPy today. The rest must be adapted, so a passing prototype is the start of that work.
 
 ## After the prototype

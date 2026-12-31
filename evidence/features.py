@@ -3,7 +3,7 @@
 Usage: python3.12 evidence/features.py COMMAND [COMPILE_COMMAND]
 
 COMMAND receives the program's path. An engine that only runs compiled files
-needs a compile command too, such as './teig compile {source} {output}'.
+needs a compile command too, such as './kringel compile {source} {output}'.
 The Python running this script is the reference.
 """
 import shlex

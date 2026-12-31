@@ -5,7 +5,7 @@ Usage: python3.12 evidence/benchmark.py [--require-idle] NAME=COMMAND ...
 COMMAND receives the program's path. An engine that only runs compiled files
 needs a compile command too, which is not timed:
 
-    'teig=./teig-run|./teig compile {source} {output}'
+    'kringel=./kringel-run|./kringel compile {source} {output}'
 
 Prints the median wall time in milliseconds, including process startup, and
 the peak memory in MB. --require-idle refuses to run on a busy machine.
