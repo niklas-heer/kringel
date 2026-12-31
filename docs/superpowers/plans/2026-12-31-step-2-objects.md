@@ -298,7 +298,7 @@ pub fn parse_percent(format: &str) -> Result<Vec<PercentPart<'_>>, Raised>;
 
 ```rust
 /// Keeps insertion order. Compares nothing itself, because equality can run Python code.
-#[derive(Clone)] pub struct Table<V> { ... }
+pub struct Table<V> { ... }
 impl<V: Copy> Table<V> {
     pub fn len(&self) -> usize;
     pub fn try_reserve(&mut self, more: usize) -> Result<(), TryReserveError>;
@@ -311,6 +311,8 @@ impl<V: Copy> Table<V> {
     pub fn last_index(&self) -> Option<usize>;  pub fn previous_index(&self, from: usize) -> Option<usize>;
     pub fn version(&self) -> u32;                                    // changes when an entry is added, removed or moved
     pub fn clear(&mut self);  pub fn owned_bytes(&self) -> usize;
+    pub fn try_clone(&self) -> Result<Self, TryReserveError>;
+    pub fn replace(&mut self, new: Self);                            // goes on from the old version
 }
 impl Search { pub fn new() -> Self; }
 ```
@@ -578,7 +580,7 @@ pub enum Raised { Error { kind: ErrorKind, message: String }, Stopped }   // ste
 **Rules:**
 - A lookup asks `Table::candidate`, then compares `stored_key == wanted_key`. Identical values, two strings and two small integers need no call. After a comparison that ran Python code, it checks `version` for both answers. If the table changed, it calls `check_stop` and starts again.
 - During iteration, another size raises `RuntimeError: dictionary changed size during iteration`. The iterator also counts down the entries that it still expects, starting with the size at its creation. If it finds an entry after the last expected one, it raises `RuntimeError: dictionary keys changed during iteration`. It never looks at `version`: CPython allows `del d[3]; d[4] = 4` inside a loop, and `try_reserve` may change the version. Sets only have the first error.
-- An operation that replaces the whole table, such as `s &= other`, uses `Table::replace`, which goes on from the old version. A plain assignment could repeat a version, and a running lookup would then trust a stale result.
+- An operation that replaces the whole table, such as `s &= other`, uses `Table::replace`, which goes on from the old version. A plain assignment, `mem::take` or `mem::swap` could repeat a version, and a running lookup would then trust a stale result.
 - `set.pop()` takes the last entry (`last_index`). Taking the first one again and again needs quadratic time.
 - `try_reserve` counts only new keys.
 - `copy()` calls neither `__hash__` nor `__eq__`.
