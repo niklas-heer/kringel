@@ -1158,9 +1158,9 @@ impl Vm {
             attributes.set(name, value)?;
         }
         let functions = [
-            (spec.static_methods, NativeKind::StaticMethod),
+            (spec.static_methods, NativeKind::StaticMethod(id)),
             (spec.class_methods, NativeKind::ClassMethod(id)),
-            (spec.new.as_slice(), NativeKind::StaticMethod),
+            (spec.new.as_slice(), NativeKind::StaticMethod(id)),
         ];
         for (specs, kind) in functions {
             for function in specs {

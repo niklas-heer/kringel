@@ -501,7 +501,7 @@ pub enum NativeKind {
     Function,
     Method(TypeId),
     ClassMethod(TypeId),
-    StaticMethod,
+    StaticMethod(TypeId),
 }
 
 heap_type! {

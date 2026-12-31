@@ -1,7 +1,7 @@
 //! Types and creating objects. The messages come from `CPython` 3.12.
 
 use super::*;
-use crate::types::{PropertySpec, TypeSpec, methods};
+use crate::types::{PropertySpec, Special, TypeSpec, methods};
 
 fn type_error(message: &str) -> String {
     format!("TypeError: {message}")
@@ -168,6 +168,45 @@ fn constructors_check_their_class() {
     let result = vm.call(new, &[integer]);
     let expected = type_error("object.__new__(int) is not safe, use int.__new__()");
     assert_eq!(show(&mut vm, result), expected);
+}
+
+#[test]
+fn constructor_without_arguments_does_not_read_freed_register() {
+    let (mut vm, _) = new_vm(false);
+    // Leave three new lists in registers above `stack_end()` and collect them.
+    let sink = function(&vm, native!("sink", ANY, |_, _| Ok(Value::NONE)));
+    let items = [
+        list(&vm, vec![int(1)]),
+        list(&vm, vec![int(2)]),
+        list(&vm, vec![int(3)]),
+    ];
+    assert_eq!(vm.call(sink, &items), Ok(Value::NONE));
+    vm.collect();
+    for (id, expected) in [
+        (TypeId::BOOL, "bool.__new__(): not enough arguments"),
+        (TypeId::OBJECT, "object.__new__(): not enough arguments"),
+    ] {
+        let class = vm.type_object(id).value;
+        let new = vm.get_attr(class, Special::New.symbol()).unwrap();
+        let result = vm.call(new, &[]);
+        assert_eq!(show(&mut vm, result), type_error(expected));
+    }
+    for (id, expected) in [
+        (
+            TypeId::OBJECT,
+            "descriptor '__init__' of 'object' object needs an argument",
+        ),
+        (
+            TypeId::LIST,
+            "descriptor '__init__' of 'list' object needs an argument",
+        ),
+    ] {
+        let class = vm.type_object(id).value;
+        let init = vm.get_attr(class, Special::Init.symbol()).unwrap();
+        let result = vm.call(init, &[]);
+        assert_eq!(show(&mut vm, result), type_error(expected));
+    }
+    assert_at_rest(&vm);
 }
 
 #[test]

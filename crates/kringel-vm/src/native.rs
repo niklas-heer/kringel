@@ -189,7 +189,10 @@ impl Args {
     /// The first argument, which is `self` in a method.
     #[inline]
     pub fn receiver(self, vm: &Vm) -> Value {
-        vm.interpreter.register(self.start)
+        debug_assert!(self.count() > 0);
+        let value = vm.interpreter.register(self.start);
+        debug_assert!(value != Value::UNSET);
+        value
     }
 
     /// The argument of a parameter that needs one.
@@ -197,7 +200,9 @@ impl Args {
     pub fn required(self, vm: &Vm, index: usize) -> Value {
         // `call_native` has checked that every required positional parameter is present.
         debug_assert!(index < self.named() && index < self.count());
-        vm.interpreter.register(self.start + index)
+        let value = vm.interpreter.register(self.start + index);
+        debug_assert!(value != Value::UNSET);
+        value
     }
 
     /// The number of additional positional arguments.
@@ -478,7 +483,7 @@ impl NativeCall {
         match self.kind {
             NativeKind::Method(_) | NativeKind::ClassMethod(_) => 1,
             NativeKind::Function => 0,
-            NativeKind::StaticMethod => {
+            NativeKind::StaticMethod(_) => {
                 if self.is_new() {
                     1
                 } else {
@@ -498,10 +503,19 @@ impl NativeCall {
         if name != "__new__" && name != "__init__" {
             return name;
         }
-        let first = vm.interpreter.register(self.start);
-        let class = match vm.heap.get::<Type>(first) {
-            Some(class) if self.is_new() => class.id,
-            _ => vm.type_of(first),
+        let class = if self.count > 0 {
+            let first = vm.interpreter.register(self.start);
+            match vm.heap.get::<Type>(first) {
+                Some(class) if self.is_new() => class.id,
+                _ => vm.type_of(first),
+            }
+        } else {
+            match self.kind {
+                NativeKind::Method(id)
+                | NativeKind::ClassMethod(id)
+                | NativeKind::StaticMethod(id) => id,
+                NativeKind::Function => return name,
+            }
         };
         &vm.type_object(vm.type_object(class).layout).name
     }

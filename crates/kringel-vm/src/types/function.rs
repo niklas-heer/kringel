@@ -382,10 +382,12 @@ pub fn native_name(vm: &Vm, value: Value) -> Result<String, Raised> {
     let function = vm.object::<NativeFunction>(value)?;
     let name = function.function.name;
     Ok(match function.kind {
-        NativeKind::Method(class) | NativeKind::ClassMethod(class) => {
+        NativeKind::Method(class)
+        | NativeKind::ClassMethod(class)
+        | NativeKind::StaticMethod(class) => {
             format!("{}.{name}", vm.type_object(class).name)
         }
-        NativeKind::Function | NativeKind::StaticMethod => name.to_owned(),
+        NativeKind::Function => name.to_owned(),
     })
 }
 
