@@ -62,7 +62,7 @@ without_collection! {
     /// `hash(value)`
     hash(value: Value) -> i64 = hash_in_registers;
     /// `item in container`
-    contains(container: Value, item: Value) -> bool = contains_in_steps;
+    contains(container: Value, item: Value) -> bool = contains_in_registers;
     /// `repr(value)`. The result is a string, maybe of a subclass.
     repr(value: Value) -> Value = repr_in_registers;
     /// `str(value)`. The result is a string, maybe of a subclass.
@@ -256,7 +256,8 @@ impl Vm {
         iterators::next(self, iterator)
     }
 
-    fn contains_in_steps(&mut self, container: Value, item: Value) -> Result<bool, Raised> {
+    /// Like [`Vm::contains`], but allows collections. Both values must be roots.
+    pub fn contains_in_registers(&mut self, container: Value, item: Value) -> Result<bool, Raised> {
         let id = self.type_of(container);
         if is_built_in(id)
             && let Some(result) = self.built_in_contains(id, container, item)?
@@ -270,7 +271,9 @@ impl Vm {
                 "'{name}' object is not a container"
             )));
         }
-        if let Some(result) = self.call_special(container, Special::Contains, &[item])? {
+        if let Some(result) =
+            self.call_special_in_registers(container, Special::Contains, &[item])?
+        {
             return self.truth(result);
         }
         self.contains_by_iteration(container, item)
@@ -298,21 +301,29 @@ impl Vm {
     }
 
     /// Searches for an item, for a container without `__contains__`.
+    ///
+    /// A collection can happen between two items if the caller allows collections. Both
+    /// values must then be roots.
     pub fn contains_by_iteration(&mut self, container: Value, item: Value) -> Result<bool, Raised> {
-        let iterator = self.iter(container).map_err(|raised| {
+        let iterator = self.iter_in_registers(container).map_err(|raised| {
             if !raised.is(ErrorKind::TypeError) {
                 return raised;
             }
             let name = self.type_name(container);
             Raised::type_error(format!("argument of type '{name}' is not iterable"))
         })?;
-        while let Some(candidate) = self.next(iterator)? {
-            self.check_stop()?;
-            if self.equal(candidate, item)? {
-                return Ok(true);
+        self.with_registers(2, [iterator, item], |vm, _| {
+            loop {
+                vm.check_stop()?;
+                vm.maybe_collect();
+                let Some(candidate) = vm.next(iterator)? else {
+                    return Ok(false);
+                };
+                if vm.equal(candidate, item)? {
+                    return Ok(true);
+                }
             }
-        }
-        Ok(false)
+        })
     }
 }
 

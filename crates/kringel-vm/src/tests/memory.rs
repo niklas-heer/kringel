@@ -339,3 +339,44 @@ fn a_change_counts_the_new_memory() {
     assert_eq!(vm.heap.bytes(), before.strict_add(grown));
     assert!(vm.change(int(1), shrink).is_err());
 }
+
+#[test]
+fn contains_in_registers_collects_between_items() {
+    let (mut vm, _) = new_vm(true);
+    let range_type = vm.type_object(TypeId::RANGE).value;
+    let start = vm.big_int(num_bigint::BigInt::from(1_u128 << 70));
+    let stop = vm.big_int((num_bigint::BigInt::from(1_u128 << 70)) + 30_u32);
+    let range = vm.call(range_type, &[start, stop]).unwrap();
+    let needle = text(&vm, "x");
+    vm.with_registers(2, [range, needle], |vm, _| {
+        vm.maybe_collect();
+        let before = vm.heap.live_objects();
+        let found = vm.contains_in_registers(range, needle);
+        assert_eq!(found, Ok(false));
+        // Without collections between items, 30 steps of a long range leave ~60 big ints.
+        assert!(vm.heap.live_objects() <= before + 6);
+        assert_eq!(show(vm, Ok(needle)), "'x'");
+    });
+    assert_at_rest(&vm);
+}
+
+#[test]
+#[cfg_attr(miri, ignore = "this needs many objects")]
+fn contains_in_registers_keeps_long_range_memory_bounded() {
+    let (mut vm, _) = new_vm(false);
+    let range_type = vm.type_object(TypeId::RANGE).value;
+    let start = vm.big_int(num_bigint::BigInt::from(1_u128 << 70));
+    let stop = vm.big_int((num_bigint::BigInt::from(1_u128 << 70)) + 200_000_u32);
+    let range = vm.call(range_type, &[start, stop]).unwrap();
+    let needle = text(&vm, "x");
+    vm.with_registers(2, [range, needle], |vm, _| {
+        let found = vm.contains_in_registers(range, needle);
+        assert_eq!(found, Ok(false));
+        assert!(
+            vm.heap.bytes() < 4 << 20,
+            "heap grew to {} bytes",
+            vm.heap.bytes()
+        );
+    });
+    assert_at_rest(&vm);
+}
