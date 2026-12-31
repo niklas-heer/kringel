@@ -709,8 +709,12 @@ pub enum Raised { Error { kind: ErrorKind, message: String }, Stopped }   // ste
   - There can be several empty tuples, and the iterator of a very long range is a `range_iterator`.
   - Integers above 2^30 bits, and powers above 2^29 bits, raise a `MemoryError`. So does `1 << 2**70`, where CPython raises an `OverflowError`.
   - The hash of NaN.
+  - `type(list.__len__)` is `method_descriptor`, not `wrapper_descriptor`.
+  - `x.__dict__` is a live `mappingproxy`, not a `dict`, and each read gives another one.
+  - If a descriptor as `__eq__` raises an `AttributeError`, Kringel raises it, and CPython ignores it.
   - Nine letters whose case differs, because the Unicode tables of Rust are newer.
 - [ ] **Step 3b: Remove outdated `# waits for:` lines** with `KRINGEL_STRICT_WAITS=1`, and make the strict rule the default again. During row 5, such a program may also succeed, so that parallel tasks do not have to edit each other's case files.
+- [ ] **Step 3c: Run the random programs under AddressSanitizer,** with a collection at every place. In row 5, this found three uses of freed memory that Miri and all case programs had missed. `mise run asan` does it for the case programs, also in CI.
 - [ ] **Step 4: Run** `python3.12 evidence/features.py`. Expected: every feature passes that needs no exceptions, generators or imports.
 - [ ] **Step 5: Commit.**
 
