@@ -1,0 +1,20 @@
+[package]
+name = "kringel-cli"
+description = "The command line tool of Kringel"
+version.workspace = true
+edition.workspace = true
+# Ruff needs a newer version than the other crates.
+rust-version = "1.98"
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "kringel"
+path = "src/main.rs"
+
+[dependencies]
+kringel = { path = "../kringel", features = ["compiler"] }
+kringel-runner = { path = "../kringel-runner" }
+
+[lints]
+workspace = true

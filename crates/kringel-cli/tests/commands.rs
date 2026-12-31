@@ -1,0 +1,290 @@
+//! Checks the commands `kringel` and `kringel-run`, and what they depend on.
+
+#![allow(
+    clippy::panic,
+    clippy::unwrap_used,
+    clippy::expect_used,
+    reason = "clippy.toml allows these in test functions, but not in their helpers"
+)]
+
+use std::io::{self, BufRead, BufReader, Read};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+use std::sync::OnceLock;
+use std::{env, fs};
+
+const FIB: &str = include_str!("../../../evidence/benchmarks/fib.py");
+const HELLO: &str = include_str!("../../../evidence/benchmarks/hello.py");
+
+fn kringel() -> Command {
+    Command::new(env!("CARGO_BIN_EXE_kringel"))
+}
+
+/// Returns the command `kringel-run`.
+///
+/// It is built on its own, as it is for the measurements. In one build with
+/// `kringel`, Cargo would give it the parser too.
+fn kringel_run() -> Command {
+    static PATH: OnceLock<PathBuf> = OnceLock::new();
+    let path = PATH.get_or_init(|| {
+        let target = Path::new(env!("CARGO_TARGET_TMPDIR")).parent().unwrap();
+        let output = cargo()
+            .args(["build", "--locked", "-p", "kringel-runner", "--target-dir"])
+            .arg(target)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{}", text(&output.stderr));
+        let name = format!("kringel-run{}", env::consts::EXE_SUFFIX);
+        target.join("debug").join(name)
+    });
+    Command::new(path)
+}
+
+/// Returns the Cargo that runs this test.
+fn cargo() -> Command {
+    let mut command = Command::new(env::var_os("CARGO").unwrap());
+    command.current_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../.."));
+    command
+}
+
+/// Creates an empty folder for the files of one test.
+fn folder(test: &str) -> PathBuf {
+    let path = Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join("commands")
+        .join(test);
+    let _ = fs::remove_dir_all(&path);
+    fs::create_dir_all(&path).unwrap();
+    path
+}
+
+fn text(bytes: &[u8]) -> String {
+    String::from_utf8(bytes.to_vec()).unwrap()
+}
+
+/// Compiles a program and returns the path of the compiled file.
+fn compiled(test: &str, source: &str) -> PathBuf {
+    let folder = folder(test);
+    fs::write(folder.join("app.py"), source).unwrap();
+    let output = kringel()
+        .current_dir(&folder)
+        .args(["compile", "app.py", "app.kringel"])
+        .output()
+        .unwrap();
+    assert_result(&output, 0, "", "");
+    folder.join("app.kringel")
+}
+
+#[track_caller]
+fn assert_result(output: &Output, code: i32, stdout: &str, stderr: &str) {
+    assert_eq!(text(&output.stderr), stderr);
+    assert_eq!(text(&output.stdout), stdout);
+    assert_eq!(output.status.code(), Some(code));
+}
+
+/// Checks for exit code 1 and an error that is not a panic. Returns the error.
+#[track_caller]
+fn assert_fails(output: &Output) -> String {
+    let error = text(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{error}");
+    assert_ne!(error, "");
+    assert!(!error.contains("panicked"), "{error}");
+    error
+}
+
+#[test]
+fn compile_then_run() {
+    let file = compiled("compile_then_run", FIB);
+    let output = kringel_run().arg(&file).output().unwrap();
+    assert_result(&output, 0, "196418\n", "");
+    let output = kringel().arg("run").arg(&file).output().unwrap();
+    assert_result(&output, 0, "196418\n", "");
+}
+
+#[test]
+fn damaged_file() {
+    let file = compiled("damaged_file", FIB);
+    let bytes = fs::read(&file).unwrap();
+    let damaged = file.with_file_name("damaged.kringel");
+    let expected = |command: &str| {
+        let path = damaged.display();
+        format!("{command}: {path}: this compiled Kringel file ends too early\n")
+    };
+    for length in [4, bytes.len() / 2, bytes.len() - 1] {
+        fs::write(&damaged, &bytes[..length]).unwrap();
+        let output = kringel_run().arg(&damaged).output().unwrap();
+        assert_result(&output, 1, "", &expected("kringel-run"));
+        // The first four bytes are enough to not take it for Python source.
+        let output = kringel().arg("run").arg(&damaged).output().unwrap();
+        assert_result(&output, 1, "", &expected("kringel"));
+    }
+}
+
+#[test]
+fn unusable_files() {
+    let folder = folder("unusable_files");
+    fs::write(folder.join("app.py"), HELLO).unwrap();
+    let source = kringel_run()
+        .current_dir(&folder)
+        .arg("app.py")
+        .output()
+        .unwrap();
+    let error = "kringel-run: app.py: this is not a compiled Kringel file\n";
+    assert_result(&source, 1, "", error);
+
+    let missing = kringel_run().arg("missing").output().unwrap();
+    assert!(assert_fails(&missing).starts_with("kringel-run: missing: "));
+    let missing = kringel().args(["run", "missing"]).output().unwrap();
+    assert!(assert_fails(&missing).starts_with("kringel: missing: "));
+    let no_folder = kringel()
+        .current_dir(&folder)
+        .args(["compile", "app.py", "missing/app.kringel"])
+        .output()
+        .unwrap();
+    assert!(assert_fails(&no_folder).starts_with("kringel: missing/app.kringel: "));
+}
+
+#[test]
+fn a_compile_error_keeps_the_old_output() {
+    let folder = folder("a_compile_error_keeps_the_old_output");
+    fs::write(folder.join("app.py"), "x = 1\nx = [x]\n").unwrap();
+    fs::write(folder.join("app.kringel"), "old").unwrap();
+    let output = kringel()
+        .current_dir(&folder)
+        .args(["compile", "app.py", "app.kringel"])
+        .output()
+        .unwrap();
+    let error = "  File \"app.py\", line 2\nUnsupported: a list is not supported yet\n";
+    assert_result(&output, 1, "", error);
+    assert_eq!(fs::read(folder.join("app.kringel")).unwrap(), b"old");
+}
+
+#[test]
+fn wrong_usage() {
+    let assert_usage = |mut command: Command, arguments: &[&str]| {
+        let output = command.args(arguments).output().unwrap();
+        assert_eq!(output.status.code(), Some(2), "{arguments:?}");
+        assert!(text(&output.stderr).starts_with("usage: "));
+        assert_eq!(text(&output.stdout), "");
+    };
+    for arguments in [&[][..], &["a", "b"]] {
+        assert_usage(kringel_run(), arguments);
+    }
+    for arguments in [
+        &[][..],
+        &["run"],
+        &["run", "a", "b"],
+        &["compile", "a"],
+        &["compile", "a", "b", "c"],
+        &["other", "a"],
+    ] {
+        assert_usage(kringel(), arguments);
+    }
+}
+
+#[test]
+fn an_error_comes_after_the_output() {
+    let file = compiled(
+        "an_error_comes_after_the_output",
+        "print('first')\n1 // 0\n",
+    );
+    // Both streams go into the same pipe.
+    let (mut reader, writer) = io::pipe().unwrap();
+    let mut command = kringel_run();
+    command
+        .arg(file)
+        .stdout(writer.try_clone().unwrap())
+        .stderr(writer);
+    let mut child = command.spawn().unwrap();
+    // The command still holds the writers, and the reader waits for all of them.
+    drop(command);
+    let mut both = String::new();
+    reader.read_to_string(&mut both).unwrap();
+    assert_eq!(child.wait().unwrap().code(), Some(1));
+    assert_eq!(
+        both,
+        "first\nTraceback (most recent call last):\n  File \"app.py\", line 2, in <module>\n\
+         ZeroDivisionError: integer division or modulo by zero\n"
+    );
+}
+
+#[test]
+fn closed_output() {
+    let source = "i = 0\nwhile i < 100000:\n print(i)\n i += 1\n";
+    let file = compiled("closed_output", source);
+    let mut child = kringel_run()
+        .arg(file)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut line = String::new();
+    // This also closes the pipe.
+    BufReader::new(child.stdout.take().unwrap())
+        .read_line(&mut line)
+        .unwrap();
+    assert_eq!(line, "0\n");
+    let error = assert_fails(&child.wait_with_output().unwrap());
+    assert_eq!(error.matches("roken").count(), 2, "one error: {error}");
+    assert!(error.ends_with("BrokenPipeError: [Errno 32] Broken pipe\n"));
+}
+
+#[test]
+fn output_that_was_closed_from_the_start() {
+    let run = |name: &str, source: &str| {
+        let file = compiled(name, source);
+        let (reader, writer) = io::pipe().unwrap();
+        drop(reader);
+        let output = kringel_run().arg(file).stdout(writer).output().unwrap();
+        assert_fails(&output)
+    };
+    // So little output is only written at the end.
+    let error = run("closed_at_the_end", HELLO);
+    assert_eq!(
+        error,
+        "kringel-run: cannot write the output: Broken pipe (os error 32)\n"
+    );
+    let error = run("closed_before_an_error", "print('hi')\n1 // 0\n");
+    assert!(!error.contains("Broken pipe"), "{error}");
+    assert!(error.ends_with("ZeroDivisionError: integer division or modulo by zero\n"));
+}
+
+#[test]
+fn closed_error_output() {
+    let file = compiled("closed_error_output", "1 // 0\n");
+    let (reader, writer) = io::pipe().unwrap();
+    drop(reader);
+    let status = kringel_run().arg(file).stderr(writer).status().unwrap();
+    // A panic would end with a signal or with 101.
+    assert_eq!(status.code(), Some(1));
+}
+
+/// Returns the names of the packages that `cargo tree` lists.
+fn packages(arguments: &[&str]) -> Vec<String> {
+    let output = cargo()
+        .args(["tree", "--locked", "--prefix", "none", "--format", "{p}"])
+        .args(arguments)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", text(&output.stderr));
+    text(&output.stdout)
+        .lines()
+        .filter_map(|line| line.split_whitespace().next())
+        .map(str::to_owned)
+        .collect()
+}
+
+#[test]
+fn runner_has_no_parser() {
+    let packages = packages(&["-p", "kringel-runner", "-e", "normal"]);
+    assert!(packages.iter().any(|name| name == "kringel-vm"));
+    assert!(!packages.iter().any(|name| name.contains("ruff")));
+}
+
+#[test]
+fn no_c_dependencies() {
+    let packages = packages(&["--workspace", "-e", "all", "--target", "all"]);
+    assert!(packages.iter().any(|name| name == "ruff_python_parser"));
+    for builder in ["cc", "cmake", "bindgen"] {
+        assert!(!packages.iter().any(|name| name == builder), "{builder}");
+    }
+}

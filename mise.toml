@@ -19,7 +19,7 @@ run = "cargo +nightly-2026-09-06 miri test --locked -p kringel-bytecode -p kring
 [tasks.compare-random]
 description = "Compare random programs with CPython, optionally with --seed NUMBER"
 run = [
-  "cargo build --locked --release -p kringel-compiler --example run",
+  "cargo build --locked --release -p kringel-cli",
   "python3.12 scripts/compare_random.py",
 ]
 

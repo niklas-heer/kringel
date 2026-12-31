@@ -7,13 +7,15 @@ The same seed always creates the same programs. The programs use loops,
 conditions, functions, unset names and expressions over several lines. Output,
 exception, message and traceback lines must be equal.
 
-A program that takes longer than the limit in both engines is only listed. The
-usual reason is a number that is squared in a loop. If only Kringel is too slow,
-that is an error.
+The engine must print the same as CPython up to a NotImplementedError. Such a
+program counts as unsupported.
 
-Task 7 of the step 1 plan adds the `kringel` command. The default for --engine
-should then change to `target/release/kringel run`, and the example
-crates/kringel-compiler/examples/run.rs can go.
+A program that takes longer than the limit in both engines or only in CPython is
+listed, but is no error. The usual reason is a number that is squared in a loop.
+If only Kringel is too slow, that is an error.
+
+The exit status is 1 if a program differs, or if fewer than 90% of all programs
+are equal, because the comparison would then say little.
 """
 import argparse
 import contextlib
@@ -29,8 +31,9 @@ import traceback
 import warnings
 from pathlib import Path
 
-ENGINE = "target/release/examples/run"
+ENGINE = "target/release/kringel run"
 FILE_NAME = "random_program.py"
+MIN_EQUAL = 0.9
 LOCALS = ["a", "b", "c", "d"]
 GLOBALS = ["g", "h", "u"]
 # A loop ends when tick() returns 0, and after 100 calls it always does.
@@ -161,7 +164,7 @@ class Generator:
 
 
 def run_kringel(engine, folder, limit):
-    """Return the output, or None after the time limit."""
+    """Return the output and the error output, or None after the time limit."""
     try:
         result = subprocess.run(
             [*engine, FILE_NAME], cwd=folder, capture_output=True, text=True, timeout=limit
@@ -170,11 +173,23 @@ def run_kringel(engine, folder, limit):
         return None
     # A crash must not look like an error of the program.
     status = "" if result.returncode in (0, 1) else f"exit status {result.returncode}\n"
-    return result.stdout + result.stderr + status
+    return result.stdout, result.stderr + status
 
 
-def run_cpython(source):
+def run_cpython(source, limit):
+    """Return the output and the error output, or None after the time limit."""
+    signal.setitimer(signal.ITIMER_REAL, limit)
+    try:
+        return execute(source)
+    except TimeoutError:
+        return None
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+
+
+def execute(source):
     output = io.StringIO()
+    error_output = ""
     try:
         code = compile(source, FILE_NAME, "exec")
         with contextlib.redirect_stdout(output):
@@ -184,8 +199,8 @@ def run_cpython(source):
     except Exception as error:
         # The first entry is this function.
         frames = error.__traceback__.tb_next
-        output.writelines(traceback.format_exception(type(error), error, frames))
-    return output.getvalue()
+        error_output = "".join(traceback.format_exception(type(error), error, frames))
+    return output.getvalue(), error_output
 
 
 def is_slow_in_cpython(folder, limit):
@@ -197,7 +212,7 @@ def is_slow_in_cpython(folder, limit):
 
 
 def stop(*_):
-    raise TimeoutError("CPython is slower than the limit, but Kringel is not")
+    raise TimeoutError
 
 
 def parse_arguments():
@@ -217,7 +232,7 @@ def main():
     warnings.simplefilter("ignore", SyntaxWarning)
     signal.signal(signal.SIGALRM, stop)
     start = time.monotonic()
-    equal = unsupported = slow = failed = 0
+    equal = unsupported = slow = slow_in_cpython = failed = 0
     with tempfile.TemporaryDirectory() as folder:
         for index in range(options.programs):
             source = generator.program()
@@ -228,27 +243,39 @@ def main():
                     slow += 1
                     print(f"program {index} is too slow in both engines")
                     continue
-                expected = f"a result within {options.limit} seconds\n"
-                actual = "no result\n"
-            elif "\nNotImplementedError: " in actual:
-                unsupported += 1
-                continue
+                expected = "", f"a result within {options.limit} seconds\n"
+                actual = "", "no result\n"
             else:
-                signal.setitimer(signal.ITIMER_REAL, options.limit)
-                expected = run_cpython(source)
-                signal.setitimer(signal.ITIMER_REAL, 0)
-                # Kringel's program format does not tell `x += y` from `x + y`.
-                for operator in "+-*":
-                    expected = expected.replace(f" for {operator}=: ", f" for {operator}: ")
+                expected = run_cpython(source, options.limit)
+                if expected is None:
+                    slow_in_cpython += 1
+                    print(f"program {index} is too slow only in CPython")
+                    continue
+                if "\nNotImplementedError: " in actual[1]:
+                    if expected[0].startswith(actual[0]):
+                        unsupported += 1
+                        continue
+                else:
+                    # Kringel's program format does not tell `x += y` from `x + y`.
+                    for operator in "+-*":
+                        message = expected[1].replace(f" for {operator}=: ", f" for {operator}: ")
+                        expected = expected[0], message
             if actual == expected:
                 equal += 1
                 continue
             failed += 1
-            print(f"program {index} differs\n{source}\nCPython:\n{expected}\nKringel:\n{actual}")
+            print(
+                f"program {index} differs\n{source}\n"
+                f"CPython:\n{''.join(expected)}\nKringel:\n{''.join(actual)}"
+            )
     print(
         f"seed {options.seed}: {equal} equal, {failed} different, {unsupported} unsupported, "
-        f"{slow} too slow in both, {time.monotonic() - start:.1f} seconds"
+        f"{slow} too slow in both, {slow_in_cpython} too slow in CPython, "
+        f"{time.monotonic() - start:.1f} seconds"
     )
+    if equal < MIN_EQUAL * options.programs:
+        print(f"fewer than {MIN_EQUAL:.0%} of the programs are equal")
+        return 1
     return 1 if failed else 0
 
 

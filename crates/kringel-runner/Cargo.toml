@@ -1,0 +1,19 @@
+[package]
+name = "kringel-runner"
+description = "Runs compiled Kringel programs without a parser"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "kringel-run"
+path = "src/main.rs"
+
+[dependencies]
+# Leave the `compiler` feature off. It would add Ruff's parser.
+kringel = { path = "../kringel" }
+
+[lints]
+workspace = true

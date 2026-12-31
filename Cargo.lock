@@ -239,8 +239,25 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
 
 [[package]]
+name = "kringel"
+version = "0.1.0"
+dependencies = [
+ "kringel-bytecode",
+ "kringel-compiler",
+ "kringel-vm",
+]
+
+[[package]]
 name = "kringel-bytecode"
 version = "0.1.0"
+
+[[package]]
+name = "kringel-cli"
+version = "0.1.0"
+dependencies = [
+ "kringel",
+ "kringel-runner",
+]
 
 [[package]]
 name = "kringel-compiler"
@@ -252,6 +269,13 @@ dependencies = [
  "ruff_python_ast",
  "ruff_python_parser",
  "ruff_text_size",
+]
+
+[[package]]
+name = "kringel-runner"
+version = "0.1.0"
+dependencies = [
+ "kringel",
 ]
 
 [[package]]

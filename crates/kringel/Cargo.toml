@@ -1,0 +1,20 @@
+[package]
+name = "kringel"
+description = "A small Python engine for Rust programs"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+# Adds `compile`, and with it Ruff's parser.
+compiler = ["dep:kringel-compiler"]
+
+[dependencies]
+kringel-bytecode = { path = "../kringel-bytecode" }
+kringel-compiler = { path = "../kringel-compiler", optional = true }
+kringel-vm = { path = "../kringel-vm" }
+
+[lints]
+workspace = true
