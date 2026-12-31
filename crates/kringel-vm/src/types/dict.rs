@@ -732,11 +732,10 @@ fn merge_dict<const UNIQUE: bool>(
             return Ok(Some(entry.key));
         }
         // The comparison of two keys can change the other dictionary. Like `CPython`, this
-        // accepts that an entry was removed, but only if nothing else has happened.
+        // accepts removed entries, but nothing else. Each removal counts as one version.
         let now = progress(&vm.object::<Dict>(other)?.table);
-        let ((end, len, version), (old_end, old_len, old_version)) = (now, before);
-        let has_moved = vm.object::<Dict>(other)?.table.moves() != walk.moves;
-        if has_moved || end != old_end || (version != old_version && len >= old_len) {
+        let versions = usize::try_from(now.1.wrapping_sub(before.1)).ok();
+        if versions != before.0.checked_sub(now.0) {
             return Err(changed("dict mutated during update"));
         }
         before = now;
@@ -745,8 +744,8 @@ fn merge_dict<const UNIQUE: bool>(
 }
 
 /// What changes together with the keys of a table.
-const fn progress(table: &Table<Value>) -> (usize, usize, u32) {
-    (table.end(), table.len(), table.version())
+const fn progress(table: &Table<Value>) -> (usize, u32) {
+    (table.len(), table.version())
 }
 
 /// Adds the entries of a mapping, or those of an iterable of pairs, for `dict(other)`.

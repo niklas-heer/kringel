@@ -323,6 +323,9 @@ impl<V: Copy> Table<V> {
     pub fn pop_last(&mut self) -> Option<(Value, V)> {
         let last = self.last_index()?;
         let removed = self.remove(last);
+        // Another version than after `remove`. An update of another dictionary accepts a removed
+        // entry but not this, like `CPython`.
+        self.changed();
         if self.entries.len() > last {
             self.entries.truncate(last);
             self.moved(last);
@@ -435,18 +438,21 @@ impl<V: Copy> Table<V> {
         self.moves = self.moves.wrapping_add(1);
         let number = self.moves;
         if number == 0 {
-            // The numbers start again. For a loop from before, everything has moved.
+            // The numbers start again. For a loop from before, everything has moved. Only after
+            // 2**31 more moves, such a loop could miss one. It would then skip an entry or see
+            // one twice.
             self.history = None;
         }
-        let history = self.history.get_or_insert_with(|| {
+        let history = self.history.get_or_insert_default();
+        if history.0.is_empty() {
             // An older move is only missing here if there was no memory for it.
-            let first = 0;
             let number = number.saturating_sub(2);
-            let mut history = Box::<History>::default();
+            history.add(Move { number, first: 0 });
+        }
+        // It is still empty if there is no memory. Then every move counts from index 0 on.
+        if !history.0.is_empty() {
             history.add(Move { number, first });
-            history
-        });
-        history.add(Move { number, first });
+        }
     }
 
     /// Removes all entries and frees their memory.
@@ -535,6 +541,9 @@ impl<V: Copy> Table<V> {
     }
 
     /// Returns how many bytes the table has allocated.
+    ///
+    /// Removing an entry can make the history a little longer. The callers do not report that
+    /// to the heap, so it counts from the next collection on.
     pub fn owned_bytes(&self) -> usize {
         let history = self.history.as_ref().map_or(0, |history| {
             size_of::<History>() + history.0.capacity() * size_of::<Move>()
@@ -1119,6 +1128,26 @@ mod tests {
         table.watch();
         table.clear();
         assert_eq!(length(&table), 1);
+    }
+
+    /// Without memory for the first move, the history is empty.
+    #[test]
+    fn a_move_that_was_not_noted_counts_for_ever() {
+        let mut table = Table::new();
+        for key in 0..6 {
+            add(&mut table, key);
+        }
+        let old = table.watch();
+        table.remove(1);
+        table.try_reserve(100).unwrap();
+        assert!(table.has_moved(3, old));
+        table.history = Some(Box::default());
+        assert!(table.has_moved(3, old));
+
+        let new = table.watch();
+        table.remove(4);
+        assert!(!table.has_moved(3, new), "only the end has moved");
+        assert!(table.has_moved(3, old), "the move before is forgotten");
     }
 
     /// The number of moves starts again at 0 one day.

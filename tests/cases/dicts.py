@@ -1024,3 +1024,198 @@ dict.get(5, 0, 1)
 # ---
 # raises: TypeError
 {}.get(1, default=2)
+# ---
+# `__eq__` can remove keys of the other dictionary during an update, also the last ones.
+class K:
+    def __init__(self, number):
+        self.number = number
+
+    def __repr__(self):
+        return f"K{self.number}"
+
+    def __hash__(self):
+        return 1
+
+    def __eq__(self, other):
+        global change
+        if change:
+            now, change = change, None
+            now()
+        return self.number == other.number
+
+change = None
+keys = [K(i) for i in range(5)]
+def update(d, other):
+    d.update(other)
+    return d
+
+def union(d, other):
+    return d | other
+
+def in_place(d, other):
+    d |= other
+    return d
+
+for merge in [update, union, in_place]:
+    for removed in [[4], [4, 3], [3, 4], [2], [0], [0, 1, 2, 3, 4]]:
+        for start in [0, 1, 3]:
+            other = dict.fromkeys(keys)
+            d = {K(start): 1, K(9): 2}
+            change = lambda: [other.pop(keys[i]) for i in removed]
+            print(merge(d, other), other)
+# ---
+# raises: RuntimeError
+# But `update` does not accept a new key, even if another one goes.
+class K:
+    def __init__(self, number):
+        self.number = number
+
+    def __repr__(self):
+        return f"K{self.number}"
+
+    def __hash__(self):
+        return 1
+
+    def __eq__(self, other):
+        global change
+        if change:
+            now, change = change, None
+            now()
+        return self.number == other.number
+
+change = None
+keys = [K(i) for i in range(5)]
+other = dict.fromkeys(keys)
+d = {K(0): 1, K(9): 2}
+change = lambda: (other.pop(keys[4]), other.pop(keys[3]), other.update({K(7): 7}))
+d.update(other)
+# ---
+# raises: RuntimeError
+# But `|` does not accept a new key, even if another one goes.
+class K:
+    def __init__(self, number):
+        self.number = number
+
+    def __repr__(self):
+        return f"K{self.number}"
+
+    def __hash__(self):
+        return 1
+
+    def __eq__(self, other):
+        global change
+        if change:
+            now, change = change, None
+            now()
+        return self.number == other.number
+
+change = None
+keys = [K(i) for i in range(5)]
+other = dict.fromkeys(keys)
+d = {K(0): 1, K(9): 2}
+change = lambda: (other.pop(keys[4]), other.pop(keys[3]), other.update({K(7): 7}))
+d | other
+# ---
+# raises: RuntimeError
+# But `|=` does not accept a new key, even if another one goes.
+class K:
+    def __init__(self, number):
+        self.number = number
+
+    def __repr__(self):
+        return f"K{self.number}"
+
+    def __hash__(self):
+        return 1
+
+    def __eq__(self, other):
+        global change
+        if change:
+            now, change = change, None
+            now()
+        return self.number == other.number
+
+change = None
+keys = [K(i) for i in range(5)]
+other = dict.fromkeys(keys)
+d = {K(0): 1, K(9): 2}
+change = lambda: (other.pop(keys[4]), other.pop(keys[3]), other.update({K(7): 7}))
+d |= other
+# ---
+# raises: RuntimeError
+# `popitem` counts as more than a removal for `update`.
+class K:
+    def __init__(self, number):
+        self.number = number
+
+    def __repr__(self):
+        return f"K{self.number}"
+
+    def __hash__(self):
+        return 1
+
+    def __eq__(self, other):
+        global change
+        if change:
+            now, change = change, None
+            now()
+        return self.number == other.number
+
+change = None
+keys = [K(i) for i in range(5)]
+other = dict.fromkeys(keys)
+d = {K(0): 1, K(9): 2}
+change = lambda: other.popitem()
+d.update(other)
+# ---
+# raises: RuntimeError
+# `popitem` counts as more than a removal for `|`.
+class K:
+    def __init__(self, number):
+        self.number = number
+
+    def __repr__(self):
+        return f"K{self.number}"
+
+    def __hash__(self):
+        return 1
+
+    def __eq__(self, other):
+        global change
+        if change:
+            now, change = change, None
+            now()
+        return self.number == other.number
+
+change = None
+keys = [K(i) for i in range(5)]
+other = dict.fromkeys(keys)
+d = {K(0): 1, K(9): 2}
+change = lambda: other.popitem()
+d | other
+# ---
+# raises: RuntimeError
+# `popitem` counts as more than a removal for `|=`.
+class K:
+    def __init__(self, number):
+        self.number = number
+
+    def __repr__(self):
+        return f"K{self.number}"
+
+    def __hash__(self):
+        return 1
+
+    def __eq__(self, other):
+        global change
+        if change:
+            now, change = change, None
+            now()
+        return self.number == other.number
+
+change = None
+keys = [K(i) for i in range(5)]
+other = dict.fromkeys(keys)
+d = {K(0): 1, K(9): 2}
+change = lambda: other.popitem()
+d |= other
