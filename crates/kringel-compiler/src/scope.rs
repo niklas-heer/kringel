@@ -57,7 +57,7 @@ struct Usage {
 
 /// Visits the statements of one function or module, without the functions inside.
 ///
-/// It also visits code that Kringel does not support. `lower.rs` rejects that.
+/// It also visits code that Kringel does not support. `lower` rejects that.
 struct Collector<'ast> {
     source: &'ast Source<'ast>,
     usages: HashMap<&'ast str, Usage>,
