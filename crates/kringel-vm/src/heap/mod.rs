@@ -487,6 +487,7 @@ const fn fixed_size(kind: Kind) -> usize {
 /// # Safety
 ///
 /// The pointer must belong to a live object, and no `&mut` to its data may exist.
+#[cfg(test)]
 unsafe fn size_of_object(object: *mut Header) -> usize {
     // SAFETY: The object is live.
     let (kind, layout) = unsafe { ((*object).kind, layout_of(object)) };
@@ -527,29 +528,52 @@ unsafe fn layout_of(object: *mut Header) -> Layout {
     )
 }
 
-/// Calls `visit` with every value in an object and its attributes.
+/// Visits every value in an object and its attributes, returning its total size in bytes
+/// (allocated layout plus owned memory) in one dispatch on `kind`.
 ///
 /// # Safety
 ///
 /// The pointer must belong to a live object, and no `&mut` to its data may exist.
-/// `visit` may change headers, but nothing else.
-unsafe fn trace_object(object: *mut Header, visit: &mut dyn FnMut(Value)) {
-    // The references below cover only the data, so `visit` can still mark the header.
+/// `marker.mark` may change headers, but nothing else.
+#[inline]
+unsafe fn trace_and_count(object: *mut Header, marker: &mut Marker) -> usize {
+    // The references below cover only the data, so `marker` can still mark headers.
     // SAFETY: The object is live.
-    let kind = unsafe { (*object).kind };
-    match_kind!(
+    let (kind, flags) = unsafe { ((*object).kind, (*object).flags) };
+    let visit = &mut |value| marker.mark(value);
+    let (base_size, attr_offset) = match_kind!(
         kind,
-        Str => {},
-        // SAFETY: The object is a live tuple.
-        Tuple => unsafe { tuple::items(object) }.trace(visit),
-        // SAFETY: By rule 5 the object has data of this type.
-        Data => unsafe { &(*object.cast::<Object<Data>>()).data }.trace(visit),
+        Str => {
+            // SAFETY: The object is a live string.
+            let offset = unsafe { text::offset_of_attributes(object) };
+            (offset, offset)
+        },
+        Tuple => {
+            // SAFETY: The object is a live tuple.
+            unsafe { tuple::items(object) }.trace(visit);
+            // SAFETY: The object is a live tuple.
+            let offset = unsafe { tuple::offset_of_attributes(object) };
+            (offset, offset)
+        },
+        Data => {
+            // SAFETY: By rule 5 the object has data of this type.
+            let data = unsafe { &(*object.cast::<Object<Data>>()).data };
+            data.trace(visit);
+            (
+                size_of::<Object<Data>>().saturating_add(data.owned_bytes()),
+                size_of::<Object<Data>>(),
+            )
+        },
     );
-    // SAFETY: The object is live.
-    if let Some(attributes) = unsafe { attributes_of(object) } {
-        // SAFETY: The attributes are as live as their object.
-        unsafe { &*attributes }.trace(visit);
+    if flags & HAS_ATTRIBUTES == 0 {
+        return base_size;
     }
+    // SAFETY: By rule 5, `attr_offset` is where `Attributes` sits in this allocation.
+    let attributes = unsafe { &*object.byte_add(attr_offset).cast::<Attributes>() };
+    attributes.trace(visit);
+    base_size
+        .saturating_add(size_of::<Attributes>())
+        .saturating_add(attributes.owned_bytes())
 }
 
 /// Drops an object and frees its memory.
@@ -1272,11 +1296,22 @@ struct Marker {
 impl Marker {
     /// Marks the object behind `value`, unless it is marked already or `value` is not on
     /// the heap.
+    #[inline]
     fn mark(&mut self, value: Value) {
-        let Some(object) = value.as_heap_pointer() else {
-            return;
-        };
-        let object = object.cast::<Header>();
+        if let Some(object) = value.as_heap_pointer() {
+            // SAFETY: The object is live by rule 2.
+            unsafe { self.mark_object(object.cast()) };
+        }
+    }
+
+    /// Marks a heap object, sizing plain leaf objects immediately and queueing others.
+    ///
+    /// # Safety
+    ///
+    /// `object` must point to a live object of this heap, and no `&mut` to its data may
+    /// exist.
+    #[inline(never)]
+    unsafe fn mark_object(&mut self, object: *mut Header) {
         // SAFETY: The object is live by rule 2. A reference to its data can exist
         // here, but none to its header.
         let header = unsafe { &mut *object };
@@ -1285,13 +1320,45 @@ impl Marker {
             return;
         }
         header.flags = flags ^ MARK_BIT;
-        if header.kind.is_leaf() && flags & HAS_ATTRIBUTES == 0 {
-            // A list of many strings would make `pending` long for no reason.
-            // SAFETY: The object is live, and marking creates no `&mut` to data.
-            unsafe { self.count(object) };
+        let kind = header.kind;
+        if kind == Kind::Str && flags & HAS_ATTRIBUTES == 0 {
+            // Plain strings are the most common leaf objects; size them inline without
+            // pushing to `pending` or entering a kind jump table.
+            // SAFETY: The object is a live plain string.
+            let size = unsafe { text::plain_size(object) };
+            self.bytes = self.bytes.saturating_add(size);
+        } else if kind.is_leaf() && flags & HAS_ATTRIBUTES == 0 {
+            // A list of many leaf objects would make `pending` long for no reason.
+            // SAFETY: The object is a live leaf without attributes.
+            unsafe { self.count_other_leaf(object, kind) };
         } else {
             self.push_pending(object);
         }
+    }
+
+    /// Counts a non-`Str` leaf object (`BigInt`, `Float`, or `Bytes`) without attributes.
+    ///
+    /// # Safety
+    ///
+    /// `object` must be a live leaf object of `kind` without `HAS_ATTRIBUTES`, and no
+    /// `&mut` to its data may exist.
+    #[cold]
+    #[inline(never)]
+    unsafe fn count_other_leaf(&mut self, object: *mut Header, kind: Kind) {
+        let size = match kind {
+            // SAFETY: By rule 5 the object holds a `BigInt`.
+            Kind::BigInt => size_of::<Object<BigInt>>()
+                .saturating_add(unsafe { &(*object.cast::<Object<BigInt>>()).data }.owned_bytes()),
+            Kind::Float => size_of::<Object<Float>>(),
+            // SAFETY: By rule 5 the object holds a `Bytes`.
+            Kind::Bytes => size_of::<Object<Bytes>>()
+                .saturating_add(unsafe { &(*object.cast::<Object<Bytes>>()).data }.owned_bytes()),
+            _ => {
+                debug_assert!(false, "unexpected leaf kind: {kind:?}");
+                0
+            }
+        };
+        self.bytes = self.bytes.saturating_add(size);
     }
 
     #[inline(never)]
@@ -1309,19 +1376,9 @@ impl Marker {
         while let Some(object) = self.pending.pop() {
             // SAFETY: The caller guarantees all pending objects are live and no `&mut`
             // exists. `Marker::mark` changes only headers.
-            unsafe {
-                trace_object(object, &mut |value| self.mark(value));
-                self.count(object);
-            }
+            let size = unsafe { trace_and_count(object, self) };
+            self.bytes = self.bytes.saturating_add(size);
         }
-    }
-
-    /// # Safety
-    ///
-    /// The pointer must belong to a live object, and no `&mut` to its data may exist.
-    unsafe fn count(&mut self, object: *mut Header) {
-        // SAFETY: The caller promises the same.
-        self.bytes = self.bytes.saturating_add(unsafe { size_of_object(object) });
     }
 }
 

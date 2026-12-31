@@ -254,6 +254,16 @@ impl<V: Copy> Table<V> {
         Some(removed)
     }
 
+    /// Visits every live entry in insertion order, skipping removed gaps.
+    #[inline]
+    pub fn for_each_live(&self, mut visit: impl FnMut(Value, V)) {
+        for entry in &self.entries {
+            if entry.is_live() {
+                visit(entry.key, entry.value);
+            }
+        }
+    }
+
     /// Returns the first entry at `from` or after it.
     ///
     /// This walks over the gaps before that entry. So removing the first entry again
@@ -968,8 +978,40 @@ mod tests {
                 assert_eq!(table.next_index(from), None);
                 let backwards: Vec<i64> = model.iter().rev().map(|&(key, _)| key).collect();
                 assert_eq!(keys_backwards(&table), backwards);
+                let mut live = Vec::new();
+                table.for_each_live(|key, value| {
+                    live.push((key.as_small_int().unwrap(), value));
+                });
+                assert_eq!(live, model);
             }
         }
+    }
+
+    #[test]
+    fn for_each_live_skips_gaps_and_keeps_order() {
+        let mut table = Table::new();
+        let mut seen: Vec<(Value, i64)> = Vec::new();
+        table.for_each_live(|key, value| seen.push((key, value)));
+        assert_eq!(seen, []);
+
+        for i in 0..20 {
+            table.insert_new(i, int(i), i * 10).unwrap();
+        }
+        // Remove at start, middle, and end to leave gaps in entries.
+        table.remove(0);
+        table.remove(5);
+        table.remove(6);
+        table.remove(19);
+        table.insert_new(99, int(99), 990).unwrap();
+
+        let mut pairs = Vec::new();
+        table.for_each_live(|key, value| pairs.push((key.as_small_int().unwrap(), value)));
+        let expected: Vec<(i64, i64)> = (0..20)
+            .filter(|i| !matches!(i, 0 | 5 | 6 | 19))
+            .chain(std::iter::once(99))
+            .map(|i| (i, i * 10))
+            .collect();
+        assert_eq!(pairs, expected);
     }
 
     #[test]

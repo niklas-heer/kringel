@@ -175,6 +175,17 @@ pub(super) unsafe fn layout_of(object: *mut Header) -> Layout {
     layout_for(bytes, flags & HAS_ATTRIBUTES != 0).unwrap_or(Layout::new::<Prefix>())
 }
 
+/// Returns the allocated size in bytes of a plain string without attributes.
+///
+/// # Safety
+///
+/// The pointer must belong to a live object of [`Kind::Str`] without `HAS_ATTRIBUTES`.
+#[inline]
+pub(super) unsafe fn plain_size(object: *mut Header) -> usize {
+    // SAFETY: The caller promises this is a live plain string.
+    attributes_offset(unsafe { text_bytes(object) })
+}
+
 /// Returns where the attributes of a string start, if it has some.
 ///
 /// # Safety

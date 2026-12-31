@@ -164,27 +164,17 @@ unsafe impl<T: Trace> Trace for Option<T> {
     }
 }
 
-/// Calls `visit` with the key and the value of every entry.
-fn for_each_entry<V: Copy>(table: &Table<V>, mut visit: impl FnMut(Value, V)) {
-    let mut from = 0;
-    while let Some(index) = table.next_index(from) {
-        if let Some((_, key, value)) = table.entry(index) {
-            visit(key, value);
-        }
-        // An index is below the number of entries, so this does not overflow.
-        from = index.saturating_add(1);
-    }
-}
-
 // SAFETY: This visits every key and every value.
 unsafe impl Trace for Table<Value> {
+    #[inline]
     fn trace(&self, visit: &mut dyn FnMut(Value)) {
-        for_each_entry(self, |key, value| {
+        self.for_each_live(|key, value| {
             visit(key);
             visit(value);
         });
     }
 
+    #[inline]
     fn owned_bytes(&self) -> usize {
         self.owned_bytes()
     }
@@ -192,10 +182,12 @@ unsafe impl Trace for Table<Value> {
 
 // SAFETY: This visits every key, and `()` holds no values.
 unsafe impl Trace for Table<()> {
+    #[inline]
     fn trace(&self, visit: &mut dyn FnMut(Value)) {
-        for_each_entry(self, |key, ()| visit(key));
+        self.for_each_live(|key, ()| visit(key));
     }
 
+    #[inline]
     fn owned_bytes(&self) -> usize {
         self.owned_bytes()
     }
@@ -817,7 +809,7 @@ impl Attributes {
     pub(crate) fn names_in_table(&self) -> Vec<Symbol> {
         let mut names = Vec::new();
         if let Some(table) = self.table() {
-            for_each_entry(table, |key, _| {
+            table.for_each_live(|key, _| {
                 let number = key.as_small_int().and_then(|key| u32::try_from(key).ok());
                 names.extend(number.map(Symbol));
             });
