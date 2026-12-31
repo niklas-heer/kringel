@@ -483,6 +483,27 @@ fn unused_operands_are_ignored() {
     assert_eq!(run(&program(&[], vec![], functions)).0, Ok(()));
 }
 
+/// `a` of the jump is no register, so nothing may write there.
+#[test]
+fn a_call_with_a_star_stores_its_result_in_its_own_register() {
+    let instructions = vec![
+        wide(Op::LoadGlobal, 2, 1),
+        wide(Op::LoadConst, 4, 0),
+        abc(Op::BuildTuple, 3, 4, 1),
+        abc(Op::CallSpread, 1, 2, 0),
+        wide(Op::Jump, 60_000, 0),
+        wide(Op::LoadGlobal, 0, 0),
+        abc(Op::Call, 0, 0, 1),
+        abc(Op::Return, 0, 0, 0),
+    ];
+    let length = program(
+        &["print", "len"],
+        vec![text("abc")],
+        vec![module(5, instructions)],
+    );
+    assert_prints(&length, "3\n");
+}
+
 #[test]
 fn endless_recursion() {
     let thread = thread::Builder::new()

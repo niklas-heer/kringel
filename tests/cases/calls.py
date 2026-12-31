@@ -1053,3 +1053,59 @@ __name__ = "own"
 del __name__
 print(__name__)
 del __name__
+# ---
+# The result of a call with a star goes to its own variable, not to the next one.
+def lengths():
+    x = 10
+    y = 20
+    x = len(*[[1, 2, 3]])
+    y2 = y
+    return x, y, y2
+print(lengths())
+def nested(*items):
+    first = len(*items)
+    second = sorted(*items)
+    third = first
+    return first, second, third
+print(nested([3, 1, 2]))
+# ---
+# Bound methods of built-in objects, called with a star.
+items = [1]
+print(items.__len__(*[]), 5)
+print(items.__len__(*[]))
+def f():
+    items = []
+    a = items.append(*[7])
+    b = items
+    return a, b
+print(f())
+# ---
+# Classes and objects without a Python __init__, called with stars.
+class Plain: pass
+class New:
+    def __new__(cls, *args, **keywords):
+        return args, keywords
+class Called:
+    def __call__(self, *args): return args
+def f():
+    one = Plain(*[])
+    two = 2
+    three = New(*[1, 2], **{"k": 3})
+    four = 4
+    five = Called()(*(5, 6))
+    six = 6
+    seven = Plain(**{})
+    eight = list(*[(8, 9)])
+    nine = two
+    return type(one) is Plain, two, three, four, five, six, type(seven) is Plain, eight, nine
+print(f())
+# ---
+# An empty ** and a star, in places where the next instruction writes elsewhere.
+def f():
+    a = b = c = 0
+    a = len("ab", **{})
+    b = len(*["abc"], **{})
+    c = dict(**{"x": 1})
+    return a, b, c
+print(f())
+print(len(*["ab"]) + len(*["abc"]), [len(*["a"]), len(*["ab"])], (len(*[""]), 1))

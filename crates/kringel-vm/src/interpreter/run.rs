@@ -252,6 +252,8 @@ impl Vm {
         // Handles what `Vm::begin_call` and the others like it return.
         macro_rules! begin {
             ($register:expr, $skip:expr, $call:expr) => {{
+                // `$register` can read the instruction, so this comes before `next` changes.
+                let dst = $register;
                 // SAFETY: By rule 1, the instruction after this call stays inside the function.
                 let after = unsafe { next.add($skip) };
                 self.set_next(after);
@@ -265,7 +267,7 @@ impl Vm {
                     }
                 } else {
                     next = after;
-                    set!($register, result);
+                    set!(dst, result);
                 }
                 handle_interrupts!();
                 continue;
