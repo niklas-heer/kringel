@@ -15,6 +15,7 @@
 )]
 
 mod attributes;
+mod call_frames;
 mod calls;
 mod class_attributes;
 mod classes;
