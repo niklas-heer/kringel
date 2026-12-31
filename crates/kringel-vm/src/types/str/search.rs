@@ -1,0 +1,490 @@
+//! Finding, splitting, joining and replacing parts of a text.
+//!
+//! Positions in Python count characters. Inside of a function, they are offsets in bytes.
+
+use std::ops::Range;
+
+use crate::error::{ErrorKind, Raised};
+use crate::heap::TypeId;
+use crate::native::Args;
+use crate::types::str::{
+    bad_argument, build, byte_offset, characters, index_argument, part_of, read, unchanged, write,
+};
+use crate::types::{list, slice};
+use crate::value::Value;
+use crate::vm::Vm;
+
+/// The offset of the first match. Searching for one byte is much faster.
+fn first_match(text: &str, part: &str) -> Option<usize> {
+    /// `split` often finds the next match after a few bytes. Up to here, a plain loop is
+    /// faster than the search of the standard library, which has more to prepare.
+    const NEAR: usize = 16;
+    match *part.as_bytes() {
+        [byte] => {
+            let mut start = text.bytes().take(NEAR);
+            start
+                .position(|other| other == byte)
+                .or_else(|| text.find(char::from(byte)))
+        }
+        _ => text.find(part),
+    }
+}
+
+fn last_match(text: &str, part: &str) -> Option<usize> {
+    match *part.as_bytes() {
+        [byte] => text.rfind(char::from(byte)),
+        _ => text.rfind(part),
+    }
+}
+
+/// How often a text contains a part, without overlaps.
+fn count_matches(text: &str, part: &str) -> usize {
+    match *part.as_bytes() {
+        [] => text.chars().count().saturating_add(1),
+        [byte] => text.bytes().filter(|&other| other == byte).count(),
+        _ => {
+            let mut count = 0_usize;
+            let mut rest = text;
+            while let Some((_, after)) = cut(rest, part, first_match(rest, part)) {
+                count = count.saturating_add(1);
+                rest = after;
+            }
+            count
+        }
+    }
+}
+
+/// The text before and after a match.
+fn cut<'a>(text: &'a str, part: &str, at: Option<usize>) -> Option<(&'a str, &'a str)> {
+    let (before, rest) = text.split_at_checked(at?)?;
+    Some((before, rest.get(part.len()..)?))
+}
+
+/// The error for a part that is no string. These methods have a message without a name.
+#[cold]
+fn must_be_str(vm: &Vm, value: Value, or_none: &str) -> Raised {
+    let name = vm.type_name(value);
+    Raised::type_error(format!("must be str{or_none}, not {name}"))
+}
+
+/// Reads the arguments of a method with the parameters `(part, start, end)`. The result is
+/// the part of the text to search in, in characters.
+///
+/// `CPython` counts these arguments itself, so the messages differ from other methods.
+fn range_arguments(vm: &mut Vm, args: Args, name: &str) -> Result<Option<Range<usize>>, Raised> {
+    let given = args.rest_len();
+    if given == 0 {
+        return Err(Raised::type_error(format!(
+            "{name}() takes at least 1 argument (0 given)"
+        )));
+    }
+    if given > 3 {
+        return Err(Raised::type_error(format!(
+            "{name}() takes at most 3 arguments ({given} given)"
+        )));
+    }
+    let length = read(vm, args.receiver(vm))?.char_len();
+    slice::search_range(vm, args.rest(vm, 1), args.rest(vm, 2), length)
+}
+
+/// The methods that search for one part.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Search {
+    First,
+    Last,
+    Count,
+}
+
+/// `find`, `rfind` and `count`. The result is `None` if the part is not there.
+fn search(vm: &mut Vm, args: Args, name: &str, what: Search) -> Result<Option<usize>, Raised> {
+    let range = range_arguments(vm, args, name)?;
+    let part = args.rest(vm, 0).unwrap_or(Value::NONE);
+    let whole = read(vm, args.receiver(vm))?;
+    let Some(part) = vm.heap.str(part) else {
+        return Err(must_be_str(vm, part, ""));
+    };
+    let part = part.as_str();
+    let Some(range) = range else {
+        return Ok(None);
+    };
+    let (start, end) = (
+        byte_offset(whole, range.start),
+        byte_offset(whole, range.end),
+    );
+    let text = whole.as_str().get(start..end).unwrap_or_default();
+    let offset = match what {
+        Search::First => first_match(text, part),
+        Search::Last => last_match(text, part),
+        Search::Count => return Ok(Some(count_matches(text, part))),
+    };
+    Ok(offset.map(|offset| {
+        let before = if whole.is_ascii() {
+            offset
+        } else {
+            text.get(..offset).unwrap_or_default().chars().count()
+        };
+        range.start.saturating_add(before)
+    }))
+}
+
+/// `find` and `rfind` give -1 for a missing part.
+pub fn find(vm: &mut Vm, args: Args, name: &str, what: Search) -> Result<Value, Raised> {
+    let position = search(vm, args, name, what)?;
+    Ok(position.map_or(Value::from_i32(-1), |position| vm.int(position)))
+}
+
+pub fn count(vm: &mut Vm, args: Args) -> Result<Value, Raised> {
+    let count = search(vm, args, "count", Search::Count)?;
+    Ok(vm.int(count.unwrap_or(0)))
+}
+
+/// `index` and `rindex` raise an error for a missing part.
+pub fn index(vm: &mut Vm, args: Args, name: &str, what: Search) -> Result<Value, Raised> {
+    let position = search(vm, args, name, what)?;
+    let position = position.ok_or_else(|| Raised::value_error("substring not found"))?;
+    Ok(vm.int(position))
+}
+
+/// `startswith` and `endswith`
+pub fn has_affix(vm: &mut Vm, args: Args, name: &str, at_end: bool) -> Result<Value, Raised> {
+    let range = range_arguments(vm, args, name)?;
+    let affix = args.rest(vm, 0).unwrap_or(Value::NONE);
+    let whole = read(vm, args.receiver(vm))?;
+    let text = range.and_then(|range| {
+        let (start, end) = (
+            byte_offset(whole, range.start),
+            byte_offset(whole, range.end),
+        );
+        whole.as_str().get(start..end)
+    });
+    let is_match = |affix: &str| {
+        text.is_some_and(|text| {
+            if at_end {
+                text.ends_with(affix)
+            } else {
+                text.starts_with(affix)
+            }
+        })
+    };
+    if let Some(affix) = vm.heap.str(affix) {
+        return Ok(Value::bool(is_match(affix.as_str())));
+    }
+    let Some(affixes) = vm.tuple(affix) else {
+        let given = vm.type_name(affix);
+        return Err(Raised::type_error(format!(
+            "{name} first arg must be str or a tuple of str, not {given}"
+        )));
+    };
+    for &affix in affixes {
+        let Some(affix) = vm.heap.str(affix) else {
+            let given = vm.type_name(affix);
+            return Err(Raised::type_error(format!(
+                "tuple for {name} must only contain str, not {given}"
+            )));
+        };
+        if is_match(affix.as_str()) {
+            return Ok(Value::TRUE);
+        }
+    }
+    Ok(Value::FALSE)
+}
+
+/// `removeprefix` and `removesuffix`
+pub fn remove_affix(vm: &mut Vm, args: Args, name: &str, at_end: bool) -> Result<Value, Raised> {
+    let (value, affix) = (args.receiver(vm), args.required(vm, 1));
+    let text = read(vm, value)?.as_str();
+    let Some(affix) = vm.heap.str(affix) else {
+        return Err(bad_argument(vm, name, "argument", affix));
+    };
+    let rest = if at_end {
+        text.strip_suffix(affix.as_str())
+    } else {
+        text.strip_prefix(affix.as_str())
+    };
+    part_of(vm, value, rest.unwrap_or(text))
+}
+
+/// `strip`, `lstrip` and `rstrip`
+pub fn strip(
+    vm: &mut Vm,
+    args: Args,
+    name: &str,
+    (at_start, at_end): (bool, bool),
+) -> Result<Value, Raised> {
+    let value = args.receiver(vm);
+    let set = match args.get(vm, 1) {
+        None | Some(Value::NONE) => None,
+        Some(set) => match vm.heap.str(set) {
+            Some(set) => Some(set.as_str()),
+            None => {
+                return Err(Raised::type_error(format!(
+                    "{name} arg must be None or str"
+                )));
+            }
+        },
+    };
+    let is_removed = |character: char| {
+        set.map_or_else(
+            || characters::is_space(character),
+            |set| set.contains(character),
+        )
+    };
+    let mut text = read(vm, value)?.as_str();
+    if at_start {
+        text = text.trim_start_matches(is_removed);
+    }
+    if at_end {
+        text = text.trim_end_matches(is_removed);
+    }
+    part_of(vm, value, text)
+}
+
+/// `partition` and `rpartition`
+pub fn partition(vm: &mut Vm, args: Args, from_end: bool) -> Result<Value, Raised> {
+    let (value, separator) = (args.receiver(vm), args.required(vm, 1));
+    let text = read(vm, value)?.as_str();
+    let Some(part) = vm.heap.str(separator) else {
+        return Err(must_be_str(vm, separator, ""));
+    };
+    let part = part.as_str();
+    if part.is_empty() {
+        return Err(Raised::value_error("empty separator"));
+    }
+    let at = if from_end {
+        last_match(text, part)
+    } else {
+        first_match(text, part)
+    };
+    let parts = if let Some((before, after)) = cut(text, part, at) {
+        [
+            part_of(vm, value, before)?,
+            unchanged(vm, separator)?,
+            part_of(vm, value, after)?,
+        ]
+    } else {
+        let empty = vm.heap.alloc_str_ascii("")?;
+        // This is the object itself, also if its class is a subclass of `str`.
+        if from_end {
+            [empty, empty, value]
+        } else {
+            [value, empty, empty]
+        }
+    };
+    vm.heap.alloc_tuple(&parts)
+}
+
+/// Adds an item to the vector of a new list.
+fn push_item(vm: &Vm, items: &mut Vec<Value>, item: Value) -> Result<(), Raised> {
+    if items.len() == items.capacity() {
+        make_room(vm, items, 1)?;
+    }
+    items.push(item);
+    Ok(())
+}
+
+#[inline(never)]
+fn make_room(vm: &Vm, items: &mut Vec<Value>, more: usize) -> Result<(), Raised> {
+    let count = items.len().saturating_add(more);
+    vm.reserve(count.saturating_mul(size_of::<Value>()))?;
+    let result = items.try_reserve(more);
+    result.map_err(|_| Raised::memory_error())
+}
+
+/// `split` and `rsplit`
+pub fn split(vm: &mut Vm, args: Args, from_end: bool) -> Result<Value, Raised> {
+    let limit = match args.get(vm, 2) {
+        None => usize::MAX,
+        // A negative number stands for no limit.
+        Some(limit) => usize::try_from(index_argument(vm, limit)?).unwrap_or(usize::MAX),
+    };
+    let value = args.receiver(vm);
+    let separator = match args.get(vm, 1) {
+        None | Some(Value::NONE) => None,
+        Some(separator) => match vm.heap.str(separator) {
+            Some(text) if text.as_str().is_empty() => {
+                return Err(Raised::value_error("empty separator"));
+            }
+            Some(text) => Some(text.as_str()),
+            None => return Err(must_be_str(vm, separator, " or None")),
+        },
+    };
+    let mut rest = read(vm, value)?.as_str();
+    let mut items = Vec::new();
+    if let Some(separator) = separator.filter(|separator| separator.len() == 1) {
+        // Counting is cheap here, and the list gets no unused memory.
+        let count = count_matches(rest, separator).min(limit).saturating_add(1);
+        make_room(vm, &mut items, count)?;
+    }
+    loop {
+        let is_last = items.len() >= limit;
+        let parts = if let Some(separator) = separator {
+            let at = match (is_last, from_end) {
+                (true, _) => None,
+                (_, true) => last_match(rest, separator),
+                (_, false) => first_match(rest, separator),
+            };
+            cut(rest, separator, at)
+        } else {
+            rest = if from_end {
+                rest.trim_end_matches(characters::is_space)
+            } else {
+                rest.trim_start_matches(characters::is_space)
+            };
+            if rest.is_empty() {
+                break;
+            }
+            match (is_last, from_end) {
+                (true, _) => None,
+                (_, true) => rest.rsplit_once(characters::is_space),
+                (_, false) => rest.split_once(characters::is_space),
+            }
+        };
+        let (item, others) = match parts {
+            None => (rest, None),
+            Some((before, after)) if from_end => (after, Some(before)),
+            Some((before, after)) => (before, Some(after)),
+        };
+        push_item(vm, &mut items, part_of(vm, value, item)?)?;
+        let Some(others) = others else {
+            break;
+        };
+        rest = others;
+    }
+    if from_end {
+        items.reverse();
+    }
+    Ok(list::new(vm, items))
+}
+
+/// The characters that end a line, apart from `\r\n`.
+const fn ends_line(character: char) -> bool {
+    matches!(
+        character,
+        '\n'..='\r' | '\u{1c}'..='\u{1e}' | '\u{85}' | '\u{2028}' | '\u{2029}'
+    )
+}
+
+pub fn split_lines(vm: &mut Vm, args: Args) -> Result<Value, Raised> {
+    let keep_ends = match args.get(vm, 1) {
+        None => false,
+        Some(keep_ends) => vm.truth(keep_ends)?,
+    };
+    let value = args.receiver(vm);
+    let mut rest = read(vm, value)?.as_str();
+    let mut items = Vec::new();
+    while !rest.is_empty() {
+        let end = rest.find(ends_line).unwrap_or(rest.len());
+        let (line, others) = rest.split_at_checked(end).unwrap_or((rest, ""));
+        let end_length = if others.starts_with("\r\n") {
+            2
+        } else {
+            others.chars().next().map_or(0, char::len_utf8)
+        };
+        let with_end = end.saturating_add(end_length);
+        let line = if keep_ends {
+            rest.get(..with_end).unwrap_or(line)
+        } else {
+            line
+        };
+        push_item(vm, &mut items, part_of(vm, value, line)?)?;
+        rest = rest.get(with_end..).unwrap_or_default();
+    }
+    Ok(list::new(vm, items))
+}
+
+pub fn join(vm: &mut Vm, args: Args) -> Result<Value, Raised> {
+    let iterable = args.required(vm, 1);
+    if list::exact_items(vm, iterable).is_some() {
+        return join_items(vm, args.receiver(vm), iterable);
+    }
+    let iterator = vm.iter(iterable).map_err(|raised| {
+        if raised.is(ErrorKind::TypeError) {
+            Raised::type_error("can only join an iterable")
+        } else {
+            raised
+        }
+    })?;
+    let items = vm.with_roots(&[iterator], |vm| vm.list_from(iterator))?;
+    join_items(vm, args.receiver(vm), items)
+}
+
+/// `items` is an exact list or tuple.
+fn join_items(vm: &Vm, separator: Value, items: Value) -> Result<Value, Raised> {
+    let separator = read(vm, separator)?;
+    let items = list::exact_items(vm, items).unwrap_or_default();
+    let gaps = items.len().saturating_sub(1);
+    let mut bytes = separator.as_str().len().saturating_mul(gaps);
+    let mut chars = separator.char_len().saturating_mul(gaps);
+    for (index, &item) in items.iter().enumerate() {
+        let Some(text) = vm.heap.str(item) else {
+            let given = vm.type_name(item);
+            return Err(Raised::type_error(format!(
+                "sequence item {index}: expected str instance, {given} found"
+            )));
+        };
+        bytes = bytes.saturating_add(text.as_str().len());
+        chars = chars.saturating_add(text.char_len());
+    }
+    if let &[item] = items
+        && vm.type_of(item) == TypeId::STR
+    {
+        return Ok(item);
+    }
+    build(vm, bytes, chars, &mut |target| {
+        for (index, &item) in items.iter().enumerate() {
+            if index > 0 {
+                write(target, separator.as_str())?;
+            }
+            write(target, read(vm, item)?.as_str())?;
+        }
+        Ok(())
+    })
+}
+
+pub fn replace(vm: &mut Vm, args: Args) -> Result<Value, Raised> {
+    let (value, old, new) = (
+        args.receiver(vm),
+        args.required(vm, 1),
+        args.required(vm, 2),
+    );
+    for (argument, position) in [(old, "argument 1"), (new, "argument 2")] {
+        if vm.heap.str(argument).is_none() {
+            return Err(bad_argument(vm, "replace", position, argument));
+        }
+    }
+    let limit = match args.get(vm, 3) {
+        None => usize::MAX,
+        Some(limit) => usize::try_from(index_argument(vm, limit)?).unwrap_or(usize::MAX),
+    };
+    let (whole, old, new) = (read(vm, value)?, read(vm, old)?, read(vm, new)?);
+    let (text, old_text, new_text) = (whole.as_str(), old.as_str(), new.as_str());
+    let count = count_matches(text, old_text).min(limit);
+    if count == 0 {
+        return unchanged(vm, value);
+    }
+    let new_length = |whole: usize, old: usize, new: usize| {
+        whole
+            .saturating_sub(old.saturating_mul(count))
+            .saturating_add(new.saturating_mul(count))
+    };
+    let bytes = new_length(text.len(), old_text.len(), new_text.len());
+    let chars = new_length(whole.char_len(), old.char_len(), new.char_len());
+    build(vm, bytes, chars, &mut |target| {
+        let mut rest = text;
+        for _ in 0..count {
+            if old_text.is_empty() {
+                write(target, new_text)?;
+                // After the last character, this adds nothing more.
+                let length = rest.chars().next().map_or(0, char::len_utf8);
+                let (character, others) = rest.split_at_checked(length).unwrap_or(("", rest));
+                write(target, character)?;
+                rest = others;
+            } else if let Some((before, after)) = cut(rest, old_text, first_match(rest, old_text)) {
+                write(target, before)?;
+                write(target, new_text)?;
+                rest = after;
+            }
+        }
+        write(target, rest)
+    })
+}

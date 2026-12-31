@@ -1,35 +1,312 @@
-//! What Task 13 adds to `str`, and what is still missing until then.
+//! `str`: single characters, limits, and what a program in `tests/cases` cannot show.
 
+use super::types_values::compare_with_cpython;
 use super::*;
+use crate::error::ErrorKind;
+use crate::types::testing::cpython;
 use crate::types::{Operator, slice};
 
-/// Remove a line here when the engine supports it.
+/// Calls a method of a string.
+fn call(vm: &mut Vm, receiver: Value, name: &str, arguments: &[Value]) -> Result<Value, Raised> {
+    let name = vm.intern(name);
+    let method = vm.get_attr(receiver, name)?;
+    vm.call(method, arguments)
+}
+
+/// The characters for which each method differs from `CPython` 3.12, as ranges.
+///
+/// All of them come from the newer Unicode version of Rust. `cpython_knows` leaves out the
+/// characters that did not exist in Unicode 15.0.
+const NEWER_THAN_CPYTHON: &[(&str, &str)] = &[
+    // The letter ʕ is no small letter anymore.
+    ("islower", "[661]"),
+    // These letters got large forms in Unicode 15.1 to 18.
+    ("upper", "[411, 612, 631, 636, 42963, 42965, 43851, 43852]"),
+    ("title", "[411, 612, 631, 636, 42963, 42965, 43851, 43852]"),
+    (
+        "capitalize",
+        "[411, 612, 631, 636, 42963, 42965, 43851, 43852]",
+    ),
+    (
+        "swapcase",
+        "[411, 612, 631, 636, 42963, 42965, 43851, 43852]",
+    ),
+];
+
+// These are several tests, so they run at the same time.
 #[test]
-fn missing_features_say_so() {
-    let (mut vm, _) = new_vm(false);
-    let word = text(&vm, "ab");
-    let part = slice::new(&vm, int(0), int(1), Value::NONE);
-    let index = method(&vm, native!("__index__", ANY, |_, _| Ok(int(2))));
-    let index = object(&mut vm, &[("__index__", index)]);
-    let class = vm.type_value(TypeId::STR);
-    let cases = [
-        (vm.get_item(word, part), "a slice of a sequence"),
-        (
-            vm.binary(Operator::Add, word, word),
-            "calculating with a 'str'",
-        ),
-        (
-            vm.binary(Operator::Mul, index, word),
-            "calculating with a 'str'",
-        ),
-        (
-            vm.binary(Operator::Mod, word, int(1)),
-            "calculating with a 'str'",
-        ),
-        (vm.format(word, word), "formatting a 'str'"),
-        (vm.call(class, &[word, word]), "decoding 'bytes'"),
+#[cfg_attr(miri, ignore = "Miri cannot start other programs")]
+fn tests_of_letters_match_cpython() {
+    compare_characters(
+        &["isalpha", "isalnum", "islower", "isupper", "istitle"],
+        &[],
+    );
+}
+
+#[test]
+#[cfg_attr(miri, ignore = "Miri cannot start other programs")]
+fn tests_of_other_characters_match_cpython() {
+    let tests = [
+        "isdecimal",
+        "isdigit",
+        "isnumeric",
+        "isspace",
+        "isascii",
+        "isprintable",
+        "isidentifier",
     ];
-    for (result, feature) in cases {
-        assert_eq!(result, Err(Raised::not_supported(feature)));
+    compare_characters(&tests, &[]);
+}
+
+#[test]
+#[cfg_attr(miri, ignore = "Miri cannot start other programs")]
+fn upper_and_lower_match_cpython() {
+    compare_characters(&[], &["upper", "lower"]);
+}
+
+#[test]
+#[cfg_attr(miri, ignore = "Miri cannot start other programs")]
+fn other_changes_of_case_match_cpython() {
+    compare_characters(&[], &["title", "capitalize", "swapcase"]);
+}
+
+/// Compares methods for each character alone.
+fn compare_characters(tests: &[&str], changes: &[&str]) {
+    let (mut vm, _) = new_vm(false);
+    let mut checks = Vec::new();
+    let known = |name: &str| {
+        let known = NEWER_THAN_CPYTHON.iter().find(|(other, _)| *other == name);
+        known.map_or("[]", |&(_, numbers)| numbers)
+    };
+    // The character alone, and behind a letter for the second character of a name.
+    let in_a_name = tests.iter().filter(|name| **name == "isidentifier");
+    let in_a_name = in_a_name.map(|name| ("a", *name));
+    let tests: Vec<_> = tests
+        .iter()
+        .map(|name| ("", *name))
+        .chain(in_a_name)
+        .collect();
+    for &(prefix, name) in &tests {
+        let ours = characters(&mut vm, prefix, name, |vm, result| {
+            let _ = vm;
+            (result == Value::TRUE).then(|| "1".to_owned())
+        });
+        let ours: Vec<u32> = ours.into_iter().map(|(number, _)| number).collect();
+        let mut ranges: Vec<(u32, u32)> = Vec::new();
+        for number in ours {
+            match ranges.last_mut() {
+                Some((_, end)) if *end == number => *end = number.strict_add(1),
+                _ => ranges.push((number, number.strict_add(1))),
+            }
+        }
+        checks.push(format!(
+            "[(ours := {{n for a, b in {ranges:?} for n in range(a, b)}}), \
+             (known := __import__('unicodedata').category), \
+             [n for n in range(0x110000) if not 0xD800 <= n < 0xE000 \
+              and ('{prefix}' + chr(n)).{name}() != (n in ours) and known(chr(n)) != 'Cn']\
+             ][-1]"
+        ));
     }
+    for name in changes {
+        let ours = characters(&mut vm, "", name, |vm, result| {
+            Some(vm.heap.str(result).unwrap().as_str().to_owned())
+        });
+        let different: Vec<String> = ours
+            .iter()
+            .filter(|&(number, text)| {
+                let same = char::from_u32(*number).unwrap();
+                *text != same.to_string()
+            })
+            .map(|(number, text)| {
+                let numbers: Vec<u32> = text.chars().map(u32::from).collect();
+                format!("{number}:{numbers:?}")
+            })
+            .collect();
+        checks.push(format!(
+            "[(ours := {{{}}}), (known := __import__('unicodedata').category), \
+             [n for n in range(0x110000) if not 0xD800 <= n < 0xE000 \
+              and list(map(ord, chr(n).{name}())) != ours.get(n, [n]) and known(chr(n)) != 'Cn']\
+             ][-1]",
+            different.join(",")
+        ));
+    }
+    let results = cpython(&checks);
+    let names = tests.iter().map(|(_, name)| name).chain(changes);
+    let wrong: Vec<_> = names
+        .zip(&results)
+        .filter(|(name, result)| *result != known(name))
+        .collect();
+    assert!(wrong.is_empty(), "{wrong:?}");
+    assert_eq!(results.len(), checks.len());
+}
+
+/// Calls a method for every character and keeps the results that `read` returns.
+fn characters(
+    vm: &mut Vm,
+    prefix: &str,
+    name: &str,
+    read: fn(&mut Vm, Value) -> Option<String>,
+) -> Vec<(u32, String)> {
+    let class = vm.type_value(TypeId::STR);
+    let name = vm.intern(name);
+    let method = vm.get_attr(class, name).unwrap();
+    let mut results = Vec::new();
+    // No version of Unicode uses the numbers between these, so the comparison ignores them.
+    for character in (0..0x4_0000)
+        .chain(0xE_0000..=0x10_FFFF)
+        .filter_map(char::from_u32)
+    {
+        let value = text(vm, &format!("{prefix}{character}"));
+        let result = vm.call(method, &[value]).unwrap();
+        if let Some(result) = read(vm, result) {
+            results.push((u32::from(character), result));
+        }
+        if u32::from(character).is_multiple_of(0x1_0000) {
+            vm.collect();
+        }
+    }
+    results
+}
+
+/// Each result has more than `u32::MAX` bytes, so nothing of it is created. Do not use smaller
+/// sizes: the test would fill gigabytes. `CPython` would do that too, so it is not asked.
+#[test]
+fn a_text_that_is_too_large_raises_an_error_first() {
+    let (mut vm, _) = new_vm(false);
+    let letter = text(&vm, "a");
+    let wide = text(&vm, "\u{1f600}");
+    // Few long texts, because Miri needs minutes for many short ones.
+    let tabs = text(&vm, &"\t".repeat(5000));
+    let long = text(&vm, &"b".repeat(1 << 20));
+    let tab = text(&vm, "\t");
+    let huge = int(1_000_000_000_000);
+    let items = list(&vm, vec![letter; 5000]);
+    let format = text(&vm, "%1000000000000d");
+    let percent = text(&vm, "%*s");
+    let pair = vm.heap.alloc_tuple(&[huge, letter]).unwrap();
+    let field = text(&vm, "{:1000000000000}");
+    let spec = text(&vm, ">1000000000000");
+    let results = [
+        vm.binary(Operator::Mul, letter, huge),
+        // Only the bytes are too many here.
+        vm.binary(Operator::Mul, wide, int(1 << 31)),
+        call(&mut vm, letter, "center", &[huge]),
+        call(&mut vm, letter, "ljust", &[int(1 << 31), wide]),
+        call(&mut vm, letter, "rjust", &[huge]),
+        call(&mut vm, letter, "zfill", &[huge]),
+        call(&mut vm, tabs, "expandtabs", &[int(1 << 20)]),
+        call(&mut vm, tabs, "replace", &[tab, long]),
+        call(&mut vm, long, "join", &[items]),
+        vm.binary(Operator::Mod, format, int(1)),
+        vm.binary(Operator::Mod, percent, pair),
+        call(&mut vm, field, "format", &[letter]),
+        vm.format(letter, spec),
+    ];
+    for (index, result) in results.into_iter().enumerate() {
+        assert_eq!(result, Err(Raised::memory_error()), "{index}");
+    }
+    assert_at_rest(&vm);
+}
+
+/// `CPython` returns the same object when nothing changes. That also saves memory.
+#[test]
+fn an_unchanged_text_is_not_copied() {
+    let (mut vm, _) = new_vm(false);
+    let word = text(&vm, "Ab é");
+    let empty = text(&vm, "");
+    let all = slice::new(&vm, Value::NONE, Value::NONE, Value::NONE);
+    let items = list(&vm, vec![word]);
+    let x = text(&vm, "x");
+    let results = [
+        call(&mut vm, word, "strip", &[]),
+        call(&mut vm, word, "replace", &[x, word]),
+        call(&mut vm, word, "ljust", &[int(2)]),
+        call(&mut vm, word, "zfill", &[int(2)]),
+        call(&mut vm, word, "expandtabs", &[]),
+        call(&mut vm, word, "removeprefix", &[x]),
+        call(&mut vm, x, "join", &[items]),
+        vm.get_item(word, all),
+        vm.binary(Operator::Add, word, empty),
+        vm.binary(Operator::Add, empty, word),
+        vm.binary(Operator::Mul, word, int(1)),
+    ];
+    for (index, result) in results.into_iter().enumerate() {
+        assert_eq!(result, Ok(word), "{index}");
+    }
+}
+
+/// The digits of `str(number)` come from a buffer with a fixed size.
+#[test]
+#[cfg_attr(miri, ignore = "Miri cannot start other programs")]
+fn small_integers_become_text() {
+    let (mut vm, _) = new_vm(false);
+    let class = vm.type_value(TypeId::STR);
+    let limit = (1_i64 << 47).strict_sub(1);
+    let mut numbers = vec![0, 9, 10, limit, limit.strict_neg()];
+    for power in 1..15 {
+        let number = 10_i64.strict_pow(power).min(limit);
+        numbers.extend([number, number.strict_sub(1), number.strict_neg()]);
+    }
+    let cases: Vec<_> = numbers
+        .into_iter()
+        .map(|number| (format!("str({number})"), vm.call(class, &[int(number)])))
+        .collect();
+    assert_eq!(compare_with_cpython(&mut vm, cases), 0);
+    for (number, expected) in [
+        (i64::MIN, "-9223372036854775808"),
+        (i64::MAX, "9223372036854775807"),
+    ] {
+        let value = crate::types::str::from_small_int(&vm, number).unwrap();
+        assert_eq!(vm.heap.str(value).unwrap().as_str(), expected);
+    }
+}
+
+/// `alloc_str_with_chars` can store a wrong number of characters. Then results can be wrong,
+/// but nothing may panic.
+#[test]
+fn a_wrong_number_of_characters_does_no_harm() {
+    let (mut vm, _) = new_vm(false);
+    let part = text(&vm, "é");
+    let whole = "aé中\u{1f600}b";
+    for chars in [0, 1, 4, whole.len(), 99] {
+        let value = vm.heap.alloc_str_with_chars(whole, chars).unwrap();
+        for start in -6..6 {
+            for step in [1, 2, -1, -3] {
+                let key = slice::new(&vm, int(start), Value::NONE, int(step));
+                let _ = vm.get_item(value, key);
+            }
+            let _ = vm.get_item(value, int(start));
+            let _ = call(&mut vm, value, "find", &[part, int(start)]);
+            let _ = call(&mut vm, value, "rfind", &[part, int(-3), int(start)]);
+            let _ = call(&mut vm, value, "center", &[int(start.strict_add(6))]);
+            let _ = call(&mut vm, value, "replace", &[part, value, int(start)]);
+        }
+        let _ = call(&mut vm, value, "split", &[part]);
+        let _ = call(&mut vm, value, "expandtabs", &[]);
+        let _ = call(&mut vm, value, "title", &[]);
+    }
+    assert_at_rest(&vm);
+}
+
+/// A collection can happen while `join` reads an iterator.
+#[test]
+fn join_keeps_its_items_during_a_collection() {
+    let (mut vm, _) = new_vm(true);
+    let class = vm.type_value(TypeId::STR);
+    let builtins = vm.intern("join");
+    let join = vm.get_attr(class, builtins).unwrap();
+    let separator = text(&vm, "-");
+    let word = text(&vm, "aé中");
+    let iterator = vm.iter(word).unwrap();
+    let result = vm.call(join, &[separator, iterator]).unwrap();
+    assert_eq!(vm.heap.str(result).unwrap().as_str(), "a-é-中");
+}
+
+/// Without surrogates, `%c` cannot create one.
+#[test]
+fn surrogates_are_not_supported() {
+    let (mut vm, _) = new_vm(false);
+    let format = text(&vm, "%c");
+    let error = vm.binary(Operator::Mod, format, int(0xD800)).unwrap_err();
+    assert!(error.is(ErrorKind::NotImplementedError));
 }
