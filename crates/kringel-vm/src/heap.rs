@@ -9,7 +9,8 @@
 //!    `Heap::alloc_with_type` and is not freed yet. Objects leave the list
 //!    before they are freed.
 //! 2. A heap value points to an object in the list of the heap it is used with.
-//!    See [`Value`] for what the rest of the crate must do to keep this true.
+//!    The rule at [`Value`] and the contracts of [`Heap::collect`] and
+//!    [`HeapType`] keep this true.
 //! 3. A pointer to an object may access the whole object, and starts at its header.
 //! 4. Objects are freed only through `&mut Heap`, so no reference from
 //!    [`Heap::get`] exists then.
@@ -101,16 +102,19 @@ impl Interrupt {
 /// A Rust type whose values can live on the heap.
 ///
 /// Objects are `Send` because the heap can move to another thread.
-pub trait HeapType: Send + 'static {
+///
+/// # Safety
+///
+/// [`HeapType::trace`] must visit every [`Value`] that the object holds. The
+/// collector frees objects that it does not learn about, even if they are still
+/// in use.
+pub unsafe trait HeapType: Send + 'static {
     /// The Python type of an object from [`Heap::alloc`].
     ///
     /// Several Rust types can share it, as small and big integers do.
     const TYPE: TypeId;
 
     /// Calls `visit` with every value in this object.
-    ///
-    /// The collector frees objects that it does not learn about here, so a
-    /// missing value leads to invalid memory access.
     fn trace(&self, visit: &mut dyn FnMut(Value));
 
     /// The memory this object owns outside its own fields, in bytes.
@@ -119,7 +123,8 @@ pub trait HeapType: Send + 'static {
     }
 }
 
-impl HeapType for String {
+// SAFETY: A string holds no values.
+unsafe impl HeapType for String {
     const TYPE: TypeId = TypeId::STR;
 
     fn trace(&self, _visit: &mut dyn FnMut(Value)) {}
@@ -129,7 +134,8 @@ impl HeapType for String {
     }
 }
 
-impl HeapType for BigInt {
+// SAFETY: An integer holds no values.
+unsafe impl HeapType for BigInt {
     const TYPE: TypeId = TypeId::INT;
 
     fn trace(&self, _visit: &mut dyn FnMut(Value)) {}
@@ -317,9 +323,11 @@ impl Heap {
     /// Frees every object that `roots` do not reach, and clears the request for
     /// a collection.
     ///
-    /// `roots` must contain every value that is used afterwards, except those
-    /// that another root reaches. Any other heap value is invalid from here on.
-    pub fn collect(&mut self, roots: impl Iterator<Item = Value>) {
+    /// # Safety
+    ///
+    /// Every heap value that is used after this call must be reachable from
+    /// `roots`: it is a root itself, or an object that is reachable holds it.
+    pub unsafe fn collect(&mut self, roots: impl Iterator<Item = Value>) {
         self.interrupt.clear_collection();
         self.collection = self.collection.wrapping_add(1);
         self.bytes = self.mark(roots);
@@ -441,7 +449,8 @@ mod tests {
         }
     }
 
-    impl HeapType for Node {
+    // SAFETY: `next` is the only value in a node.
+    unsafe impl HeapType for Node {
         const TYPE: TypeId = TypeId(100);
 
         fn trace(&self, visit: &mut dyn FnMut(Value)) {
@@ -452,7 +461,8 @@ mod tests {
     /// Has the same Python type as `Node`, but is another Rust type.
     struct Block([u8; 4096]);
 
-    impl HeapType for Block {
+    // SAFETY: This type holds no values.
+    unsafe impl HeapType for Block {
         const TYPE: TypeId = Node::TYPE;
 
         fn trace(&self, _visit: &mut dyn FnMut(Value)) {}
@@ -461,7 +471,8 @@ mod tests {
     #[repr(align(64))]
     struct Aligned(u8);
 
-    impl HeapType for Aligned {
+    // SAFETY: This type holds no values.
+    unsafe impl HeapType for Aligned {
         const TYPE: TypeId = TypeId(101);
 
         fn trace(&self, _visit: &mut dyn FnMut(Value)) {}
@@ -470,6 +481,12 @@ mod tests {
     fn new_heap() -> (Heap, Arc<Interrupt>) {
         let interrupt = Arc::new(Interrupt::new());
         (Heap::new(Arc::clone(&interrupt)), interrupt)
+    }
+
+    fn collect(heap: &mut Heap, roots: impl Iterator<Item = Value>) {
+        // SAFETY: Each test below only uses values that its roots reach. Miri
+        // reports a test that breaks this.
+        unsafe { heap.collect(roots) };
     }
 
     #[test]
@@ -552,16 +569,16 @@ mod tests {
         let root = strings[57];
         // The same root twice, and roots that are not on the heap.
         let roots = [root, Value::UNSET, Value::small_int(3).unwrap(), root];
-        heap.collect(roots.into_iter());
+        collect(&mut heap, roots.into_iter());
         assert_eq!(heap.live_objects(), 1);
         assert_eq!(heap.get::<String>(root).unwrap(), "57");
         // The heap still works, also for the object that survived.
         let other = heap.alloc("new".to_owned());
-        heap.collect([other, root].into_iter());
+        collect(&mut heap, [other, root].into_iter());
         assert_eq!(heap.live_objects(), 2);
         assert_eq!(heap.get::<String>(root).unwrap(), "57");
         assert_eq!(heap.get::<String>(other).unwrap(), "new");
-        heap.collect(iter::empty());
+        collect(&mut heap, iter::empty());
         assert_eq!(heap.live_objects(), 0);
     }
 
@@ -576,14 +593,14 @@ mod tests {
         heap.get::<Node>(itself).unwrap().next.set(itself);
 
         for root in [first, second] {
-            heap.collect([root, itself].into_iter());
+            collect(&mut heap, [root, itself].into_iter());
             assert_eq!(heap.live_objects(), 3);
             assert_eq!(heap.get::<Node>(first).unwrap().next.get(), second);
             assert_eq!(heap.get::<Node>(second).unwrap().next.get(), first);
         }
         assert_eq!(drops.load(Ordering::Relaxed), 0);
 
-        heap.collect(iter::empty());
+        collect(&mut heap, iter::empty());
         assert_eq!(heap.live_objects(), 0);
         assert_eq!(drops.load(Ordering::Relaxed), 3);
     }
@@ -602,9 +619,9 @@ mod tests {
                 let (mut heap, _) = new_heap();
                 let drops = Arc::default();
                 let last = build_chain(&mut heap, &drops);
-                heap.collect(iter::once(last));
+                collect(&mut heap, iter::once(last));
                 assert_eq!(heap.live_objects(), LENGTH);
-                heap.collect(iter::empty());
+                collect(&mut heap, iter::empty());
                 assert_eq!(heap.live_objects(), 0);
                 assert_eq!(drops.load(Ordering::Relaxed), LENGTH);
                 // Dropping the heap must not recurse either.
@@ -628,7 +645,7 @@ mod tests {
         assert!(interrupt.is_collection_requested());
         assert!(!interrupt.is_stop_requested());
 
-        heap.collect(iter::empty());
+        collect(&mut heap, iter::empty());
         assert!(!interrupt.is_collection_requested());
         heap.alloc(Block([0; 4096]));
         assert!(!interrupt.is_collection_requested());
@@ -640,7 +657,7 @@ mod tests {
         heap.alloc(String::with_capacity(MIN_THRESHOLD));
         assert!(interrupt.is_collection_requested());
 
-        heap.collect(iter::empty());
+        collect(&mut heap, iter::empty());
         assert!(!interrupt.is_collection_requested());
         let bits = MIN_THRESHOLD * 8;
         heap.alloc(BigInt::from(1) << bits);
@@ -651,7 +668,7 @@ mod tests {
     fn threshold_is_twice_the_live_size() {
         let (mut heap, interrupt) = new_heap();
         let kept = heap.alloc(String::with_capacity(3 * MIN_THRESHOLD));
-        heap.collect(iter::once(kept));
+        collect(&mut heap, iter::once(kept));
         assert!(!interrupt.is_collection_requested());
         // Together with `kept`, this stays just below the threshold.
         let headers = 2 * size_of::<Object<String>>();
@@ -682,11 +699,11 @@ mod tests {
         let outer = heap.alloc(Node::new(inner, &drops));
         // `outer` is already marked when the second root panics.
         let roots = [Some(outer), None].into_iter().map(Option::unwrap);
-        let result = panic::catch_unwind(AssertUnwindSafe(|| heap.collect(roots)));
+        let result = panic::catch_unwind(AssertUnwindSafe(|| collect(&mut heap, roots)));
         assert!(result.is_err());
         assert_eq!(heap.live_objects(), 2);
 
-        heap.collect(iter::once(outer));
+        collect(&mut heap, iter::once(outer));
         assert_eq!(heap.live_objects(), 2);
         assert_eq!(heap.get::<Node>(inner).unwrap().next.get(), Value::NONE);
     }
@@ -701,7 +718,8 @@ mod tests {
             }
         }
 
-        impl HeapType for PanicsOnDrop {
+        // SAFETY: This type holds no values.
+        unsafe impl HeapType for PanicsOnDrop {
             const TYPE: TypeId = TypeId(102);
 
             fn trace(&self, _visit: &mut dyn FnMut(Value)) {}
@@ -711,11 +729,11 @@ mod tests {
         let kept = heap.alloc("kept".to_owned());
         heap.alloc("freed later".to_owned());
         heap.alloc(PanicsOnDrop);
-        let result = panic::catch_unwind(AssertUnwindSafe(|| heap.collect(iter::once(kept))));
+        let result = panic::catch_unwind(AssertUnwindSafe(|| collect(&mut heap, iter::once(kept))));
         assert!(result.is_err());
         assert_eq!(heap.live_objects(), 2);
 
-        heap.collect(iter::once(kept));
+        collect(&mut heap, iter::once(kept));
         assert_eq!(heap.live_objects(), 1);
         assert_eq!(heap.get::<String>(kept).unwrap(), "kept");
     }
@@ -725,7 +743,7 @@ mod tests {
         let (mut heap, _) = new_heap();
         let text = heap.alloc("text".to_owned());
         let heap = thread::spawn(move || {
-            heap.collect(iter::once(text));
+            collect(&mut heap, iter::once(text));
             assert_eq!(heap.get::<String>(text).unwrap(), "text");
             heap
         })

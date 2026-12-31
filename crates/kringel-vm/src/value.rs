@@ -34,10 +34,11 @@ const _: () = assert!(size_of::<Value>() == 8, "Kringel needs a 64-bit target");
 
 /// A Python value, or [`Value::UNSET`].
 ///
-/// A value on the heap is only valid for the heap that created it. It ends when
-/// that heap is dropped, or at a collection that does not reach it from the
-/// roots. The compiler cannot check this, so all code in this crate must follow
-/// it.
+/// Rule for this crate: use a value only with the heap that created it, and only
+/// while that heap exists. Breaking it leads to invalid memory access. Neither
+/// the compiler nor the heap checks it, because a check would slow down every
+/// access. A value also ends at a collection that does not reach it, see
+/// [`Heap::collect`](crate::heap::Heap::collect).
 ///
 /// `==` compares identity, like Python's `is`. Two equal integers on the heap
 /// can be different values.
