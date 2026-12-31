@@ -378,6 +378,65 @@ fn character_size(text: &str) -> u8 {
     }
 }
 
+/// Finds an ASCII byte in `text`, scanning a short prefix inline before falling back to
+/// `str::find` for long spans.
+#[inline]
+fn find_ascii_byte(text: &str, byte: u8) -> Option<usize> {
+    const NEAR: usize = 32;
+    let bytes = text.as_bytes();
+    let head = bytes.get(..bytes.len().min(NEAR)).unwrap_or(bytes);
+    for (index, &other) in head.iter().enumerate() {
+        if other == byte {
+            return Some(index);
+        }
+    }
+    if bytes.len() <= NEAR {
+        return None;
+    }
+    text.find(char::from(byte))
+}
+
+/// Fast path for `str.split(sep, maxsplit)` when the receiver is an exact ASCII `str`
+/// and `sep` is a single ASCII byte.
+fn split_ascii_byte(
+    vm: &Vm,
+    value: Value,
+    rest: &str,
+    sep: u8,
+    limit: usize,
+) -> Result<Value, Raised> {
+    vm.check_stop()?;
+    if limit == 0 {
+        return Ok(list::new(vm, vec![value]));
+    }
+    let matches = rest.bytes().filter(|&other| other == sep).count();
+    if matches == 0 {
+        return Ok(list::new(vm, vec![value]));
+    }
+    let count = matches.min(limit).saturating_add(1);
+    let mut items = Vec::new();
+    make_room(vm, &mut items, count)?;
+    let mut tail = rest;
+    let mut remaining = limit;
+    let mut until_check: u32 = 256;
+    while remaining > 0 {
+        let Some(offset) = find_ascii_byte(tail, sep) else {
+            break;
+        };
+        let (part, after) = tail.split_at_checked(offset).unwrap_or((tail, ""));
+        items.push(vm.heap.alloc_str_with_chars(part, part.len())?);
+        tail = after.get(1..).unwrap_or_default();
+        remaining = remaining.saturating_sub(1);
+        until_check = until_check.saturating_sub(1);
+        if until_check == 0 {
+            vm.check_stop()?;
+            until_check = 256;
+        }
+    }
+    items.push(vm.heap.alloc_str_with_chars(tail, tail.len())?);
+    Ok(list::new(vm, items))
+}
+
 /// `split` and `rsplit`
 pub fn split(vm: &mut Vm, args: Args, from_end: bool) -> Result<Value, Raised> {
     let limit = match args.get(vm, 2) {
@@ -396,6 +455,14 @@ pub fn split(vm: &mut Vm, args: Args, from_end: bool) -> Result<Value, Raised> {
             None => return Err(must_be_str(vm, separator, " or None")),
         },
     };
+    if !from_end
+        && let Some(separator) = separator
+        && let [sep] = *separator.as_bytes()
+        && let Some(whole) = vm.heap.str_exact(value)
+        && whole.is_ascii()
+    {
+        return split_ascii_byte(vm, value, whole.as_str(), sep, limit);
+    }
     let mut rest = read(vm, value)?.as_str();
     let mut items = Vec::new();
     if let Some(separator) = separator
