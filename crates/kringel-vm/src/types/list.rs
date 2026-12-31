@@ -695,7 +695,7 @@ pub fn compare_items(
 }
 
 /// Looks for a small integer or a string in a few items of the same type, which is the most
-/// common search. Returns `None` if this needs [`contains_item`].
+/// common search. Returns `None` if this needs [`contains_item`]. `Vm::contains` calls it first.
 #[inline]
 pub fn contains_simple(vm: &Vm, items: &[Value], item: Value) -> Option<bool> {
     if items.len() > 64 {
@@ -974,9 +974,6 @@ pub fn write_repr(vm: &mut Vm, text: &mut TextBuilder, list: Value) -> Result<()
 }
 
 pub fn contains(vm: &mut Vm, list: Value, item: Value) -> Result<bool, Raised> {
-    if let Some(is_there) = contains_simple(vm, items(vm, list), item) {
-        return Ok(is_there);
-    }
     contains_item(vm, list, item, items)
 }
 

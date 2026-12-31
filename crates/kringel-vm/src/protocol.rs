@@ -314,6 +314,15 @@ impl Vm {
         item: Value,
     ) -> Result<Truth, Raised> {
         let id = self.type_of(container);
+        // The most common search. The search in other types needs a larger frame.
+        let known = match id {
+            TypeId::LIST => list::contains_simple(self, list::items(self, container), item),
+            TypeId::TUPLE => list::contains_simple(self, tuple::items(self, container), item),
+            _ => None,
+        };
+        if let Some(is_there) = known {
+            return Ok(Truth::from_bool(is_there));
+        }
         if is_built_in(id)
             && let Some(result) = self.built_in_contains(id, container, item)?.into_option()
         {
@@ -919,6 +928,26 @@ impl Vm {
     }
 }
 
+/// Whether `left *= right` does not ask `right` for a sequence. In `CPython`, that is so if
+/// `left` has functions for sequences, even if repeating is not one of them. A class of a
+/// program always has them.
+fn ends_at_left(left: TypeId, op: Operator, symbol: &str) -> bool {
+    matches!(op, Operator::Mul)
+        && symbol == op.in_place_symbol()
+        && (!is_built_in(left)
+            || matches!(
+                left,
+                TypeId::RANGE
+                    | TypeId::DICT
+                    | TypeId::SET
+                    | TypeId::FROZEN_SET
+                    | TypeId::DICT_KEYS
+                    | TypeId::DICT_VALUES
+                    | TypeId::DICT_ITEMS
+                    | TypeId::MAPPING_PROXY
+            ))
+}
+
 /// The types that do `+` and `*` as sequences.
 pub const fn is_sequence(layout: TypeId) -> bool {
     matches!(
@@ -1036,7 +1065,8 @@ impl Vm {
             return self.binary_as_sequence(op, left, right, left_type, right_type, symbol);
         }
         let mut answer = self.built_in_binary(left_type, op, left, right)?;
-        if answer.is_none() && left_type != right_type {
+        let is_asked = left_type != right_type && !ends_at_left(left_type, op, symbol);
+        if answer.is_none() && is_asked {
             answer = self.built_in_binary(right_type, op, left, right)?;
         }
         answer.ok_or_else(|| {
@@ -1100,10 +1130,8 @@ impl Vm {
         if self.is_sequence_operator(left_type, op) {
             return Some((left, left_type));
         }
-        // For `*=`, `CPython` does not get to the right operand after a class of a program.
-        let ends_at_left = !is_built_in(left_type) && symbol == op.in_place_symbol();
-        (op == Operator::Mul && !ends_at_left && self.is_sequence_operator(right_type, op))
-            .then_some((right, right_type))
+        let is_asked = op == Operator::Mul && !ends_at_left(left_type, op, symbol);
+        (is_asked && self.is_sequence_operator(right_type, op)).then_some((right, right_type))
     }
 
     /// Evaluates an operator if one of the operands has this type, and the type knows

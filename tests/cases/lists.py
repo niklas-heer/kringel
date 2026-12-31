@@ -1153,3 +1153,15 @@ print(sorted([3, nan, 1, 2.5, nan, 0]), sorted([nan, 2, 1]), sorted([2, 1, nan],
 x = [nan, 5.5, 1.5] * 100
 x.sort()
 print(len(x), x.count(1.5), x.count(5.5))
+# ---
+# raises: TypeError
+x = range(2)
+x *= [1]
+# ---
+# raises: TypeError
+x = {}
+x *= [1]
+# ---
+# raises: TypeError
+x = None
+x *= [1]

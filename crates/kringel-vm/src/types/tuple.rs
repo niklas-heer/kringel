@@ -87,7 +87,7 @@ fn exact(vm: &Vm, tuple: Value) -> Result<Value, Raised> {
     vm.heap.alloc_tuple(items(vm, tuple))
 }
 
-fn items(vm: &Vm, tuple: Value) -> &[Value] {
+pub fn items(vm: &Vm, tuple: Value) -> &[Value] {
     vm.tuple(tuple).unwrap_or_default()
 }
 
@@ -224,9 +224,6 @@ pub fn write_repr(vm: &mut Vm, text: &mut TextBuilder, tuple: Value) -> Result<(
 }
 
 pub fn contains(vm: &mut Vm, tuple: Value, item: Value) -> Result<bool, Raised> {
-    if let Some(is_there) = list::contains_simple(vm, items(vm, tuple), item) {
-        return Ok(is_there);
-    }
     list::contains_item(vm, tuple, item, items)
 }
 
