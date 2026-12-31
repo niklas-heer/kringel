@@ -9,7 +9,7 @@ use ruff_python_ast::{
 };
 use ruff_text_size::{Ranged, TextRange, TextSize};
 
-use super::expressions::in_place;
+use super::expressions::{MAX_OPERANDS, in_place};
 use super::{Label, Lowered, Lowering};
 use crate::CompileError;
 use crate::literals::{Literal, NONE, is_always_true, literal};
@@ -93,17 +93,65 @@ impl Lowering<'_> {
     }
 
     fn assign(&mut self, assign: &StmtAssign) -> Lowered {
-        let mark = self.body.next_register;
-        if let [Expr::Name(name)] = assign.targets.as_slice()
-            && let Some(local) = self.local(&name.id)
-        {
-            self.evaluate(&assign.value, local)?;
-            return self.store_name(name.start(), &name.id, local);
+        if let [target] = assign.targets.as_slice() {
+            return match pairs(target, &assign.value) {
+                Some((targets, values)) => self.assign_each(targets, values),
+                None => self.assign_value(target, &assign.value),
+            };
         }
+        let mark = self.body.next_register;
         let targets = range_of(&assign.targets);
         let value = self.operand_before(&assign.value, targets)?;
         for target in &assign.targets {
             self.assign_target(target, value)?;
+        }
+        self.body.next_register = mark;
+        Ok(())
+    }
+
+    /// Evaluates an expression and assigns its value to a target.
+    fn assign_value(&mut self, target: &Expr, value: &Expr) -> Lowered {
+        if let Expr::Name(name) = target
+            && let Some(local) = self.local(&name.id)
+        {
+            self.evaluate(value, local)?;
+            return self.store_name(name.start(), &name.id, local);
+        }
+        let mark = self.body.next_register;
+        let value = self.operand_before(value, before_use(target))?;
+        self.assign_target(target, value)?;
+        self.body.next_register = mark;
+        Ok(())
+    }
+
+    /// Assigns each value to the target at the same place, without creating a tuple.
+    ///
+    /// Like with a tuple, this evaluates all values before it changes the first target.
+    fn assign_each(&mut self, targets: &[Expr], values: &[Expr]) -> Lowered {
+        let mark = self.body.next_register;
+        let start = targets
+            .first()
+            .map_or_else(TextSize::default, Ranged::start);
+        let end = values.last().map_or_else(TextSize::default, Ranged::end);
+        let mut registers = Vec::with_capacity(values.len());
+        for (target, value) in targets.iter().zip(values) {
+            // Nobody can notice when a constant is loaded, so it can go straight to
+            // its target.
+            if literal(self.module.source, value)?.is_some() {
+                registers.push(None);
+                continue;
+            }
+            let later = [
+                TextRange::new(value.end(), end),
+                TextRange::new(start, before_use(target).end()),
+            ];
+            registers.push(Some(self.operand_before_all(value, &later)?));
+        }
+        for ((target, value), register) in targets.iter().zip(values).zip(registers) {
+            match register {
+                Some(register) => self.assign_target(target, register)?,
+                None => self.assign_value(target, value)?,
+            }
         }
         self.body.next_register = mark;
         Ok(())
@@ -148,8 +196,16 @@ impl Lowering<'_> {
 
     /// Assigns the items of a value to targets.
     fn unpack(&mut self, position: TextSize, targets: &[Expr], value: u16) -> Lowered {
-        let first = self.register(self.body.next_register, position)?;
         let count = self.register(targets.len(), position)?;
+        if let Some(first) = self.neighbouring_locals(targets) {
+            // This writes nothing before all items are there.
+            self.emit(position, Instruction::abc(Op::Unpack, first, value, count))?;
+            for (local, target) in (first..).zip(targets) {
+                self.assign_target(target, local)?;
+            }
+            return Ok(());
+        }
+        let first = self.register(self.body.next_register, position)?;
         let instruction = match targets.iter().position(Expr::is_starred_expr) {
             None => Instruction::abc(Op::Unpack, first, value, count),
             Some(before) => {
@@ -186,6 +242,18 @@ impl Lowering<'_> {
             self.assign_target(target, item)?;
         }
         Ok(())
+    }
+
+    /// Returns the first register if all targets are locals and their registers follow
+    /// each other.
+    fn neighbouring_locals(&self, targets: &[Expr]) -> Option<u16> {
+        let local = |target: &Expr| self.local(&target.as_name_expr()?.id);
+        let first = local(targets.first()?)?;
+        let mut expected = first..=u16::MAX;
+        let mut locals = targets.iter().map(local);
+        locals
+            .all(|local| local.is_some() && local == expected.next())
+            .then_some(first)
     }
 
     fn augmented_assign(&mut self, assign: &StmtAugAssign) -> Lowered {
@@ -237,21 +305,11 @@ impl Lowering<'_> {
         if assign.start() == assign.target.start() && starts_in_parentheses(&assign.target) {
             return Err(self.syntax(&*assign.target, "illegal target for annotation"));
         }
-        let mark = self.body.next_register;
         if let Some(value) = &assign.value {
-            if let Expr::Name(name) = &*assign.target
-                && let Some(local) = self.local(&name.id)
-            {
-                self.evaluate(value, local)?;
-                self.store_name(name.start(), &name.id, local)?;
-            } else {
-                let value = self.operand_before(value, assign.target.range())?;
-                self.assign_target(&assign.target, value)?;
-            }
+            self.assign_value(&assign.target, value)?;
         } else {
             self.discard_target(&assign.target)?;
         }
-        self.body.next_register = mark;
         if self.is_function() {
             return self.skip_annotation(&assign.annotation);
         }
@@ -397,20 +455,30 @@ impl Lowering<'_> {
 
     fn if_statement(&mut self, branch: &StmtIf) -> Lowered {
         let position = branch.start();
+        let first = (Some(&*branch.test), branch.body.as_slice());
+        let others = branch.elif_else_clauses.iter();
+        let others = others.map(|clause| (clause.test.as_ref(), clause.body.as_slice()));
+        let mut clauses = std::iter::once(first).chain(others).peekable();
         let mut end = Label::default();
-        let mut next = Label::default();
-        self.jump_if(&branch.test, false, &mut next)?;
-        self.statements(&branch.body)?;
-        for clause in &branch.elif_else_clauses {
-            self.jump(position, Op::Jump, 0, &mut end)?;
-            self.bind(position, &mut next)?;
-            next = Label::default();
-            if let Some(test) = &clause.test {
+        while let Some((test, body)) = clauses.next() {
+            let mut next = Label::default();
+            if let Some(test) = test {
+                // The test itself can jump to where `break` and `continue` go.
+                if let Some(label) = only_leaves_round(body)
+                    && let Some(mut inner) = self.body.loops.pop()
+                {
+                    self.jump_if(test, true, label(&mut inner))?;
+                    self.body.loops.push(inner);
+                    continue;
+                }
                 self.jump_if(test, false, &mut next)?;
             }
-            self.statements(&clause.body)?;
+            self.statements(body)?;
+            if clauses.peek().is_some() {
+                self.jump(position, Op::Jump, 0, &mut end)?;
+            }
+            self.bind(position, &mut next)?;
         }
-        self.bind(position, &mut next)?;
         self.bind(position, &mut end)
     }
 
@@ -546,6 +614,41 @@ impl Lowering<'_> {
         self.emit(position, Instruction::abc(Op::Return, register, 0, 0))?;
         self.body.state = None;
         Ok(())
+    }
+}
+
+/// Returns the targets and values of an assignment like `a, b = b, a`.
+fn pairs<'ast>(target: &'ast Expr, value: &'ast Expr) -> Option<(&'ast [Expr], &'ast [Expr])> {
+    let entries = |node: &'ast Expr| {
+        let entries = match node {
+            Expr::Tuple(tuple) => &tuple.elts,
+            Expr::List(list) => &list.elts,
+            _ => return None,
+        };
+        let is_simple = !entries.iter().any(Expr::is_starred_expr);
+        is_simple.then_some(entries.as_slice())
+    };
+    let (targets, values) = (entries(target)?, entries(value)?);
+    // Longer ones would need many registers for the values.
+    let is_short = values.len() <= MAX_OPERANDS;
+    (is_short && targets.len() == values.len()).then_some((targets, values))
+}
+
+/// Returns the part of a target that runs before the target uses its value.
+fn before_use(target: &Expr) -> TextRange {
+    match target {
+        // The first step of these is to use the value.
+        Expr::Name(_) | Expr::Tuple(_) | Expr::List(_) => TextRange::empty(target.start()),
+        _ => target.range(),
+    }
+}
+
+/// Returns the label for the body of an `if` that is only `break` or `continue`.
+fn only_leaves_round(body: &[Stmt]) -> Option<fn(&mut Loop) -> &mut Label> {
+    match body {
+        [Stmt::Break(_)] => Some(|inner| &mut inner.end),
+        [Stmt::Continue(_)] => Some(|inner| &mut inner.next_round),
+        _ => None,
     }
 }
 

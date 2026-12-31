@@ -71,16 +71,56 @@ fn targets_are_assigned_from_left_to_right() {
 
 #[test]
 fn a_sequence_is_unpacked_into_neighbouring_registers() {
+    // They can be the ones of the targets.
+    assert_instructions("def f(a, b, c):\n b, c = a", "f", &["Unpack 1 0 2"]);
+    assert_instructions("def f(a, b, c):\n b, c = b", "f", &["Unpack 1 1 2"]);
     assert_instructions(
-        "def f(a, b):\n a, b = b, a",
+        "def f(a):\n [b] = a\n return b",
+        "f",
+        &["Unpack 1 0 1", "Return 1"],
+    );
+    assert_instructions(
+        "def f(a, b, c):\n (b, c), a = b, 1",
+        "f",
+        &["Unpack 1 1 2", "LoadInt 0 1"],
+    );
+    // The next target still needs the value.
+    assert_instructions(
+        "def f(a, b):\n a, b = b.x = a",
+        "f",
+        &["Move 2 0", "Unpack 0 2 2", "SetAttr 1 2 x"],
+    );
+    // These are in another order, not next to each other, or not all plain locals.
+    assert_instructions(
+        "def f(a, b, c):\n b, a = c",
+        "f",
+        &["Unpack 3 2 2", "Move 1 3", "Move 0 4"],
+    );
+    assert_instructions(
+        "def f(a, b, c):\n a, c = b",
+        "f",
+        &["Unpack 3 1 2", "Move 0 3", "Move 2 4"],
+    );
+    assert_instructions(
+        "def f(a, b):\n a, a = b",
+        "f",
+        &["Unpack 2 1 2", "Move 0 2", "Move 0 3"],
+    );
+    assert_instructions(
+        "def f(a, b, c):\n a, b.x = c",
+        "f",
+        &["Unpack 3 2 2", "Move 0 3", "SetAttr 1 4 x"],
+    );
+    assert_instructions(
+        "def f(a, b):\n def g(): return b\n a, b = a",
         "f",
         &[
-            "Move 2 1",
-            "Move 3 0",
-            "BuildTuple 2 2 2",
-            "Unpack 3 2 2",
+            "MakeCell 1 1",
+            "MakeFunction 2 g",
+            "SetClosure 2 1 1",
+            "Unpack 3 0 2",
             "Move 0 3",
-            "Move 1 4",
+            "StoreCell 1 4",
         ],
     );
     assert_instructions(
@@ -113,6 +153,96 @@ fn a_sequence_is_unpacked_into_neighbouring_registers() {
         &["UnpackRest 1 0 0", "SetAttr 0 1 x"],
     );
     assert_instructions("def f(a):\n () = a", "f", &["Unpack 1 0 0"]);
+}
+
+#[test]
+fn values_are_assigned_to_as_many_targets_without_a_tuple() {
+    // All values are evaluated before the first target changes.
+    assert_instructions(
+        "def f(a, b):\n a, b = b, a",
+        "f",
+        &["Move 2 0", "Move 0 1", "Move 1 2"],
+    );
+    assert_instructions(
+        "def f(a, b):\n [a, b] = (b, a + b)",
+        "f",
+        &["Add 2 0 1", "Move 0 1", "Move 1 2"],
+    );
+    assert_instructions(
+        "def f(a, b, c):\n a, b, c = c, a, b",
+        "f",
+        &["Move 3 0", "Move 4 1", "Move 0 2", "Move 1 3", "Move 2 4"],
+    );
+    assert_instructions(
+        "x, y = y, x",
+        "<module>",
+        &[
+            "LoadGlobal 0 y",
+            "LoadGlobal 1 x",
+            "StoreGlobal 0 x",
+            "StoreGlobal 1 y",
+        ],
+    );
+    assert_instructions("def f(a, b):\n a, b = a, b\n () = ()", "f", &[]);
+    // Constants go straight to their target.
+    assert_instructions(
+        "def f(a):\n b, c, a.x = 1, a, 'd'",
+        "f",
+        &[
+            "LoadInt 1 1",
+            "Move 2 0",
+            "LoadConst 3 \"d\"",
+            "SetAttr 0 3 x",
+        ],
+    );
+    // A target can use the ones before it, but the values cannot.
+    assert_instructions(
+        "def f(a, i):\n a[i], i = i, a[i]",
+        "f",
+        &["GetItem 2 0 1", "SetItem 0 1 1", "Move 1 2"],
+    );
+    assert_instructions(
+        "def f(a, i):\n i, a[i] = a[i], i",
+        "f",
+        &["GetItem 2 0 1", "Move 3 1", "Move 1 2", "SetItem 0 1 3"],
+    );
+    // A target can change the local that it gets.
+    assert_instructions(
+        "def f(a, b):\n a[(b := 1)], a = b, 2",
+        "f",
+        &["Move 2 1", "LoadInt 1 1", "SetItem 0 1 2", "LoadInt 0 2"],
+    );
+    // A later value can change a local too.
+    assert_instructions(
+        "def f(a, b):\n b, c = a, (a := 1)",
+        "f",
+        &["Move 3 0", "LoadInt 0 1", "Move 1 3", "Move 2 0"],
+    );
+    assert_instructions(
+        "class C:\n def f(__a, b): b, c = __a, (_C__a := 1)",
+        "f",
+        &["Move 3 0", "LoadInt 0 1", "Move 1 3", "Move 2 0"],
+    );
+    assert_instructions(
+        "def f(a, b, c):\n (a, b), c = c, a",
+        "f",
+        &["Move 3 0", "Unpack 0 2 2", "Move 2 3"],
+    );
+    // These need the tuple.
+    for source in [
+        "def f(a, b):\n a, b = b, a, 1",
+        "def f(a, b):\n a, b = *b, a",
+        "def f(a, b):\n a, *b = b, a",
+        "def f(a, b):\n a, b = {b, a}",
+        "def f(a, b):\n c = a, b = b, a",
+    ] {
+        let program = program(source);
+        let mut instructions = function(&program, "f").instructions.iter();
+        assert!(
+            instructions.any(|next| matches!(next.op, Op::Unpack | Op::UnpackRest)),
+            "{source}"
+        );
+    }
 }
 
 #[test]
@@ -489,17 +619,47 @@ fn break_and_continue_leave_a_round_of_a_for_loop() {
         &[
             "GetIter 3 0",
             "ForIter 2 3",
-            "Jump 7",
-            "JumpIfFalse 1 1",
-            "Jump -4",
-            "JumpIfFalse 2 1",
             "Jump 5",
+            "JumpIfTrue 1 -3",
+            "JumpIfTrue 2 5",
             "Move 4 1",
             "Call 4 4 0",
-            "Jump -9",
+            "Jump -7",
             "Move 3 0",
             "Call 3 3 0",
             "Return 1",
+        ],
+    );
+    assert_instructions(
+        "def f(a, b):\n for c in a:\n  if not b: continue\n  elif c: break\n  elif b: c()\n  else: continue",
+        "f",
+        &[
+            "GetIter 3 0",
+            "ForIter 2 3",
+            "Jump 8",
+            "JumpIfFalse 1 -3",
+            "JumpIfTrue 2 6",
+            "JumpIfFalse 1 3",
+            "Move 4 2",
+            "Call 4 4 0",
+            "Jump 1",
+            "Jump -9",
+            "Jump -10",
+        ],
+    );
+    // Every operand of the test can decide.
+    assert_instructions(
+        "def f(a, b):\n while a:\n  if a and b: continue\n  if a or b: break\n  else: b()",
+        "f",
+        &[
+            "JumpIfFalse 0 7",
+            "JumpIfFalse 0 1",
+            "JumpIfTrue 1 4",
+            "JumpIfTrue 0 4",
+            "JumpIfTrue 1 3",
+            "Move 2 1",
+            "Call 2 2 0",
+            "JumpIfTrue 0 -7",
         ],
     );
     // A `break` in the `else` belongs to the loop outside.

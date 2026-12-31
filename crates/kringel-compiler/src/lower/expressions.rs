@@ -75,8 +75,17 @@ impl Lowering<'_> {
         expression: &Expr,
         later: TextRange,
     ) -> Result<u16, CompileError> {
+        self.operand_before_all(expression, &[later])
+    }
+
+    /// Like [`Lowering::operand_before`], for code in several ranges.
+    pub fn operand_before_all(
+        &mut self,
+        expression: &Expr,
+        later: &[TextRange],
+    ) -> Result<u16, CompileError> {
         if let Some((name, _)) = self.local_of(expression)
-            && self.is_assigned_in(later, name)
+            && later.iter().any(|later| self.is_assigned_in(*later, name))
         {
             return self.push(expression);
         }

@@ -190,12 +190,10 @@ fn an_endless_loop_has_no_test() {
         assert_instructions(
             &format!("def f(a):\n while {test}:\n  if a: continue\n  if f: break\n return a\n"),
             &[
-                "JumpIfFalse 0 1",
-                "Jump -2",
+                "JumpIfTrue 0 -1",
                 "LoadGlobal 1 0",
-                "JumpIfFalse 1 1",
-                "Jump 1",
-                "Jump -6",
+                "JumpIfTrue 1 1",
+                "Jump -4",
                 "Return 0",
             ],
         );
@@ -209,10 +207,12 @@ fn an_endless_loop_has_no_test() {
 
 #[test]
 fn an_endless_loop_can_be_stopped() {
-    let program = compile("while True: pass", "app.py").unwrap();
-    let mut engine = Engine::builder().build();
-    engine.stop_handle().stop();
-    assert_eq!(engine.run(&program), Err(RunError::Stopped));
+    for source in ["while True: pass", "x = 1\nwhile True:\n if x: continue"] {
+        let program = compile(source, "app.py").unwrap();
+        let mut engine = Engine::builder().build();
+        engine.stop_handle().stop();
+        assert_eq!(engine.run(&program), Err(RunError::Stopped), "{source}");
+    }
 }
 
 #[test]
