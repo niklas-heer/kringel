@@ -1,4 +1,5 @@
 # After `break`, the program goes on behind the loop.
+# raises: TypeError
 n = 0
 while True:
     n += 1
@@ -9,6 +10,7 @@ print("left the loop")
 n()
 # ---
 # `and` and `or` evaluate the second operand only if they need it.
+# raises: ZeroDivisionError
 def fail(name):
     print(name)
     return 1 // 0
@@ -19,20 +21,24 @@ print(1 or fail("not called"))
 print(0 or fail("called"))
 # ---
 # A large integer cannot be divided by 0.
+# raises: ZeroDivisionError
 print(2 ** 100 // (2 ** 100 - 2 ** 100))
 # ---
 # `break` needs a loop.
+# raises: SyntaxError
 # type only
 def function():
     break
 # ---
 # `==` accepts all types, but `<` does not.
+# raises: TypeError
 if "a" == 1:
     print("this must not run")
 if 1 < "a":
     print("this must not run")
 # ---
 # An error in the condition of `elif` ends the program.
+# raises: TypeError
 def test(n):
     return n < None
 
@@ -43,6 +49,7 @@ elif test(1):
     print("this must not run")
 # ---
 # A program can check that it was not imported.
+# raises: ZeroDivisionError
 def helper(n):
     return 10 // n
 
@@ -56,12 +63,14 @@ if __name__ == "__main__":
     main()
 # ---
 # `if` needs a block.
+# raises: IndentationError
 # type only
 print("this must not run")
 if True:
 x = 1
 # ---
 # Two functions that call each other reach the limit too.
+# raises: RecursionError
 def ping(n):
     return pong(n + 1)
 
@@ -73,23 +82,28 @@ def pong(n):
 ping(0)
 # ---
 # `-` needs a number.
+# raises: TypeError
 print(-"text")
 # ---
 # `+=` names itself in the error.
+# raises: TypeError
 total = None
 total += 1
 # ---
 # An integer cannot be called.
+# raises: TypeError
 value = 5
 print("before")
 value(1)
 # ---
 # 8 is no octal digit.
+# raises: SyntaxError
 # type only
 print("this must not run")
 x = 0o8
 # ---
 # `+` does not convert numbers to text.
+# raises: TypeError
 def add(a, b):
     return a + b
 
@@ -98,10 +112,12 @@ print(add(1, 2))
 print(add(1, "2"))
 # ---
 # Python refuses to print more than 4300 digits.
+# raises: ValueError
 print("before")
 print("same line", 10 ** 4300)
 # ---
 # One call more than recursion.py makes.
+# raises: RecursionError
 def depth(n):
     return 0 if n == 0 else 1 + depth(n - 1)
 
@@ -110,15 +126,18 @@ print(depth(998))
 print(depth(999))
 # ---
 # `%=` by 0 has the message of `%`.
+# raises: ZeroDivisionError
 value = 10
 value %= 0
 # ---
 # `return` needs a function.
+# raises: SyntaxError
 # type only
 print("this must not run")
 return 1
 # ---
 # A tab does not match eight spaces.
+# raises: TabError
 # type only
 print("this must not run")
 if True:
@@ -126,6 +145,7 @@ if True:
 	y = 2
 # ---
 # Spaces after a line with tabs are ambiguous.
+# raises: TabError
 # type only
 print("this must not run")
 if True:
@@ -133,6 +153,7 @@ if True:
         x = 1
 # ---
 # The error names the parameters without an argument.
+# raises: TypeError
 def add(a, b):
     return a + b
 
@@ -140,6 +161,7 @@ def add(a, b):
 add(1)
 # ---
 # The error counts the arguments.
+# raises: TypeError
 def nothing():
     return None
 
@@ -148,6 +170,7 @@ print(nothing())
 nothing(1, 2)
 # ---
 # `global` does not create the name.
+# raises: NameError
 def create():
     global created
     created += 1
@@ -156,16 +179,19 @@ def create():
 create()
 # ---
 # An undefined name is an error only when it is read.
+# raises: NameError
 print("before")
 print(undefined)
 # ---
 # A block needs a statement that starts it.
+# raises: IndentationError
 # type only
 print("this must not run")
 x = 1
     y = 2
 # ---
 # The end of a block must match an earlier line.
+# raises: IndentationError
 # type only
 print("this must not run")
 if True:
@@ -173,6 +199,7 @@ if True:
     y = 2
 # ---
 # `+=` makes a name local.
+# raises: UnboundLocalError
 counter = 0
 
 
@@ -183,6 +210,7 @@ def increase():
 increase()
 # ---
 # An assignment later in the function makes a name local.
+# raises: UnboundLocalError
 value = "global"
 
 
@@ -194,6 +222,7 @@ def read():
 read()
 # ---
 # A name of a loop that never ran has no value.
+# raises: UnboundLocalError
 def last(n):
     while n > 0:
         value = n
@@ -205,6 +234,7 @@ print(last(2))
 print(last(0))
 # ---
 # A function finds other functions when it runs.
+# raises: NameError
 def early():
     return later()
 
@@ -216,6 +246,7 @@ def later():
     return 1
 # ---
 # The condition of `while` is evaluated before each round.
+# raises: ZeroDivisionError
 n = 3
 while 6 // n:
     print(n)
@@ -224,6 +255,7 @@ else:
     print("this must not run")
 # ---
 # 0 has no negative power.
+# raises: ZeroDivisionError
 print(0 ** -1)
 # ---
 # The built-in functions that exist from the start.
@@ -250,64 +282,82 @@ print(type(True)(5))
 print(len, print)
 # ---
 # `len` needs a value with a length.
+# raises: TypeError
 len(5)
 # ---
 # `len` needs exactly one argument.
+# raises: TypeError
 len()
 # ---
 # `len` counts the arguments.
+# raises: TypeError
 len("a", "b")
 # ---
 # An integer cannot be iterated.
+# raises: TypeError
 iter(5)
 # ---
 # `iter` with a function calls it until a value is equal.
-# waits for: iterators over functions
+# waits for: this iterator
 print(next(iter(print, 5)))
 # ---
 # `next` needs an iterator, and a string is none.
+# raises: TypeError
 next("a")
 # ---
 # The message names the class of an object.
+# raises: TypeError
 next(int)
 # ---
 # `isinstance` needs a type.
+# raises: TypeError
 isinstance(1, 1)
 # ---
 # `hash` needs one argument.
+# raises: TypeError
 hash()
 # ---
 # `bool` takes no more than one argument.
+# raises: TypeError
 bool(1, 2)
 # ---
 # A class without a constructor cannot create objects.
+# raises: TypeError
 type(len)()
 # ---
 # `type` needs one or three arguments.
+# raises: TypeError
 type()
 # ---
 # `object` takes no arguments.
+# raises: TypeError
 object(1)
 # ---
 # `NotImplemented` is an ordinary value here.
+# raises: TypeError
 NotImplemented + 1
 # ---
 # Types have no order.
+# raises: TypeError
 int < str
 # ---
 # In-place operators name themselves.
+# raises: TypeError
 x = "a"
 x -= 1
 # ---
 # `//=` names itself.
+# raises: TypeError
 x = None
 x //= 2
 # ---
 # `**=` has a shorter name than `**`.
+# raises: TypeError
 x = None
 x **= 2
 # ---
 # `**` has a second name.
+# raises: TypeError
 None ** 2
 # ---
 # In-place operators work on integers of all sizes.
@@ -321,12 +371,15 @@ x **= 3
 print(x)
 # ---
 # A string cannot be multiplied by a string.
+# raises: TypeError
 "a" * "b"
 # ---
 # `~` needs an integer.
-# waits for: the operator ~
+# raises: TypeError
+# waits for: the instruction Invert
 ~None
 # ---
 # `-` does not accept a list.
-# waits for: lists
+# raises: TypeError
+# waits for: the instruction BuildList
 -[]

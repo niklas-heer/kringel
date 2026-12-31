@@ -8,13 +8,29 @@ One process for all of them saves the time to start hundreds.
 For each program, this writes one line with four numbers: the index of the file, the line
 where the program starts, and the lengths of the output and of the error in bytes. The
 output and the error follow. The error is `Type: message`, or empty.
+
+A program that runs too long ends with the error `TimeLimit`. If it does not react, the
+whole script ends after twice that time and shows where the program was.
 """
 
+import faulthandler
 import io
+import signal
 import sys
 import types
 
 SEPARATOR = "# ---"
+
+# In seconds. crates/kringel-cli/tests/cases.rs has the same limit.
+TIME_LIMIT = 10
+
+
+class TimeLimit(BaseException):
+    pass
+
+
+def end_program(signal_number, frame):
+    raise TimeLimit
 
 
 def split(source):
@@ -43,16 +59,24 @@ def run(source, name):
     output = io.StringIO()
     error = ""
     sys.stdout = output
+    faulthandler.dump_traceback_later(2 * TIME_LIMIT, exit=True)
     try:
-        exec(compile(source, name, "exec", dont_inherit=True), module.__dict__)
+        # A program can catch the first one, so the signal comes again.
+        signal.setitimer(signal.ITIMER_REAL, TIME_LIMIT, 1)
+        try:
+            exec(compile(source, name, "exec", dont_inherit=True), module.__dict__)
+        finally:
+            signal.setitimer(signal.ITIMER_REAL, 0)
     except BaseException as caught:
         error = describe(caught)
     finally:
         sys.stdout = sys.__stdout__
+        faulthandler.cancel_dump_traceback_later()
     return output.getvalue(), error
 
 
 def main(names):
+    signal.signal(signal.SIGALRM, end_program)
     frames = 0
     frame = sys._getframe()
     while frame:
@@ -70,6 +94,8 @@ def main(names):
             sys.stdout.buffer.write(f"{index} {line} {lengths}\n".encode())
             for result in results:
                 sys.stdout.buffer.write(result)
+            # If the next program ends the process, the reader can see which one it was.
+            sys.stdout.buffer.flush()
 
 
 if __name__ == "__main__":
