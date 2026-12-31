@@ -1,0 +1,602 @@
+//! The engine as built-in code sees it.
+//!
+//! `protocol.rs` has the operations of Python, such as `len` and `==`. This file has
+//! what is not part of Python: calls, memory and names.
+//!
+//! # Values in Rust variables
+//!
+//! A collection frees every object that it cannot find, and it does not see the
+//! variables of Rust code. It can happen only in these places:
+//!
+//! - in the main loop, while a Python function runs,
+//! - in [`Vm::maybe_collect`],
+//! - in [`Vm::fold`], between two items.
+//!
+//! [`Vm::call`], [`Vm::call_keywords`], [`Vm::call_special`] and every function in
+//! `protocol.rs` forbid collections while they run. So built-in code can hold any values
+//! while it calls those. Only `maybe_collect` and `fold` need care. After them, use only
+//! these values:
+//!
+//! - the arguments, read again with [`Args::get`](crate::native::Args::get),
+//! - the values given to [`Vm::with_roots`], inside its body,
+//! - the result of `fold`,
+//! - and everything that one of these holds.
+//!
+//! Functions whose name ends in `_in_registers` allow collections too. They are for the
+//! main loop.
+
+use std::alloc::{Layout, handle_alloc_error};
+use std::hint::black_box;
+use std::io::Write;
+use std::ops::ControlFlow;
+use std::ptr;
+use std::sync::Arc;
+
+use num_bigint::BigInt;
+
+use crate::error::Raised;
+use crate::heap::{Heap, HeapType, Interrupt, NativeFunction, NativeKind, TypeId};
+use crate::interpreter::Interpreter;
+use crate::native::{Keywords, NativeSpec};
+use crate::table::{Search, Table};
+use crate::types::attribute::Binding;
+use crate::types::shape::{Shapes, Symbol};
+use crate::types::{Special, TypeObject, TypeTable};
+use crate::value::Value;
+
+/// How much of the Rust stack nested calls can use, in bytes. A thread has at least 2 MB
+/// by default, so the last call has room left.
+const STACK_BUDGET: usize = 1 << 20;
+
+/// Miri has no real stack addresses, so it counts the nested calls.
+const MAX_MIRI_DEPTH: usize = 50;
+
+/// No object can be larger.
+const MAX_OBJECT_BYTES: usize = 0xFFFF_FFFF;
+
+/// The settings of an engine.
+pub struct Options {
+    pub output: Box<dyn Write + Send>,
+    pub recursion_limit: usize,
+    pub collect_always: bool,
+}
+
+/// What [`Vm::fold`] does with each item: it gets the state and the item.
+///
+/// It is a plain function, so it cannot hold other values that a collection would free.
+pub type Step = fn(&mut Vm, Value, Value) -> Result<ControlFlow<Value, Value>, Raised>;
+
+/// One engine.
+pub struct Vm {
+    pub heap: Heap,
+    pub types: TypeTable,
+    pub shapes: Shapes,
+    pub interpreter: Interpreter,
+    options: Options,
+    interrupt: Arc<Interrupt>,
+    symbols: Symbols,
+    /// Collections are forbidden while this is not 0.
+    no_collection: usize,
+    /// A collection was requested while they were forbidden.
+    collection_is_due: bool,
+    /// An address in the Rust stack near the start of the run.
+    stack_start: usize,
+    /// The number of running [`Vm::with_stack`].
+    stack_depth: usize,
+    /// The objects whose `repr` is running.
+    active_reprs: Vec<Value>,
+}
+
+impl Vm {
+    pub fn new(options: Options) -> Self {
+        let interrupt = Arc::new(Interrupt::new());
+        if options.collect_always {
+            interrupt.request_collection();
+        }
+        let mut vm = Self {
+            heap: Heap::new(Arc::clone(&interrupt)),
+            types: TypeTable::new(),
+            shapes: Shapes::new(),
+            interpreter: Interpreter::new(),
+            options,
+            interrupt,
+            symbols: Symbols(Table::new()),
+            no_collection: 0,
+            collection_is_due: false,
+            stack_start: stack_address(),
+            stack_depth: 0,
+            active_reprs: Vec::new(),
+        };
+        if vm.set_up().is_err() {
+            // Without the built-in objects, nothing works.
+            handle_alloc_error(Layout::new::<Self>());
+        }
+        vm
+    }
+
+    fn set_up(&mut self) -> Result<(), Raised> {
+        // The numbers of these symbols are those of the methods, see `Special::symbol`.
+        for special in Special::ALL {
+            self.intern(special.name());
+        }
+        self.set_up_types()?;
+        self.set_up_built_ins()?;
+        let main = self.heap.alloc_str("__main__")?;
+        let name = self.intern("__name__");
+        self.interpreter.set_global(name, main)
+    }
+
+    /// Adds a function to the built-in names.
+    pub fn add_function(&mut self, spec: &'static NativeSpec) -> Result<(), Raised> {
+        let function = self.heap.alloc(NativeFunction {
+            function: spec,
+            kind: NativeKind::Function,
+        });
+        let name = self.intern(spec.name);
+        self.interpreter.set_built_in(name, function)
+    }
+
+    /// Prepares for a new run. Something can be left over from the last one if the output
+    /// panicked and the host continued.
+    pub fn reset(&mut self) {
+        self.interpreter.reset();
+        self.no_collection = 0;
+        self.active_reprs.clear();
+        self.stack_start = stack_address();
+        self.stack_depth = 0;
+    }
+
+    pub const fn interrupt(&self) -> &Arc<Interrupt> {
+        &self.interrupt
+    }
+
+    /// How many functions can run at once.
+    #[inline]
+    pub const fn recursion_limit(&self) -> usize {
+        self.options.recursion_limit
+    }
+
+    /// Where `print` writes to.
+    pub fn output(&mut self) -> &mut dyn Write {
+        &mut *self.options.output
+    }
+}
+
+/// Calls.
+impl Vm {
+    /// Calls any value.
+    pub fn call(&mut self, callee: Value, arguments: &[Value]) -> Result<Value, Raised> {
+        self.without_collection(|vm| vm.call_values(callee, None, arguments, Keywords::None))
+    }
+
+    /// Like [`Vm::call`]. `keywords` is a dictionary whose keys are strings.
+    pub fn call_keywords(
+        &mut self,
+        callee: Value,
+        arguments: &[Value],
+        keywords: Value,
+    ) -> Result<Value, Raised> {
+        self.without_collection(|vm| {
+            vm.call_values(callee, None, arguments, Keywords::Dict(keywords))
+        })
+    }
+
+    /// Calls a special method of the type of `value`. Returns `None` if the type does not
+    /// have it.
+    ///
+    /// `arguments` are those after `self`. A class can set the method to `None` to say
+    /// that it does not support the operation. The call then raises `TypeError`, as in
+    /// `CPython`.
+    pub fn call_special(
+        &mut self,
+        value: Value,
+        method: Special,
+        arguments: &[Value],
+    ) -> Result<Option<Value>, Raised> {
+        self.without_collection(|vm| vm.call_special_in_registers(value, method, arguments))
+    }
+
+    /// Like [`Vm::call_special`], but allows collections. All values must be roots.
+    pub fn call_special_in_registers(
+        &mut self,
+        value: Value,
+        method: Special,
+        arguments: &[Value],
+    ) -> Result<Option<Value>, Raised> {
+        let entry = self.special(value, method);
+        if entry == Value::UNSET {
+            return Ok(None);
+        }
+        let result = if self.takes_object(entry) {
+            self.call_values(entry, Some(value), arguments, Keywords::None)
+        } else {
+            let bound = self.bind(
+                entry,
+                Binding {
+                    name: method.symbol(),
+                    object: value,
+                    owner: self.type_of(value),
+                },
+            )?;
+            self.call_values(bound, None, arguments, Keywords::None)
+        };
+        result.map(Some)
+    }
+
+    /// Goes through all items of an iterable, like `for item in iterable`.
+    ///
+    /// Each step gets the state and an item. It returns the next state, or
+    /// `ControlFlow::Break` with a result to end early. Without a break, the last state is
+    /// the result.
+    ///
+    /// **A collection can happen between two items.** After `fold`, use only its result,
+    /// the arguments and values from [`Vm::with_roots`]. The start of this file explains
+    /// why.
+    ///
+    /// ```ignore
+    /// // Right: the list is the state, so a collection keeps it.
+    /// let list = vm.alloc_as(List::default(), TypeId::LIST);
+    /// let list = vm.fold(iterable, list, append)?;
+    ///
+    /// // Wrong: nothing but this variable knows `first`. It can be freed during `fold`.
+    /// let first = vm.str(number)?;
+    /// let sum = vm.fold(iterable, zero, add)?;
+    /// vm.binary(Operator::Add, first, sum)
+    ///
+    /// // Right: `with_roots` keeps `first` until its body ends.
+    /// let first = vm.str(number)?;
+    /// vm.with_roots(&[first], |vm| {
+    ///     let sum = vm.fold(iterable, zero, add)?;
+    ///     vm.binary(Operator::Add, first, sum)
+    /// })
+    /// ```
+    pub fn fold(&mut self, iterable: Value, state: Value, step: Step) -> Result<Value, Raised> {
+        let iterator = self.iter(iterable)?;
+        self.with_registers(3, [iterator, state], |vm, position| {
+            let state = position.saturating_add(1);
+            let item = position.saturating_add(2);
+            loop {
+                vm.check_stop()?;
+                vm.maybe_collect();
+                let Some(next) = vm.next(iterator)? else {
+                    return Ok(vm.interpreter.register(state));
+                };
+                vm.interpreter.set_register(item, next);
+                let old = vm.interpreter.register(state);
+                match vm.without_collection(|vm| step(vm, old, next))? {
+                    ControlFlow::Continue(new) => vm.interpreter.set_register(state, new),
+                    ControlFlow::Break(result) => return Ok(result),
+                }
+            }
+        })
+    }
+}
+
+/// Memory.
+impl Vm {
+    /// Keeps `values` alive while `body` runs, also during [`Vm::fold`] and
+    /// [`Vm::maybe_collect`]. This ends with `body`, also after an error.
+    pub fn with_roots<R>(
+        &mut self,
+        values: &[Value],
+        body: impl FnOnce(&mut Self) -> Result<R, Raised>,
+    ) -> Result<R, Raised> {
+        let count = values.len();
+        self.with_registers(count, values.iter().copied(), |vm, _| body(vm))
+    }
+
+    /// Forbids collections while `body` runs, also after an error.
+    #[inline]
+    pub fn without_collection<R>(&mut self, body: impl FnOnce(&mut Self) -> R) -> R {
+        self.no_collection = self.no_collection.saturating_add(1);
+        let result = body(self);
+        self.no_collection = self.no_collection.saturating_sub(1);
+        if self.no_collection == 0 && self.collection_is_due {
+            self.collection_is_due = false;
+            self.interrupt.request_collection();
+        }
+        result
+    }
+
+    /// Frees unreachable objects if the heap has asked for it. Call it now and then in
+    /// long loops that create objects.
+    ///
+    /// **Every value that is used afterwards must be a root.** The start of this file
+    /// says which values are.
+    ///
+    /// ```ignore
+    /// // Wrong: `key` is only in a Rust variable.
+    /// let key = vm.call(function, &[item])?;
+    /// vm.maybe_collect();
+    /// keys.push(key);
+    ///
+    /// // Right: `keys` is a list that `with_roots` keeps, and `key` is in it.
+    /// let key = vm.call(function, &[item])?;
+    /// append(vm, keys, key)?;
+    /// vm.maybe_collect();
+    /// ```
+    ///
+    /// Does nothing inside a function that forbids collections.
+    #[inline]
+    pub fn maybe_collect(&mut self) {
+        if self.interrupt.is_collection_requested() {
+            self.collect_or_wait();
+        }
+    }
+
+    #[cold]
+    fn collect_or_wait(&mut self) {
+        if self.no_collection > 0 {
+            // The main loop would check the request again after every step.
+            self.interrupt.clear_collection();
+            self.collection_is_due = true;
+            return;
+        }
+        self.collect();
+        if self.options.collect_always {
+            self.interrupt.request_collection();
+        }
+    }
+
+    /// The heap, the interpreter with its roots, and every root outside of it.
+    pub fn heap_and_roots(&mut self) -> (&mut Heap, &Interpreter, impl Iterator<Item = Value>) {
+        let names = self.symbols.values();
+        let others = names
+            .chain(self.types.values())
+            .chain(self.active_reprs.iter().copied());
+        (&mut self.heap, &self.interpreter, others)
+    }
+
+    /// Raises `MemoryError` if one object would need more than 4 GiB. Ask before you
+    /// create a large one.
+    #[allow(
+        clippy::unused_self,
+        reason = "a limit for the whole engine can come later without changing the callers"
+    )]
+    pub fn reserve(&self, bytes: usize) -> Result<(), Raised> {
+        if bytes > MAX_OBJECT_BYTES {
+            return Err(Raised::memory_error());
+        }
+        Ok(())
+    }
+
+    /// Creates an object with an exact built-in type or with a subclass of it.
+    ///
+    /// Integers, floats and strings have functions of their own for this:
+    /// [`Vm::int`], `Value::float` and [`Vm::alloc_str_as`].
+    pub fn alloc_as<T: HeapType>(&self, object: T, id: TypeId) -> Value {
+        match self.type_object(id).root_shape {
+            None => self.heap.alloc_with_type(object, id),
+            Some(root_shape) => self.heap.alloc_subclass(object, id, root_shape),
+        }
+    }
+
+    /// Like [`Vm::alloc_as`], for `str` and its subclasses.
+    pub fn alloc_str_as(&self, text: &str, id: TypeId) -> Result<Value, Raised> {
+        if let Some(root_shape) = self.type_object(id).root_shape {
+            return self.heap.alloc_str_subclass(text, id, root_shape);
+        }
+        self.heap.alloc_str(text)
+    }
+
+    /// The items of a tuple, also of a subclass.
+    #[inline]
+    pub fn tuple(&self, value: Value) -> Option<&[Value]> {
+        self.heap.tuple(value)
+    }
+
+    /// The object behind a value whose type the caller has checked. `self` of a built-in
+    /// method is always such a value.
+    #[inline]
+    pub fn object<T: HeapType>(&self, value: Value) -> Result<&T, Raised> {
+        self.heap.get(value).ok_or_else(wrong_object)
+    }
+
+    /// Like [`Vm::object`], to change it. If the object owns memory, the caller compares
+    /// its `owned_bytes` before and after, and passes the growth to `Heap::grew`.
+    #[inline]
+    pub fn object_mut<T: HeapType>(&mut self, value: Value) -> Result<&mut T, Raised> {
+        self.heap.get_mut(value).ok_or_else(wrong_object)
+    }
+
+    /// Creates an exact `int`.
+    #[inline]
+    pub fn int(&self, number: impl TryInto<i64> + Into<BigInt> + Copy) -> Value {
+        let small = number.try_into().ok().and_then(Value::small_int);
+        small.unwrap_or_else(|| self.heap.alloc::<BigInt>(number.into()))
+    }
+}
+
+/// Limits.
+impl Vm {
+    /// Runs `body`, or raises `RecursionError` if the Rust stack is nearly used up. Every
+    /// function that can call itself through other objects needs this.
+    ///
+    /// Also notices a request to stop, because such functions can take very long.
+    pub fn with_stack<R>(
+        &mut self,
+        body: impl FnOnce(&mut Self) -> Result<R, Raised>,
+    ) -> Result<R, Raised> {
+        self.check_stop()?;
+        let is_full = if cfg!(miri) {
+            self.stack_depth >= MAX_MIRI_DEPTH
+        } else {
+            self.stack_start.abs_diff(stack_address()) > STACK_BUDGET
+        };
+        if is_full {
+            return Err(Raised::recursion_error());
+        }
+        self.stack_depth = self.stack_depth.saturating_add(1);
+        let result = body(self);
+        self.stack_depth = self.stack_depth.saturating_sub(1);
+        result
+    }
+
+    /// Raises [`Raised::Stopped`] after a request to stop. Call it now and then in long
+    /// loops.
+    #[inline]
+    pub fn check_stop(&self) -> Result<(), Raised> {
+        if self.interrupt.is_stop_requested() {
+            return Err(Raised::Stopped);
+        }
+        Ok(())
+    }
+
+    /// Uses up a request to stop, and returns whether there was one.
+    pub fn take_stop_request(&self) -> bool {
+        let requested = self.interrupt.is_stop_requested();
+        if requested {
+            self.interrupt.clear_stop();
+        }
+        requested
+    }
+
+    /// Notes that the `repr` of an object starts. Returns `false` if it is running
+    /// already, because the object contains itself. The result is then `[...]` or similar.
+    ///
+    /// After `true`, call [`Vm::leave_repr`] in every case, also after an error.
+    #[must_use]
+    pub fn enter_repr(&mut self, value: Value) -> bool {
+        if self.active_reprs.contains(&value) {
+            return false;
+        }
+        self.active_reprs.push(value);
+        true
+    }
+
+    pub fn leave_repr(&mut self, value: Value) {
+        if let Some(index) = self
+            .active_reprs
+            .iter()
+            .rposition(|&active| active == value)
+        {
+            self.active_reprs.remove(index);
+        }
+    }
+}
+
+/// Names.
+impl Vm {
+    /// Returns the symbol of a name. The engine keeps every name until it is dropped.
+    pub fn intern(&mut self, name: &str) -> Symbol {
+        if let Some(symbol) = self.find_symbol(name) {
+            return symbol;
+        }
+        let new = self
+            .heap
+            .alloc_str(name)
+            .and_then(|value| self.symbols.add(hash_name(name), value));
+        // This runs out of memory only together with everything else.
+        new.unwrap_or_else(|_| handle_alloc_error(Layout::for_value(name)))
+    }
+
+    /// Returns the symbol of a name that is already interned. No object has an attribute
+    /// with any other name.
+    pub fn find_symbol(&self, name: &str) -> Option<Symbol> {
+        let mut search = Search::new();
+        loop {
+            let (index, key) = self.symbols.0.candidate(hash_name(name), &mut search)?;
+            if self.heap.str(key).is_some_and(|text| text.as_str() == name) {
+                return u32::try_from(index).ok().map(Symbol);
+            }
+        }
+    }
+
+    pub fn symbol_name(&self, name: Symbol) -> &str {
+        let text = self.heap.str(self.symbol_value(name));
+        text.map_or("", |text| text.as_str())
+    }
+
+    /// The name as a Python string.
+    pub fn symbol_value(&self, name: Symbol) -> Value {
+        self.symbols.value(name)
+    }
+}
+
+/// Types.
+impl Vm {
+    /// The exact type of a value.
+    #[inline]
+    pub fn type_of(&self, value: Value) -> TypeId {
+        self.heap.type_of(value)
+    }
+
+    #[inline]
+    pub fn type_object(&self, id: TypeId) -> &TypeObject {
+        self.types.get(id)
+    }
+
+    pub fn type_name(&self, value: Value) -> &str {
+        &self.type_object(self.type_of(value)).name
+    }
+
+    #[inline]
+    pub fn is_instance(&self, value: Value, of: TypeId) -> bool {
+        self.is_subclass(self.type_of(value), of)
+    }
+
+    #[inline]
+    pub fn is_subclass(&self, id: TypeId, of: TypeId) -> bool {
+        id == of || self.type_object(id).mro.contains(&of)
+    }
+
+    /// The special method of the type of a value. It is [`Value::UNSET`] if the type does
+    /// not have it, and [`Value::NONE`] if a class has switched it off.
+    #[inline]
+    pub fn special(&self, value: Value, method: Special) -> Value {
+        self.type_object(self.type_of(value)).special(method)
+    }
+}
+
+#[cold]
+fn wrong_object() -> Raised {
+    Raised::type_error("built-in code got an object of the wrong type")
+}
+
+/// Every name of an engine, in one table. No entry is ever removed, so the position of a
+/// name never changes. That is the number of its symbol.
+struct Symbols(Table<()>);
+
+impl Symbols {
+    fn add(&mut self, hash: i64, name: Value) -> Result<Symbol, Raised> {
+        let symbol = u32::try_from(self.0.len()).map_err(|_| Raised::memory_error())?;
+        let added = self.0.insert_new(hash, name, ());
+        added.map_err(|_| Raised::memory_error())?;
+        Ok(Symbol(symbol))
+    }
+
+    fn value(&self, name: Symbol) -> Value {
+        let entry = usize::try_from(name.0).ok().and_then(|at| self.0.entry(at));
+        entry.map_or(Value::UNSET, |(_, value, ())| value)
+    }
+
+    fn values(&self) -> impl Iterator<Item = Value> {
+        (0..self.0.len()).filter_map(|index| self.0.entry(index).map(|(_, value, ())| value))
+    }
+}
+
+/// The FNV-1a hash. Names are short, and this needs no string object.
+fn hash_name(name: &str) -> i64 {
+    let hash = name.bytes().fold(0xCBF2_9CE4_8422_2325_u64, |hash, byte| {
+        (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01B3)
+    });
+    hash.cast_signed()
+}
+
+/// Returns an address in the part of the Rust stack that is in use.
+#[inline(never)]
+fn stack_address() -> usize {
+    let marker = 0_u8;
+    ptr::from_ref(black_box(&marker)).addr()
+}
+
+/// Lets a test see that nothing is left over after an error.
+#[cfg(test)]
+impl Vm {
+    pub const fn is_at_rest(&self) -> bool {
+        self.interpreter.is_at_rest()
+            && self.no_collection == 0
+            && self.stack_depth == 0
+            && self.active_reprs.is_empty()
+    }
+}

@@ -1,0 +1,358 @@
+//! Attributes: `x.name`, `x.name = value` and `del x.name`.
+//!
+//! An attribute of a class often needs its object. A function becomes a method, for
+//! example. That step is [`Vm::bind`].
+
+use crate::error::Raised;
+use crate::heap::{
+    BoundMethod, ClassMethod, Function, NativeFunction, NativeKind, Property, StaticMethod, Type,
+    TypeId,
+};
+use crate::types::shape::Symbol;
+use crate::types::{Special, is_built_in};
+use crate::value::Value;
+use crate::vm::Vm;
+
+/// The operators of Python for attributes. No collection happens while they run.
+impl Vm {
+    /// `object.name`
+    pub fn get_attr(&mut self, object: Value, name: Symbol) -> Result<Value, Raised> {
+        self.without_collection(|vm| vm.get_attr_in_registers(object, name))
+    }
+
+    /// Like [`Vm::get_attr`], but returns `None` if the object does not have it. Other
+    /// errors stay errors.
+    pub fn find_attr(&mut self, object: Value, name: Symbol) -> Result<Option<Value>, Raised> {
+        self.without_collection(|vm| vm.find_attr_in_registers(object, name))
+    }
+
+    /// `object.name = value`
+    pub fn set_attr(&mut self, object: Value, name: Symbol, value: Value) -> Result<(), Raised> {
+        self.without_collection(|vm| vm.set_attr_in_registers(object, name, value))
+    }
+
+    /// `del object.name`
+    pub fn delete_attr(&mut self, object: Value, name: Symbol) -> Result<(), Raised> {
+        self.without_collection(|vm| vm.delete_attr_in_registers(object, name))
+    }
+}
+
+/// The attributes that an instance itself has.
+impl Vm {
+    pub fn own_attribute(&self, object: Value, name: Symbol) -> Option<Value> {
+        self.heap.get_attr(object, &self.shapes, name)
+    }
+
+    /// Whether the object can have attributes of its own.
+    pub fn has_own_attributes(&self, object: Value) -> bool {
+        self.heap.attributes(object).is_some()
+    }
+
+    /// Returns `false` if the object cannot have attributes of its own.
+    pub fn set_own_attribute(
+        &mut self,
+        object: Value,
+        name: Symbol,
+        value: Value,
+    ) -> Result<bool, Raised> {
+        self.heap.set_attr(object, &mut self.shapes, name, value)
+    }
+
+    /// Returns the old value, or `None` if the object does not have the attribute.
+    pub fn remove_own_attribute(
+        &mut self,
+        object: Value,
+        name: Symbol,
+    ) -> Result<Option<Value>, Raised> {
+        self.heap.remove_attr(object, &mut self.shapes, name)
+    }
+}
+
+/// What `bind` needs to know about the place where an attribute was found.
+#[derive(Debug, Clone, Copy)]
+pub struct Binding {
+    pub name: Symbol,
+    /// [`Value::UNSET`] if the attribute was read from the class.
+    pub object: Value,
+    /// The class of the object, or the class itself.
+    pub owner: TypeId,
+}
+
+/// Reading.
+impl Vm {
+    /// Like [`Vm::get_attr`], but allows collections. The object must be in a register.
+    pub fn get_attr_in_registers(&mut self, object: Value, name: Symbol) -> Result<Value, Raised> {
+        let value = self.find_attr_in_registers(object, name)?;
+        value.ok_or_else(|| self.no_attribute(object, name))
+    }
+
+    /// Like [`Vm::find_attr`], but allows collections. The object must be in a register.
+    pub fn find_attr_in_registers(
+        &mut self,
+        object: Value,
+        name: Symbol,
+    ) -> Result<Option<Value>, Raised> {
+        let owner = self.type_of(object);
+        let binding = Binding {
+            name,
+            object,
+            owner,
+        };
+        let from_type = self.types.lookup(owner, name);
+        if let Some(attribute) = from_type
+            && self.reads_first(attribute)
+        {
+            return self.bind(attribute, binding).map(Some);
+        }
+        if let Some(class) = self.heap.get::<Type>(object) {
+            let owner = class.id;
+            if let Some(attribute) = self.types.lookup(owner, name) {
+                let binding = Binding {
+                    name,
+                    object: Value::UNSET,
+                    owner,
+                };
+                return self.bind(attribute, binding).map(Some);
+            }
+        } else if let Some(value) = self.own_attribute(object, name) {
+            return Ok(Some(value));
+        }
+        let attribute = from_type.map(|attribute| self.bind(attribute, binding));
+        attribute.transpose()
+    }
+
+    /// Whether an attribute of the class wins over one of the instance.
+    fn reads_first(&self, attribute: Value) -> bool {
+        if self.type_of(attribute) == TypeId::PROPERTY {
+            return true;
+        }
+        // Without `__get__`, the class has nothing to say about reading.
+        self.special(attribute, Special::Get) != Value::UNSET && self.is_data_descriptor(attribute)
+    }
+
+    fn is_data_descriptor(&self, attribute: Value) -> bool {
+        let class = self.type_object(self.type_of(attribute));
+        self.heap.get::<Property>(attribute).is_some()
+            || class.special(Special::Set) != Value::UNSET
+            || class.special(Special::Delete) != Value::UNSET
+    }
+
+    /// Whether this attribute of a class becomes a method with the object as its first
+    /// argument. A call can then pass both without creating the method.
+    #[inline]
+    pub fn takes_object(&self, attribute: Value) -> bool {
+        matches!(
+            self.type_of(attribute),
+            TypeId::FUNCTION | TypeId::METHOD_DESCRIPTOR
+        )
+    }
+
+    /// Returns what a program gets when it reads an attribute that a class has.
+    pub fn bind(&mut self, attribute: Value, binding: Binding) -> Result<Value, Raised> {
+        let Binding {
+            name,
+            object,
+            owner,
+        } = binding;
+        let is_method = match self.type_of(attribute) {
+            TypeId::FUNCTION | TypeId::METHOD_DESCRIPTOR => {
+                if object == Value::UNSET {
+                    return Ok(attribute);
+                }
+                return Ok(self.bound_method(attribute, object));
+            }
+            TypeId::BUILT_IN_FUNCTION => {
+                let function = self.heap.get::<NativeFunction>(attribute);
+                function.is_some_and(|function| matches!(function.kind, NativeKind::ClassMethod(_)))
+            }
+            id if is_built_in(id) => false,
+            _ => return self.bind_object(attribute, binding),
+        };
+        let class = self.type_object(owner).value;
+        if is_method {
+            return Ok(self.bound_method(attribute, class));
+        }
+        if let Some(method) = self.heap.get::<ClassMethod>(attribute) {
+            let function = method.function;
+            return Ok(self.bound_method(function, class));
+        }
+        if let Some(method) = self.heap.get::<StaticMethod>(attribute) {
+            return Ok(method.function);
+        }
+        if let Some(property) = self.heap.get::<Property>(attribute)
+            && object != Value::UNSET
+        {
+            let getter = property.getter;
+            if getter == Value::UNSET {
+                return Err(self.no_accessor(object, name, "getter"));
+            }
+            return self.call_values(getter, None, &[object], crate::native::Keywords::None);
+        }
+        Ok(attribute)
+    }
+
+    /// Asks the attribute itself with `__get__`.
+    fn bind_object(&mut self, attribute: Value, binding: Binding) -> Result<Value, Raised> {
+        let object = match binding.object {
+            Value::UNSET => Value::NONE,
+            object => object,
+        };
+        let class = self.type_object(binding.owner).value;
+        let value = self.call_special_in_registers(attribute, Special::Get, &[object, class])?;
+        Ok(value.unwrap_or(attribute))
+    }
+
+    /// Creates a function that already has its first argument.
+    pub fn bound_method(&self, function: Value, receiver: Value) -> Value {
+        self.heap.alloc(BoundMethod { function, receiver })
+    }
+}
+
+/// Changing.
+impl Vm {
+    /// Like [`Vm::set_attr`], but allows collections. The values must be in registers.
+    pub fn set_attr_in_registers(
+        &mut self,
+        object: Value,
+        name: Symbol,
+        value: Value,
+    ) -> Result<(), Raised> {
+        let class = self.heap.get::<Type>(object).map(|class| class.id);
+        if let Some(class) = class {
+            self.check_mutable(class, name)?;
+        }
+        let owner = self.type_of(object);
+        let attribute = self.types.lookup(owner, name);
+        if let Some(attribute) = attribute
+            && self.is_data_descriptor(attribute)
+        {
+            if let Some(property) = self.heap.get::<Property>(attribute) {
+                let (getter, setter) = (property.getter, property.setter);
+                return self.call_accessor(setter, getter, &[object, value], name, "setter");
+            }
+            let arguments = [object, value];
+            let done = self.call_special_in_registers(attribute, Special::Set, &arguments)?;
+            return done
+                .map(|_| ())
+                .ok_or_else(|| Raised::attribute_error("__set__"));
+        }
+        if let Some(class) = class {
+            return self.set_class_attribute(class, name, value);
+        }
+        if self.set_own_attribute(object, name, value)? {
+            return Ok(());
+        }
+        Err(self.no_change(object, name, attribute.is_some()))
+    }
+
+    /// Like [`Vm::delete_attr`], but allows collections. The object must be in a register.
+    pub fn delete_attr_in_registers(&mut self, object: Value, name: Symbol) -> Result<(), Raised> {
+        let class = self.heap.get::<Type>(object).map(|class| class.id);
+        if let Some(class) = class {
+            self.check_mutable(class, name)?;
+        }
+        let owner = self.type_of(object);
+        let attribute = self.types.lookup(owner, name);
+        if let Some(attribute) = attribute
+            && self.is_data_descriptor(attribute)
+        {
+            if let Some(property) = self.heap.get::<Property>(attribute) {
+                let (getter, deleter) = (property.getter, property.deleter);
+                return self.call_accessor(deleter, getter, &[object], name, "deleter");
+            }
+            let done = self.call_special_in_registers(attribute, Special::Delete, &[object])?;
+            return done
+                .map(|_| ())
+                .ok_or_else(|| Raised::attribute_error("__delete__"));
+        }
+        let is_removed = match class {
+            Some(class) => self.remove_class_attribute(class, name).is_some(),
+            None => self.remove_own_attribute(object, name)?.is_some(),
+        };
+        if is_removed {
+            return Ok(());
+        }
+        if class.is_some() || self.has_own_attributes(object) {
+            return Err(self.no_attribute(object, name));
+        }
+        Err(self.no_change(object, name, attribute.is_some()))
+    }
+
+    fn call_accessor(
+        &mut self,
+        accessor: Value,
+        getter: Value,
+        arguments: &[Value],
+        name: Symbol,
+        kind: &str,
+    ) -> Result<(), Raised> {
+        if accessor != Value::UNSET {
+            let none = crate::native::Keywords::None;
+            return self
+                .call_values(accessor, None, arguments, none)
+                .map(|_| ());
+        }
+        let object = arguments.first().copied().unwrap_or(Value::NONE);
+        // The properties of built-in types are written in Rust.
+        if let Some(getter) = self.heap.get::<NativeFunction>(getter)
+            && let NativeKind::Method(class) = getter.kind
+        {
+            let class = &self.type_object(class).name;
+            let name = self.symbol_name(name);
+            return Err(Raised::attribute_error(format!(
+                "attribute '{name}' of '{class}' objects is not writable"
+            )));
+        }
+        Err(self.no_accessor(object, name, kind))
+    }
+
+    fn check_mutable(&self, class: TypeId, name: Symbol) -> Result<(), Raised> {
+        if is_built_in(class) {
+            let class = &self.type_object(class).name;
+            let name = self.symbol_name(name);
+            return Err(Raised::type_error(format!(
+                "cannot set '{name}' attribute of immutable type '{class}'"
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// Errors.
+impl Vm {
+    /// The error for an attribute that the object does not have.
+    #[cold]
+    pub fn no_attribute(&self, object: Value, name: Symbol) -> Raised {
+        let name = self.symbol_name(name);
+        if let Some(class) = self.heap.get::<Type>(object) {
+            let class = &self.type_object(class.id).name;
+            return Raised::attribute_error(format!(
+                "type object '{class}' has no attribute '{name}'"
+            ));
+        }
+        let class = self.type_name(object);
+        Raised::attribute_error(format!("'{class}' object has no attribute '{name}'"))
+    }
+
+    #[cold]
+    fn no_change(&self, object: Value, name: Symbol, exists: bool) -> Raised {
+        if self.heap.get::<Function>(object).is_some() {
+            return Raised::not_supported("changing an attribute of a function");
+        }
+        if !exists {
+            return self.no_attribute(object, name);
+        }
+        let class = self.type_name(object);
+        let name = self.symbol_name(name);
+        Raised::attribute_error(format!("'{class}' object attribute '{name}' is read-only"))
+    }
+
+    #[cold]
+    fn no_accessor(&self, object: Value, name: Symbol, kind: &str) -> Raised {
+        let class = self.type_name(object);
+        let name = self.symbol_name(name);
+        Raised::attribute_error(format!(
+            "property '{name}' of '{class}' object has no {kind}"
+        ))
+    }
+}

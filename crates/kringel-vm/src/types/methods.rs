@@ -1,0 +1,225 @@
+//! The special methods that built-in types share.
+//!
+//! A type lists those that it has, such as `methods: &[methods::LEN, methods::ITER]`. Each
+//! one finds the function of the type like `protocol.rs` does. So a subclass, a call such
+//! as `list.__len__(x)` and `len(x)` all run the same code.
+
+use crate::error::{ErrorKind, Raised};
+use crate::heap::TypeId;
+use crate::native::{Args, NativeSpec, Parameters};
+use crate::types::{Comparison, Operator, Special, UnaryOperator};
+use crate::value::Value;
+use crate::vm::Vm;
+
+const fn special(
+    method: Special,
+    parameters: Parameters,
+    code: crate::native::NativeCode,
+) -> NativeSpec {
+    NativeSpec::new(method.name(), parameters, code)
+}
+
+/// Returns the object and the built-in type whose functions know it.
+fn receiver(vm: &Vm, args: Args) -> (TypeId, Value) {
+    let object = args.receiver(vm);
+    (vm.layout_of(object), object)
+}
+
+/// A type has listed a method that `protocol.rs` does not know for it.
+#[cold]
+fn missing() -> Raised {
+    Raised::not_supported("this special method")
+}
+
+const ONE: Parameters = Parameters::positional(&["self", "other"]);
+
+pub const LEN: NativeSpec = special(Special::Len, Parameters::SELF, |vm, args| {
+    let (id, object) = receiver(vm, args);
+    let length = vm.built_in_len(id, object)?.ok_or_else(missing)?;
+    Ok(vm.int(length))
+});
+
+pub const BOOL: NativeSpec = special(Special::Bool, Parameters::SELF, |vm, args| {
+    let (id, object) = receiver(vm, args);
+    vm.built_in_truth(id, object).map(Value::bool)
+});
+
+pub const ITER: NativeSpec = special(Special::Iter, Parameters::SELF, |vm, args| {
+    let (id, object) = receiver(vm, args);
+    vm.built_in_iter(id, object)?.ok_or_else(missing)
+});
+
+pub const NEXT: NativeSpec = special(Special::Next, Parameters::SELF, |vm, args| {
+    let (id, object) = receiver(vm, args);
+    let item = vm.built_in_next(id, object)?;
+    item.ok_or_else(|| Raised::new(ErrorKind::StopIteration, ""))
+});
+
+pub const CONTAINS: NativeSpec = special(Special::Contains, ONE, |vm, args| {
+    let (id, object) = receiver(vm, args);
+    let item = args.required(vm, 1);
+    let result = vm.built_in_contains(id, object, item)?;
+    result.map(Value::bool).ok_or_else(missing)
+});
+
+pub const HASH: NativeSpec = special(Special::Hash, Parameters::SELF, |vm, args| {
+    let (id, object) = receiver(vm, args);
+    let hash = vm.built_in_hash(id, object)?;
+    Ok(vm.int(hash))
+});
+
+pub const REPR: NativeSpec = special(Special::Repr, Parameters::SELF, |vm, args| {
+    let (id, object) = receiver(vm, args);
+    vm.built_in_repr(id, object)
+});
+
+pub const FORMAT: NativeSpec = special(
+    Special::Format,
+    Parameters::positional(&["self", "format_spec"]),
+    |vm, args| {
+        let (id, object) = receiver(vm, args);
+        let spec = args.required(vm, 1);
+        if vm.heap.str(spec).is_none() {
+            let name = vm.type_name(spec);
+            return Err(Raised::type_error(format!(
+                "__format__() argument must be str, not {name}"
+            )));
+        }
+        vm.built_in_format(id, object, spec)
+    },
+);
+
+pub const GET_ITEM: NativeSpec = special(
+    Special::GetItem,
+    Parameters::positional(&["self", "key"]),
+    |vm, args| {
+        let (id, object) = receiver(vm, args);
+        let key = args.required(vm, 1);
+        vm.built_in_get_item(id, object, key)?.ok_or_else(missing)
+    },
+);
+
+pub const SET_ITEM: NativeSpec = special(
+    Special::SetItem,
+    Parameters::positional(&["self", "key", "value"]),
+    |vm, args| {
+        let (id, object) = receiver(vm, args);
+        let (key, value) = (args.required(vm, 1), args.required(vm, 2));
+        vm.built_in_set_item(id, object, key, value)?
+            .ok_or_else(missing)?;
+        Ok(Value::NONE)
+    },
+);
+
+pub const DEL_ITEM: NativeSpec = special(
+    Special::DelItem,
+    Parameters::positional(&["self", "key"]),
+    |vm, args| {
+        let (id, object) = receiver(vm, args);
+        let key = args.required(vm, 1);
+        vm.built_in_delete_item(id, object, key)?
+            .ok_or_else(missing)?;
+        Ok(Value::NONE)
+    },
+);
+
+fn or_not_implemented(answer: Option<Value>) -> Value {
+    answer.unwrap_or(Value::NOT_IMPLEMENTED)
+}
+
+macro_rules! comparisons {
+    ($($name:ident = $op:ident,)+) => {
+        $(
+            pub const $name: NativeSpec = special(Special::$op, ONE, |vm, args| {
+                let (id, left) = receiver(vm, args);
+                let right = args.required(vm, 1);
+                let answer = vm.built_in_compare(id, Comparison::$op, left, right)?;
+                Ok(or_not_implemented(answer.map(Value::bool)))
+            });
+        )+
+    };
+}
+
+comparisons! {
+    EQ = Eq,
+    NE = Ne,
+    LT = Lt,
+    LE = Le,
+    GT = Gt,
+    GE = Ge,
+}
+
+/// For each operator: the method of the left operand and that of the right one.
+macro_rules! operators {
+    ($($name:ident $reflected:ident = $op:ident $right:ident,)+) => {
+        $(
+            pub const $name: NativeSpec = special(Special::$op, ONE, |vm, args| {
+                let (id, left) = receiver(vm, args);
+                let right = args.required(vm, 1);
+                let answer = vm.built_in_binary(id, Operator::$op, left, right)?;
+                Ok(or_not_implemented(answer))
+            });
+
+            pub const $reflected: NativeSpec = special(Special::$right, ONE, |vm, args| {
+                let (id, right) = receiver(vm, args);
+                let left = args.required(vm, 1);
+                let answer = vm.built_in_binary(id, Operator::$op, left, right)?;
+                Ok(or_not_implemented(answer))
+            });
+        )+
+    };
+}
+
+operators! {
+    ADD RADD = Add RAdd,
+    SUB RSUB = Sub RSub,
+    MUL RMUL = Mul RMul,
+    TRUE_DIV RTRUE_DIV = TrueDiv RTrueDiv,
+    FLOOR_DIV RFLOOR_DIV = FloorDiv RFloorDiv,
+    MOD RMOD = Mod RMod,
+    POW RPOW = Pow RPow,
+    LSHIFT RLSHIFT = LShift RLShift,
+    RSHIFT RRSHIFT = RShift RRShift,
+    AND RAND = And RAnd,
+    OR ROR = Or ROr,
+    XOR RXOR = Xor RXor,
+}
+
+macro_rules! in_place_operators {
+    ($($name:ident = $method:ident $op:ident,)+) => {
+        $(
+            pub const $name: NativeSpec = special(Special::$method, ONE, |vm, args| {
+                let (id, left) = receiver(vm, args);
+                let right = args.required(vm, 1);
+                let answer = vm.built_in_in_place(id, Operator::$op, left, right)?;
+                Ok(or_not_implemented(answer))
+            });
+        )+
+    };
+}
+
+in_place_operators! {
+    IADD = IAdd Add,
+    ISUB = ISub Sub,
+    IMUL = IMul Mul,
+    IAND = IAnd And,
+    IOR = IOr Or,
+    IXOR = IXor Xor,
+}
+
+macro_rules! unary_operators {
+    ($($name:ident = $op:ident,)+) => {
+        $(
+            pub const $name: NativeSpec = special(Special::$op, Parameters::SELF, |vm, args| {
+                let (id, object) = receiver(vm, args);
+                vm.built_in_unary(id, UnaryOperator::$op, object)?.ok_or_else(missing)
+            });
+        )+
+    };
+}
+
+unary_operators! {
+    NEG = Neg,
+    POS = Pos,
+    INVERT = Invert,
+}

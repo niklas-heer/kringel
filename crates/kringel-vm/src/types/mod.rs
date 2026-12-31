@@ -1,0 +1,926 @@
+//! Python types: what the engine knows about each one.
+//!
+//! Every special method that a type has or inherits is in one table per type, see
+//! [`TypeObject::special`]. So `len(x)` finds `__len__` with one load. An entry is a
+//! built-in function, a Python function or any other object that a class puts there.
+//!
+//! A built-in type is described by a [`TypeSpec`] in its own file. The functions next to
+//! it do the work for exact built-in types, and `protocol.rs` calls them directly. The
+//! entries in [`methods`] call the same functions, so subclasses
+//! and `super()` get the same behaviour.
+
+#![allow(
+    clippy::unnecessary_wraps,
+    clippy::needless_pass_by_ref_mut,
+    reason = "protocol.rs calls the same function of each type, so all have one signature"
+)]
+
+pub mod attribute;
+pub mod bool;
+pub mod bytes;
+pub mod class;
+pub mod dict;
+pub mod float;
+pub mod function;
+pub mod int;
+pub mod iterators;
+pub mod list;
+pub mod methods;
+pub mod none;
+pub mod range;
+pub mod set;
+pub mod shape;
+pub mod slice;
+pub mod str;
+pub mod tuple;
+
+pub use int::BinaryOp;
+#[cfg(test)]
+pub use int::{binary, testing};
+
+use crate::error::Raised;
+use crate::heap::{NativeFunction, NativeKind, Property, Type, TypeId};
+use crate::native::{NativeCode, NativeSpec, Parameters};
+use crate::table::{Search, Table};
+use crate::value::Value;
+use crate::vm::Vm;
+use shape::{ShapeId, Symbol};
+
+/// Numbers the special methods from one list.
+macro_rules! specials {
+    ($($id:ident = $name:literal,)+) => {
+        /// A method that the engine calls for an operator, a built-in function or a
+        /// statement.
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        pub enum Special {
+            $($id,)+
+        }
+
+        impl Special {
+            pub const ALL: &[Self] = &[$(Self::$id,)+];
+
+            pub const COUNT: usize = Self::ALL.len();
+
+            pub const fn name(self) -> &'static str {
+                match self {
+                    $(Self::$id => $name,)+
+                }
+            }
+        }
+    };
+}
+
+specials! {
+    New = "__new__",
+    Init = "__init__",
+    Call = "__call__",
+    Repr = "__repr__",
+    Str = "__str__",
+    Bytes = "__bytes__",
+    Format = "__format__",
+    Bool = "__bool__",
+    Hash = "__hash__",
+    Eq = "__eq__",
+    Ne = "__ne__",
+    Lt = "__lt__",
+    Le = "__le__",
+    Gt = "__gt__",
+    Ge = "__ge__",
+    Len = "__len__",
+    Iter = "__iter__",
+    Next = "__next__",
+    Reversed = "__reversed__",
+    Contains = "__contains__",
+    GetItem = "__getitem__",
+    SetItem = "__setitem__",
+    DelItem = "__delitem__",
+    Missing = "__missing__",
+    GetAttribute = "__getattribute__",
+    GetAttr = "__getattr__",
+    SetAttr = "__setattr__",
+    DelAttr = "__delattr__",
+    Dir = "__dir__",
+    Get = "__get__",
+    Set = "__set__",
+    Delete = "__delete__",
+    SetName = "__set_name__",
+    InitSubclass = "__init_subclass__",
+    ClassGetItem = "__class_getitem__",
+    Prepare = "__prepare__",
+    InstanceCheck = "__instancecheck__",
+    SubclassCheck = "__subclasscheck__",
+    Add = "__add__",
+    RAdd = "__radd__",
+    IAdd = "__iadd__",
+    Sub = "__sub__",
+    RSub = "__rsub__",
+    ISub = "__isub__",
+    Mul = "__mul__",
+    RMul = "__rmul__",
+    IMul = "__imul__",
+    MatMul = "__matmul__",
+    RMatMul = "__rmatmul__",
+    IMatMul = "__imatmul__",
+    TrueDiv = "__truediv__",
+    RTrueDiv = "__rtruediv__",
+    ITrueDiv = "__itruediv__",
+    FloorDiv = "__floordiv__",
+    RFloorDiv = "__rfloordiv__",
+    IFloorDiv = "__ifloordiv__",
+    Mod = "__mod__",
+    RMod = "__rmod__",
+    IMod = "__imod__",
+    DivMod = "__divmod__",
+    RDivMod = "__rdivmod__",
+    Pow = "__pow__",
+    RPow = "__rpow__",
+    IPow = "__ipow__",
+    LShift = "__lshift__",
+    RLShift = "__rlshift__",
+    ILShift = "__ilshift__",
+    RShift = "__rshift__",
+    RRShift = "__rrshift__",
+    IRShift = "__irshift__",
+    And = "__and__",
+    RAnd = "__rand__",
+    IAnd = "__iand__",
+    Or = "__or__",
+    ROr = "__ror__",
+    IOr = "__ior__",
+    Xor = "__xor__",
+    RXor = "__rxor__",
+    IXor = "__ixor__",
+    Neg = "__neg__",
+    Pos = "__pos__",
+    Invert = "__invert__",
+    Abs = "__abs__",
+    Round = "__round__",
+    Int = "__int__",
+    Float = "__float__",
+    Index = "__index__",
+}
+
+#[allow(
+    clippy::as_conversions,
+    reason = "this is how an enum becomes a number"
+)]
+impl Special {
+    const fn index(self) -> usize {
+        self as usize
+    }
+
+    /// The name of the method. `Vm::new` interns these names first, so the symbols have
+    /// the same numbers.
+    pub const fn symbol(self) -> Symbol {
+        Symbol(self as u32)
+    }
+
+    fn from_symbol(name: Symbol) -> Option<Self> {
+        Self::ALL.get(usize::try_from(name.0).ok()?).copied()
+    }
+}
+
+/// An operator with two operands that has an in-place form.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Operator {
+    Add,
+    Sub,
+    Mul,
+    MatMul,
+    TrueDiv,
+    FloorDiv,
+    Mod,
+    Pow,
+    LShift,
+    RShift,
+    And,
+    Or,
+    Xor,
+}
+
+impl Operator {
+    /// The operator as `CPython` writes it in error messages.
+    pub const fn symbol(self) -> &'static str {
+        match self {
+            Self::Add => "+",
+            Self::Sub => "-",
+            Self::Mul => "*",
+            Self::MatMul => "@",
+            Self::TrueDiv => "/",
+            Self::FloorDiv => "//",
+            Self::Mod => "%",
+            Self::Pow => "** or pow()",
+            Self::LShift => "<<",
+            Self::RShift => ">>",
+            Self::And => "&",
+            Self::Or => "|",
+            Self::Xor => "^",
+        }
+    }
+
+    pub const fn in_place_symbol(self) -> &'static str {
+        match self {
+            Self::Add => "+=",
+            Self::Sub => "-=",
+            Self::Mul => "*=",
+            Self::MatMul => "@=",
+            Self::TrueDiv => "/=",
+            Self::FloorDiv => "//=",
+            Self::Mod => "%=",
+            Self::Pow => "**=",
+            Self::LShift => "<<=",
+            Self::RShift => ">>=",
+            Self::And => "&=",
+            Self::Or => "|=",
+            Self::Xor => "^=",
+        }
+    }
+
+    /// The method of the left operand, that of the right one, and that of the in-place
+    /// form.
+    pub const fn methods(self) -> (Special, Special, Special) {
+        match self {
+            Self::Add => (Special::Add, Special::RAdd, Special::IAdd),
+            Self::Sub => (Special::Sub, Special::RSub, Special::ISub),
+            Self::Mul => (Special::Mul, Special::RMul, Special::IMul),
+            Self::MatMul => (Special::MatMul, Special::RMatMul, Special::IMatMul),
+            Self::TrueDiv => (Special::TrueDiv, Special::RTrueDiv, Special::ITrueDiv),
+            Self::FloorDiv => (Special::FloorDiv, Special::RFloorDiv, Special::IFloorDiv),
+            Self::Mod => (Special::Mod, Special::RMod, Special::IMod),
+            Self::Pow => (Special::Pow, Special::RPow, Special::IPow),
+            Self::LShift => (Special::LShift, Special::RLShift, Special::ILShift),
+            Self::RShift => (Special::RShift, Special::RRShift, Special::IRShift),
+            Self::And => (Special::And, Special::RAnd, Special::IAnd),
+            Self::Or => (Special::Or, Special::ROr, Special::IOr),
+            Self::Xor => (Special::Xor, Special::RXor, Special::IXor),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Comparison {
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+}
+
+impl Comparison {
+    pub const fn symbol(self) -> &'static str {
+        match self {
+            Self::Eq => "==",
+            Self::Ne => "!=",
+            Self::Lt => "<",
+            Self::Le => "<=",
+            Self::Gt => ">",
+            Self::Ge => ">=",
+        }
+    }
+
+    pub const fn method(self) -> Special {
+        match self {
+            Self::Eq => Special::Eq,
+            Self::Ne => Special::Ne,
+            Self::Lt => Special::Lt,
+            Self::Le => Special::Le,
+            Self::Gt => Special::Gt,
+            Self::Ge => Special::Ge,
+        }
+    }
+
+    /// The comparison that gives the same answer with the operands swapped.
+    pub const fn reflected(self) -> Self {
+        match self {
+            Self::Eq => Self::Eq,
+            Self::Ne => Self::Ne,
+            Self::Lt => Self::Gt,
+            Self::Le => Self::Ge,
+            Self::Gt => Self::Lt,
+            Self::Ge => Self::Le,
+        }
+    }
+
+    /// The answer for two values with this order. A `NaN` has none.
+    pub fn accepts_partial(self, order: Option<std::cmp::Ordering>) -> bool {
+        order.map_or(self == Self::Ne, |order| self.accepts(order))
+    }
+
+    /// The answer for two values with this order.
+    pub const fn accepts(self, order: std::cmp::Ordering) -> bool {
+        match self {
+            Self::Eq => order.is_eq(),
+            Self::Ne => order.is_ne(),
+            Self::Lt => order.is_lt(),
+            Self::Le => order.is_le(),
+            Self::Gt => order.is_gt(),
+            Self::Ge => order.is_ge(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnaryOperator {
+    Neg,
+    Pos,
+    Invert,
+}
+
+impl UnaryOperator {
+    pub const fn symbol(self) -> &'static str {
+        match self {
+            Self::Neg => "-",
+            Self::Pos => "+",
+            Self::Invert => "~",
+        }
+    }
+
+    pub const fn method(self) -> Special {
+        match self {
+            Self::Neg => Special::Neg,
+            Self::Pos => Special::Pos,
+            Self::Invert => Special::Invert,
+        }
+    }
+}
+
+/// Describes a built-in type.
+///
+/// Write one as `TypeSpec { methods: &[...], ..TypeSpec::built_in(TypeId::LIST) }`.
+pub struct TypeSpec {
+    pub id: TypeId,
+    pub name: &'static str,
+    /// Only `object` has no base.
+    pub base: Option<TypeId>,
+    /// The first parameter of each is `self`. Special methods belong here too.
+    pub methods: &'static [NativeSpec],
+    pub static_methods: &'static [NativeSpec],
+    /// The first parameter of each is the class.
+    pub class_methods: &'static [NativeSpec],
+    pub properties: &'static [PropertySpec],
+    /// `__new__`. Its first parameter is the class to create, which can be a subclass.
+    /// Without it, programs cannot create such an object.
+    pub new: Option<NativeSpec>,
+    /// Whether a class can have this type as its base.
+    pub can_be_base: bool,
+    /// If this is `false`, `__hash__` is `None`.
+    pub hashable: bool,
+}
+
+impl TypeSpec {
+    /// A type without methods that programs cannot create.
+    #[allow(
+        clippy::indexing_slicing,
+        reason = "this runs in constants only, where a wrong index does not compile"
+    )]
+    pub const fn built_in(id: TypeId) -> Self {
+        Self {
+            id,
+            name: TypeId::BUILT_IN_NAMES[index_of(id)],
+            base: Some(TypeId::OBJECT),
+            methods: &[],
+            static_methods: &[],
+            class_methods: &[],
+            properties: &[],
+            new: None,
+            can_be_base: false,
+            hashable: true,
+        }
+    }
+}
+
+/// An attribute that Rust code computes, such as `(5).real`.
+pub struct PropertySpec {
+    pub name: &'static str,
+    /// Gets `self`.
+    pub get: NativeSpec,
+    /// Gets `self` and the new value.
+    pub set: Option<NativeSpec>,
+}
+
+impl PropertySpec {
+    pub const fn new(name: &'static str, get: NativeCode, set: Option<NativeCode>) -> Self {
+        Self {
+            name,
+            get: NativeSpec {
+                name,
+                parameters: Parameters::positional(&["self"]),
+                code: get,
+            },
+            set: match set {
+                Some(code) => Some(NativeSpec {
+                    name,
+                    parameters: Parameters::positional(&["self", "value"]),
+                    code,
+                }),
+                None => None,
+            },
+        }
+    }
+}
+
+/// Names with values, in the order in which they were added.
+pub struct NameTable(Table<Value>);
+
+impl NameTable {
+    pub const fn new() -> Self {
+        Self(Table::new())
+    }
+
+    /// Returns where a name is. Positions stay the same until a name is removed.
+    #[inline]
+    pub fn position(&self, name: Symbol) -> Option<usize> {
+        let (hash, key) = name_key(name);
+        // Every name has another hash, so the first candidate is the right one.
+        self.0
+            .candidate(hash, &mut Search::new())
+            .filter(|&(_, candidate)| candidate == key)
+            .map(|(index, _)| index)
+    }
+
+    #[inline]
+    pub fn get(&self, name: Symbol) -> Option<Value> {
+        let (_, _, value) = self.0.entry(self.position(name)?)?;
+        Some(value)
+    }
+
+    pub fn entry(&self, position: usize) -> Option<(Symbol, Value)> {
+        let (_, key, value) = self.0.entry(position)?;
+        let number = key.as_small_int().and_then(|key| u32::try_from(key).ok())?;
+        Some((Symbol(number), value))
+    }
+
+    /// Changes the value of a name or adds it at the end.
+    pub fn set(&mut self, name: Symbol, value: Value) -> Result<(), Raised> {
+        if let Some(position) = self.position(name) {
+            self.0.set(position, value);
+            return Ok(());
+        }
+        let (hash, key) = name_key(name);
+        let added = self.0.insert_new(hash, key, value);
+        added.map_err(|_| Raised::memory_error())
+    }
+
+    pub fn remove(&mut self, name: Symbol) -> Option<Value> {
+        let (_, value) = self.0.remove(self.position(name)?)?;
+        Some(value)
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = (Symbol, Value)> {
+        let mut from = 0;
+        std::iter::from_fn(move || {
+            let position = self.0.next_index(from)?;
+            from = position.saturating_add(1);
+            self.entry(position)
+        })
+    }
+}
+
+fn name_key(name: Symbol) -> (i64, Value) {
+    let number = i64::from(name.0);
+    // Every `u32` is a small integer.
+    (number, Value::small_int(number).unwrap_or(Value::UNSET))
+}
+
+/// What the engine knows about one type. A class of a program has one too.
+pub struct TypeObject {
+    pub name: String,
+    pub bases: Vec<TypeId>,
+    /// The classes in which attributes are searched, from the class itself to `object`.
+    pub mro: Vec<TypeId>,
+    pub subclasses: Vec<TypeId>,
+    /// Change them only with [`Vm::set_class_attribute`] and
+    /// [`Vm::remove_class_attribute`], or the special methods get out of date.
+    pub attributes: NameTable,
+    /// The built-in type that says which Rust type the instances have and which functions
+    /// know them. For a subclass of `list`, it is `list`.
+    pub layout: TypeId,
+    /// The shape of a new instance, or `None` if instances have no attributes.
+    pub root_shape: Option<ShapeId>,
+    /// Whether `__new__` is the one of `object`.
+    pub has_default_new: bool,
+    pub can_be_base: bool,
+    /// The type as a Python value.
+    pub value: Value,
+    specials: [Value; Special::COUNT],
+}
+
+impl TypeObject {
+    const fn new(name: String, bases: Vec<TypeId>, mro: Vec<TypeId>, layout: TypeId) -> Self {
+        Self {
+            name,
+            bases,
+            mro,
+            subclasses: Vec::new(),
+            attributes: NameTable::new(),
+            layout,
+            root_shape: None,
+            has_default_new: false,
+            can_be_base: true,
+            value: Value::UNSET,
+            specials: [Value::UNSET; Special::COUNT],
+        }
+    }
+
+    /// The special method that the type has or inherits, or [`Value::UNSET`].
+    #[inline]
+    pub fn special(&self, method: Special) -> Value {
+        self.specials
+            .get(method.index())
+            .copied()
+            .unwrap_or(Value::UNSET)
+    }
+}
+
+/// The types of one engine. A [`TypeId`] is an index into this table.
+pub struct TypeTable(Vec<TypeObject>);
+
+impl TypeTable {
+    /// Creates a table with the built-in types, but without their methods.
+    pub fn new() -> Self {
+        let mut types = Self(Vec::with_capacity(TypeId::BUILT_IN_COUNT));
+        for spec in BUILT_IN_TYPES {
+            types.add_built_in(spec);
+        }
+        types
+    }
+
+    fn add_built_in(&mut self, spec: &TypeSpec) {
+        let mut mro = vec![spec.id];
+        if let Some(base) = spec.base {
+            let inherited = self.built_in_mro(base);
+            mro.extend(inherited);
+        }
+        let bases = spec.base.into_iter().collect();
+        let object = TypeObject::new(spec.name.to_owned(), bases, mro, spec.id);
+        self.0.push(TypeObject {
+            can_be_base: spec.can_be_base,
+            ..object
+        });
+    }
+
+    /// A base can come later in the table, so this looks at the descriptions.
+    fn built_in_mro(&self, id: TypeId) -> Vec<TypeId> {
+        let known = self.0.get(index_of(id));
+        if let Some(object) = known {
+            return object.mro.clone();
+        }
+        let specs = BUILT_IN_TYPES.iter();
+        std::iter::successors(Some(id), |&id| {
+            let spec = specs.clone().find(|spec| spec.id == id);
+            spec.and_then(|spec| spec.base)
+        })
+        .collect()
+    }
+
+    /// Returns a type without a name or methods if `id` is not from this table.
+    #[inline]
+    pub fn get(&self, id: TypeId) -> &TypeObject {
+        const UNKNOWN: &TypeObject =
+            &TypeObject::new(String::new(), Vec::new(), Vec::new(), TypeId::UNSET);
+        self.0.get(index_of(id)).unwrap_or(UNKNOWN)
+    }
+
+    fn get_mut(&mut self, id: TypeId) -> Option<&mut TypeObject> {
+        self.0.get_mut(index_of(id))
+    }
+
+    /// Returns an attribute that the type has or inherits, without binding it.
+    pub fn lookup(&self, id: TypeId, name: Symbol) -> Option<Value> {
+        let mut classes = self.get(id).mro.iter();
+        classes.find_map(|&class| self.get(class).attributes.get(name))
+    }
+
+    /// Every value that belongs to a type. They are roots, because types live as long as
+    /// the engine.
+    pub fn values(&self) -> impl Iterator<Item = Value> {
+        self.0.iter().flat_map(|object| {
+            // The special methods are attributes of the type or of a base.
+            let attributes = object.attributes.iter().map(|(_, value)| value);
+            attributes.chain([object.value])
+        })
+    }
+}
+
+/// A class that [`Vm::add_class`] creates.
+pub struct NewClass {
+    pub name: String,
+    pub bases: Vec<TypeId>,
+    /// The method resolution order without the class itself, which has no id yet.
+    pub mro: Vec<TypeId>,
+    pub metaclass: TypeId,
+    pub attributes: NameTable,
+}
+
+/// Creating and changing types.
+impl Vm {
+    /// Gives the built-in types their methods and their names in Python.
+    pub fn set_up_types(&mut self) -> Result<(), Raised> {
+        for spec in BUILT_IN_TYPES {
+            self.fill_type(spec)?;
+        }
+        // A type can come before its base, so this needs all of them.
+        for spec in BUILT_IN_TYPES {
+            self.link_type(spec);
+        }
+        for &id in NAMED_TYPES {
+            let object = self.types.get(id);
+            let value = object.value;
+            let name = object.name.clone();
+            let name = self.intern(&name);
+            self.interpreter.set_built_in(name, value)?;
+        }
+        Ok(())
+    }
+
+    /// Adds a type that is not in [`BUILT_IN_TYPES`]. Its number must be the next one.
+    #[cfg(test)]
+    pub fn add_test_type(&mut self, spec: &'static TypeSpec) {
+        assert_eq!(index_of(spec.id), self.types.0.len());
+        self.types.add_built_in(spec);
+        self.fill_type(spec).unwrap();
+        self.link_type(spec);
+        let object = self.types.get(spec.id);
+        // The functions in the files of the types do not know this one.
+        let (value, layout) = (object.value, TypeId::OBJECT);
+        self.types.get_mut(spec.id).unwrap().layout = layout;
+        let name = self.intern(spec.name);
+        self.interpreter.set_built_in(name, value).unwrap();
+    }
+
+    /// Creates the Python object of a built-in type and its attributes.
+    fn fill_type(&mut self, spec: &'static TypeSpec) -> Result<(), Raised> {
+        let id = spec.id;
+        let mut attributes = NameTable::new();
+        for method in spec.methods {
+            let function = NativeFunction {
+                function: method,
+                kind: NativeKind::Method(id),
+            };
+            let value = self
+                .heap
+                .alloc_with_type(function, TypeId::METHOD_DESCRIPTOR);
+            attributes.set(self.intern(method.name), value)?;
+        }
+        let functions = [
+            (spec.static_methods, NativeKind::StaticMethod),
+            (spec.class_methods, NativeKind::ClassMethod(id)),
+            (spec.new.as_slice(), NativeKind::StaticMethod),
+        ];
+        for (specs, kind) in functions {
+            for function in specs {
+                let value = self.heap.alloc(NativeFunction { function, kind });
+                attributes.set(self.intern(function.name), value)?;
+            }
+        }
+        for property in spec.properties {
+            let getter = NativeFunction {
+                function: &property.get,
+                kind: NativeKind::Method(id),
+            };
+            let getter = self.heap.alloc(getter);
+            let setter = property.set.as_ref().map_or(Value::UNSET, |function| {
+                let kind = NativeKind::Method(id);
+                self.heap.alloc(NativeFunction { function, kind })
+            });
+            let value = self.heap.alloc(Property {
+                getter,
+                setter,
+                deleter: Value::UNSET,
+                doc: Value::UNSET,
+            });
+            attributes.set(self.intern(property.name), value)?;
+        }
+        if !spec.hashable {
+            attributes.set(Special::Hash.symbol(), Value::NONE)?;
+        }
+        let value = self.heap.alloc(Type { id });
+        if let Some(object) = self.types.get_mut(id) {
+            object.value = value;
+            object.attributes = attributes;
+        }
+        Ok(())
+    }
+
+    fn link_type(&mut self, spec: &TypeSpec) {
+        if let Some(base) = spec.base.and_then(|base| self.types.get_mut(base)) {
+            base.subclasses.push(spec.id);
+        }
+        self.find_specials(spec.id);
+    }
+
+    /// Creates a class. `class.rs` computes the order of its bases.
+    pub fn add_class(&mut self, class: NewClass) -> Result<TypeId, Raised> {
+        let id = TypeId::from_index(self.types.0.len())?;
+        let mut layouts = class.mro.iter().map(|&base| self.types.get(base).layout);
+        let layout = layouts
+            .find(|&layout| layout != TypeId::OBJECT)
+            .unwrap_or(TypeId::OBJECT);
+        let value = self.alloc_as(Type { id }, class.metaclass);
+        for &base in &class.bases {
+            if let Some(base) = self.types.get_mut(base) {
+                base.subclasses.push(id);
+            }
+        }
+        let mut mro = class.mro;
+        mro.insert(0, id);
+        let object = TypeObject::new(class.name, class.bases, mro, layout);
+        self.types.0.push(TypeObject {
+            attributes: class.attributes,
+            root_shape: Some(self.shapes.add_root()),
+            value,
+            ..object
+        });
+        self.find_specials(id);
+        Ok(id)
+    }
+
+    /// Changes or adds an attribute of a class, also for all its subclasses.
+    pub fn set_class_attribute(
+        &mut self,
+        id: TypeId,
+        name: Symbol,
+        value: Value,
+    ) -> Result<(), Raised> {
+        if let Some(object) = self.types.get_mut(id) {
+            object.attributes.set(name, value)?;
+        }
+        self.update_special(id, name);
+        Ok(())
+    }
+
+    /// Removes an attribute of a class, or returns `None` if the class itself does not
+    /// have it.
+    pub fn remove_class_attribute(&mut self, id: TypeId, name: Symbol) -> Option<Value> {
+        let removed = self.types.get_mut(id)?.attributes.remove(name)?;
+        self.update_special(id, name);
+        Some(removed)
+    }
+
+    /// Fills the table of a new type.
+    fn find_specials(&mut self, id: TypeId) {
+        let object = self.types.get(id);
+        let mut specials = [Value::UNSET; Special::COUNT];
+        // The classes in front of the list win, so they come last.
+        for &class in object.mro.iter().rev() {
+            for (name, value) in self.types.get(class).attributes.iter() {
+                let special = Special::from_symbol(name);
+                if let Some(entry) = special.and_then(|name| specials.get_mut(name.index())) {
+                    *entry = value;
+                }
+            }
+        }
+        if let Some(object) = self.types.get_mut(id) {
+            object.specials = specials;
+        }
+        // This one has an additional rule.
+        self.find_special(id, Special::New);
+    }
+
+    /// Looks up a special method again. Returns whether it has changed.
+    fn find_special(&mut self, id: TypeId, special: Special) -> bool {
+        let value = self.types.lookup(id, special.symbol());
+        let mut value = value.unwrap_or(Value::UNSET);
+        let default_new = self.types.lookup(TypeId::OBJECT, Special::New.symbol());
+        let is_default_new = special == Special::New && Some(value) == default_new;
+        if is_default_new && is_built_in(id) && id != TypeId::OBJECT {
+            // `object.__new__` cannot create an object with the parts of this type.
+            value = Value::UNSET;
+        }
+        let Some(object) = self.types.get_mut(id) else {
+            return false;
+        };
+        let Some(entry) = object.specials.get_mut(special.index()) else {
+            return false;
+        };
+        let has_changed = *entry != value;
+        *entry = value;
+        if special == Special::New {
+            object.has_default_new = is_default_new && value != Value::UNSET;
+        }
+        has_changed
+    }
+
+    /// Updates the tables of a class and of its subclasses.
+    fn update_special(&mut self, id: TypeId, name: Symbol) {
+        let Some(special) = Special::from_symbol(name) else {
+            return;
+        };
+        let mut classes = vec![id];
+        while let Some(id) = classes.pop() {
+            // If nothing changed here, nothing changes below, because a subclass searches
+            // the same classes in the same order.
+            if self.find_special(id, special) {
+                classes.extend(&self.types.get(id).subclasses);
+            }
+        }
+    }
+
+    /// The built-in type whose functions know the value, see [`TypeObject::layout`].
+    #[inline]
+    pub fn layout_of(&self, value: Value) -> TypeId {
+        let id = self.type_of(value);
+        if is_built_in(id) {
+            return id;
+        }
+        self.type_object(id).layout
+    }
+}
+
+/// Whether this is an exact built-in type. Programs cannot change these.
+#[inline]
+pub const fn is_built_in(id: TypeId) -> bool {
+    index_of(id) < TypeId::BUILT_IN_COUNT
+}
+
+/// The position of a type in the table.
+#[allow(clippy::as_conversions, reason = "a `const fn` cannot call `from`")]
+const fn index_of(id: TypeId) -> usize {
+    id.0 as usize
+}
+
+/// In the order of their ids.
+static BUILT_IN_TYPES: &[&TypeSpec] = &[
+    &none::UNSET,
+    &none::TYPE,
+    &bool::TYPE,
+    &int::TYPE,
+    &str::TYPE,
+    &function::TYPE,
+    &function::BUILT_IN_FUNCTION,
+    &none::ELLIPSIS,
+    &none::NOT_IMPLEMENTED,
+    &class::OBJECT,
+    &class::TYPE,
+    &float::TYPE,
+    &bytes::TYPE,
+    &list::TYPE,
+    &tuple::TYPE,
+    &range::TYPE,
+    &slice::TYPE,
+    &dict::TYPE,
+    &set::TYPE,
+    &set::FROZEN_SET,
+    &dict::KEYS,
+    &dict::VALUES,
+    &dict::ITEMS,
+    &iterators::LIST_ITERATOR,
+    &iterators::LIST_REVERSE_ITERATOR,
+    &iterators::TUPLE_ITERATOR,
+    &iterators::RANGE_ITERATOR,
+    &iterators::LONG_RANGE_ITERATOR,
+    &iterators::STR_ITERATOR,
+    &iterators::BYTES_ITERATOR,
+    &iterators::DICT_KEY_ITERATOR,
+    &iterators::DICT_VALUE_ITERATOR,
+    &iterators::DICT_ITEM_ITERATOR,
+    &iterators::DICT_REVERSE_KEY_ITERATOR,
+    &iterators::DICT_REVERSE_VALUE_ITERATOR,
+    &iterators::DICT_REVERSE_ITEM_ITERATOR,
+    &iterators::SET_ITERATOR,
+    &iterators::SEQUENCE_ITERATOR,
+    &iterators::CALLABLE_ITERATOR,
+    &iterators::REVERSED,
+    &iterators::ENUMERATE,
+    &iterators::ZIP,
+    &iterators::MAP,
+    &iterators::FILTER,
+    &function::CELL,
+    &function::BOUND_METHOD,
+    &function::METHOD_DESCRIPTOR,
+    &class::PROPERTY,
+    &class::CLASS_METHOD,
+    &class::STATIC_METHOD,
+    &class::SUPER,
+    &class::MAPPING_PROXY,
+];
+
+const _: () = assert!(BUILT_IN_TYPES.len() == TypeId::BUILT_IN_COUNT);
+
+/// The types that have a name in every program.
+const NAMED_TYPES: &[TypeId] = &[
+    TypeId::BOOL,
+    TypeId::INT,
+    TypeId::STR,
+    TypeId::OBJECT,
+    TypeId::TYPE,
+    TypeId::FLOAT,
+    TypeId::BYTES,
+    TypeId::LIST,
+    TypeId::TUPLE,
+    TypeId::RANGE,
+    TypeId::SLICE,
+    TypeId::DICT,
+    TypeId::SET,
+    TypeId::FROZEN_SET,
+    TypeId::REVERSED,
+    TypeId::ENUMERATE,
+    TypeId::ZIP,
+    TypeId::MAP,
+    TypeId::FILTER,
+    TypeId::PROPERTY,
+    TypeId::CLASS_METHOD,
+    TypeId::STATIC_METHOD,
+    TypeId::SUPER,
+];

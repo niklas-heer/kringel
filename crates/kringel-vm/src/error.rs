@@ -163,18 +163,108 @@ impl fmt::Display for TraceEntry {
     }
 }
 
-/// A Python exception on its way to the code that handles it.
+/// Why Rust code ends early. It passes through built-in code like any error.
+///
+/// Built-in code creates errors with the functions below and asks with [`Raised::is`].
+/// It does not need to look inside.
+//
+// The box makes a `Result<Value, Raised>` fit into two processor registers.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Raised {
-    pub kind: ErrorKind,
-    pub message: String,
+pub enum Raised {
+    /// A Python exception on its way to the code that handles it. The traceback has
+    /// only the functions that the exception has left already.
+    Error(Box<PythonError>),
+    /// Somebody wants to stop the program. Never treat this like an exception that the
+    /// program can handle.
+    Stopped,
 }
 
 impl Raised {
-    pub fn new(kind: ErrorKind, message: impl Into<String>) -> Self {
-        Self {
+    #[cold]
+    #[inline(never)]
+    fn error(kind: ErrorKind, message: String) -> Self {
+        Self::Error(Box::new(PythonError {
             kind,
-            message: message.into(),
+            message,
+            traceback: Vec::new(),
+        }))
+    }
+
+    #[cold]
+    pub fn new(kind: ErrorKind, message: impl Into<String>) -> Self {
+        Self::error(kind, message.into())
+    }
+
+    #[cold]
+    pub fn type_error(message: impl Into<String>) -> Self {
+        Self::new(ErrorKind::TypeError, message)
+    }
+
+    #[cold]
+    pub fn value_error(message: impl Into<String>) -> Self {
+        Self::new(ErrorKind::ValueError, message)
+    }
+
+    #[cold]
+    pub fn attribute_error(message: impl Into<String>) -> Self {
+        Self::new(ErrorKind::AttributeError, message)
+    }
+
+    /// `CPython` gives this error no message either.
+    #[cold]
+    pub fn memory_error() -> Self {
+        Self::new(ErrorKind::MemoryError, "")
+    }
+
+    #[cold]
+    pub fn recursion_error() -> Self {
+        Self::new(
+            ErrorKind::RecursionError,
+            "maximum recursion depth exceeded",
+        )
+    }
+
+    /// The error for something that Python has and Kringel does not have yet.
+    #[cold]
+    pub fn not_supported(feature: &str) -> Self {
+        Self::new(
+            ErrorKind::NotImplementedError,
+            format!("{feature} is not supported yet"),
+        )
+    }
+
+    /// The error for a register that was never set. The compiler never creates a program
+    /// that leads to it, but a damaged file can.
+    #[cold]
+    pub fn unset() -> Self {
+        Self::type_error("a value of type 'unset' cannot be used")
+    }
+
+    /// Whether this is an exception of exactly this kind. A request to stop is none, so
+    /// code that handles only what it asked for never swallows one.
+    pub fn is(&self, kind: ErrorKind) -> bool {
+        matches!(self, Self::Error(error) if error.kind == kind)
+    }
+}
+
+impl From<Raised> for RunError {
+    fn from(raised: Raised) -> Self {
+        match raised {
+            Raised::Error(error) => Self::Python(*error),
+            Raised::Stopped => Self::Stopped,
+        }
+    }
+}
+
+/// Lets tests read `kind` and `message` directly.
+#[cfg(test)]
+impl std::ops::Deref for Raised {
+    type Target = PythonError;
+
+    fn deref(&self) -> &PythonError {
+        match self {
+            Self::Error(error) => error,
+            Self::Stopped => panic!("a request to stop is no exception"),
         }
     }
 }
