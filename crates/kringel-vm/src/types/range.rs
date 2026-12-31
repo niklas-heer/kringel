@@ -2,10 +2,12 @@
 
 use crate::error::{ErrorKind, Raised};
 use crate::heap::{IteratorState, Range, TypeId};
-use crate::native::{NativeSpec, Parameters};
+use crate::native::{Args, NativeSpec, Parameters};
 use crate::types::int::{self, IntRef};
 use crate::types::str::{TextBuilder, repr_with};
-use crate::types::{Comparison, Operator, TypeSpec, UnaryOperator, iterators, methods, slice};
+use crate::types::{
+    Comparison, Operator, PropertySpec, TypeSpec, UnaryOperator, iterators, list, methods, slice,
+};
 use crate::value::{MaybeBool, Value};
 use crate::vm::Vm;
 
@@ -20,6 +22,34 @@ pub static TYPE: TypeSpec = TypeSpec {
         &methods::HASH,
         &methods::EQ,
         &methods::NE,
+        &NativeSpec::new(
+            "count",
+            Parameters::positional(&["self", "value"]),
+            count_item,
+        ),
+        &NativeSpec::new(
+            "index",
+            Parameters::positional(&["self", "value"]),
+            index_of,
+        ),
+        &NativeSpec::new("__reversed__", Parameters::SELF, reversed),
+    ],
+    properties: &[
+        PropertySpec::new(
+            "start",
+            |vm, args| part(vm, args, |range| range.start),
+            Some(slice::read_only),
+        ),
+        PropertySpec::new(
+            "stop",
+            |vm, args| part(vm, args, |range| range.stop),
+            Some(slice::read_only),
+        ),
+        PropertySpec::new(
+            "step",
+            |vm, args| part(vm, args, |range| range.step),
+            Some(slice::read_only),
+        ),
     ],
     new: Some(NativeSpec::new(
         "__new__",
@@ -39,7 +69,6 @@ pub static TYPE: TypeSpec = TypeSpec {
             new(vm, first, stop, step)
         },
     )),
-    missing: "__reversed__ count index start step stop",
     ..TypeSpec::built_in(TypeId::RANGE)
 };
 
@@ -59,6 +88,10 @@ fn new(vm: &mut Vm, start: Value, stop: Value, step: Value) -> Result<Value, Rai
         step,
         length,
     }))
+}
+
+fn part(vm: &Vm, args: Args, read: fn(&Range) -> Value) -> Result<Value, Raised> {
+    vm.object::<Range>(args.receiver(vm)).map(read)
 }
 
 /// The number of items.
@@ -124,26 +157,48 @@ pub fn len(vm: &mut Vm, value: Value) -> Result<usize, Raised> {
         _ => None,
     };
     let length = length.and_then(|length| usize::try_from(length).ok());
-    length.ok_or_else(|| {
-        Raised::new(
-            ErrorKind::OverflowError,
-            "Python int too large to convert to C ssize_t",
-        )
-    })
+    length.ok_or_else(|| Raised::new(ErrorKind::OverflowError, list::TOO_LARGE))
 }
 
-/// Ranges have no order.
+/// Ranges with the same items are equal. They have no order.
 pub fn compare(
     vm: &mut Vm,
     op: Comparison,
     left: Value,
     right: Value,
 ) -> Result<MaybeBool, Raised> {
-    let is_range = |value| vm.heap.get::<Range>(value).is_some();
-    if !is_range(left) || !is_range(right) || !matches!(op, Comparison::Eq | Comparison::Ne) {
+    let (Some(left), Some(right)) = (vm.heap.get::<Range>(left), vm.heap.get::<Range>(right))
+    else {
         return Ok(MaybeBool::NONE);
+    };
+    let is_asked_for_equal = match op {
+        Comparison::Eq => true,
+        Comparison::Ne => false,
+        _ => return Ok(MaybeBool::NONE),
+    };
+    let (left, right) = (essence(left), essence(right));
+    let mut are_equal = true;
+    for (left, right) in left.into_iter().zip(right) {
+        // These are exact integers or `None`, so no other code runs.
+        are_equal = are_equal && vm.equal(left, right)?;
     }
-    Err(Raised::not_supported("comparing a 'range'"))
+    Ok(MaybeBool::some(are_equal == is_asked_for_equal))
+}
+
+/// The length, the start and the step. The last two are `None` if they do not matter for
+/// the items. Equal ranges have equal parts here.
+fn essence(range: &Range) -> [Value; 3] {
+    let &Range {
+        start,
+        step,
+        length,
+        ..
+    } = range;
+    match length {
+        ZERO => [length, Value::NONE, Value::NONE],
+        ONE => [length, start, Value::NONE],
+        _ => [length, start, step],
+    }
 }
 
 pub fn iter(vm: &mut Vm, range: Value) -> Result<Value, Raised> {
@@ -170,8 +225,45 @@ pub fn iter(vm: &mut Vm, range: Value) -> Result<Value, Raised> {
     Ok(vm.heap.alloc_iterator(state))
 }
 
-pub fn hash(_vm: &mut Vm, _range: Value) -> Result<i64, Raised> {
-    Err(Raised::not_supported("the hash of a 'range'"))
+/// `range.__reversed__`
+fn reversed(vm: &mut Vm, args: Args) -> Result<Value, Raised> {
+    let &Range {
+        start,
+        stop,
+        step,
+        length,
+    } = vm.object(args.receiver(vm))?;
+    let numbers = (
+        small(vm, start),
+        small(vm, stop),
+        small(vm, step).and_then(i64::checked_neg),
+        small(vm, length),
+    );
+    if let (Some(start), Some(_), Some(step), Some(length)) = numbers {
+        // Without items, this can be outside of 64 bits. Nobody reads it then.
+        let distance = length.wrapping_sub(1).wrapping_mul(step);
+        let state = IteratorState::Range {
+            next: start.wrapping_sub(distance),
+            step,
+            remaining: length.unsigned_abs(),
+        };
+        return Ok(vm.heap.alloc_iterator(state));
+    }
+    // All of these are integers, so no other code runs.
+    let last = vm.binary(Operator::Sub, length, ONE)?;
+    let distance = vm.binary(Operator::Mul, last, step)?;
+    let state = IteratorState::LongRange {
+        next: vm.binary(Operator::Add, start, distance)?,
+        step: vm.unary(UnaryOperator::Neg, step)?,
+        remaining: length,
+    };
+    Ok(vm.heap.alloc_iterator(state))
+}
+
+pub fn hash(vm: &mut Vm, range: Value) -> Result<i64, Raised> {
+    let essence = essence(vm.object(range)?);
+    let tuple = vm.heap.alloc_tuple(&essence)?;
+    vm.hash(tuple)
 }
 
 pub fn repr(vm: &mut Vm, value: Value) -> Result<Value, Raised> {
@@ -193,11 +285,21 @@ pub fn write_repr(vm: &mut Vm, text: &mut TextBuilder, range: Value) -> Result<(
     text.push(vm, ")")
 }
 
-/// Computes the answer for an integer. Any other object is compared with each item.
+/// Whether [`position`] can compute the answer. Any other object is compared with each
+/// item, also an instance of a subclass of `int`.
+fn is_exact(vm: &Vm, item: Value) -> bool {
+    matches!(vm.type_of(item), TypeId::INT | TypeId::BOOL)
+}
+
 pub fn contains(vm: &mut Vm, range: Value, item: Value) -> Result<bool, Raised> {
-    if !matches!(vm.type_of(item), TypeId::INT | TypeId::BOOL) {
+    if !is_exact(vm, item) {
         return vm.contains_by_iteration(range, item);
     }
+    Ok(position(vm, range, item)?.is_some())
+}
+
+/// The position of an integer in a range.
+fn position(vm: &mut Vm, range: Value, item: Value) -> Result<Option<Value>, Raised> {
     let &Range {
         start, step, stop, ..
     } = vm.object(range)?;
@@ -208,14 +310,78 @@ pub fn contains(vm: &mut Vm, range: Value, item: Value) -> Result<bool, Raised> 
         !vm.less(item, start)? && vm.less(item, stop)?
     };
     if !is_inside {
-        return Ok(false);
+        return Ok(None);
     }
     let distance = vm.binary(Operator::Sub, item, start)?;
     let rest = vm.binary(Operator::Mod, distance, step)?;
-    Ok(!int::is_nonzero(vm, rest))
+    if int::is_nonzero(vm, rest) {
+        return Ok(None);
+    }
+    vm.binary(Operator::FloorDiv, distance, step).map(Some)
+}
+
+/// `range.count`
+fn count_item(vm: &mut Vm, args: Args) -> Result<Value, Raised> {
+    let (range, item) = (args.receiver(vm), args.required(vm, 1));
+    if is_exact(vm, item) {
+        let position = position(vm, range, item)?;
+        return Ok(vm.int(i64::from(position.is_some())));
+    }
+    let mut count = 0_i64;
+    search(vm, range, item, |_| {
+        count = count.saturating_add(1);
+        true
+    })?;
+    Ok(vm.int(count))
+}
+
+/// `range.index`
+fn index_of(vm: &mut Vm, args: Args) -> Result<Value, Raised> {
+    let (range, item) = (args.receiver(vm), args.required(vm, 1));
+    if is_exact(vm, item) {
+        if let Some(position) = position(vm, range, item)? {
+            return Ok(position);
+        }
+        return Err(list::not_found(vm, item, "range"));
+    }
+    let mut position = None;
+    search(vm, range, item, |index| {
+        position = Some(index);
+        false
+    })?;
+    let position = position.map(|index| vm.int(index));
+    position.ok_or_else(|| Raised::value_error("sequence.index(x): x not in sequence"))
+}
+
+/// Compares each number with an object, and calls `found` with the positions of the equal
+/// ones until it returns `false`. A collection can happen inside.
+fn search(
+    vm: &mut Vm,
+    range: Value,
+    item: Value,
+    mut found: impl FnMut(i64) -> bool,
+) -> Result<(), Raised> {
+    let iterator = iter(vm, range)?;
+    vm.with_roots(&[iterator, item], |vm| {
+        let mut index = 0_i64;
+        loop {
+            vm.check_stop()?;
+            vm.maybe_collect();
+            let Some(number) = vm.next(iterator)? else {
+                return Ok(());
+            };
+            if vm.equal(number, item)? && !found(index) {
+                return Ok(());
+            }
+            index = index.saturating_add(1);
+        }
+    })
 }
 
 pub fn get_item(vm: &mut Vm, range: Value, key: Value) -> Result<Value, Raised> {
+    if slice::is_slice(vm, key) {
+        return get_slice(vm, range, key);
+    }
     if !slice::is_index(vm, key) {
         return Err(slice::wrong_key(vm, key, "range"));
     }
@@ -237,6 +403,26 @@ pub fn get_item(vm: &mut Vm, range: Value, key: Value) -> Result<Value, Raised> 
     }
     let distance = vm.binary(Operator::Mul, index, step)?;
     vm.binary(Operator::Add, start, distance)
+}
+
+/// `range[start:stop:step]` is a range again.
+#[allow(clippy::similar_names, reason = "these are the names in Python")]
+fn get_slice(vm: &mut Vm, range: Value, key: Value) -> Result<Value, Raised> {
+    let length = vm.object::<Range>(range)?.length;
+    let [start, stop, step] = slice::long_indices(vm, key, length)?;
+    let &Range {
+        start: first,
+        step: width,
+        ..
+    } = vm.object(range)?;
+    // All of these are integers, so no other code runs.
+    let number = |vm: &mut Vm, index| {
+        let distance = vm.binary(Operator::Mul, index, width)?;
+        vm.binary(Operator::Add, first, distance)
+    };
+    let (start, stop) = (number(vm, start)?, number(vm, stop)?);
+    let step = vm.binary(Operator::Mul, step, width)?;
+    new(vm, start, stop, step)
 }
 
 /// The next number of an iterator over a range, or `None` at the end.
