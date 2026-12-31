@@ -169,7 +169,7 @@ All instructions of version 1 stay. In the new ones, `r` means register and `n` 
 
 | Op | Meaning | Check |
 |---|---|---|
-| `LoadSpecial a, value` | also 3 for `Ellipsis`, 4 for `NotImplemented` | `value <= 4` |
+| `LoadSpecial a, value` | also 3 for `Ellipsis`, 4 for `NotImplemented` | `0 <= value <= 4` |
 | `DeleteGlobal value`, `DeleteLocal a` | raise if it is unset, then unset it | `a < locals` |
 | `MakeCell a, b` | `r[a] =` a new cell. It is empty for `b = 0` and holds the old `r[a]` for `b = 1`. | `b <= 1` |
 | `LoadCell a, b`, `StoreCell a, b`, `DeleteCell a` | `r[a] = cell(r[b])`, `cell(r[a]) = r[b]`, unset `cell(r[a])` | |
@@ -192,9 +192,9 @@ All instructions of version 1 stay. In the new ones, `r` means register and `n` 
 | `GetItem a, b, c`, `SetItem a, b, c`, `DeleteItem a, b` | `r[a] = r[b][r[c]]`, `r[a][r[b]] = r[c]`, `del r[a][r[b]]` | |
 | `GetAttr a, b, site`, `SetAttr a, b, site` | `r[a] = r[b].n`, `r[a].n = r[b]` | `site < sites` |
 | `DeleteAttr a, value` | `del r[a].n` with `names[value]` | name in range |
-| `LoadMethod a, b, site` | `r[a]`, `r[a+1]` = the function and `r[b]`, or the attribute and unset | `a + 1 < registers` |
+| `LoadMethod a, b, site` | `r[a]`, `r[a+1]` = the function and `r[b]`, or the attribute and unset | `a + 1 < registers`, `site < sites` |
 | `CallMethod a, b, c` | calls what `LoadMethod` stored at `b`, with `c` arguments from `r[b+2]` on | `b + 1 + c < registers` |
-| `CallKeywords a, b, c` | like `Call`, but the last arguments have names | `KeywordNames` follows |
+| `CallKeywords a, b, c` | like `Call`, but the last arguments have names | `KeywordNames` follows, `b + c < registers` |
 | `KeywordNames value` | belongs to the `CallKeywords` before it | a constant tuple of strings, not longer than that `c`. Its `a` is 0. No jump lands on it. |
 | `CallSpread a, b, c` | calls `r[b]` with the tuple `r[b+1]`, and with the dictionary `r[b+2]` if `c = 1` | `c <= 1`, `b + 1 + c < registers` |
 | `SetDefaults SetKeywordDefaults SetAnnotations a, b` | adds a tuple or dictionary to the function `r[a]` | |
@@ -202,7 +202,7 @@ All instructions of version 1 stay. In the new ones, `r` means register and `n` 
 | `MakeClass a, b, c` | `r[b]` is the body function, then name and tuple of bases, then a dictionary of keywords if `c = 1` | `c <= 1`, `b + 2 + c < registers` |
 | `LoadNamespace a, value`, `StoreNamespace a, value`, `DeleteNamespace value` | names in a class body. The mapping is `r[0]`. `LoadNamespace` leaves `r[a]` unset if the name is missing. | only in functions with exactly one positional parameter |
 | `JumpIfSet a, value` | jumps unless `r[a]` is unset | |
-| `RaiseAssertion a, b` | `r[a]` is the message if `b = 1` | `b <= 1` |
+| `RaiseAssertion a, b` | `r[a]` is the message if `b = 1` | `b <= 1`, `a < registers` if `b = 1` |
 
 More rules for the verifier: a range is checked even if its count is 0. `positional_only <= positional`. All parameters fit into `locals`, and `locals.len() <= first_free`. `first_free + free.len() <= registers`. The module body has no parameters and no free names. `sites` and all names are in range. What a register holds at runtime, such as a cell or a namespace, is not checked here. The engine checks it.
 
@@ -235,6 +235,7 @@ impl Heap {
     pub fn alloc<T: HeapType>(&mut self, object: T) -> Value;
     pub fn alloc_subclass<T: HeapType>(&mut self, object: T, type_id: TypeId, root_shape: ShapeId) -> Value;
     pub fn alloc_str(&mut self, text: &str) -> Result<Value, Raised>;
+    pub fn alloc_str_subclass(&mut self, text: &str, type_id: TypeId, root_shape: ShapeId) -> Result<Value, Raised>;
     pub fn alloc_str_joined(&mut self, parts: &[&str]) -> Result<Value, Raised>;
     pub fn get<T: HeapType>(&self, value: Value) -> Option<&T>;           // also finds instances of subclasses
     pub fn get_mut<T: HeapType>(&mut self, value: Value) -> Option<&mut T>;
@@ -254,7 +255,8 @@ pub struct ShapeId(pub u32);     // below 256: an exact built-in type. u32::MAX:
 - `objects.rs` defines all heap types that this step needs, with their final fields, so that later tasks do not change each other's data. `heap_type!` traces every field and adds up `owned_bytes`. Later files need no `unsafe`.
 - An instance of a subclass of a built-in type holds the same data at the same place, then `Attributes`. A flag in the header says that they are there.
 - A plain instance is one allocation of 64 bytes with four attributes.
-- A string is one allocation: header, length in bytes, length in characters, hash, text.
+- A string is one allocation: header, length in bytes, length in characters, hash, text. In a subclass of `str`, `Attributes` follow the text at the next multiple of 8.
+- `Kind::Float` exists only for subclasses of `float`. An instance of a subclass of `int` uses `Kind::BigInt` even for a small number, because it needs a type and attributes.
 - A cache or `get` compares one byte, the kind. It needs no `any::TypeId`.
 - Floats use the range that `value.rs` reserves. All NaNs become one bit pattern first, also when a constant is loaded, so no float looks like another kind of value.
 
@@ -447,7 +449,9 @@ impl Vm {
     pub fn fold(&mut self, iterable: Value, state: Value,
                 step: fn(&mut Vm, Value, Value) -> Result<ControlFlow<Value, Value>, Raised>) -> Result<Value, Raised>;
     pub fn root(&mut self, value: Value) -> usize;              // roots.truncate(old length) ends it
-    pub fn check_stack(&self) -> Result<(), Raised>;            // RecursionError if the Rust stack is nearly used up
+    pub fn maybe_collect(&mut self);                            // for long loops whose values are all roots
+    pub fn with_stack<R>(&mut self, body: impl FnOnce(&mut Vm) -> Result<R, Raised>) -> Result<R, Raised>;
+                                                                // RecursionError if the Rust stack is nearly used up
     pub fn check_stop(&self) -> Result<(), Raised>;             // for long loops in built-in code
     pub fn reserve(&self, bytes: usize) -> Result<(), Raised>;  // MemoryError above 4 GiB
     pub fn intern(&mut self, name: &str) -> Symbol;
@@ -463,7 +467,7 @@ impl Vm {
 // protocol.rs, all as methods of Vm
 fn truth(value) -> Result<bool>;           fn len(value) -> Result<usize>;
 fn iter(value) -> Result<Value>;           fn next(iterator) -> Result<Option<Value>>;
-fn equal(a, b) -> Result<bool>;            fn less(a, b) -> Result<bool>;        // equal: true for identical values
+fn equal(a, b) -> Result<bool>;            fn less(a, b) -> Result<bool>;        // equal: as inside collections
 fn hash(value) -> Result<i64>;             fn contains(container, item) -> Result<bool>;
 fn repr(value) -> Result<Value>;           fn str(value) -> Result<Value>;       fn ascii(value) -> Result<Value>;
 fn get_item(object, key);  fn set_item(object, key, value);  fn delete_item(object, key);
@@ -495,14 +499,16 @@ pub enum Raised { Error { kind: ErrorKind, message: String }, Stopped }   // ste
 - **The main loop** calls special methods through functions of its own that do not raise the counter, because all its values are in registers. After every such call it reads its register pointer again, because the stack may have moved.
 - **`fold`** keeps the iterator, the state and the item in registers of its own. After it, use only its result, your arguments and values from `root`.
 - **`step`** is a plain function pointer, so it cannot capture other values.
-- **The Rust stack** has a budget of 1 MB, measured from where `Engine::run` started. Every nested main loop and every built-in function that calls itself checks it. Miri has no real stack addresses, so a depth of 50 replaces it there.
+- **The Rust stack** has a budget of 1 MB, measured from where `Engine::run` started. Every nested main loop and every built-in function that calls itself runs in `with_stack`. Miri has no real stack addresses, so `with_stack` counts there and allows a depth of 50.
 
 **Rules for behaviour:**
 - **`Raised::Stopped`** passes through built-in code like an error. No built-in function may swallow it.
+- **`equal`** is the comparison that collections use: identical values are equal, and only then does it ask `compare`. The operators `==` and `!=` always use `compare`, so `nan == nan` is false and `[nan] == [nan]` can be true.
+- **`call_special`** passes the object itself to Python functions and to built-in methods. An entry with `__get__`, such as a `staticmethod`, is bound first. Any other callable gets only the arguments.
 - **Special methods:** a `None` entry means "not supported", as `__hash__ = None` does. A change to a class updates the tables of all its subclasses.
 - **Operators:** if the right operand's type is a real subclass of the left one's, its reflected method goes first. For arithmetic only if it overrides that method, for comparisons always. Built-in sequences answer `NotImplemented` for types they do not know, so that `[1] + x` reaches `x.__radd__`. `object.__ne__` inverts `__eq__`.
 - **Binding:** a positional-only name may also appear in the extra keywords.
-- **Fast paths:** functions in `protocol.rs` handle exact built-in types with a `match` before they use the table. `hash` never puts its result on the heap.
+- **Fast paths:** functions in `protocol.rs` handle exact built-in types with a `match` before they use the table. The `match` calls functions that this task declares in each type file, such as `types::str::hash` and `types::dict::get_item`. So Tasks 11 to 14 fill in their own files and leave `protocol.rs` alone. `hash` never puts its result on the heap.
 - **Iteration** falls back to `__getitem__` with 0, 1 and so on until `IndexError`, unless `__iter__` is `None`.
 - **All types** are registered as globals here and leave the list of missing built-ins, also those whose methods come later. So do `len`, `iter`, `next`, `repr`, `hash`, `sorted`, `isinstance`, `callable`, `NotImplemented` and `Ellipsis`.
 - **Size:** errors are created in `#[cold]` helpers such as `Raised::type_error(...)`. Shared operator code is `#[inline(never)]`. The engine uses no `BTreeMap`.
@@ -527,6 +533,7 @@ pub enum Raised { Error { kind: ErrorKind, message: String }, Stopped }   // ste
 
 **Rules:**
 - The main loop itself handles: loads, moves and jumps. Two small integers, two floats, or one of each for `+ - * / // %`, their in-place forms and comparisons. `ForIter` over ranges, lists and tuples. `GetItem` and `SetItem` for exact lists and tuples with a small integer, and for exact dictionaries with a string or small integer. Calls of simple Python functions, of built-in functions, and of classes with `has_default_new`. Everything else is in `#[inline(never)]` functions.
+- This task also implements stepping through every built-in iterator: ranges, lists, tuples, strings, bytes, dictionaries and their views, sets, and `__getitem__`. Tasks 11 to 14 need it for their cases.
 - `/` with a zero on the right leaves the fast path, also for `0.0` and `-0.0`.
 - `__init__` and `__call__` run in ordinary frames without a nested main loop. The new instance waits in the register below the frame, so `self = 1` inside `__init__` does not matter. A result other than `None` raises `TypeError: __init__() should return None, not 'int'`.
 - The engine checks at runtime that `SetClosure` gives the right number of cells, that a cell register holds a cell and that a class body still has its namespace. A damaged file leads to an error.
@@ -546,7 +553,7 @@ pub enum Raised { Error { kind: ErrorKind, message: String }, Stopped }   // ste
 - Produces: the constructors, all public methods, `__reversed__`, `repr`, comparison and hashing of `list`, `tuple`, `range` and `slice`, and `Vm::sort(&mut self, items: Vec<Value>, key: Option<Value>, reverse: bool) -> Result<Vec<Value>, Raised>` for `sorted`.
 
 **Rules:**
-- `sort` uses Rust's sort only for lists of small integers or of strings. Everything else uses a stable merge sort in this file that accepts any answers. Items and keys are roots, so key functions can collect.
+- `sort` uses Rust's sort only for lists of small integers or of strings. Everything else uses a stable merge sort in this file that accepts any answers. Items and keys are roots, and `sort` calls `maybe_collect` between two keys and between two comparisons.
 - The list is empty while it is sorted. If a callback changes it, even back to empty, the end raises `ValueError: list modified during sort`. After an error, the list has all its items again.
 
 - [ ] **Step 1: Write failing cases** for a normal, an edge and an error use of every method and operator, for `xs.sort(key=sum)` on nested lists, for iteration through `__getitem__`, and for Review Focus 1, 2, 3 and 5.
@@ -623,7 +630,7 @@ pub enum Raised { Error { kind: ErrorKind, message: String }, Stopped }   // ste
 
 **Rules for behaviour:**
 - `type.__new__` takes `__classcell__` out of the namespace and fills it, then calls `__set_name__` in order, then `__init_subclass__`.
-- `super()` without arguments reads the caller's frame: `__class__` from its free names, and its first parameter. It raises `RuntimeError: super(): no arguments` and `super(): arg[0] deleted` like CPython.
+- `super()` without arguments reads the caller's frame: `__class__` from its free names, and its first positional parameter, also if that is in a cell. It raises `RuntimeError: super(): no arguments` and `super(): arg[0] deleted` like CPython.
 - A metaclass may be any callable. `type.__call__` skips `__init__` if `__new__` returned something else.
 - A data descriptor without `__get__` gives way to the instance attribute when reading.
 - `__slots__` may be one string and may contain `__dict__`. A subclass without `__slots__` has a `__dict__`.
