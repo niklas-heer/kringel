@@ -102,7 +102,6 @@ impl Vm {
                 self.heap.alloc(CellObject { value })
             }
             Op::DeleteCell => return self.delete_cell(a),
-            Op::LoadMethod => return self.load_method(instruction),
             Op::DeleteItem => {
                 let (object, key) = (self.set_value(a)?, self.set_value(b)?);
                 return self.delete_item_in_registers(object, key);
@@ -111,9 +110,8 @@ impl Vm {
                 let object = self.set_value(a)?;
                 return self.delete_attr_in_registers(object, name);
             }
-            Op::Unpack => return self.unpack(instruction),
             Op::UnpackRest => return self.unpack_rest(instruction),
-            Op::ListAppend | Op::SetAdd | Op::DictSet => return self.add_item(instruction),
+            Op::SetAdd | Op::DictSet => return self.add_item(instruction),
             Op::ListExtend | Op::SetUpdate | Op::DictUpdate | Op::KeywordsUpdate => {
                 return self.add_all(instruction);
             }
@@ -192,26 +190,26 @@ impl Vm {
         }
     }
 
-    /// `r[a].append(r[b])` and the other instructions that add one item.
+    /// `ListAppend`
+    #[inline(never)]
+    pub(super) fn append_to_list(&mut self, list: Value, item: Value) -> Result<(), Raised> {
+        check_set(item)?;
+        self.expect::<List>(list, "list")?;
+        list::append(self, list, item)
+    }
+
+    /// `SetAdd` and `DictSet`
     fn add_item(&mut self, instruction: Instruction) -> Result<(), Raised> {
         let Instruction { op, a, b, c } = instruction;
         let collection = self.interpreter.local(a);
         let item = self.set_value(b)?;
-        match op {
-            Op::ListAppend => {
-                self.expect::<List>(collection, "list")?;
-                list::append(self, collection, item)
-            }
-            Op::SetAdd => {
-                self.expect::<Set>(collection, "set")?;
-                self.without_collection(|vm| set::add(vm, collection, item))
-            }
-            _ => {
-                let value = self.set_value(c)?;
-                self.expect::<Dict>(collection, "dictionary")?;
-                self.without_collection(|vm| vm.insert(collection, item, value))
-            }
+        if op == Op::SetAdd {
+            self.expect::<Set>(collection, "set")?;
+            return self.without_collection(|vm| set::add(vm, collection, item));
         }
+        let value = self.set_value(c)?;
+        self.expect::<Dict>(collection, "dictionary")?;
+        self.without_collection(|vm| vm.insert(collection, item, value))
     }
 
     fn expect<T: crate::heap::HeapType>(&self, value: Value, name: &str) -> Result<(), Raised> {
@@ -354,7 +352,8 @@ impl Vm {
 /// Unpacking.
 impl Vm {
     /// `Unpack` for everything but an exact list or tuple of the right length.
-    fn unpack(&mut self, instruction: Instruction) -> Result<(), Raised> {
+    #[inline(never)]
+    pub(super) fn unpack(&mut self, instruction: Instruction) -> Result<(), Raised> {
         let Instruction { a, b, c, .. } = instruction;
         let value = self.set_value(b)?;
         let expected = usize::from(c);
@@ -627,14 +626,19 @@ impl Vm {
         Ok(object)
     }
 
-    /// `LoadMethod`
-    fn load_method(&mut self, instruction: Instruction) -> Result<(), Raised> {
-        let Instruction { a, b, c, .. } = instruction;
-        let name = self.site_name(c)?;
-        let object = self.set_value(b)?;
+    /// `LoadMethod`. Stores what a call needs in the register `target` and the next one.
+    #[inline(never)]
+    pub(super) fn load_method(
+        &mut self,
+        object: Value,
+        site: u16,
+        target: u16,
+    ) -> Result<(), Raised> {
+        check_set(object)?;
+        let name = self.site_name(site)?;
         let (function, receiver) = self.find_method(object, name)?;
-        self.interpreter.set_local(a, function);
-        self.interpreter.set_local(a + 1, receiver);
+        self.interpreter.set_local(target, function);
+        self.interpreter.set_local(target + 1, receiver);
         Ok(())
     }
 }

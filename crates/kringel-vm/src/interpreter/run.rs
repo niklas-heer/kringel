@@ -591,6 +591,22 @@ impl Vm {
                     continue;
                 }
                 Op::BuildList | Op::BuildTuple | Op::BuildSlice => self.build(instruction!()),
+                Op::LoadMethod => {
+                    let object = get!(operand!(b));
+                    check!(self.load_method(object, operand!(c), operand!(a)));
+                    registers = self.registers();
+                    continue;
+                }
+                Op::Unpack => {
+                    check!(self.unpack(instruction!()));
+                    registers = self.registers();
+                    continue;
+                }
+                Op::ListAppend => {
+                    let (list, item) = (get!(operand!(a)), get!(operand!(b)));
+                    check!(self.append_to_list(list, item));
+                    continue;
+                }
                 // `Op::CallKeywords` has read it.
                 Op::KeywordNames => continue,
                 // These are rare, or they do so much that the way to them does not matter.
@@ -599,15 +615,12 @@ impl Vm {
                 | Op::MakeFunction
                 | Op::MakeCell
                 | Op::DeleteCell
-                | Op::LoadMethod
                 | Op::DeleteItem
                 | Op::DeleteAttr
-                | Op::Unpack
                 | Op::UnpackRest
                 | Op::BuildSet
                 | Op::BuildDict
                 | Op::BuildString
-                | Op::ListAppend
                 | Op::SetAdd
                 | Op::DictSet
                 | Op::ListExtend
@@ -732,7 +745,7 @@ impl Vm {
     #[inline(never)]
     fn membership(&mut self, instruction: Instruction) -> Result<Value, Raised> {
         let (item, container) = self.operands(instruction)?;
-        let is_there = self.contains(container, item)?;
+        let is_there = self.contains_in_registers(container, item)?;
         Ok(Value::bool(is_there == (instruction.op == Op::In)))
     }
 

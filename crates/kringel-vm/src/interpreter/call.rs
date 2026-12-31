@@ -59,7 +59,7 @@ impl Interpreter {
     /// Whether no function and no built-in code uses registers.
     #[cfg(test)]
     pub const fn is_at_rest(&self) -> bool {
-        self.frames.is_empty() && self.reserved_end == 0
+        self.frames.is_empty() && self.new_objects.is_empty() && self.reserved_end == 0
     }
 
     /// Makes the next larger frame move the stack again.
