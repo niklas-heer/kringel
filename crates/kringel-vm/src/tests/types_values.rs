@@ -690,7 +690,7 @@ fn two_endless_structures_cannot_be_compared() {
     let result = vm.compare(Comparison::Eq, left, right);
     assert_eq!(
         show(&mut vm, result),
-        "RecursionError: maximum recursion depth exceeded"
+        "RecursionError: maximum recursion depth exceeded in comparison"
     );
     assert_at_rest(&vm);
 }

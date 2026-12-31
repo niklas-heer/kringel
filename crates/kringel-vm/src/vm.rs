@@ -217,24 +217,49 @@ impl Vm {
         method: Special,
         arguments: &[Value],
     ) -> Result<MaybeValue, Raised> {
-        let entry = self.special(value, method);
+        let owner = self.type_of(value);
+        self.call_special_with_type(owner, value, method, arguments)
+    }
+
+    /// Like [`Vm::call_special_in_registers`], when the caller already computed `owner`.
+    #[inline]
+    pub(crate) fn call_special_with_type(
+        &mut self,
+        owner: TypeId,
+        value: Value,
+        method: Special,
+        arguments: &[Value],
+    ) -> Result<MaybeValue, Raised> {
+        let entry = self.special_of(owner, method);
         if entry == Value::UNSET {
             return Ok(MaybeValue::NONE);
         }
-        let result = if self.takes_object(entry) {
-            self.call_values(entry, Some(value), arguments, Keywords::None)
-        } else {
-            let bound = self.bind(
-                entry,
-                Binding {
-                    name: method.symbol(),
-                    object: value,
-                    owner: self.type_of(value),
-                },
-            )?;
-            self.call_values(bound, None, arguments, Keywords::None)
-        };
-        result.map(MaybeValue::some)
+        self.call_special_entry(owner, value, method, entry, arguments)
+            .map(MaybeValue::some)
+    }
+
+    /// Calls a special method entry that the caller has already looked up on `owner`.
+    #[inline(never)]
+    pub(crate) fn call_special_entry(
+        &mut self,
+        owner: TypeId,
+        value: Value,
+        method: Special,
+        entry: Value,
+        arguments: &[Value],
+    ) -> Result<Value, Raised> {
+        if self.takes_object(entry) {
+            return self.call_special_method(entry, value, arguments);
+        }
+        let bound = self.bind(
+            entry,
+            Binding {
+                name: method.symbol(),
+                object: value,
+                owner,
+            },
+        )?;
+        self.call_values(bound, None, arguments, Keywords::None)
     }
 
     /// Goes through all items of an iterable, like `for item in iterable`.
@@ -266,7 +291,7 @@ impl Vm {
     /// ```
     pub fn fold(&mut self, iterable: Value, state: Value, step: Step) -> Result<Value, Raised> {
         let iterator = self.iter(iterable)?;
-        self.with_registers(3, [iterator, state], |vm, position| {
+        self.with_registers(3, &[iterator, state], |vm, position| {
             let state = position.saturating_add(1);
             let item = position.saturating_add(2);
             loop {
@@ -295,8 +320,7 @@ impl Vm {
         values: &[Value],
         body: impl FnOnce(&mut Self) -> Result<R, Raised>,
     ) -> Result<R, Raised> {
-        let count = values.len();
-        self.with_registers(count, values.iter().copied(), |vm, _| body(vm))
+        self.with_registers(values.len(), values, |vm, _| body(vm))
     }
 
     /// Forbids collections while `body` runs, also after an error.

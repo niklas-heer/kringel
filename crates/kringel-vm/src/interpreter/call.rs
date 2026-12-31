@@ -191,26 +191,52 @@ impl Interpreter {
 
 /// Registers for built-in code.
 impl Vm {
-    /// Reserves `count` registers above all others while `body` runs, and gives it the
-    /// position of the first one. They start with `values`, and the rest is unset.
-    ///
-    /// A collection keeps what they hold. They end with `body`, also after an error.
-    pub fn with_registers<R>(
+    /// Reserves `count` registers above all others, fills them from `prefix` then `rest`
+    /// (leaving any remaining registers unset), and returns `(start, previous_reserved_end)`.
+    #[inline(never)]
+    fn reserve_registers(
         &mut self,
         count: usize,
-        values: impl IntoIterator<Item = Value>,
-        body: impl FnOnce(&mut Self, usize) -> R,
-    ) -> R {
+        prefix: &[Value],
+        rest: &[Value],
+    ) -> (usize, usize) {
         let interpreter = &mut self.interpreter;
         let start = interpreter.stack_end();
         let end = start + count;
         interpreter.make_room(end);
-        let mut values = values.into_iter();
-        for register in interpreter.stack.iter_mut().take(end).skip(start) {
-            *register = values.next().unwrap_or(Value::UNSET);
+        let slots = interpreter.stack.get_mut(start..end).unwrap_or_default();
+        let first_len = prefix.len().min(slots.len());
+        let second_len = rest.len().min(slots.len() - first_len);
+        if let Some(target) = slots.get_mut(..first_len)
+            && let Some(source) = prefix.get(..first_len)
+        {
+            target.copy_from_slice(source);
+        }
+        if let Some(target) = slots.get_mut(first_len..first_len + second_len)
+            && let Some(source) = rest.get(..second_len)
+        {
+            target.copy_from_slice(source);
+        }
+        if let Some(tail) = slots.get_mut(first_len + second_len..) {
+            tail.fill(Value::UNSET);
         }
         let outer = interpreter.reserved_end;
         interpreter.reserved_end = end;
+        (start, outer)
+    }
+
+    /// Reserves `count` registers above all others while `body` runs, and gives it the
+    /// position of the first one. They start with `values`, and the rest is unset.
+    ///
+    /// A collection keeps what they hold. They end with `body`, also after an error.
+    #[inline]
+    pub fn with_registers<R>(
+        &mut self,
+        count: usize,
+        values: &[Value],
+        body: impl FnOnce(&mut Self, usize) -> R,
+    ) -> R {
+        let (start, outer) = self.reserve_registers(count, values, &[]);
         let result = body(self, start);
         self.interpreter.reserved_end = outer;
         result
@@ -225,7 +251,7 @@ impl Vm {
         count: usize,
         body: impl FnOnce(&mut Self, usize) -> R,
     ) -> R {
-        self.with_registers(count + 1, [first], |vm, position| {
+        self.with_registers(count + 1, &[first], |vm, position| {
             for index in 0..count {
                 let value = vm.interpreter.register(start + index);
                 vm.interpreter.set_register(position + 1 + index, value);
@@ -246,13 +272,47 @@ impl Vm {
         arguments: &[Value],
         keywords: Keywords,
     ) -> Result<Value, Raised> {
-        let count = arguments.len() + usize::from(first.is_some());
-        let values = std::iter::once(callee)
-            .chain(first)
-            .chain(arguments.iter().copied());
-        self.with_registers(count + 1, values, |vm, position| {
-            vm.call_registers(position, count, keywords)
-        })
+        let (count, start, outer) = if let Some(first) = first {
+            let count = arguments.len() + 1;
+            let (start, outer) = self.reserve_registers(count + 1, &[callee, first], arguments);
+            (count, start, outer)
+        } else {
+            let count = arguments.len();
+            let (start, outer) = self.reserve_registers(count + 1, &[callee], arguments);
+            (count, start, outer)
+        };
+        let result = self.call_registers(start, count, keywords);
+        self.interpreter.reserved_end = outer;
+        result
+    }
+
+    /// Calls a special method whose entry takes the receiver directly (`Function` or
+    /// `METHOD_DESCRIPTOR`), skipping `call_registers`, `call_with` and the second
+    /// `stack_end` search.
+    pub(crate) fn call_special_method(
+        &mut self,
+        entry: Value,
+        receiver: Value,
+        arguments: &[Value],
+    ) -> Result<Value, Raised> {
+        let count = arguments.len() + 1;
+        let (start, outer) = self.reserve_registers(count, &[receiver], arguments);
+        let result = if self.heap.get::<Function>(entry).is_some() {
+            let given = Given {
+                start,
+                count,
+                keywords: Keywords::None,
+            };
+            // `reserve_registers` just placed these arguments at the top of the stack.
+            self.call_function_at(entry, given, start)
+        } else if let Some(function) = self.heap.get::<NativeFunction>(entry) {
+            let (function, kind) = (function.function, function.kind);
+            self.with_stack(|vm| vm.call_native(function, kind, start, count, Keywords::None))
+        } else {
+            self.call_with(entry, start, count, Keywords::None)
+        };
+        self.interpreter.reserved_end = outer;
+        result
     }
 
     /// Calls the value in the register at `position` with the `count` arguments after it.
@@ -302,12 +362,19 @@ impl Vm {
             };
             return self.call_function(callee, given);
         }
+        if self.heap.get::<BoundMethod>(callee).is_some()
+            || self.heap.get::<StaticMethod>(callee).is_some()
+        {
+            return self.with_stack(|vm| vm.call_wrapper(callee, start, count, keywords));
+        }
         // From here on, one call can lead to the next without a frame. A class whose
         // `__call__` is one of its own instances would never end.
-        self.with_stack(|vm| vm.call_other(callee, start, count, keywords))
+        self.with_stack_in(" while calling a Python object", |vm| {
+            vm.call_other(callee, start, count, keywords)
+        })
     }
 
-    fn call_other(
+    fn call_wrapper(
         &mut self,
         callee: Value,
         start: usize,
@@ -324,6 +391,16 @@ impl Vm {
             let function = method.function;
             return self.call_with(function, start, count, keywords);
         }
+        Err(Raised::unset())
+    }
+
+    fn call_other(
+        &mut self,
+        callee: Value,
+        start: usize,
+        count: usize,
+        keywords: Keywords,
+    ) -> Result<Value, Raised> {
         let entry = self.special(callee, Special::Call);
         if entry == Value::UNSET {
             let name = self.type_name(callee);
@@ -352,11 +429,21 @@ impl Vm {
 
     /// Runs a Python function in a main loop of its own.
     fn call_function(&mut self, function: Value, given: Given) -> Result<Value, Raised> {
+        let end = self.interpreter.stack_end();
+        // If other registers follow the arguments, the frame needs a copy.
+        let is_last = given.start + given.count == end && given.keywords.is_empty(self);
+        let base = if is_last { given.start } else { end };
+        self.call_function_at(function, given, base)
+    }
+
+    /// Runs a Python function whose frame starts at `base`.
+    fn call_function_at(
+        &mut self,
+        function: Value,
+        given: Given,
+        base: usize,
+    ) -> Result<Value, Raised> {
         self.with_stack(|vm| {
-            let end = vm.interpreter.stack_end();
-            // If other registers follow the arguments, the frame needs a copy.
-            let is_last = given.start + given.count == end && given.keywords.is_empty(vm);
-            let base = if is_last { given.start } else { end };
             let depth = vm.interpreter.depth();
             vm.push_function(function, given, base, 0, FrameKind::Entry)?;
             let result = vm.execute();

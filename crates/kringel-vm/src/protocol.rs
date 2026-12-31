@@ -30,6 +30,9 @@ use crate::vm::Vm;
 /// The `CPython` suffix for a `RecursionError` while formatting a nested collection.
 const REPR_RECURSION: &str = " while getting the repr of an object";
 
+/// The `CPython` suffix for a `RecursionError` while comparing nested collections.
+const COMPARE_RECURSION: &str = " in comparison";
+
 /// Defines the functions that built-in code calls.
 macro_rules! without_collection {
     ($(
@@ -117,7 +120,7 @@ impl Vm {
             return self.built_in_truth(id, value);
         }
         if let Some(result) = self
-            .call_special_in_registers(value, Special::Bool, &[])?
+            .call_special_with_type(id, value, Special::Bool, &[])?
             .into_option()
         {
             return match result {
@@ -126,7 +129,7 @@ impl Vm {
                 _ => Err(self.bad_bool_return(result)),
             };
         }
-        let length = self.call_len(value)?;
+        let length = self.call_len(id, value)?;
         Ok(Truth::from_bool(
             length.into_option().is_none_or(|length| length > 0),
         ))
@@ -163,7 +166,7 @@ impl Vm {
         let length = if is_built_in(id) {
             self.built_in_len(id, value)?
         } else {
-            self.call_len(value)?
+            self.call_len(id, value)?
         };
         length.ok_or_else(|| self.no_len(value))
     }
@@ -193,9 +196,9 @@ impl Vm {
         length.map(MaybeLen::some)
     }
 
-    fn call_len(&mut self, value: Value) -> Result<MaybeLen, Raised> {
+    fn call_len(&mut self, id: TypeId, value: Value) -> Result<MaybeLen, Raised> {
         let Some(result) = self
-            .call_special_in_registers(value, Special::Len, &[])?
+            .call_special_with_type(id, value, Special::Len, &[])?
             .into_option()
         else {
             return Ok(MaybeLen::NONE);
@@ -220,10 +223,11 @@ impl Vm {
             let iterator = self.built_in_iter(id, value)?;
             return iterator.ok_or_else(|| self.not_iterable(value));
         }
-        match self.special(value, Special::Iter) {
+        let entry = self.special_of(id, Special::Iter);
+        match entry {
             Value::NONE => return Err(self.not_iterable(value)),
             Value::UNSET => {
-                if self.special(value, Special::GetItem) == Value::UNSET {
+                if self.special_of(id, Special::GetItem) == Value::UNSET {
                     return Err(self.not_iterable(value));
                 }
                 let state = IteratorState::Sequence {
@@ -234,8 +238,7 @@ impl Vm {
             }
             _ => {}
         }
-        let iterator = self.call_special_in_registers(value, Special::Iter, &[])?;
-        let iterator = iterator.unwrap_or(Value::NONE);
+        let iterator = self.call_special_entry(id, value, Special::Iter, entry, &[])?;
         if self.special(iterator, Special::Next) == Value::UNSET {
             return Err(self.non_iterator_returned(iterator));
         }
@@ -280,7 +283,7 @@ impl Vm {
         if iterators::is_iterator(id) {
             return self.built_in_next(id, iterator);
         }
-        match self.call_special_in_registers(iterator, Special::Next, &[]) {
+        match self.call_special_with_type(id, iterator, Special::Next, &[]) {
             Ok(item) if item.is_some() => Ok(item),
             Ok(_) => Err(self.not_iterator(iterator)),
             Err(raised) if raised.is(ErrorKind::StopIteration) => Ok(MaybeValue::NONE),
@@ -316,14 +319,13 @@ impl Vm {
         {
             return Ok(Truth::from_bool(result));
         }
-        let entry = self.special(container, Special::Contains);
+        let entry = self.special_of(id, Special::Contains);
         if entry == Value::NONE {
             return Err(self.not_container(container));
         }
-        if let Some(result) = self
-            .call_special_in_registers(container, Special::Contains, &[item])?
-            .into_option()
-        {
+        if entry != Value::UNSET {
+            let result =
+                self.call_special_entry(id, container, Special::Contains, entry, &[item])?;
             return self.truth(result).map(Truth::from_bool);
         }
         self.contains_by_iteration(container, item)
@@ -366,7 +368,7 @@ impl Vm {
         let iterator = self
             .iter_in_registers(container)
             .map_err(|raised| self.not_iterable_for_in(container, raised))?;
-        self.with_registers(2, [iterator, item], |vm, _| {
+        self.with_registers(2, &[iterator, item], |vm, _| {
             loop {
                 vm.check_stop()?;
                 vm.maybe_collect();
@@ -421,7 +423,7 @@ impl Vm {
             }
             answer.into_maybe_value()
         } else {
-            self.compare_with_methods(op, left, right)?
+            self.compare_with_methods(op, left, right, left_type, right_type)?
         };
         match (answer.into_option(), op) {
             (Some(answer), _) => Ok(answer),
@@ -467,7 +469,7 @@ impl Vm {
             | TypeId::FROZEN_SET
             | TypeId::DICT_KEYS
             | TypeId::DICT_ITEMS
-            | TypeId::MAPPING_PROXY => self.with_stack(|vm| match id {
+            | TypeId::MAPPING_PROXY => self.with_stack_in(COMPARE_RECURSION, |vm| match id {
                 TypeId::LIST => list::compare(vm, op, left, right),
                 TypeId::TUPLE => tuple::compare(vm, op, left, right),
                 TypeId::SLICE => slice::compare(vm, op, left, right),
@@ -486,18 +488,18 @@ impl Vm {
         op: Comparison,
         left: Value,
         right: Value,
+        left_type: TypeId,
+        right_type: TypeId,
     ) -> Result<MaybeValue, Raised> {
-        let left_type = self.type_of(left);
-        let right_type = self.type_of(right);
         let reflected = op.reflected().method();
         let right_goes_first = left_type != right_type && self.is_subclass(right_type, left_type);
         if right_goes_first {
-            let answer = self.attempt(right, reflected, left)?;
+            let answer = self.attempt_with_type(right, right_type, reflected, left)?;
             if answer.is_some() {
                 return Ok(answer);
             }
         }
-        let answer = self.attempt(left, op.method(), right)?;
+        let answer = self.attempt_with_type(left, left_type, op.method(), right)?;
         if answer.is_some() {
             return Ok(answer);
         }
@@ -505,18 +507,19 @@ impl Vm {
         if right_goes_first {
             return Ok(MaybeValue::NONE);
         }
-        self.attempt(right, reflected, left)
+        self.attempt_with_type(right, right_type, reflected, left)
     }
 
-    /// Calls a special method with one argument. Returns [`MaybeValue::NONE`] if the type
-    /// does not have it or if it returns `NotImplemented`.
-    fn attempt(
+    /// Calls a special method with one argument when the caller already computed `owner`.
+    /// Returns [`MaybeValue::NONE`] if the type does not have it or returns `NotImplemented`.
+    fn attempt_with_type(
         &mut self,
         value: Value,
+        owner: TypeId,
         method: Special,
         argument: Value,
     ) -> Result<MaybeValue, Raised> {
-        let answer = self.call_special_in_registers(value, method, &[argument])?;
+        let answer = self.call_special_with_type(owner, value, method, &[argument])?;
         Ok(answer.filter(|answer| answer != Value::NOT_IMPLEMENTED))
     }
 
@@ -525,11 +528,15 @@ impl Vm {
         if is_built_in(id) {
             return self.built_in_hash(id, value);
         }
-        if self.special(value, Special::Hash) == Value::NONE {
+        let entry = self.special_of(id, Special::Hash);
+        if entry == Value::NONE {
             return Err(self.unhashable(value));
         }
-        let hash = self.call_special_in_registers(value, Special::Hash, &[])?;
-        let hash = hash.unwrap_or(Value::NONE);
+        let hash = if entry == Value::UNSET {
+            Value::NONE
+        } else {
+            self.call_special_entry(id, value, Special::Hash, entry, &[])?
+        };
         match self.as_int(hash) {
             // The result of `__hash__` does not need to be the hash of itself.
             Some(IntRef::Small(hash)) => Ok(avoid_minus_one(hash)),
@@ -761,7 +768,7 @@ impl Vm {
             return Ok(item);
         }
         if let Some(item) = self
-            .call_special_in_registers(object, Special::GetItem, &[key])?
+            .call_special_with_type(id, object, Special::GetItem, &[key])?
             .into_option()
         {
             return Ok(item);
@@ -822,7 +829,7 @@ impl Vm {
         if self.built_in_set_item(id, object, key, value)?.as_bool() {
             return Ok(());
         }
-        let done = self.call_special_in_registers(object, Special::SetItem, &[key, value])?;
+        let done = self.call_special_with_type(id, object, Special::SetItem, &[key, value])?;
         if done.is_none() {
             return Err(self.no_item_change(object, key, Special::DelItem));
         }
@@ -849,7 +856,7 @@ impl Vm {
         if self.built_in_delete_item(id, object, key)?.as_bool() {
             return Ok(());
         }
-        let done = self.call_special_in_registers(object, Special::DelItem, &[key])?;
+        let done = self.call_special_with_type(id, object, Special::DelItem, &[key])?;
         if done.is_none() {
             return Err(self.no_item_change(object, key, Special::SetItem));
         }
@@ -929,7 +936,9 @@ impl Vm {
         left: Value,
         right: Value,
     ) -> Result<Value, Raised> {
-        self.binary_or_error(op, left, right, op.symbol())
+        let left_type = self.type_of(left);
+        let right_type = self.type_of(right);
+        self.binary_or_error(op, left, right, left_type, right_type, op.symbol())
     }
 
     pub fn in_place_in_registers(
@@ -938,25 +947,29 @@ impl Vm {
         left: Value,
         right: Value,
     ) -> Result<Value, Raised> {
-        let id = self.type_of(left);
+        let left_type = self.type_of(left);
+        let right_type = self.type_of(right);
         let symbol = op.in_place_symbol();
-        let are_built_in = is_built_in(id) && is_built_in(self.type_of(right));
-        if are_built_in || !self.changes_after_numbers(id, op) {
-            let answer = if is_built_in(id) {
-                self.built_in_in_place(id, op, left, right)?
+        let are_built_in = is_built_in(left_type) && is_built_in(right_type);
+        if are_built_in || !self.changes_after_numbers(left_type, op) {
+            let answer = if is_built_in(left_type) {
+                self.built_in_in_place(left_type, op, left, right)?
             } else {
                 let (_, _, in_place) = op.methods();
-                self.attempt(left, in_place, right)?
+                self.attempt_with_type(left, left_type, in_place, right)?
             };
             if let Some(answer) = answer.into_option() {
                 return Ok(answer);
             }
-            return self.binary_or_error(op, left, right, symbol);
+            return self.binary_or_error(op, left, right, left_type, right_type, symbol);
         }
-        if let Some(answer) = self.binary_as_numbers(op, left, right)?.into_option() {
+        if let Some(answer) = self
+            .binary_as_numbers(op, left, right, left_type, right_type)?
+            .into_option()
+        {
             return Ok(answer);
         }
-        let layout = self.layout_of(left);
+        let layout = self.type_object(left_type).layout;
         if let Some(answer) = self
             .built_in_in_place(layout, op, left, right)?
             .into_option()
@@ -967,7 +980,7 @@ impl Vm {
         if op == Operator::Mul && layout == TypeId::LIST {
             return Err(self.no_repeat_count(right));
         }
-        self.binary_as_sequence(op, left, right, symbol)
+        self.binary_as_sequence(op, left, right, left_type, right_type, symbol)
     }
 
     /// Whether `left op= right` tries `left op right` with the methods of numbers before a
@@ -1009,21 +1022,26 @@ impl Vm {
         op: Operator,
         left: Value,
         right: Value,
+        left_type: TypeId,
+        right_type: TypeId,
         symbol: &str,
     ) -> Result<Value, Raised> {
-        let left_type = self.type_of(left);
-        let right_type = self.type_of(right);
         if !is_built_in(left_type) || !is_built_in(right_type) {
-            if let Some(answer) = self.binary_as_numbers(op, left, right)?.into_option() {
+            if let Some(answer) = self
+                .binary_as_numbers(op, left, right, left_type, right_type)?
+                .into_option()
+            {
                 return Ok(answer);
             }
-            return self.binary_as_sequence(op, left, right, symbol);
+            return self.binary_as_sequence(op, left, right, left_type, right_type, symbol);
         }
         let mut answer = self.built_in_binary(left_type, op, left, right)?;
         if answer.is_none() && left_type != right_type {
             answer = self.built_in_binary(right_type, op, left, right)?;
         }
-        answer.ok_or_else(|| self.unsupported_operands(op, left, right, symbol))
+        answer.ok_or_else(|| {
+            self.unsupported_operands(op, left, right, left_type, right_type, symbol)
+        })
     }
 
     /// The second step for `+` and `*`, after [`Vm::binary_as_numbers`]. Only one operand
@@ -1033,49 +1051,59 @@ impl Vm {
         op: Operator,
         left: Value,
         right: Value,
+        left_type: TypeId,
+        right_type: TypeId,
         symbol: &str,
     ) -> Result<Value, Raised> {
-        let answer = match self.sequence_operand(op, left, right, symbol) {
-            Some(sequence) if op == Operator::Mul => {
+        let answer = match self.sequence_operand(op, left, right, left_type, right_type, symbol) {
+            Some((sequence, owner)) if op == Operator::Mul => {
                 let number = if sequence == left { right } else { left };
-                self.repeat(sequence, number)?
+                self.repeat(sequence, self.type_object(owner).layout, number)?
             }
-            Some(sequence) => {
-                let layout = self.layout_of(sequence);
+            Some((_, owner)) => {
+                let layout = self.type_object(owner).layout;
                 self.built_in_binary(layout, op, left, right)?
             }
             None => MaybeValue::NONE,
         };
-        answer.ok_or_else(|| self.unsupported_operands(op, left, right, symbol))
+        answer.ok_or_else(|| {
+            self.unsupported_operands(op, left, right, left_type, right_type, symbol)
+        })
     }
 
     /// `sequence * number`, or [`MaybeValue::NONE`] if `number` is not a kind of integer.
     /// The number can be a sequence too, so this does not leave it to the type to find out
     /// which is which.
-    fn repeat(&mut self, sequence: Value, number: Value) -> Result<MaybeValue, Raised> {
+    fn repeat(
+        &mut self,
+        sequence: Value,
+        layout: TypeId,
+        number: Value,
+    ) -> Result<MaybeValue, Raised> {
         let Some(count) = self.repeat_count(number)? else {
             return Ok(MaybeValue::NONE);
         };
         let count = self.int(count);
-        let layout = self.layout_of(sequence);
         self.built_in_binary(layout, Operator::Mul, sequence, count)
     }
 
-    /// The operand that does `op` as a sequence.
+    /// The operand that does `op` as a sequence, with its already-computed type.
     fn sequence_operand(
         &self,
         op: Operator,
         left: Value,
         right: Value,
+        left_type: TypeId,
+        right_type: TypeId,
         symbol: &str,
-    ) -> Option<Value> {
-        let is_sequence = |value| self.is_sequence_operator(self.type_of(value), op);
-        if is_sequence(left) {
-            return Some(left);
+    ) -> Option<(Value, TypeId)> {
+        if self.is_sequence_operator(left_type, op) {
+            return Some((left, left_type));
         }
         // For `*=`, `CPython` does not get to the right operand after a class of a program.
-        let ends_at_left = !is_built_in(self.type_of(left)) && symbol == op.in_place_symbol();
-        (op == Operator::Mul && !ends_at_left && is_sequence(right)).then_some(right)
+        let ends_at_left = !is_built_in(left_type) && symbol == op.in_place_symbol();
+        (op == Operator::Mul && !ends_at_left && self.is_sequence_operator(right_type, op))
+            .then_some((right, right_type))
     }
 
     /// Evaluates an operator if one of the operands has this type, and the type knows
@@ -1126,24 +1154,23 @@ impl Vm {
         op: Operator,
         left: Value,
         right: Value,
+        left_type: TypeId,
+        right_type: TypeId,
     ) -> Result<MaybeValue, Raised> {
         let (method, reflected, _) = op.methods();
-        let left_type = self.type_of(left);
-        let right_type = self.type_of(right);
         let left_is_number = !self.is_sequence_operator(left_type, op);
         let right_is_number = left_type != right_type && !self.is_sequence_operator(right_type, op);
-        let inherited = self.special_of(left_type, reflected);
         let right_goes_first = right_is_number
             && self.is_subclass(right_type, left_type)
-            && self.special_of(right_type, reflected) != inherited;
+            && self.special_of(right_type, reflected) != self.special_of(left_type, reflected);
         if right_goes_first {
-            let answer = self.attempt_as_number(right, reflected, left)?;
+            let answer = self.attempt_as_number(right, right_type, reflected, left)?;
             if answer.is_some() {
                 return Ok(answer);
             }
         }
         if left_is_number {
-            let answer = self.attempt_as_number(left, method, right)?;
+            let answer = self.attempt_as_number(left, left_type, method, right)?;
             if answer.is_some() {
                 return Ok(answer);
             }
@@ -1151,24 +1178,26 @@ impl Vm {
         if right_goes_first || !right_is_number {
             return Ok(MaybeValue::NONE);
         }
-        self.attempt_as_number(right, reflected, left)
+        self.attempt_as_number(right, right_type, reflected, left)
     }
 
-    /// Like [`Vm::attempt`], but a method that a class has from its sequence raises an error
-    /// instead of returning `NotImplemented`.
+    /// Like [`Vm::attempt_with_type`], but a method that a class has from its sequence
+    /// raises an error instead of returning `NotImplemented`.
     fn attempt_as_number(
         &mut self,
         value: Value,
+        owner: TypeId,
         method: Special,
         argument: Value,
     ) -> Result<MaybeValue, Raised> {
-        let class = self.type_object(self.type_of(value));
-        let entry = self.special(value, method);
-        let is_inherited = is_sequence(class.layout)
-            && entry != Value::UNSET
-            && entry == self.special_of(class.layout, method);
+        let entry = self.special_of(owner, method);
+        if entry == Value::UNSET {
+            return Ok(MaybeValue::NONE);
+        }
+        let layout = self.type_object(owner).layout;
+        let is_inherited = is_sequence(layout) && entry == self.special_of(layout, method);
         if is_inherited && matches!(method, Special::Mul | Special::RMul) {
-            let answer = self.repeat(value, argument)?;
+            let answer = self.repeat(value, layout, argument)?;
             return if answer.is_some() {
                 Ok(answer)
             } else {
@@ -1178,11 +1207,14 @@ impl Vm {
                 )))
             };
         }
-        let answer = self.attempt(value, method, argument)?;
-        if answer.is_none() && is_inherited && method == Special::Add {
-            return Err(self.no_concatenation(value, argument));
+        let result = self.call_special_entry(owner, value, method, entry, &[argument])?;
+        if result == Value::NOT_IMPLEMENTED {
+            if is_inherited && method == Special::Add {
+                return Err(self.no_concatenation(value, argument));
+            }
+            return Ok(MaybeValue::NONE);
         }
-        Ok(answer)
+        Ok(MaybeValue::some(result))
     }
 
     #[cold]
@@ -1192,15 +1224,17 @@ impl Vm {
         op: Operator,
         left: Value,
         right: Value,
+        left_type: TypeId,
+        right_type: TypeId,
         symbol: &str,
     ) -> Raised {
-        match self.sequence_operand(op, left, right, symbol) {
+        match self.sequence_operand(op, left, right, left_type, right_type, symbol) {
             Some(_) if op == Operator::Add => self.no_concatenation(left, right),
-            Some(sequence) if sequence == left => self.no_repeat_count(right),
+            Some((sequence, _)) if sequence == left => self.no_repeat_count(right),
             Some(_) => self.no_repeat_count(left),
             None => {
-                let left = self.type_name(left);
-                let right = self.type_name(right);
+                let left = &self.type_object(left_type).name;
+                let right = &self.type_object(right_type).name;
                 Raised::type_error(format!(
                     "unsupported operand type(s) for {symbol}: '{left}' and '{right}'"
                 ))
@@ -1235,7 +1269,7 @@ impl Vm {
         let answer = if is_built_in(id) {
             self.built_in_unary(id, op, value)?
         } else {
-            self.call_special_in_registers(value, op.method(), &[])?
+            self.call_special_with_type(id, value, op.method(), &[])?
         };
         answer.ok_or_else(|| self.bad_unary(op, value))
     }

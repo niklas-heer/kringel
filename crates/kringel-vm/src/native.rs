@@ -388,7 +388,7 @@ impl Vm {
         );
         let dict_position = args.keyword_start() + parameters.keyword_only.len();
         let size = dict_position + usize::from(args.has_dict());
-        self.with_registers(size, [], |vm, new| {
+        self.with_registers(size, &[], |vm, new| {
             let args = args.with_start(new);
             for index in 0..count {
                 let value = vm.interpreter.register(start + index);

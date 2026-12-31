@@ -85,7 +85,7 @@ fn arguments_survive_a_nested_call_and_a_collection() {
     let arguments = [subtract, text(&vm, "first"), text(&vm, "rest")];
     // Unlike `call`, this allows collections, as the main loop does.
     let keywords = crate::native::Keywords::Dict(dict);
-    let result = vm.with_registers(1, [dict], |vm, _| {
+    let result = vm.with_registers(1, &[dict], |vm, _| {
         vm.call_values(keep, None, &arguments, keywords)
     });
     assert_eq!(
@@ -139,7 +139,7 @@ fn fold_ends_early_with_a_break() {
 fn a_value_in_a_rust_variable_does_not_survive_a_fold() {
     let (mut vm, _) = new_vm(true);
     let items = list(&vm, vec![int(1)]);
-    vm.with_registers(1, [items], |vm, _| {
+    vm.with_registers(1, &[items], |vm, _| {
         vm.maybe_collect();
         let before = vm.heap.live_objects();
         let _forgotten = text(vm, "forgotten");
@@ -231,7 +231,7 @@ fn collections_are_allowed_again_after_an_error() {
 fn the_stack_can_move_during_a_call_from_the_main_loop() {
     let (mut vm, output) = new_vm(true);
     let grow = native!("grow", ANY, |vm, args| {
-        vm.with_registers(3_000, [], |vm, _| vm.maybe_collect());
+        vm.with_registers(3_000, &[], |vm, _| vm.maybe_collect());
         Ok(args.rest(vm, 0).unwrap_or(Value::NONE))
     });
     vm.add_function(grow).unwrap();
@@ -261,7 +261,7 @@ fn the_stack_can_move_during_a_call_from_the_main_loop() {
 fn the_stack_can_move_during_an_operator() {
     let (mut vm, output) = new_vm(true);
     let grow = native!("grow", ANY, |vm, args| {
-        vm.with_registers(3_000, [], |vm, _| vm.maybe_collect());
+        vm.with_registers(3_000, &[], |vm, _| vm.maybe_collect());
         Ok(match args.rest_len() {
             1 => Value::TRUE,
             _ => vm.int(1_i64 << 60),
@@ -320,7 +320,7 @@ fn a_special_method_can_disappear_while_it_runs() {
     // A bound method passes the object, and nothing but the class holds it.
     let name = vm.intern("__len__");
     vm.set_class_attribute(object, name, callable).unwrap();
-    let result = vm.with_registers(1, [instance], |vm, _| {
+    let result = vm.with_registers(1, &[instance], |vm, _| {
         vm.call_special_in_registers(instance, crate::types::Special::Len, &[instance])
     });
     assert_eq!(
@@ -360,7 +360,7 @@ fn contains_in_registers_collects_between_items() {
     let stop = vm.big_int((num_bigint::BigInt::from(1_u128 << 70)) + 30_u32);
     let range = vm.call(range_type, &[start, stop]).unwrap();
     let needle = text(&vm, "x");
-    vm.with_registers(2, [range, needle], |vm, _| {
+    vm.with_registers(2, &[range, needle], |vm, _| {
         vm.maybe_collect();
         let before = vm.heap.live_objects();
         let found = vm.contains_in_registers(range, needle);
@@ -381,7 +381,7 @@ fn contains_in_registers_keeps_long_range_memory_bounded() {
     let stop = vm.big_int((num_bigint::BigInt::from(1_u128 << 70)) + 200_000_u32);
     let range = vm.call(range_type, &[start, stop]).unwrap();
     let needle = text(&vm, "x");
-    vm.with_registers(2, [range, needle], |vm, _| {
+    vm.with_registers(2, &[range, needle], |vm, _| {
         let found = vm.contains_in_registers(range, needle);
         assert_eq!(found, Ok(crate::value::Truth::FALSE));
         assert!(

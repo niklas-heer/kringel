@@ -62,7 +62,7 @@ fn call(vm: &mut Vm, function: Value, count: i64, names: &[&str]) -> String {
         .chain(arguments.iter().copied())
         .chain(entries.iter().map(|&(_, value)| value))
         .collect();
-    let by_tuple = vm.with_registers(values.len(), values, |vm, position| {
+    let by_tuple = vm.with_registers(values.len(), &values, |vm, position| {
         let first = position.strict_add(arguments.len()).strict_add(1);
         vm.call_registers(position, arguments.len(), Keywords::Named { names, first })
     });
@@ -518,7 +518,10 @@ fn an_object_that_calls_itself_raises_an_error() {
     let name = vm.intern("__call__");
     vm.set_class_attribute(class, name, callable).unwrap();
     let result = vm.call(callable, &[]);
-    assert!(result.unwrap_err().is(ErrorKind::RecursionError));
+    assert_eq!(
+        show(&mut vm, result),
+        "RecursionError: maximum recursion depth exceeded while calling a Python object"
+    );
     assert_at_rest(&vm);
 }
 

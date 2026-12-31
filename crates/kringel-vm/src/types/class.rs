@@ -282,7 +282,7 @@ impl Vm {
             return Ok((object, false));
         }
         // `__init__` needs the arguments too, and a call can change its registers.
-        let object = self.with_registers(count + 1, [class], |vm, copy| {
+        let object = self.with_registers(count + 1, &[class], |vm, copy| {
             for index in 1..=count {
                 let value = vm.interpreter.register(position + index);
                 vm.interpreter.set_register(copy + index, value);
@@ -307,7 +307,7 @@ impl Vm {
         keywords: Keywords,
     ) -> Result<Value, Raised> {
         // `__init__` can assign another value to `self`.
-        self.with_registers(2, [object], |vm, own| {
+        self.with_registers(2, &[object], |vm, own| {
             let init = vm.special(object, Special::Init);
             let result = if vm.takes_object(init) {
                 vm.interpreter.set_register(position, object);
