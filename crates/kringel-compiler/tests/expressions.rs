@@ -82,6 +82,19 @@ fn a_later_operand_can_change_a_local_that_was_read_before() {
             "Return 1",
         ],
     );
+    assert_instructions(
+        "def f(a):\n return a < (a := 1) < 2",
+        "f",
+        &[
+            "Move 2 0",
+            "LoadInt 0 1",
+            "Lt 1 2 0",
+            "JumpIfFalse 1 2",
+            "LoadInt 3 2",
+            "Lt 1 0 3",
+            "Return 1",
+        ],
+    );
     // A comprehension can contain the assignment.
     assert_instructions(
         "def f(a, b):\n return a + [(a := c) for c in b]",
@@ -746,6 +759,31 @@ fn long_displays_need_few_registers() {
     ] {
         let needed = registers(&source);
         assert!(needed < 50, "{needed} registers: {source:.20}");
+    }
+}
+
+/// A program can notice this: it decides when the hashes of the keys are calculated.
+#[test]
+fn long_displays_are_built_in_the_steps_of_cpython() {
+    let count = |source: &str, op: Op| {
+        let program = program(source);
+        let instructions = &program.functions[0].instructions;
+        instructions.iter().filter(|next| next.op == op).count()
+    };
+    for (pairs, added, updates) in [
+        (15, 0, 0),
+        (16, 16, 0),
+        (17, 17, 0),
+        (18, 17, 1),
+        (35, 34, 2),
+    ] {
+        let source = format!("{{{}}}", "a: b,".repeat(pairs));
+        assert_eq!(count(&source, Op::DictSet), added, "{pairs}");
+        assert_eq!(count(&source, Op::DictUpdate), updates, "{pairs}");
+    }
+    for (items, added) in [(30, 0), (31, 31)] {
+        let source = format!("[{}]", "a,".repeat(items));
+        assert_eq!(count(&source, Op::ListAppend), added, "{items}");
     }
 }
 

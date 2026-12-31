@@ -50,6 +50,11 @@ fn targets_are_assigned_from_left_to_right() {
         "f",
         &["Move 0 1", "SetAttr 1 1 x"],
     );
+    assert_instructions(
+        "def f(a, b):\n a[(a := b)] = 1",
+        "f",
+        &["LoadInt 2 1", "Move 3 0", "Move 0 1", "SetItem 3 0 2"],
+    );
 }
 
 #[test]
