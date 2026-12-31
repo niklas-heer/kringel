@@ -9,7 +9,7 @@ use crate::native::{NativeSpec, Parameters};
 use crate::protocol::avoid_minus_one;
 use crate::types::str::{TextBuilder, format_without_spec};
 use crate::types::{Comparison, Operator, TypeSpec, UnaryOperator, methods};
-use crate::value::Value;
+use crate::value::{MaybeBool, MaybeValue, Value};
 use crate::vm::Vm;
 
 pub static TYPE: TypeSpec = TypeSpec {
@@ -148,7 +148,7 @@ pub fn compare(
     op: Comparison,
     left: Value,
     right: Value,
-) -> Result<Option<bool>, Raised> {
+) -> Result<MaybeBool, Raised> {
     let op = match op {
         Comparison::Eq => BinaryOp::Eq,
         Comparison::Ne => BinaryOp::Ne,
@@ -158,7 +158,7 @@ pub fn compare(
         Comparison::Ge => BinaryOp::Ge,
     };
     let answer = int_slot(&mut vm.heap, op, left, right)?;
-    Ok(answer.map(|answer| answer == Value::TRUE))
+    Ok(MaybeBool::from_bool_value(answer))
 }
 
 /// `left op right` for two integers.
@@ -167,7 +167,7 @@ pub fn binary_operator(
     op: Operator,
     left: Value,
     right: Value,
-) -> Result<Option<Value>, Raised> {
+) -> Result<MaybeValue, Raised> {
     let op = match op {
         Operator::Add => BinaryOp::Add,
         Operator::Sub => BinaryOp::Sub,
@@ -175,7 +175,7 @@ pub fn binary_operator(
         Operator::FloorDiv => BinaryOp::FloorDiv,
         Operator::Mod => BinaryOp::Mod,
         Operator::Pow => BinaryOp::Pow,
-        Operator::MatMul => return Ok(None),
+        Operator::MatMul => return Ok(MaybeValue::NONE),
         Operator::TrueDiv
         | Operator::LShift
         | Operator::RShift
@@ -183,7 +183,7 @@ pub fn binary_operator(
         | Operator::Or
         | Operator::Xor => {
             if vm.as_int(left).is_none() || vm.as_int(right).is_none() {
-                return Ok(None);
+                return Ok(MaybeValue::NONE);
             }
             let symbol = op.symbol();
             return Err(Raised::not_supported(&format!("the operator '{symbol}'")));
@@ -192,10 +192,10 @@ pub fn binary_operator(
     int_slot(&mut vm.heap, op, left, right)
 }
 
-pub fn unary(vm: &mut Vm, op: UnaryOperator, value: Value) -> Result<Option<Value>, Raised> {
+pub fn unary(vm: &mut Vm, op: UnaryOperator, value: Value) -> Result<MaybeValue, Raised> {
     match op {
-        UnaryOperator::Neg => negate(&vm.types, &vm.heap, value).map(Some),
-        UnaryOperator::Pos => Ok(vm.exact_int(value)),
+        UnaryOperator::Neg => negate(&vm.types, &vm.heap, value).map(MaybeValue::some),
+        UnaryOperator::Pos => Ok(MaybeValue::from_option(vm.exact_int(value))),
         UnaryOperator::Invert => Err(Raised::not_supported("the operator '~'")),
     }
 }
@@ -226,7 +226,7 @@ pub fn binary(
     left: Value,
     right: Value,
 ) -> Result<Value, Raised> {
-    int_slot(heap, op, left, right).map(|answer| answer.unwrap())
+    int_slot(heap, op, left, right).map(|answer| answer.into_option().unwrap())
 }
 
 #[cfg(test)]

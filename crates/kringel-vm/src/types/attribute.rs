@@ -12,7 +12,7 @@ use crate::native::Keywords;
 use crate::table::Search;
 use crate::types::shape::Symbol;
 use crate::types::{Special, is_built_in, is_missing};
-use crate::value::Value;
+use crate::value::{MaybeValue, Value};
 use crate::vm::Vm;
 
 /// The operators of Python for attributes. No collection happens while they run.
@@ -24,8 +24,10 @@ impl Vm {
 
     /// Like [`Vm::get_attr`], but returns `None` if that raises `AttributeError`. Other
     /// errors stay errors.
+    #[inline]
     pub fn find_attr(&mut self, object: Value, name: Symbol) -> Result<Option<Value>, Raised> {
         self.without_collection(|vm| vm.find_attr_in_registers(object, name))
+            .map(MaybeValue::into_option)
     }
 
     /// `object.name = value`
@@ -96,14 +98,15 @@ impl Vm {
     /// Like [`Vm::get_attr`], but allows collections. The object must be in a register.
     pub fn get_attr_in_registers(&mut self, object: Value, name: Symbol) -> Result<Value, Raised> {
         let found = match self.read_attr(object, name) {
-            Ok(Some(value)) => return Ok(value),
+            Ok(value) if value.is_some() => return Ok(value.unwrap_or(Value::NONE)),
             Err(raised) if !raised.is(ErrorKind::AttributeError) => return Err(raised),
             found => found,
         };
         // A class can compute the attributes that are missing.
         let name_value = self.symbol_value(name);
-        if let Some(value) =
-            self.call_special_in_registers(object, Special::GetAttr, &[name_value])?
+        if let Some(value) = self
+            .call_special_in_registers(object, Special::GetAttr, &[name_value])?
+            .into_option()
         {
             return Ok(value);
         }
@@ -115,22 +118,23 @@ impl Vm {
         &mut self,
         object: Value,
         name: Symbol,
-    ) -> Result<Option<Value>, Raised> {
+    ) -> Result<MaybeValue, Raised> {
         let has_default = self.special(object, Special::GetAttr) != Value::UNSET;
         let found = if has_default {
-            self.get_attr_in_registers(object, name).map(Some)
+            self.get_attr_in_registers(object, name)
+                .map(MaybeValue::some)
         } else {
             // This does not create an error for the usual case.
             self.read_attr(object, name)
         };
         match found {
-            Err(raised) if raised.is(ErrorKind::AttributeError) => Ok(None),
+            Err(raised) if raised.is(ErrorKind::AttributeError) => Ok(MaybeValue::NONE),
             found => found,
         }
     }
 
     /// Reads an attribute without asking `__getattr__`.
-    fn read_attr(&mut self, object: Value, name: Symbol) -> Result<Option<Value>, Raised> {
+    fn read_attr(&mut self, object: Value, name: Symbol) -> Result<MaybeValue, Raised> {
         let owner = self.type_of(object);
         let binding = Binding {
             name,
@@ -141,7 +145,7 @@ impl Vm {
         if let Some(attribute) = from_type
             && self.reads_first(attribute)
         {
-            return self.bind(attribute, binding).map(Some);
+            return self.bind(attribute, binding).map(MaybeValue::some);
         }
         if let Some(class) = self.heap.get::<Type>(object) {
             let owner = class.id;
@@ -151,13 +155,13 @@ impl Vm {
                     object: Value::UNSET,
                     owner,
                 };
-                return self.bind(attribute, binding).map(Some);
+                return self.bind(attribute, binding).map(MaybeValue::some);
             }
         } else if let Some(value) = self.own_attribute(object, name) {
-            return Ok(Some(value));
+            return Ok(MaybeValue::some(value));
         }
         if let Some(attribute) = from_type {
-            return self.bind(attribute, binding).map(Some);
+            return self.bind(attribute, binding).map(MaybeValue::some);
         }
         if owner == TypeId::BOUND_METHOD {
             // A method has the attributes of its function too.
@@ -165,7 +169,7 @@ impl Vm {
             return self.find_attr_in_registers(function, name);
         }
         self.check_known(object, name)?;
-        Ok(None)
+        Ok(MaybeValue::NONE)
     }
 
     /// Prepares a call of `object.name`. Returns the function and its first argument, or
@@ -342,8 +346,8 @@ impl Vm {
             let arguments = [object, value];
             let done = self.call_special_in_registers(attribute, Special::Set, &arguments)?;
             return done
-                .map(|_| ())
-                .ok_or_else(|| Raised::attribute_error("__set__"));
+                .ok_or_else(|| Raised::attribute_error("__set__"))
+                .map(|_| ());
         }
         if let Some(class) = class {
             self.check_class_attribute(name)?;
@@ -372,8 +376,8 @@ impl Vm {
             }
             let done = self.call_special_in_registers(attribute, Special::Delete, &[object])?;
             return done
-                .map(|_| ())
-                .ok_or_else(|| Raised::attribute_error("__delete__"));
+                .ok_or_else(|| Raised::attribute_error("__delete__"))
+                .map(|_| ());
         }
         let is_removed = match class {
             Some(class) => self.remove_class_attribute(class, name).is_some(),

@@ -48,7 +48,7 @@ use crate::table::{Search, Table};
 use crate::types::attribute::Binding;
 use crate::types::shape::{Shapes, Symbol};
 use crate::types::{Special, TypeObject, TypeTable};
-use crate::value::Value;
+use crate::value::{MaybeValue, Value};
 
 /// How much of the Rust stack nested calls can use, in bytes. A thread has at least 2 MB
 /// by default, so the last call has room left.
@@ -195,8 +195,8 @@ impl Vm {
         })
     }
 
-    /// Calls a special method of the type of `value`. Returns `None` if the type does not
-    /// have it.
+    /// Calls a special method of the type of `value`. Returns [`MaybeValue::NONE`] if the
+    /// type does not have it.
     ///
     /// `arguments` are those after `self`. A class can set the method to `None` to say
     /// that it does not support the operation. The call then raises `TypeError`, as in
@@ -206,7 +206,7 @@ impl Vm {
         value: Value,
         method: Special,
         arguments: &[Value],
-    ) -> Result<Option<Value>, Raised> {
+    ) -> Result<MaybeValue, Raised> {
         self.without_collection(|vm| vm.call_special_in_registers(value, method, arguments))
     }
 
@@ -216,10 +216,10 @@ impl Vm {
         value: Value,
         method: Special,
         arguments: &[Value],
-    ) -> Result<Option<Value>, Raised> {
+    ) -> Result<MaybeValue, Raised> {
         let entry = self.special(value, method);
         if entry == Value::UNSET {
-            return Ok(None);
+            return Ok(MaybeValue::NONE);
         }
         let result = if self.takes_object(entry) {
             self.call_values(entry, Some(value), arguments, Keywords::None)
@@ -234,7 +234,7 @@ impl Vm {
             )?;
             self.call_values(bound, None, arguments, Keywords::None)
         };
-        result.map(Some)
+        result.map(MaybeValue::some)
     }
 
     /// Goes through all items of an iterable, like `for item in iterable`.

@@ -9,7 +9,7 @@ use crate::table::{Search, Table};
 use crate::types::iterators::{SIZE_CHANGED, to_u32, to_usize};
 use crate::types::str::{TextBuilder, repr_with};
 use crate::types::{Comparison, Operator, Special, TypeSpec, iterators, methods, tuple};
-use crate::value::Value;
+use crate::value::{MaybeBool, MaybeValue, Value};
 use crate::vm::Vm;
 
 pub static TYPE: TypeSpec = TypeSpec {
@@ -470,12 +470,12 @@ pub fn compare(
     op: Comparison,
     left: Value,
     right: Value,
-) -> Result<Option<bool>, Raised> {
+) -> Result<MaybeBool, Raised> {
     let is_dict = |value| vm.heap.get::<Dict>(value).is_some();
     if !is_dict(left) || !is_dict(right) || !matches!(op, Comparison::Eq | Comparison::Ne) {
-        return Ok(None);
+        return Ok(MaybeBool::NONE);
     }
-    is_equal(vm, left, right).map(|is_equal| Some(is_equal == (op == Comparison::Eq)))
+    is_equal(vm, left, right).map(|is_equal| MaybeBool::some(is_equal == (op == Comparison::Eq)))
 }
 
 fn is_equal(vm: &mut Vm, left: Value, right: Value) -> Result<bool, Raised> {
@@ -501,15 +501,10 @@ fn is_equal(vm: &mut Vm, left: Value, right: Value) -> Result<bool, Raised> {
 }
 
 /// `|` for two dictionaries.
-pub fn binary(
-    vm: &mut Vm,
-    op: Operator,
-    left: Value,
-    right: Value,
-) -> Result<Option<Value>, Raised> {
+pub fn binary(vm: &mut Vm, op: Operator, left: Value, right: Value) -> Result<MaybeValue, Raised> {
     let is_dict = |value| vm.heap.get::<Dict>(value).is_some();
     if op != Operator::Or || !is_dict(left) || !is_dict(right) {
-        return Ok(None);
+        return Ok(MaybeValue::NONE);
     }
     Err(Raised::not_supported("combining dictionaries"))
 }
@@ -520,9 +515,9 @@ pub fn in_place(
     op: Operator,
     _dict: Value,
     _other: Value,
-) -> Result<Option<Value>, Raised> {
+) -> Result<MaybeValue, Raised> {
     if op != Operator::Or {
-        return Ok(None);
+        return Ok(MaybeValue::NONE);
     }
     Err(Raised::not_supported("combining dictionaries"))
 }
@@ -533,12 +528,12 @@ pub fn binary_views(
     op: Operator,
     _left: Value,
     _right: Value,
-) -> Result<Option<Value>, Raised> {
+) -> Result<MaybeValue, Raised> {
     if !matches!(
         op,
         Operator::And | Operator::Or | Operator::Sub | Operator::Xor
     ) {
-        return Ok(None);
+        return Ok(MaybeValue::NONE);
     }
     Err(Raised::not_supported("calculating with a view of a 'dict'"))
 }
@@ -548,7 +543,7 @@ pub fn compare_views(
     _op: Comparison,
     _left: Value,
     _right: Value,
-) -> Result<Option<bool>, Raised> {
+) -> Result<MaybeBool, Raised> {
     Err(Raised::not_supported("comparing a view of a 'dict'"))
 }
 

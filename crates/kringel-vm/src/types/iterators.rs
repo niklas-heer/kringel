@@ -145,7 +145,10 @@ fn new_reversed(vm: &mut Vm, args: Args) -> Result<Value, Raised> {
     if vm.special(sequence, Special::Reversed) == Value::NONE {
         return Err(not_reversible(vm));
     }
-    if let Some(iterator) = vm.call_special(sequence, Special::Reversed, &[])? {
+    if let Some(iterator) = vm
+        .call_special(sequence, Special::Reversed, &[])?
+        .into_option()
+    {
         return Ok(iterator);
     }
     let layout = vm.layout_of(sequence);

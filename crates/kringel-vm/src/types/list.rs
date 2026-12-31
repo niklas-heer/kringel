@@ -9,7 +9,7 @@ use crate::types::int::IntRef;
 use crate::types::slice::Sequence;
 use crate::types::str::{TextBuilder, repr_with};
 use crate::types::{Comparison, Operator, Special, TypeSpec, iterators, methods, slice};
-use crate::value::Value;
+use crate::value::{MaybeBool, MaybeValue, Value};
 use crate::vm::Vm;
 
 pub static TYPE: TypeSpec = TypeSpec {
@@ -302,25 +302,20 @@ pub fn compare(
     op: Comparison,
     left: Value,
     right: Value,
-) -> Result<Option<bool>, Raised> {
+) -> Result<MaybeBool, Raised> {
     if !(vm.heap.get::<List>(left).is_some() && vm.heap.get::<List>(right).is_some()) {
-        return Ok(None);
+        return Ok(MaybeBool::NONE);
     }
     let has_other_length = len(vm, left)? != len(vm, right)?;
     match op {
-        Comparison::Eq if has_other_length => Ok(Some(false)),
-        Comparison::Ne if has_other_length => Ok(Some(true)),
-        _ => compare_items(vm, op, left, right, items).map(Some),
+        Comparison::Eq if has_other_length => Ok(MaybeBool::FALSE),
+        Comparison::Ne if has_other_length => Ok(MaybeBool::TRUE),
+        _ => compare_items(vm, op, left, right, items).map(MaybeBool::some),
     }
 }
 
-/// Returns `None` where `CPython` does not support the operands either.
-pub fn binary(
-    vm: &mut Vm,
-    op: Operator,
-    left: Value,
-    right: Value,
-) -> Result<Option<Value>, Raised> {
+/// Returns [`MaybeValue::NONE`] where `CPython` does not support the operands either.
+pub fn binary(vm: &mut Vm, op: Operator, left: Value, right: Value) -> Result<MaybeValue, Raised> {
     let is_own = |vm: &Vm, value| vm.heap.get::<List>(value).is_some();
     let is_known = match op {
         Operator::Add => is_own(vm, left) && is_own(vm, right),
@@ -329,7 +324,7 @@ pub fn binary(
         _ => false,
     };
     if !is_known {
-        return Ok(None);
+        return Ok(MaybeValue::NONE);
     }
     Err(Raised::not_supported("calculating with a 'list'"))
 }
@@ -340,14 +335,14 @@ pub fn in_place(
     op: Operator,
     _list: Value,
     other: Value,
-) -> Result<Option<Value>, Raised> {
+) -> Result<MaybeValue, Raised> {
     let is_known = match op {
         Operator::Add => true,
         Operator::Mul => vm.repeat_count(other)?.is_some(),
         _ => false,
     };
     if !is_known {
-        return Ok(None);
+        return Ok(MaybeValue::NONE);
     }
     Err(Raised::not_supported("changing a 'list' with an operator"))
 }

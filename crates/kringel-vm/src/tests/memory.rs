@@ -179,7 +179,7 @@ fn nothing_is_collected_inside_a_call_from_rust() {
         let held = text(vm, "held");
         assert_eq!(vm.call(function, &[items])?, int(3));
         let special = vm.call_special(items, crate::types::Special::Len, &[])?;
-        assert_eq!(special, Some(int(3)));
+        assert_eq!(special.into_option(), Some(int(3)));
         Ok(held)
     });
     let (folding, holding) = (function(&vm, folding), function(&vm, holding));
@@ -323,7 +323,10 @@ fn a_special_method_can_disappear_while_it_runs() {
     let result = vm.with_registers(1, [instance], |vm, _| {
         vm.call_special_in_registers(instance, crate::types::Special::Len, &[instance])
     });
-    assert_eq!(result, Ok(Some(int(3))));
+    assert_eq!(
+        result.map(crate::value::MaybeValue::into_option),
+        Ok(Some(int(3)))
+    );
     let result = vm.len(instance);
     assert!(result.is_err());
     assert_at_rest(&vm);
@@ -361,7 +364,7 @@ fn contains_in_registers_collects_between_items() {
         vm.maybe_collect();
         let before = vm.heap.live_objects();
         let found = vm.contains_in_registers(range, needle);
-        assert_eq!(found, Ok(false));
+        assert_eq!(found, Ok(crate::value::Truth::FALSE));
         // Without collections between items, 30 steps of a long range leave ~60 big ints.
         assert!(vm.heap.live_objects() <= before + 6);
         assert_eq!(show(vm, Ok(needle)), "'x'");
@@ -380,7 +383,7 @@ fn contains_in_registers_keeps_long_range_memory_bounded() {
     let needle = text(&vm, "x");
     vm.with_registers(2, [range, needle], |vm, _| {
         let found = vm.contains_in_registers(range, needle);
-        assert_eq!(found, Ok(false));
+        assert_eq!(found, Ok(crate::value::Truth::FALSE));
         assert!(
             vm.heap.bytes() < 4 << 20,
             "heap grew to {} bytes",

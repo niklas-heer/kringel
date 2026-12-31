@@ -7,7 +7,7 @@ use crate::protocol::avoid_minus_one;
 use crate::types::slice::Sequence;
 use crate::types::str::{TextBuilder, choose_quote, repr_with};
 use crate::types::{Comparison, Operator, TypeSpec, iterators, methods, slice};
-use crate::value::Value;
+use crate::value::{MaybeBool, MaybeValue, Value};
 use crate::vm::Vm;
 
 pub static TYPE: TypeSpec = TypeSpec {
@@ -67,21 +67,16 @@ pub fn compare(
     op: Comparison,
     left: Value,
     right: Value,
-) -> Result<Option<bool>, Raised> {
+) -> Result<MaybeBool, Raised> {
     let bytes = |value| vm.heap.get::<Bytes>(value);
     let (Some(left), Some(right)) = (bytes(left), bytes(right)) else {
-        return Ok(None);
+        return Ok(MaybeBool::NONE);
     };
-    Ok(Some(op.accepts(left.data.cmp(&right.data))))
+    Ok(MaybeBool::some(op.accepts(left.data.cmp(&right.data))))
 }
 
-/// Returns `None` where `CPython` does not support the operands either.
-pub fn binary(
-    vm: &mut Vm,
-    op: Operator,
-    left: Value,
-    right: Value,
-) -> Result<Option<Value>, Raised> {
+/// Returns [`MaybeValue::NONE`] where `CPython` does not support the operands either.
+pub fn binary(vm: &mut Vm, op: Operator, left: Value, right: Value) -> Result<MaybeValue, Raised> {
     let is_own = |vm: &Vm, value| vm.heap.get::<Bytes>(value).is_some();
     let is_known = match op {
         Operator::Add => is_own(vm, left) && is_own(vm, right),
@@ -90,7 +85,7 @@ pub fn binary(
         _ => false,
     };
     if !is_known {
-        return Ok(None);
+        return Ok(MaybeValue::NONE);
     }
     Err(Raised::not_supported("calculating with 'bytes'"))
 }

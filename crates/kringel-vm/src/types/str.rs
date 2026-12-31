@@ -13,7 +13,7 @@ use crate::types::{
     Comparison, Operator, Special, TypeSpec, bool, bytes, dict, float, int, is_built_in, iterators,
     list, methods, none, range, set, slice, tuple,
 };
-use crate::value::Value;
+use crate::value::{MaybeBool, MaybeValue, Value};
 use crate::vm::Vm;
 
 pub static TYPE: TypeSpec = TypeSpec {
@@ -196,22 +196,17 @@ pub fn compare(
     op: Comparison,
     left: Value,
     right: Value,
-) -> Result<Option<bool>, Raised> {
+) -> Result<MaybeBool, Raised> {
     let (Some(left), Some(right)) = (vm.heap.str(left), vm.heap.str(right)) else {
-        return Ok(None);
+        return Ok(MaybeBool::NONE);
     };
     // The order of the bytes in UTF-8 is that of the characters.
     let order = left.as_str().cmp(right.as_str());
-    Ok(Some(op.accepts(order)))
+    Ok(MaybeBool::some(op.accepts(order)))
 }
 
-/// Returns `None` where `CPython` does not support the operands either.
-pub fn binary(
-    vm: &mut Vm,
-    op: Operator,
-    left: Value,
-    right: Value,
-) -> Result<Option<Value>, Raised> {
+/// Returns [`MaybeValue::NONE`] where `CPython` does not support the operands either.
+pub fn binary(vm: &mut Vm, op: Operator, left: Value, right: Value) -> Result<MaybeValue, Raised> {
     let is_str = |vm: &Vm, value| vm.heap.str(value).is_some();
     let is_known = match op {
         Operator::Add => is_str(vm, left) && is_str(vm, right),
@@ -221,7 +216,7 @@ pub fn binary(
         _ => false,
     };
     if !is_known {
-        return Ok(None);
+        return Ok(MaybeValue::NONE);
     }
     Err(Raised::not_supported("calculating with a 'str'"))
 }

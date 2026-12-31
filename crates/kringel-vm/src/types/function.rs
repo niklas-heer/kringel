@@ -9,7 +9,7 @@ use crate::native::Args;
 use crate::types::class::address;
 use crate::types::shape::Symbol;
 use crate::types::{Comparison, PropertySpec, TypeSpec, dict, methods};
-use crate::value::Value;
+use crate::value::{MaybeBool, Value};
 use crate::vm::Vm;
 
 pub static TYPE: TypeSpec = TypeSpec {
@@ -442,16 +442,16 @@ pub fn compare_methods(
     op: Comparison,
     left: Value,
     right: Value,
-) -> Result<Option<bool>, Raised> {
+) -> Result<MaybeBool, Raised> {
     let method = |value| vm.heap.get::<BoundMethod>(value);
     let (Some(left), Some(right)) = (method(left), method(right)) else {
-        return Ok(None);
+        return Ok(MaybeBool::NONE);
     };
     let is_equal = left.function == right.function && left.receiver == right.receiver;
     Ok(match op {
-        Comparison::Eq => Some(is_equal),
-        Comparison::Ne => Some(!is_equal),
-        _ => None,
+        Comparison::Eq => MaybeBool::some(is_equal),
+        Comparison::Ne => MaybeBool::some(!is_equal),
+        _ => MaybeBool::NONE,
     })
 }
 

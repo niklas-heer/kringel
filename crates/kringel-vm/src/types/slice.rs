@@ -7,7 +7,7 @@ use crate::heap::{Slice, TypeId};
 use crate::native::{NativeSpec, Parameters};
 use crate::types::str::{TextBuilder, repr_with};
 use crate::types::{Comparison, Special, TypeSpec, methods};
-use crate::value::Value;
+use crate::value::{MaybeBool, Value};
 use crate::vm::Vm;
 
 pub static TYPE: TypeSpec = TypeSpec {
@@ -261,9 +261,9 @@ pub fn compare(
     _op: Comparison,
     left: Value,
     right: Value,
-) -> Result<Option<bool>, Raised> {
+) -> Result<MaybeBool, Raised> {
     if !(vm.heap.get::<Slice>(left).is_some() && vm.heap.get::<Slice>(right).is_some()) {
-        return Ok(None);
+        return Ok(MaybeBool::NONE);
     }
     Err(Raised::not_supported("comparing a 'slice'"))
 }

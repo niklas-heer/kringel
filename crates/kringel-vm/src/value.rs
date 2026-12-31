@@ -188,6 +188,196 @@ impl Value {
     }
 }
 
+/// A Python value or nothing, stored in one [`Value`] so `Result<MaybeValue, Raised>`
+/// returns in processor registers instead of through memory.
+///
+/// [`Value::UNSET`] marks absence. Using a wrapper prevents callers from passing an absent
+/// value along without checking it first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(transparent)]
+pub struct MaybeValue(Value);
+
+const _: () = assert!(size_of::<MaybeValue>() == 8);
+const _: () = assert!(size_of::<Result<MaybeValue, crate::error::Raised>>() == 16);
+
+impl MaybeValue {
+    pub const NONE: Self = Self(Value::UNSET);
+
+    #[inline]
+    pub fn some(value: Value) -> Self {
+        debug_assert!(value != Value::UNSET);
+        Self(value)
+    }
+
+    #[inline]
+    pub fn from_option(value: Option<Value>) -> Self {
+        value.map_or(Self::NONE, Self::some)
+    }
+
+    #[inline]
+    pub fn into_option(self) -> Option<Value> {
+        (self.0 != Value::UNSET).then_some(self.0)
+    }
+
+    #[inline]
+    pub fn is_some(self) -> bool {
+        self.0 != Value::UNSET
+    }
+
+    #[inline]
+    pub fn is_none(self) -> bool {
+        self.0 == Value::UNSET
+    }
+
+    #[inline]
+    pub fn unwrap_or(self, default: Value) -> Value {
+        if self.0 == Value::UNSET {
+            default
+        } else {
+            self.0
+        }
+    }
+
+    #[inline]
+    pub fn ok_or_else<E>(self, error: impl FnOnce() -> E) -> Result<Value, E> {
+        if self.0 == Value::UNSET {
+            Err(error())
+        } else {
+            Ok(self.0)
+        }
+    }
+
+    #[inline]
+    pub fn filter(self, predicate: impl FnOnce(Value) -> bool) -> Self {
+        if self.0 != Value::UNSET && predicate(self.0) {
+            self
+        } else {
+            Self::NONE
+        }
+    }
+}
+
+/// A boolean result packed into a [`Value`] so `Result<Truth, Raised>` returns in
+/// processor registers instead of through memory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(transparent)]
+pub struct Truth(Value);
+
+const _: () = assert!(size_of::<Truth>() == 8);
+const _: () = assert!(size_of::<Result<Truth, crate::error::Raised>>() == 16);
+
+impl Truth {
+    pub const FALSE: Self = Self(Value::FALSE);
+    pub const TRUE: Self = Self(Value::TRUE);
+
+    #[inline]
+    pub const fn from_bool(value: bool) -> Self {
+        if value { Self::TRUE } else { Self::FALSE }
+    }
+
+    #[inline]
+    pub fn as_bool(self) -> bool {
+        self.0 == Value::TRUE
+    }
+
+    #[inline]
+    pub const fn into_value(self) -> Value {
+        self.0
+    }
+}
+
+/// An optional boolean packed into a [`Value`] (`UNSET`, `FALSE` or `TRUE`) so
+/// `Result<MaybeBool, Raised>` returns in processor registers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(transparent)]
+pub struct MaybeBool(Value);
+
+const _: () = assert!(size_of::<MaybeBool>() == 8);
+const _: () = assert!(size_of::<Result<MaybeBool, crate::error::Raised>>() == 16);
+
+impl MaybeBool {
+    pub const NONE: Self = Self(Value::UNSET);
+    pub const FALSE: Self = Self(Value::FALSE);
+    pub const TRUE: Self = Self(Value::TRUE);
+
+    #[inline]
+    pub const fn some(value: bool) -> Self {
+        if value { Self::TRUE } else { Self::FALSE }
+    }
+
+    /// Interprets `Value::UNSET`, `Value::FALSE` or `Value::TRUE` without branching.
+    #[inline]
+    pub fn from_bool_value(value: MaybeValue) -> Self {
+        debug_assert!(matches!(value.0, Value::UNSET | Value::FALSE | Value::TRUE));
+        Self(value.0)
+    }
+
+    #[inline]
+    pub fn is_none(self) -> bool {
+        self.0 == Value::UNSET
+    }
+
+    #[inline]
+    pub fn into_option(self) -> Option<bool> {
+        match self.0 {
+            Value::TRUE => Some(true),
+            Value::FALSE => Some(false),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub const fn into_maybe_value(self) -> MaybeValue {
+        MaybeValue(self.0)
+    }
+
+    #[inline]
+    pub fn unwrap_or(self, default: Value) -> Value {
+        if self.0 == Value::UNSET {
+            default
+        } else {
+            self.0
+        }
+    }
+}
+
+/// An optional length packed into a `usize` (`usize::MAX` marks absence) so
+/// `Result<MaybeLen, Raised>` returns in processor registers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(transparent)]
+pub struct MaybeLen(usize);
+
+const _: () = assert!(size_of::<MaybeLen>() == 8);
+const _: () = assert!(size_of::<Result<MaybeLen, crate::error::Raised>>() == 16);
+
+impl MaybeLen {
+    pub const NONE: Self = Self(usize::MAX);
+
+    #[inline]
+    pub const fn some(length: usize) -> Self {
+        debug_assert!(length != usize::MAX);
+        Self(length)
+    }
+
+    #[inline]
+    pub const fn into_option(self) -> Option<usize> {
+        if self.0 == usize::MAX {
+            None
+        } else {
+            Some(self.0)
+        }
+    }
+
+    #[inline]
+    pub fn ok_or_else<E>(self, error: impl FnOnce() -> E) -> Result<usize, E> {
+        if self.0 == usize::MAX {
+            Err(error())
+        } else {
+            Ok(self.0)
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -388,5 +578,55 @@ mod tests {
         for int in [SMALLEST, -1, 0, 1, LARGEST] {
             assert!(!Value::small_int(int).unwrap().is_heap(), "{int}");
         }
+    }
+
+    #[test]
+    fn register_wrappers_round_trip() {
+        assert!(MaybeValue::NONE.is_none());
+        assert!(!MaybeValue::NONE.is_some());
+        assert_eq!(MaybeValue::NONE.into_option(), None);
+        assert_eq!(MaybeValue::NONE.unwrap_or(Value::NONE), Value::NONE);
+        assert_eq!(MaybeValue::NONE.ok_or_else(|| 7_u8), Err(7));
+        assert_eq!(MaybeValue::from_option(None), MaybeValue::NONE);
+
+        let seven = Value::from_i32(7);
+        let some = MaybeValue::some(seven);
+        assert!(some.is_some());
+        assert_eq!(some.into_option(), Some(seven));
+        assert_eq!(some.unwrap_or(Value::NONE), seven);
+        assert_eq!(some.ok_or_else(|| 0_u8), Ok(seven));
+        assert_eq!(some.filter(|v| v == seven), some);
+        assert_eq!(some.filter(|v| v != seven), MaybeValue::NONE);
+
+        assert!(!Truth::FALSE.as_bool());
+        assert!(Truth::TRUE.as_bool());
+        assert_eq!(Truth::from_bool(false).into_value(), Value::FALSE);
+        assert_eq!(Truth::from_bool(true).into_value(), Value::TRUE);
+
+        assert!(MaybeBool::NONE.is_none());
+        assert_eq!(MaybeBool::NONE.into_option(), None);
+        assert_eq!(
+            MaybeBool::NONE.unwrap_or(Value::NOT_IMPLEMENTED),
+            Value::NOT_IMPLEMENTED
+        );
+        assert_eq!(MaybeBool::some(false).into_option(), Some(false));
+        assert_eq!(MaybeBool::some(true).into_option(), Some(true));
+        assert_eq!(
+            MaybeBool::TRUE.into_maybe_value(),
+            MaybeValue::some(Value::TRUE)
+        );
+        assert_eq!(
+            MaybeBool::from_bool_value(MaybeValue::NONE),
+            MaybeBool::NONE
+        );
+        assert_eq!(
+            MaybeBool::from_bool_value(MaybeValue::some(Value::FALSE)),
+            MaybeBool::FALSE
+        );
+
+        assert_eq!(MaybeLen::NONE.into_option(), None);
+        assert_eq!(MaybeLen::NONE.ok_or_else(|| 1_u8), Err(1));
+        assert_eq!(MaybeLen::some(42).into_option(), Some(42));
+        assert_eq!(MaybeLen::some(42).ok_or_else(|| 1_u8), Ok(42));
     }
 }

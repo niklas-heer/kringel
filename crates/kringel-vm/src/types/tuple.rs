@@ -6,7 +6,7 @@ use crate::native::{NativeSpec, Parameters};
 use crate::types::slice::Sequence;
 use crate::types::str::{TextBuilder, repr_with};
 use crate::types::{Comparison, Operator, TypeSpec, iterators, list, methods, slice};
-use crate::value::Value;
+use crate::value::{MaybeBool, MaybeValue, Value};
 use crate::vm::Vm;
 
 pub static TYPE: TypeSpec = TypeSpec {
@@ -84,20 +84,15 @@ pub fn compare(
     op: Comparison,
     left: Value,
     right: Value,
-) -> Result<Option<bool>, Raised> {
+) -> Result<MaybeBool, Raised> {
     if !(vm.tuple(left).is_some() && vm.tuple(right).is_some()) {
-        return Ok(None);
+        return Ok(MaybeBool::NONE);
     }
-    list::compare_items(vm, op, left, right, items).map(Some)
+    list::compare_items(vm, op, left, right, items).map(MaybeBool::some)
 }
 
-/// Returns `None` where `CPython` does not support the operands either.
-pub fn binary(
-    vm: &mut Vm,
-    op: Operator,
-    left: Value,
-    right: Value,
-) -> Result<Option<Value>, Raised> {
+/// Returns [`MaybeValue::NONE`] where `CPython` does not support the operands either.
+pub fn binary(vm: &mut Vm, op: Operator, left: Value, right: Value) -> Result<MaybeValue, Raised> {
     let is_own = |vm: &Vm, value| vm.tuple(value).is_some();
     let is_known = match op {
         Operator::Add => is_own(vm, left) && is_own(vm, right),
@@ -106,7 +101,7 @@ pub fn binary(
         _ => false,
     };
     if !is_known {
-        return Ok(None);
+        return Ok(MaybeValue::NONE);
     }
     Err(Raised::not_supported("calculating with a 'tuple'"))
 }

@@ -17,7 +17,7 @@ use num_bigint::{BigInt, Sign};
 use crate::error::{ErrorKind, Raised};
 use crate::heap::Heap;
 use crate::types::{BinaryOp, TypeTable};
-use crate::value::Value;
+use crate::value::{MaybeValue, Value};
 
 /// `CPython` refuses to write longer numbers, because that takes too long.
 const MAX_STRING_DIGITS: usize = 4300;
@@ -200,13 +200,13 @@ pub fn int_slot(
     op: BinaryOp,
     left: Value,
     right: Value,
-) -> Result<Option<Value>, Raised> {
+) -> Result<MaybeValue, Raised> {
     let (Some(left), Some(right)) = (Int::read(heap, left), Int::read(heap, right)) else {
-        return Ok(None);
+        return Ok(MaybeValue::NONE);
     };
     let compare = |expected: fn(Ordering) -> bool| {
         let result = expected(left.compare(&right));
-        Ok(Some(Value::bool(result)))
+        Ok(MaybeValue::some(Value::bool(result)))
     };
     let number = match op {
         BinaryOp::Eq => return compare(Ordering::is_eq),
@@ -242,7 +242,7 @@ pub fn int_slot(
         ),
         BinaryOp::Pow => power(&left, &right)?,
     };
-    Ok(Some(number.store(heap)))
+    Ok(MaybeValue::some(number.store(heap)))
 }
 
 /// Returns the quotient and the remainder. `right` must not be zero.

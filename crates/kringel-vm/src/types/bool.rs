@@ -5,7 +5,7 @@ use crate::heap::TypeId;
 use crate::native::{NativeSpec, Parameters};
 use crate::types::str::TextBuilder;
 use crate::types::{Operator, TypeSpec, int, methods};
-use crate::value::Value;
+use crate::value::{MaybeValue, Value};
 use crate::vm::Vm;
 
 pub static TYPE: TypeSpec = TypeSpec {
@@ -45,11 +45,6 @@ pub fn format(vm: &mut Vm, value: Value, spec: Value) -> Result<Value, Raised> {
 }
 
 /// `&`, `|` and `^` of two truth values will not be the same as those of `int`.
-pub fn binary(
-    vm: &mut Vm,
-    op: Operator,
-    left: Value,
-    right: Value,
-) -> Result<Option<Value>, Raised> {
+pub fn binary(vm: &mut Vm, op: Operator, left: Value, right: Value) -> Result<MaybeValue, Raised> {
     int::binary_operator(vm, op, left, right)
 }

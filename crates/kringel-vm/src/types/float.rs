@@ -12,7 +12,7 @@ use crate::protocol::{avoid_minus_one, identity_hash};
 use crate::types::int::IntRef;
 use crate::types::str::{TextBuilder, format_without_spec};
 use crate::types::{Comparison, Operator, TypeSpec, UnaryOperator, methods};
-use crate::value::Value;
+use crate::value::{MaybeBool, MaybeValue, Value};
 use crate::vm::Vm;
 
 pub static TYPE: TypeSpec = TypeSpec {
@@ -77,18 +77,20 @@ pub fn compare(
     op: Comparison,
     left: Value,
     right: Value,
-) -> Result<Option<bool>, Raised> {
+) -> Result<MaybeBool, Raised> {
     if let (Some(left), Some(right)) = (vm.as_float(left), vm.as_float(right)) {
-        return Ok(Some(op.accepts_partial(left.partial_cmp(&right))));
+        return Ok(MaybeBool::some(
+            op.accepts_partial(left.partial_cmp(&right)),
+        ));
     }
     let order = if let (Some(left), Some(right)) = (vm.as_float(left), vm.as_int(right)) {
         compare_with_int(left, right)
     } else if let (Some(left), Some(right)) = (vm.as_int(left), vm.as_float(right)) {
         compare_with_int(right, left).map(Ordering::reverse)
     } else {
-        return Ok(None);
+        return Ok(MaybeBool::NONE);
     };
-    Ok(Some(op.accepts_partial(order)))
+    Ok(MaybeBool::some(op.accepts_partial(order)))
 }
 
 /// A finite float as `mantissa * 2^exponent`, without its sign.
@@ -139,12 +141,7 @@ fn compare_with_int(float: f64, int: IntRef) -> Option<Ordering> {
     })
 }
 
-pub fn binary(
-    vm: &mut Vm,
-    op: Operator,
-    left: Value,
-    right: Value,
-) -> Result<Option<Value>, Raised> {
+pub fn binary(vm: &mut Vm, op: Operator, left: Value, right: Value) -> Result<MaybeValue, Raised> {
     let is_known = !matches!(
         op,
         Operator::MatMul
@@ -155,14 +152,14 @@ pub fn binary(
             | Operator::Xor
     );
     if !is_known || !are_numbers(vm, left, right) {
-        return Ok(None);
+        return Ok(MaybeValue::NONE);
     }
     Err(Raised::not_supported("calculating with a 'float'"))
 }
 
-pub fn unary(_vm: &mut Vm, op: UnaryOperator, _value: Value) -> Result<Option<Value>, Raised> {
+pub fn unary(_vm: &mut Vm, op: UnaryOperator, _value: Value) -> Result<MaybeValue, Raised> {
     if op == UnaryOperator::Invert {
-        return Ok(None);
+        return Ok(MaybeValue::NONE);
     }
     Err(Raised::not_supported("calculating with a 'float'"))
 }

@@ -15,7 +15,7 @@ use crate::types::attribute::Binding;
 use crate::types::{
     Comparison, NameTable, NewClass, PropertySpec, Special, TypeSpec, dict, is_built_in, methods,
 };
-use crate::value::Value;
+use crate::value::{MaybeBool, Value};
 use crate::vm::Vm;
 
 const ONE: Parameters = Parameters::positional(&["self", "other"]);
@@ -633,7 +633,7 @@ fn init_object(vm: &mut Vm, args: Args) -> Result<Value, Raised> {
 fn not_equal(vm: &mut Vm, args: Args) -> Result<Value, Raised> {
     let (left, right) = (args.receiver(vm), args.required(vm, 1));
     let answer = vm.call_special(left, Special::Eq, &[right])?;
-    match answer {
+    match answer.into_option() {
         None | Some(Value::NOT_IMPLEMENTED) => Ok(Value::NOT_IMPLEMENTED),
         Some(answer) => vm.truth(answer).map(|is_equal| Value::bool(!is_equal)),
     }
@@ -741,6 +741,6 @@ pub fn compare_proxies(
     _op: Comparison,
     _left: Value,
     _right: Value,
-) -> Result<Option<bool>, Raised> {
+) -> Result<MaybeBool, Raised> {
     Err(Raised::not_supported("comparing a 'mappingproxy'"))
 }

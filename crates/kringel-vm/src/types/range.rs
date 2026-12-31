@@ -6,7 +6,7 @@ use crate::native::{NativeSpec, Parameters};
 use crate::types::int::{self, IntRef};
 use crate::types::str::{TextBuilder, repr_with};
 use crate::types::{Comparison, Operator, TypeSpec, UnaryOperator, iterators, methods, slice};
-use crate::value::Value;
+use crate::value::{MaybeBool, Value};
 use crate::vm::Vm;
 
 pub static TYPE: TypeSpec = TypeSpec {
@@ -138,10 +138,10 @@ pub fn compare(
     op: Comparison,
     left: Value,
     right: Value,
-) -> Result<Option<bool>, Raised> {
+) -> Result<MaybeBool, Raised> {
     let is_range = |value| vm.heap.get::<Range>(value).is_some();
     if !is_range(left) || !is_range(right) || !matches!(op, Comparison::Eq | Comparison::Ne) {
-        return Ok(None);
+        return Ok(MaybeBool::NONE);
     }
     Err(Raised::not_supported("comparing a 'range'"))
 }

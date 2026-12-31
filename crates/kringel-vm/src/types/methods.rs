@@ -8,7 +8,7 @@ use crate::error::{ErrorKind, Raised};
 use crate::heap::TypeId;
 use crate::native::{Args, NativeSpec, Parameters};
 use crate::types::{Comparison, Operator, Special, UnaryOperator};
-use crate::value::Value;
+use crate::value::{Truth, Value};
 use crate::vm::Vm;
 
 const fn special(
@@ -45,7 +45,7 @@ fn compare_method(vm: &mut Vm, args: Args, op: Comparison) -> Result<Value, Rais
     let (id, left) = receiver(vm, args);
     let right = args.required(vm, 1);
     let answer = vm.built_in_compare(id, op, left, right)?;
-    Ok(or_not_implemented(answer.map(Value::bool)))
+    Ok(answer.unwrap_or(Value::NOT_IMPLEMENTED))
 }
 
 #[inline(never)]
@@ -58,7 +58,7 @@ fn binary_method(vm: &mut Vm, args: Args, op: Operator, reflected: bool) -> Resu
         (object, other)
     };
     let answer = vm.built_in_binary(id, op, left, right)?;
-    Ok(or_not_implemented(answer))
+    Ok(answer.unwrap_or(Value::NOT_IMPLEMENTED))
 }
 
 #[inline(never)]
@@ -66,7 +66,7 @@ fn in_place_method(vm: &mut Vm, args: Args, op: Operator) -> Result<Value, Raise
     let (id, left) = receiver(vm, args);
     let right = args.required(vm, 1);
     let answer = vm.built_in_in_place(id, op, left, right)?;
-    Ok(or_not_implemented(answer))
+    Ok(answer.unwrap_or(Value::NOT_IMPLEMENTED))
 }
 
 #[inline(never)]
@@ -85,7 +85,7 @@ pub const LEN: NativeSpec = special(Special::Len, Parameters::SELF, |vm, args| {
 
 pub const BOOL: NativeSpec = special(Special::Bool, Parameters::SELF, |vm, args| {
     let (id, object) = receiver(vm, args);
-    vm.built_in_truth(id, object).map(Value::bool)
+    vm.built_in_truth(id, object).map(Truth::into_value)
 });
 
 /// For numbers. `Vm::to_int` asks this method for a subclass, so this does not ask back.
@@ -126,7 +126,7 @@ pub const CONTAINS: NativeSpec = special(Special::Contains, ONE, |vm, args| {
     let (id, object) = receiver(vm, args);
     let item = args.required(vm, 1);
     let result = vm.built_in_contains(id, object, item)?;
-    result.map(Value::bool).ok_or_else(missing)
+    result.into_maybe_value().ok_or_else(missing)
 });
 
 pub const HASH: NativeSpec = special(Special::Hash, Parameters::SELF, |vm, args| {
@@ -169,8 +169,9 @@ pub const SET_ITEM: NativeSpec = special(
     |vm, args| {
         let (id, object) = receiver(vm, args);
         let (key, value) = (args.required(vm, 1), args.required(vm, 2));
-        vm.built_in_set_item(id, object, key, value)?
-            .ok_or_else(missing)?;
+        if !vm.built_in_set_item(id, object, key, value)?.as_bool() {
+            return Err(missing());
+        }
         Ok(Value::NONE)
     },
 );
@@ -181,15 +182,12 @@ pub const DEL_ITEM: NativeSpec = special(
     |vm, args| {
         let (id, object) = receiver(vm, args);
         let key = args.required(vm, 1);
-        vm.built_in_delete_item(id, object, key)?
-            .ok_or_else(missing)?;
+        if !vm.built_in_delete_item(id, object, key)?.as_bool() {
+            return Err(missing());
+        }
         Ok(Value::NONE)
     },
 );
-
-fn or_not_implemented(answer: Option<Value>) -> Value {
-    answer.unwrap_or(Value::NOT_IMPLEMENTED)
-}
 
 macro_rules! comparisons {
     ($($name:ident = $op:ident,)+) => {

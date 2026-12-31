@@ -24,7 +24,7 @@ use crate::heap::{CellObject, Function, Instance, NativeFunction, Type};
 use crate::int::small;
 use crate::native::Keywords;
 use crate::types::{Comparison, Operator, Special, UnaryOperator};
-use crate::value::Value;
+use crate::value::{Truth, Value};
 use crate::vm::Vm;
 
 /// Running programs.
@@ -746,7 +746,9 @@ impl Vm {
     fn membership(&mut self, instruction: Instruction) -> Result<Value, Raised> {
         let (item, container) = self.operands(instruction)?;
         let is_there = self.contains_in_registers(container, item)?;
-        Ok(Value::bool(is_there == (instruction.op == Op::In)))
+        Ok(Value::bool(
+            is_there.as_bool() == (instruction.op == Op::In),
+        ))
     }
 
     #[inline(never)]
@@ -762,7 +764,7 @@ impl Vm {
 
     #[inline(never)]
     fn slow_truth(&mut self, value: Value) -> Result<Value, Raised> {
-        self.truth_in_registers(value).map(Value::bool)
+        self.truth_in_registers(value).map(Truth::into_value)
     }
 
     /// Returns the registers `b` and `c`. `==` would give a result for unset ones.

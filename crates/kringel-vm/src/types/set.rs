@@ -10,7 +10,7 @@ use crate::types::dict::{find, insert_entry, next_entry};
 use crate::types::iterators::{SIZE_CHANGED, to_u32, to_usize};
 use crate::types::str::{TextBuilder, repr_with};
 use crate::types::{Comparison, Operator, TypeSpec, iterators, list, methods};
-use crate::value::Value;
+use crate::value::{MaybeBool, MaybeValue, Value};
 use crate::vm::Vm;
 
 pub static TYPE: TypeSpec = TypeSpec {
@@ -156,14 +156,14 @@ pub fn compare(
     op: Comparison,
     left: Value,
     right: Value,
-) -> Result<Option<bool>, Raised> {
+) -> Result<MaybeBool, Raised> {
     if !(vm.heap.get::<Set>(left).is_some() && vm.heap.get::<Set>(right).is_some()) {
-        return Ok(None);
+        return Ok(MaybeBool::NONE);
     }
     if !matches!(op, Comparison::Eq | Comparison::Ne) {
         return Err(Raised::not_supported("the order of two sets"));
     }
-    is_equal(vm, left, right).map(|is_equal| Some(is_equal == (op == Comparison::Eq)))
+    is_equal(vm, left, right).map(|is_equal| MaybeBool::some(is_equal == (op == Comparison::Eq)))
 }
 
 fn is_equal(vm: &mut Vm, left: Value, right: Value) -> Result<bool, Raised> {
@@ -189,15 +189,10 @@ const fn is_set_operator(op: Operator) -> bool {
 }
 
 /// Unlike the methods with the same meaning, the operators need two sets.
-pub fn binary(
-    vm: &mut Vm,
-    op: Operator,
-    left: Value,
-    right: Value,
-) -> Result<Option<Value>, Raised> {
+pub fn binary(vm: &mut Vm, op: Operator, left: Value, right: Value) -> Result<MaybeValue, Raised> {
     let is_set = |value| vm.heap.get::<Set>(value).is_some();
     if !is_set_operator(op) || !is_set(left) || !is_set(right) {
-        return Ok(None);
+        return Ok(MaybeValue::NONE);
     }
     Err(Raised::not_supported("calculating with a 'set'"))
 }
@@ -208,9 +203,9 @@ pub fn in_place(
     op: Operator,
     _set: Value,
     other: Value,
-) -> Result<Option<Value>, Raised> {
+) -> Result<MaybeValue, Raised> {
     if !is_set_operator(op) || vm.heap.get::<Set>(other).is_none() {
-        return Ok(None);
+        return Ok(MaybeValue::NONE);
     }
     Err(Raised::not_supported("changing a 'set' with an operator"))
 }
