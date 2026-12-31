@@ -55,6 +55,8 @@ const FIRST_STACK_SIZE: usize = 1024;
 struct Code {
     name: String,
     qualified_name: String,
+    /// The docstring, or `None`.
+    doc: Value,
     file: Arc<str>,
     parameters: u16,
     registers: u16,

@@ -35,6 +35,15 @@ impl Interpreter {
         self.codes.get(usize::try_from(id.0).ok()?).map(Box::as_ref)
     }
 
+    pub fn name(&self, id: CodeId) -> &str {
+        self.code(id).map_or("", |code| &code.name)
+    }
+
+    /// The docstring, or `None`.
+    pub fn doc(&self, id: CodeId) -> Value {
+        self.code(id).map_or(Value::NONE, |code| code.doc)
+    }
+
     /// The name with the classes and functions around it, such as `C.f`.
     pub fn qualified_name(&self, id: CodeId) -> &str {
         self.code(id).map_or("", |code| &code.qualified_name)
@@ -117,10 +126,17 @@ impl Vm {
             if !function.free.is_empty() {
                 return Err(Raised::not_supported("a function with free names"));
             }
+            let doc = match &function.doc {
+                Some(doc) => self.heap.alloc_str(doc)?,
+                None => Value::NONE,
+            };
+            // This keeps the text alive. No instruction refers to it.
+            self.interpreter.constants.push(doc);
             let instructions = function.instructions.iter();
             let code = Code {
                 name: function.name.clone(),
                 qualified_name: function.qualified_name.clone(),
+                doc,
                 file: Arc::clone(&file),
                 parameters: function.positional,
                 registers: function.registers,

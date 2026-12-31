@@ -486,6 +486,8 @@ fn name_key(name: Symbol) -> (i64, Value) {
 /// What the engine knows about one type. A class of a program has one too.
 pub struct TypeObject {
     pub name: String,
+    /// The name with the classes and functions around it, if it is another one.
+    qualified_name: Option<String>,
     pub bases: Vec<TypeId>,
     /// The classes in which attributes are searched, from the class itself to `object`.
     pub mro: Vec<TypeId>,
@@ -510,6 +512,7 @@ impl TypeObject {
     const fn new(name: String, bases: Vec<TypeId>, mro: Vec<TypeId>, layout: TypeId) -> Self {
         Self {
             name,
+            qualified_name: None,
             bases,
             mro,
             subclasses: Vec::new(),
@@ -521,6 +524,11 @@ impl TypeObject {
             value: Value::UNSET,
             specials: [Value::UNSET; Special::COUNT],
         }
+    }
+
+    /// The name with the classes and functions around it, such as `Outer.Inner`.
+    pub fn qualified_name(&self) -> &str {
+        self.qualified_name.as_deref().unwrap_or(&self.name)
     }
 
     /// The special method that the type has or inherits, or [`Value::UNSET`].
@@ -584,6 +592,20 @@ impl TypeTable {
 
     fn get_mut(&mut self, id: TypeId) -> Option<&mut TypeObject> {
         self.0.get_mut(index_of(id))
+    }
+
+    /// Changes the name of a class. The qualified name stays.
+    pub fn rename(&mut self, id: TypeId, name: String) {
+        if let Some(object) = self.get_mut(id) {
+            let old = std::mem::replace(&mut object.name, name);
+            object.qualified_name.get_or_insert(old);
+        }
+    }
+
+    pub fn set_qualified_name(&mut self, id: TypeId, name: Option<String>) {
+        if let Some(object) = self.get_mut(id) {
+            object.qualified_name = name;
+        }
     }
 
     /// Returns an attribute that the type has or inherits, without binding it.

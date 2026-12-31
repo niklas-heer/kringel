@@ -3,11 +3,13 @@
 //! An attribute of a class often needs its object. A function becomes a method, for
 //! example. That step is [`Vm::bind`].
 
-use crate::error::Raised;
+use crate::error::{ErrorKind, Raised};
 use crate::heap::{
-    BoundMethod, ClassMethod, Function, NativeFunction, NativeKind, Property, StaticMethod, Type,
-    TypeId,
+    BoundMethod, ClassMethod, Dict, Function, NativeFunction, NativeKind, Property, StaticMethod,
+    Type, TypeId,
 };
+use crate::native::Keywords;
+use crate::table::Search;
 use crate::types::shape::Symbol;
 use crate::types::{Special, is_built_in};
 use crate::value::Value;
@@ -20,7 +22,7 @@ impl Vm {
         self.without_collection(|vm| vm.get_attr_in_registers(object, name))
     }
 
-    /// Like [`Vm::get_attr`], but returns `None` if the object does not have it. Other
+    /// Like [`Vm::get_attr`], but returns `None` if that raises `AttributeError`. Other
     /// errors stay errors.
     pub fn find_attr(&mut self, object: Value, name: Symbol) -> Result<Option<Value>, Raised> {
         self.without_collection(|vm| vm.find_attr_in_registers(object, name))
@@ -40,12 +42,15 @@ impl Vm {
 /// The attributes that an instance itself has.
 impl Vm {
     pub fn own_attribute(&self, object: Value, name: Symbol) -> Option<Value> {
+        if self.type_of(object) == TypeId::FUNCTION {
+            return self.function_attribute(object, name);
+        }
         self.heap.get_attr(object, &self.shapes, name)
     }
 
     /// Whether the object can have attributes of its own.
     pub fn has_own_attributes(&self, object: Value) -> bool {
-        self.heap.attributes(object).is_some()
+        self.heap.attributes(object).is_some() || self.type_of(object) == TypeId::FUNCTION
     }
 
     /// Returns `false` if the object cannot have attributes of its own.
@@ -55,6 +60,11 @@ impl Vm {
         name: Symbol,
         value: Value,
     ) -> Result<bool, Raised> {
+        if self.type_of(object) == TypeId::FUNCTION {
+            return self
+                .set_function_attribute(object, name, value)
+                .map(|()| true);
+        }
         self.heap.set_attr(object, &mut self.shapes, name, value)
     }
 
@@ -64,6 +74,9 @@ impl Vm {
         object: Value,
         name: Symbol,
     ) -> Result<Option<Value>, Raised> {
+        if self.type_of(object) == TypeId::FUNCTION {
+            return self.remove_function_attribute(object, name);
+        }
         self.heap.remove_attr(object, &mut self.shapes, name)
     }
 }
@@ -82,8 +95,19 @@ pub struct Binding {
 impl Vm {
     /// Like [`Vm::get_attr`], but allows collections. The object must be in a register.
     pub fn get_attr_in_registers(&mut self, object: Value, name: Symbol) -> Result<Value, Raised> {
-        let value = self.find_attr_in_registers(object, name)?;
-        value.ok_or_else(|| self.no_attribute(object, name))
+        let found = match self.read_attr(object, name) {
+            Ok(Some(value)) => return Ok(value),
+            Err(raised) if !raised.is(ErrorKind::AttributeError) => return Err(raised),
+            found => found,
+        };
+        // A class can compute the attributes that are missing.
+        let name_value = self.symbol_value(name);
+        if let Some(value) =
+            self.call_special_in_registers(object, Special::GetAttr, &[name_value])?
+        {
+            return Ok(value);
+        }
+        found?.ok_or_else(|| self.no_attribute(object, name))
     }
 
     /// Like [`Vm::find_attr`], but allows collections. The object must be in a register.
@@ -92,6 +116,21 @@ impl Vm {
         object: Value,
         name: Symbol,
     ) -> Result<Option<Value>, Raised> {
+        let has_default = self.special(object, Special::GetAttr) != Value::UNSET;
+        let found = if has_default {
+            self.get_attr_in_registers(object, name).map(Some)
+        } else {
+            // This does not create an error for the usual case.
+            self.read_attr(object, name)
+        };
+        match found {
+            Err(raised) if raised.is(ErrorKind::AttributeError) => Ok(None),
+            found => found,
+        }
+    }
+
+    /// Reads an attribute without asking `__getattr__`.
+    fn read_attr(&mut self, object: Value, name: Symbol) -> Result<Option<Value>, Raised> {
         let owner = self.type_of(object);
         let binding = Binding {
             name,
@@ -117,8 +156,43 @@ impl Vm {
         } else if let Some(value) = self.own_attribute(object, name) {
             return Ok(Some(value));
         }
-        let attribute = from_type.map(|attribute| self.bind(attribute, binding));
-        attribute.transpose()
+        if let Some(attribute) = from_type {
+            return self.bind(attribute, binding).map(Some);
+        }
+        if owner == TypeId::BOUND_METHOD {
+            // A method has the attributes of its function too.
+            let function = self.innermost_function(object);
+            return self.find_attr_in_registers(function, name);
+        }
+        self.check_known(object, name)?;
+        Ok(None)
+    }
+
+    /// Prepares a call of `object.name`. Returns the function and its first argument, or
+    /// the attribute and an unset value.
+    ///
+    /// This finds the same as [`Vm::get_attr_in_registers`], but creates no method object
+    /// that only the call would use.
+    pub fn find_method(&mut self, object: Value, name: Symbol) -> Result<(Value, Value), Raised> {
+        let owner = self.type_of(object);
+        if owner != TypeId::TYPE {
+            if let Some(attribute) = self.types.lookup(owner, name)
+                && self.takes_object(attribute)
+                && self.own_attribute(object, name).is_none()
+            {
+                return Ok((attribute, object));
+            }
+        } else if let Some(class) = self.heap.get::<Type>(object)
+            && let Some(attribute) = self.types.lookup(class.id, name)
+            && self.type_of(attribute) == TypeId::CLASS_METHOD
+            && let Some(method) = self.heap.get::<ClassMethod>(attribute)
+            && self.type_of(method.function) == TypeId::FUNCTION
+            && self.types.lookup(TypeId::TYPE, name).is_none()
+        {
+            return Ok((method.function, object));
+        }
+        let attribute = self.get_attr_in_registers(object, name)?;
+        Ok((attribute, Value::UNSET))
     }
 
     /// Whether an attribute of the class wins over one of the instance.
@@ -174,6 +248,15 @@ impl Vm {
         }
         if let Some(method) = self.heap.get::<ClassMethod>(attribute) {
             let function = method.function;
+            if self.has_get(function) {
+                let binding = Binding {
+                    name,
+                    object: class,
+                    owner,
+                };
+                // One class method can contain another one, and so on.
+                return self.with_stack(|vm| vm.bind(function, binding));
+            }
             return Ok(self.bound_method(function, class));
         }
         if let Some(method) = self.heap.get::<StaticMethod>(attribute) {
@@ -186,9 +269,22 @@ impl Vm {
             if getter == Value::UNSET {
                 return Err(self.no_accessor(object, name, "getter"));
             }
-            return self.call_values(getter, None, &[object], crate::native::Keywords::None);
+            return self.call_values(getter, None, &[object], Keywords::None);
         }
         Ok(attribute)
+    }
+
+    /// Whether reading this attribute from a class can return something else.
+    fn has_get(&self, attribute: Value) -> bool {
+        match self.type_of(attribute) {
+            TypeId::FUNCTION
+            | TypeId::METHOD_DESCRIPTOR
+            | TypeId::BOUND_METHOD
+            | TypeId::PROPERTY
+            | TypeId::CLASS_METHOD
+            | TypeId::STATIC_METHOD => true,
+            _ => self.special(attribute, Special::Get) != Value::UNSET,
+        }
     }
 
     /// Asks the attribute itself with `__get__`.
@@ -198,8 +294,21 @@ impl Vm {
             object => object,
         };
         let class = self.type_object(binding.owner).value;
-        let value = self.call_special_in_registers(attribute, Special::Get, &[object, class])?;
-        Ok(value.unwrap_or(attribute))
+        let get = self.special(attribute, Special::Get);
+        if get == Value::UNSET {
+            return Ok(attribute);
+        }
+        // `CPython` does not bind this method, so a static method gets the attribute too.
+        self.call_values(get, Some(attribute), &[object, class], Keywords::None)
+    }
+
+    /// Returns the function of a method. It can be a method itself, and so on.
+    pub fn innermost_function(&self, method: Value) -> Value {
+        let mut function = method;
+        while let Some(method) = self.heap.get::<BoundMethod>(function) {
+            function = method.function;
+        }
+        function
     }
 
     /// Creates a function that already has its first argument.
@@ -237,6 +346,7 @@ impl Vm {
                 .ok_or_else(|| Raised::attribute_error("__set__"));
         }
         if let Some(class) = class {
+            self.check_class_attribute(name)?;
             return self.set_class_attribute(class, name, value);
         }
         if self.set_own_attribute(object, name, value)? {
@@ -287,9 +397,8 @@ impl Vm {
         kind: &str,
     ) -> Result<(), Raised> {
         if accessor != Value::UNSET {
-            let none = crate::native::Keywords::None;
             return self
-                .call_values(accessor, None, arguments, none)
+                .call_values(accessor, None, arguments, Keywords::None)
                 .map(|_| ());
         }
         let object = arguments.first().copied().unwrap_or(Value::NONE);
@@ -297,8 +406,16 @@ impl Vm {
         if let Some(getter) = self.heap.get::<NativeFunction>(getter)
             && let NativeKind::Method(class) = getter.kind
         {
-            let class = &self.type_object(class).name;
             let name = self.symbol_name(name);
+            if class == TypeId::FUNCTION && kind == "deleter" {
+                return Err(Raised::not_supported(&format!(
+                    "deleting '{name}' of a function"
+                )));
+            }
+            if matches!(name, "__closure__" | "__self__" | "__func__") {
+                return Err(Raised::attribute_error("readonly attribute"));
+            }
+            let class = &self.type_object(class).name;
             return Err(Raised::attribute_error(format!(
                 "attribute '{name}' of '{class}' objects is not writable"
             )));
@@ -313,6 +430,63 @@ impl Vm {
             return Err(Raised::type_error(format!(
                 "cannot set '{name}' attribute of immutable type '{class}'"
             )));
+        }
+        Ok(())
+    }
+}
+
+/// Attributes of `CPython` that are not there yet. An `AttributeError` would be wrong.
+impl Vm {
+    /// Returns an error if every such object has the attribute in `CPython`.
+    #[cold]
+    #[inline(never)]
+    fn check_known(&self, object: Value, name: Symbol) -> Result<(), Raised> {
+        let text = self.symbol_name(name);
+        if !text.starts_with("__") && text != "mro" {
+            return Ok(());
+        }
+        let is_known = match text {
+            "__delattr__" | "__dir__" | "__getattribute__" | "__getstate__"
+            | "__init_subclass__" | "__reduce__" | "__reduce_ex__" | "__setattr__"
+            | "__sizeof__" | "__subclasshook__" | "__doc__" => true,
+            "__dict__" => {
+                self.has_own_attributes(object) || self.heap.get::<Type>(object).is_some()
+            }
+            "__weakref__" => self.heap.attributes(object).is_some(),
+            "mro" | "__base__" | "__subclasses__" | "__prepare__" | "__instancecheck__"
+            | "__subclasscheck__" | "__or__" | "__ror__" | "__basicsize__" | "__itemsize__"
+            | "__flags__" | "__dictoffset__" | "__weakrefoffset__" | "__text_signature__"
+            | "__type_params__" | "__module__" | "__annotations__" => {
+                self.heap.get::<Type>(object).is_some()
+                    || (self.heap.get::<Function>(object).is_some() && text == "__type_params__")
+            }
+            "__code__" | "__globals__" | "__builtins__" | "__get__" | "__call__" => {
+                self.heap.get::<Function>(object).is_some()
+                    || self.heap.get::<NativeFunction>(object).is_some()
+            }
+            _ => false,
+        };
+        if is_known {
+            return Err(Raised::not_supported(&format!("the attribute '{text}'")));
+        }
+        Ok(())
+    }
+
+    /// Returns an error for a name that changes how a class works in a way that the
+    /// engine does not know yet.
+    pub fn check_class_attribute(&self, name: Symbol) -> Result<(), Raised> {
+        let name = self.symbol_name(name);
+        let is_unknown = matches!(
+            name,
+            "__slots__"
+                | "__getattribute__"
+                | "__setattr__"
+                | "__delattr__"
+                | "__del__"
+                | "__abstractmethods__"
+        );
+        if is_unknown {
+            return Err(Raised::not_supported(&format!("'{name}' in a class")));
         }
         Ok(())
     }
@@ -336,9 +510,6 @@ impl Vm {
 
     #[cold]
     fn no_change(&self, object: Value, name: Symbol, exists: bool) -> Raised {
-        if self.heap.get::<Function>(object).is_some() {
-            return Raised::not_supported("changing an attribute of a function");
-        }
         if !exists {
             return self.no_attribute(object, name);
         }
@@ -354,5 +525,22 @@ impl Vm {
         Raised::attribute_error(format!(
             "property '{name}' of '{class}' object has no {kind}"
         ))
+    }
+}
+
+/// Dictionaries with attributes.
+impl Vm {
+    /// Searches for a string in a dictionary that has only strings as keys.
+    pub fn find_name(&self, dict: Value, name: Value) -> Option<(usize, Value)> {
+        let text = self.heap.str(name)?;
+        let table = &self.heap.get::<Dict>(dict)?.table;
+        let mut search = Search::new();
+        loop {
+            let (index, key) = table.candidate(text.hash(), &mut search)?;
+            let key = self.heap.str(key);
+            if key.is_some_and(|key| key.as_str() == text.as_str()) {
+                return table.entry(index).map(|(_, _, value)| (index, value));
+            }
+        }
     }
 }

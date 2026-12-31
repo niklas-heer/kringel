@@ -6,11 +6,15 @@
 )]
 
 use crate::error::Raised;
-use crate::heap::{ClassMethod, Instance, StaticMethod, Type, TypeId};
+use crate::heap::{
+    CellObject, ClassMethod, Dict, Instance, NativeFunction, StaticMethod, Type, TypeId,
+};
 use crate::native::{Args, Keywords, NativeSpec, Parameters};
 use crate::protocol::identity_hash;
 use crate::types::attribute::Binding;
-use crate::types::{Comparison, PropertySpec, Special, TypeSpec, is_built_in, methods};
+use crate::types::{
+    Comparison, NameTable, NewClass, PropertySpec, Special, TypeSpec, dict, is_built_in, methods,
+};
 use crate::value::Value;
 use crate::vm::Vm;
 
@@ -59,6 +63,11 @@ pub static OBJECT: TypeSpec = TypeSpec {
         }),
         NativeSpec::new("__ne__", ONE, not_equal),
     ],
+    properties: &[PropertySpec::new(
+        "__class__",
+        |vm, args| Ok(vm.type_object(vm.type_of(args.receiver(vm))).value),
+        Some(|_vm, _args| Err(Raised::not_supported("changing '__class__'"))),
+    )],
     can_be_base: true,
     ..TypeSpec::built_in(TypeId::OBJECT)
 };
@@ -69,19 +78,62 @@ pub static TYPE: TypeSpec = TypeSpec {
         Parameters::positional(&["cls"]).rest().extra_keywords(),
         new_type,
     )),
-    methods: &[NativeSpec::new(
-        "__call__",
-        Parameters::SELF.rest().extra_keywords(),
-        call_type,
-    )],
-    properties: &[PropertySpec::new(
-        "__name__",
-        |vm, args| {
-            let class = vm.object::<Type>(args.receiver(vm))?.id;
-            vm.heap.alloc_str(&vm.type_object(class).name)
-        },
-        None,
-    )],
+    methods: &[
+        methods::REPR,
+        NativeSpec::new(
+            "__call__",
+            Parameters::SELF.rest().extra_keywords(),
+            call_type,
+        ),
+    ],
+    properties: &[
+        PropertySpec::new(
+            "__name__",
+            |vm, args| {
+                let class = vm.object::<Type>(args.receiver(vm))?.id;
+                vm.heap.alloc_str(&vm.type_object(class).name)
+            },
+            Some(|vm, args| {
+                let (class, name) = new_name(vm, args, "__name__")?;
+                if name.contains('\0') {
+                    return Err(Raised::value_error(
+                        "type name must not contain null characters",
+                    ));
+                }
+                vm.types.rename(class, name);
+                Ok(Value::NONE)
+            }),
+        ),
+        PropertySpec::new(
+            "__qualname__",
+            |vm, args| {
+                let class = vm.object::<Type>(args.receiver(vm))?.id;
+                vm.heap.alloc_str(vm.type_object(class).qualified_name())
+            },
+            Some(|vm, args| {
+                let (class, name) = new_name(vm, args, "__qualname__")?;
+                vm.types.set_qualified_name(class, Some(name));
+                Ok(Value::NONE)
+            }),
+        ),
+        PropertySpec::new(
+            "__bases__",
+            |vm, args| {
+                let class = vm.object::<Type>(args.receiver(vm))?.id;
+                let bases = &vm.type_object(class).bases;
+                class_tuple(vm, bases)
+            },
+            Some(|_vm, _args| Err(Raised::not_supported("changing '__bases__'"))),
+        ),
+        PropertySpec::new(
+            "__mro__",
+            |vm, args| {
+                let class = vm.object::<Type>(args.receiver(vm))?.id;
+                class_tuple(vm, &vm.type_object(class).mro)
+            },
+            None,
+        ),
+    ],
     can_be_base: true,
     ..TypeSpec::built_in(TypeId::TYPE)
 };
@@ -132,9 +184,26 @@ pub static MAPPING_PROXY: TypeSpec = TypeSpec {
         methods::EQ,
         methods::NE,
     ],
-    hashable: false,
     ..TypeSpec::built_in(TypeId::MAPPING_PROXY)
 };
+
+/// Returns a class and its new name.
+fn new_name(vm: &Vm, args: Args, attribute: &str) -> Result<(TypeId, String), Raised> {
+    let class = vm.object::<Type>(args.receiver(vm))?.id;
+    let value = args.required(vm, 1);
+    let Some(name) = vm.heap.str(value) else {
+        let (class, given) = (&vm.type_object(class).name, vm.type_name(value));
+        return Err(Raised::type_error(format!(
+            "can only assign string to {class}.{attribute}, not '{given}'"
+        )));
+    };
+    Ok((class, name.as_str().to_owned()))
+}
+
+fn class_tuple(vm: &Vm, classes: &[TypeId]) -> Result<Value, Raised> {
+    let classes = classes.iter().map(|&id| vm.type_object(id).value);
+    vm.heap.alloc_tuple(&classes.collect::<Vec<_>>())
+}
 
 /// The constructor of a type that programs cannot create objects of yet.
 pub const NEW_LATER: NativeSpec = NativeSpec::new(
@@ -161,6 +230,22 @@ impl Vm {
         count: usize,
         keywords: Keywords,
     ) -> Result<Value, Raised> {
+        let (object, needs_init) = self.create(id, position, count, keywords)?;
+        if !needs_init {
+            return Ok(object);
+        }
+        self.initialize(object, position, count, keywords)
+    }
+
+    /// Creates an object like [`Vm::instantiate`], and returns whether its `__init__` must
+    /// run now. The arguments are still there then.
+    pub fn create(
+        &mut self,
+        id: TypeId,
+        position: usize,
+        count: usize,
+        keywords: Keywords,
+    ) -> Result<(Value, bool), Raised> {
         let class = self.type_object(id);
         let (new, init) = (class.special(Special::New), class.special(Special::Init));
         let has_default_init = init == self.default_init();
@@ -169,11 +254,7 @@ impl Vm {
                 let name = &self.type_object(id).name;
                 return Err(Raised::type_error(format!("{name}() takes no arguments")));
             }
-            let object = self.alloc_as(Instance {}, id);
-            if has_default_init {
-                return Ok(object);
-            }
-            return self.initialize(object, position, count, keywords);
+            return Ok((self.alloc_as(Instance {}, id), !has_default_init));
         }
         if new == Value::UNSET {
             let name = &self.type_object(id).name;
@@ -182,9 +263,10 @@ impl Vm {
             )));
         }
         let class = self.type_object(id).value;
-        if has_default_init {
+        if has_default_init && self.heap.get::<NativeFunction>(new).is_some() {
             self.interpreter.set_register(position, class);
-            return self.call_with(new, position, count + 1, keywords);
+            let object = self.call_with(new, position, count + 1, keywords)?;
+            return Ok((object, false));
         }
         // `__init__` needs the arguments too, and a call can change its registers.
         let object = self.with_registers(count + 1, [class], |vm, copy| {
@@ -194,10 +276,9 @@ impl Vm {
             }
             vm.call_with(new, copy, count + 1, keywords)
         })?;
-        if !self.is_instance(object, id) {
-            return Ok(object);
-        }
-        self.initialize(object, position, count, keywords)
+        // The object can belong to a subclass that has an `__init__` of its own.
+        let has_init = self.special(object, Special::Init) != self.default_init();
+        Ok((object, has_init && self.is_instance(object, id)))
     }
 
     fn default_init(&self) -> Value {
@@ -205,7 +286,7 @@ impl Vm {
     }
 
     /// Calls `__init__` with the `count` arguments after the register at `position`.
-    fn initialize(
+    pub fn initialize(
         &mut self,
         object: Value,
         position: usize,
@@ -237,6 +318,252 @@ impl Vm {
             Ok(object)
         })
     }
+}
+
+/// Creating classes.
+impl Vm {
+    /// Runs a class statement: `body` fills a new namespace, and the class gets its
+    /// contents. `keywords` is a dictionary or unset. All values must be in registers.
+    pub fn build_class(
+        &mut self,
+        body: Value,
+        name: Value,
+        bases: Value,
+        keywords: Value,
+    ) -> Result<Value, Raised> {
+        if keywords != Value::UNSET && !Keywords::Dict(keywords).is_empty(self) {
+            return Err(Raised::not_supported("keywords in a class statement"));
+        }
+        let mut base_ids = Vec::new();
+        for &base in self.tuple(bases).unwrap_or_default() {
+            if self.type_of(base) != TypeId::TYPE {
+                let name = self.type_name(base);
+                return Err(Raised::not_supported(&format!(
+                    "a base of the type '{name}'"
+                )));
+            }
+            base_ids.push(self.object::<Type>(base)?.id);
+        }
+        if base_ids.is_empty() {
+            base_ids.push(TypeId::OBJECT);
+        }
+        let namespace = dict::new(self);
+        self.with_roots(&[namespace], |vm| {
+            vm.call_values(body, None, &[namespace], Keywords::None)?;
+            // From here on, only a `__hash__` of a key could run Python code, and all keys
+            // are strings.
+            vm.without_collection(|vm| vm.class_from(name, &base_ids, namespace))
+        })
+    }
+
+    /// Creates a class with the contents of a namespace.
+    fn class_from(
+        &mut self,
+        name: Value,
+        bases: &[TypeId],
+        namespace: Value,
+    ) -> Result<Value, Raised> {
+        self.check_bases(bases)?;
+        let mut attributes = NameTable::new();
+        let mut qualified_name = None;
+        let mut cell = None;
+        let mut index = 0;
+        while let Some(entry) = dict::next_entry::<Dict>(self, namespace, index)? {
+            index = entry.next;
+            let Some(text) = self.heap.str(entry.key) else {
+                continue;
+            };
+            let text = text.as_str().to_owned();
+            let symbol = self.intern(&text);
+            self.check_class_attribute(symbol)?;
+            let value = match text.as_str() {
+                "__qualname__" => {
+                    qualified_name = Some(self.checked_name(entry.item)?);
+                    continue;
+                }
+                "__classcell__" => {
+                    cell = Some(self.checked_cell(entry.item)?);
+                    continue;
+                }
+                "__new__" => self.wrap_function(entry.item, false),
+                "__init_subclass__" | "__class_getitem__" => self.wrap_function(entry.item, true),
+                _ => entry.item,
+            };
+            if self.special(value, Special::SetName) != Value::UNSET {
+                return Err(Raised::not_supported("'__set_name__'"));
+            }
+            attributes.set(symbol, value)?;
+        }
+        let doc = self.intern("__doc__");
+        if attributes.get(doc).is_none() {
+            attributes.set(doc, Value::NONE)?;
+        }
+        let mro = self.resolution_order(bases)?;
+        let has_hook = |&&class: &&TypeId| {
+            let class = &self.type_object(class).attributes;
+            class.get(Special::InitSubclass.symbol()).is_some()
+        };
+        if mro.iter().any(|class| has_hook(&class)) {
+            return Err(Raised::not_supported("'__init_subclass__' of a base"));
+        }
+        // Equal objects need equal hashes, so a class must define both.
+        let hash = Special::Hash.symbol();
+        if attributes.get(Special::Eq.symbol()).is_some() && attributes.get(hash).is_none() {
+            attributes.set(hash, Value::NONE)?;
+        }
+        let name = self.heap.str(name).map_or("", |name| name.as_str());
+        let id = self.add_class(NewClass {
+            name: name.to_owned(),
+            bases: bases.to_vec(),
+            mro,
+            metaclass: TypeId::TYPE,
+            attributes,
+        })?;
+        self.types.set_qualified_name(id, qualified_name);
+        let class = self.type_object(id).value;
+        if let Some(cell) = cell {
+            self.object_mut::<CellObject>(cell)?.value = class;
+        }
+        Ok(class)
+    }
+
+    fn checked_name(&self, name: Value) -> Result<String, Raised> {
+        let Some(text) = self.heap.str(name) else {
+            let given = self.type_name(name);
+            return Err(Raised::type_error(format!(
+                "type __qualname__ must be a str, not {given}"
+            )));
+        };
+        Ok(text.as_str().to_owned())
+    }
+
+    fn checked_cell(&mut self, cell: Value) -> Result<Value, Raised> {
+        if self.heap.get::<CellObject>(cell).is_some() {
+            return Ok(cell);
+        }
+        let class = repr_type(self, self.type_object(self.type_of(cell)).value)?;
+        let class = self.heap.str(class).map_or("", |class| class.as_str());
+        Err(Raised::type_error(format!(
+            "__classcell__ must be a nonlocal cell, not {class}"
+        )))
+    }
+
+    /// A few methods work without an instance, even if the program does not say so.
+    fn wrap_function(&self, value: Value, is_class_method: bool) -> Value {
+        if self.type_of(value) != TypeId::FUNCTION {
+            return value;
+        }
+        let function = value;
+        if is_class_method {
+            self.heap.alloc(ClassMethod { function })
+        } else {
+            self.heap.alloc(StaticMethod { function })
+        }
+    }
+
+    /// Checks whether instances can have the parts of all these types.
+    fn check_bases(&self, bases: &[TypeId]) -> Result<(), Raised> {
+        let mut layout = TypeId::OBJECT;
+        for &base in bases {
+            let class = self.type_object(base);
+            let name = &class.name;
+            if !class.can_be_base {
+                return Err(if is_later_base(base) {
+                    Raised::not_supported(&format!("'{name}' as a base"))
+                } else {
+                    Raised::type_error(format!("type '{name}' is not an acceptable base type"))
+                });
+            }
+            if class.layout == TypeId::TYPE {
+                return Err(Raised::not_supported("a metaclass"));
+            }
+            if class.layout != TypeId::OBJECT {
+                if layout != TypeId::OBJECT && layout != class.layout {
+                    return Err(Raised::type_error(
+                        "multiple bases have instance lay-out conflict",
+                    ));
+                }
+                layout = class.layout;
+            }
+        }
+        Ok(())
+    }
+
+    /// Computes the order in which attributes are searched, without the class itself. This
+    /// is the C3 algorithm: every class comes before its bases, and the order of the bases
+    /// stays in each class.
+    fn resolution_order(&self, bases: &[TypeId]) -> Result<Vec<TypeId>, Raised> {
+        let duplicate = bases.iter().enumerate().find(|&(index, base)| {
+            let later = bases.iter().skip(index.saturating_add(1));
+            later.into_iter().any(|other| other == base)
+        });
+        if let Some((_, &base)) = duplicate {
+            let name = &self.type_object(base).name;
+            return Err(Raised::type_error(format!("duplicate base class {name}")));
+        }
+        let mut lists: Vec<&[TypeId]> = bases
+            .iter()
+            .map(|&base| self.type_object(base).mro.as_slice())
+            .collect();
+        if let &[only] = lists.as_slice() {
+            return Ok(only.to_vec());
+        }
+        lists.push(bases);
+        let mut order = Vec::new();
+        loop {
+            lists.retain(|list| !list.is_empty());
+            if lists.is_empty() {
+                return Ok(order);
+            }
+            let is_free = |class: &TypeId| {
+                let mut rest = lists.iter().filter_map(|list| list.get(1..));
+                !rest.any(|rest| rest.contains(class))
+            };
+            let mut heads = lists.iter().filter_map(|list| list.first());
+            let Some(&next) = heads.find(|class| is_free(class)) else {
+                return Err(self.no_order(&lists));
+            };
+            for list in &mut lists {
+                if let Some((first, rest)) = list.split_first()
+                    && *first == next
+                {
+                    *list = rest;
+                }
+            }
+            order.push(next);
+        }
+    }
+
+    #[cold]
+    fn no_order(&self, lists: &[&[TypeId]]) -> Raised {
+        let mut classes: Vec<TypeId> = Vec::new();
+        for &class in lists.iter().filter_map(|list| list.first()) {
+            if !classes.contains(&class) {
+                classes.push(class);
+            }
+        }
+        let names = classes.iter().map(|&id| self.type_object(id).name.as_str());
+        let names = names.collect::<Vec<_>>().join(", ");
+        Raised::type_error(format!(
+            "Cannot create a consistent method resolution\norder (MRO) for bases {names}"
+        ))
+    }
+}
+
+/// Whether `CPython` accepts this type as a base, but the engine does not yet.
+const fn is_later_base(id: TypeId) -> bool {
+    matches!(
+        id,
+        TypeId::PROPERTY
+            | TypeId::CLASS_METHOD
+            | TypeId::STATIC_METHOD
+            | TypeId::SUPER
+            | TypeId::ENUMERATE
+            | TypeId::ZIP
+            | TypeId::MAP
+            | TypeId::FILTER
+            | TypeId::REVERSED
+    )
 }
 
 fn has_more_arguments(vm: &Vm, args: Args) -> bool {
@@ -331,7 +658,9 @@ fn full_name(vm: &Vm, id: TypeId) -> String {
     let module = vm.find_symbol("__module__");
     let module = module.and_then(|name| class.attributes.get(name));
     match module.and_then(|module| vm.heap.str(module)) {
-        Some(module) if !is_built_in(id) => format!("{}.{}", module.as_str(), class.name),
+        Some(module) if !is_built_in(id) && module.as_str() != "builtins" => {
+            format!("{}.{}", module.as_str(), class.qualified_name())
+        }
         _ => class.name.clone(),
     }
 }
