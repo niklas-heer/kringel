@@ -1,12 +1,16 @@
 //! `bytes`.
 
-use crate::error::Raised;
-use crate::heap::{Bytes, IteratorState, TypeId};
-use crate::native::{NativeSpec, Parameters};
+use std::ops::Range;
+
+use crate::error::{ErrorKind, Raised};
+use crate::heap::{Bytes, IteratorState, Slice, Type, TypeId};
+use crate::native::{Args, NativeSpec, Parameters};
 use crate::protocol::avoid_minus_one;
+use crate::types::int::IntRef;
 use crate::types::slice::Sequence;
-use crate::types::str::{TextBuilder, choose_quote, repr_with};
-use crate::types::{Comparison, Operator, TypeSpec, iterators, methods, slice};
+use crate::types::str::characters::is_space_byte;
+use crate::types::str::{TextBuilder, choose_quote, encoding, repr_with};
+use crate::types::{Comparison, Operator, Special, TypeSpec, iterators, list, methods, slice};
 use crate::value::{MaybeBool, MaybeValue, Value};
 use crate::vm::Vm;
 
@@ -29,29 +33,623 @@ pub static TYPE: TypeSpec = TypeSpec {
         &methods::RMUL,
         &methods::MOD,
         &methods::RMOD,
+        &NativeSpec::new(
+            "decode",
+            Parameters::positional(&["self", "encoding", "errors"])
+                .optional(2)
+                .positional_only(1),
+            decode,
+        ),
+        &NativeSpec::new("endswith", AFFIX, |vm, args| {
+            has_affix(vm, args, "endswith", <[u8]>::ends_with)
+        }),
+        &NativeSpec::new(
+            "find",
+            Parameters::positional(&["self", "sub", "start", "end"]).optional(2),
+            find,
+        ),
+        &NativeSpec::new(
+            "hex",
+            Parameters::positional(&["self", "sep", "bytes_per_sep"])
+                .optional(2)
+                .positional_only(1),
+            hex,
+        ),
+        &NativeSpec::new(
+            "join",
+            Parameters::positional(&["self", "iterable_of_bytes"]),
+            join,
+        ),
+        &NativeSpec::new(
+            "replace",
+            Parameters::positional(&["self", "old", "new", "count"]).optional(1),
+            replace,
+        ),
+        &NativeSpec::new(
+            "split",
+            Parameters::positional(&["self", "sep", "maxsplit"])
+                .optional(2)
+                .positional_only(1),
+            split,
+        ),
+        &NativeSpec::new("startswith", AFFIX, |vm, args| {
+            has_affix(vm, args, "startswith", <[u8]>::starts_with)
+        }),
+        &NativeSpec::new(
+            "strip",
+            Parameters::positional(&["self", "bytes"]).optional(1),
+            strip,
+        ),
     ],
+    class_methods: &[NativeSpec::new(
+        "fromhex",
+        Parameters::positional(&["cls", "string"]),
+        from_hex,
+    )],
     new: Some(NativeSpec::new(
         "__new__",
         Parameters::positional(&["cls", "source", "encoding", "errors"])
             .optional(3)
             .positional_only(1),
-        |vm, args| {
-            let class = args.class(vm, TypeId::BYTES)?;
-            if (1..4).any(|index| args.get(vm, index).is_some()) {
-                return Err(Raised::not_supported("converting a value to 'bytes'"));
-            }
-            let data = Box::default();
-            Ok(vm.alloc_as(Bytes { data }, class))
-        },
+        create,
     )),
     can_be_base: true,
-    missing: "__buffer__ __bytes__ __getnewargs__ capitalize center count decode endswith \
-              expandtabs find fromhex hex index isalnum isalpha isascii isdigit islower isspace \
-              istitle isupper join ljust lower lstrip maketrans partition removeprefix \
-              removesuffix replace rfind rindex rjust rpartition rsplit rstrip split splitlines \
-              startswith strip swapcase title translate upper zfill",
+    missing: "__buffer__ __bytes__ __getnewargs__ capitalize center count expandtabs index \
+              isalnum isalpha isascii isdigit islower isspace istitle isupper ljust lower lstrip \
+              maketrans partition removeprefix removesuffix rfind rindex rjust rpartition rsplit \
+              rstrip splitlines swapcase title translate upper zfill",
     ..TypeSpec::built_in(TypeId::BYTES)
 };
+
+const AFFIX: Parameters = Parameters::positional(&["self", "affix", "start", "end"]).optional(2);
+
+/// Creates exact `bytes`. Get large vectors with [`with_capacity`].
+pub fn new(vm: &Vm, data: Vec<u8>) -> Value {
+    let data = data.into_boxed_slice();
+    vm.heap.alloc(Bytes { data })
+}
+
+/// An empty vector with room for `size` bytes, or a `MemoryError`.
+pub fn with_capacity(vm: &Vm, size: usize) -> Result<Vec<u8>, Raised> {
+    vm.reserve(size)?;
+    let mut data = Vec::new();
+    data.try_reserve_exact(size)
+        .map_err(|_| Raised::memory_error())?;
+    Ok(data)
+}
+
+fn copy(vm: &Vm, part: &[u8]) -> Result<Value, Raised> {
+    let mut data = with_capacity(vm, part.len())?;
+    data.extend_from_slice(part);
+    Ok(new(vm, data))
+}
+
+/// The data of `bytes` or of a subclass, or the error of most methods.
+fn data_of(vm: &Vm, value: Value) -> Result<&[u8], Raised> {
+    let bytes = vm.heap.get::<Bytes>(value);
+    bytes.map(|bytes| &*bytes.data).ok_or_else(|| {
+        let name = vm.type_name(value);
+        Raised::type_error(format!("a bytes-like object is required, not '{name}'"))
+    })
+}
+
+/// Reads an argument that must be a `str` if it is there. `parameter` is the name in the
+/// error message, which functions with a single argument leave out.
+pub fn text_argument<'vm>(
+    vm: &'vm Vm,
+    function: &str,
+    parameter: Option<&str>,
+    value: Option<Value>,
+) -> Result<Option<&'vm str>, Raised> {
+    let Some(value) = value else {
+        return Ok(None);
+    };
+    if let Some(text) = vm.heap.str(value) {
+        return Ok(Some(text.as_str()));
+    }
+    let name = if value == Value::NONE {
+        "None"
+    } else {
+        vm.type_name(value)
+    };
+    let parameter = parameter.map_or_else(String::new, |parameter| format!(" '{parameter}'"));
+    Err(Raised::type_error(format!(
+        "{function}() argument{parameter} must be str, not {name}"
+    )))
+}
+
+/// Reads the name of an encoding or of what to do with errors.
+fn codec_argument<'vm>(
+    vm: &'vm Vm,
+    function: &str,
+    parameter: &str,
+    value: Option<Value>,
+) -> Result<Option<&'vm str>, Raised> {
+    let name = text_argument(vm, function, Some(parameter), value)?;
+    if name.is_some_and(|name| name.contains('\0')) {
+        return Err(Raised::value_error("embedded null character"));
+    }
+    Ok(name)
+}
+
+/// Reads an argument that must fit into an `isize`, such as `count` of `replace`.
+pub fn size_argument(vm: &mut Vm, value: Option<Value>) -> Result<Option<isize>, Raised> {
+    let Some(value) = value else {
+        return Ok(None);
+    };
+    let number = vm.index(value)?;
+    let number = match vm.as_int(number) {
+        Some(IntRef::Small(number)) => isize::try_from(number).ok(),
+        _ => None,
+    };
+    number.map(Some).ok_or_else(|| {
+        let message = "Python int too large to convert to C ssize_t";
+        Raised::new(ErrorKind::OverflowError, message)
+    })
+}
+
+/// How often `split` or `replace` changes something. A negative number means no limit.
+fn limit_argument(vm: &mut Vm, value: Option<Value>) -> Result<usize, Raised> {
+    let limit = size_argument(vm, value)?.unwrap_or(-1);
+    Ok(usize::try_from(limit).unwrap_or(usize::MAX))
+}
+
+/// `bytes(source, encoding, errors)`
+fn create(vm: &mut Vm, args: Args) -> Result<Value, Raised> {
+    let class = args.class(vm, TypeId::BYTES)?;
+    let source = args.get(vm, 1);
+    let encoding = codec_argument(vm, "bytes", "encoding", args.get(vm, 2))?;
+    let errors = codec_argument(vm, "bytes", "errors", args.get(vm, 3))?;
+    let text = source.and_then(|source| vm.heap.str(source));
+    let bytes = match (source, text) {
+        (_, Some(text)) if encoding.is_some() => {
+            encoding::encode(vm, text.as_str(), encoding, errors)?
+        }
+        _ if encoding.is_some() => {
+            return Err(Raised::type_error("encoding without a string argument"));
+        }
+        (_, None) if errors.is_some() => {
+            return Err(Raised::type_error("errors without a string argument"));
+        }
+        (None, _) => new(vm, Vec::new()),
+        (Some(source), None) => from_source(vm, source)?,
+        (Some(source), Some(_)) => match own_bytes(vm, source)? {
+            Some(bytes) => bytes,
+            None => return Err(Raised::type_error("string argument without an encoding")),
+        },
+    };
+    if class == TypeId::BYTES {
+        return Ok(bytes);
+    }
+    let data = data_of(vm, bytes)?;
+    let mut copy = with_capacity(vm, data.len())?;
+    copy.extend_from_slice(data);
+    let data = copy.into_boxed_slice();
+    Ok(vm.alloc_as(Bytes { data }, class))
+}
+
+/// The result of `value.__bytes__()`, or `None` without this method.
+fn own_bytes(vm: &mut Vm, value: Value) -> Result<Option<Value>, Raised> {
+    let Some(bytes) = vm.call_special(value, Special::Bytes, &[])?.into_option() else {
+        return Ok(None);
+    };
+    if vm.heap.get::<Bytes>(bytes).is_none() {
+        let name = vm.type_name(bytes);
+        return Err(Raised::type_error(format!(
+            "__bytes__ returned non-bytes (type {name})"
+        )));
+    }
+    Ok(Some(bytes))
+}
+
+/// `bytes(source)` for everything except text. A number is a length here.
+fn from_source(vm: &mut Vm, source: Value) -> Result<Value, Raised> {
+    if vm.has_special(source, Special::Bytes) || !slice::is_index(vm, source) {
+        return from_object(vm, source);
+    }
+    let size = match vm.index_or(source, ErrorKind::OverflowError) {
+        Ok(size) => size,
+        // `CPython` tries to iterate then.
+        Err(raised) if raised.is(ErrorKind::TypeError) => return from_object(vm, source),
+        Err(raised) => return Err(raised),
+    };
+    let size = usize::try_from(size).map_err(|_| Raised::value_error("negative count"))?;
+    let mut data = with_capacity(vm, size)?;
+    data.resize(size, 0);
+    Ok(new(vm, data))
+}
+
+/// The bytes of an object that is a kind of `bytes` or an iterable of numbers.
+///
+/// **A collection can happen inside.** The object must be a root.
+pub fn from_object(vm: &mut Vm, object: Value) -> Result<Value, Raised> {
+    if vm.heap.get_exact::<Bytes>(object).is_some() {
+        return Ok(object);
+    }
+    if let Some(bytes) = own_bytes(vm, object)? {
+        return Ok(bytes);
+    }
+    if let Some(bytes) = vm.heap.get::<Bytes>(object) {
+        return copy(vm, &bytes.data);
+    }
+    let is_iterable =
+        vm.has_special(object, Special::Iter) || vm.has_special(object, Special::GetItem);
+    if vm.heap.str(object).is_some() || !is_iterable {
+        let name = vm.type_name(object);
+        return Err(Raised::type_error(format!(
+            "cannot convert '{name}' object to bytes"
+        )));
+    }
+    let iterator = vm.iter(object)?;
+    vm.with_roots(&[iterator], |vm| {
+        let mut data = Vec::new();
+        loop {
+            vm.check_stop()?;
+            vm.maybe_collect();
+            let Some(item) = vm.next(iterator)? else {
+                return Ok(new(vm, data));
+            };
+            let number = vm.index(item)?;
+            let byte = match vm.as_int(number) {
+                Some(IntRef::Small(number)) => u8::try_from(number).ok(),
+                _ => None,
+            };
+            let byte = byte.ok_or_else(|| Raised::value_error("bytes must be in range(0, 256)"))?;
+            if data.len() == data.capacity() {
+                vm.reserve(data.len().saturating_add(1))?;
+                data.try_reserve(1).map_err(|_| Raised::memory_error())?;
+            }
+            data.push(byte);
+        }
+    })
+}
+
+/// `bytes.decode(encoding='utf-8', errors='strict')`
+fn decode(vm: &mut Vm, args: Args) -> Result<Value, Raised> {
+    let encoding = codec_argument(vm, "decode", "encoding", args.get(vm, 1))?;
+    let errors = codec_argument(vm, "decode", "errors", args.get(vm, 2))?;
+    encoding::decode(vm, data_of(vm, args.receiver(vm))?, encoding, errors)
+}
+
+/// `bytes.startswith` and `bytes.endswith`, which also take a tuple.
+fn has_affix(
+    vm: &mut Vm,
+    args: Args,
+    name: &str,
+    test: fn(&[u8], &[u8]) -> bool,
+) -> Result<Value, Raised> {
+    let length = len(vm, args.receiver(vm))?;
+    let range = slice::search_range(vm, args.get(vm, 2), args.get(vm, 3), length)?;
+    let affix = args.required(vm, 1);
+    // Outside of the data, not even an empty text is found.
+    let data = data_of(vm, args.receiver(vm))?;
+    let part = range.and_then(|range| data.get(range));
+    let is_found = |affix: &[u8]| part.is_some_and(|part| test(part, affix));
+    if let Some(affixes) = vm.tuple(affix) {
+        for &affix in affixes {
+            if is_found(data_of(vm, affix)?) {
+                return Ok(Value::TRUE);
+            }
+        }
+        return Ok(Value::FALSE);
+    }
+    let Some(affix) = vm.heap.get::<Bytes>(affix) else {
+        let given = vm.type_name(affix);
+        return Err(Raised::type_error(format!(
+            "{name} first arg must be bytes or a tuple of bytes, not {given}"
+        )));
+    };
+    Ok(Value::bool(is_found(&affix.data)))
+}
+
+/// `bytes.find(sub, start, end)`
+fn find(vm: &mut Vm, args: Args) -> Result<Value, Raised> {
+    let length = len(vm, args.receiver(vm))?;
+    let range = slice::search_range(vm, args.get(vm, 2), args.get(vm, 3), length)?;
+    let part = args.required(vm, 1);
+    let byte = byte_argument(vm, part)?;
+    let part = match (&byte, vm.heap.get::<Bytes>(part)) {
+        (Some(byte), _) => std::slice::from_ref(byte),
+        (None, Some(part)) => &part.data,
+        (None, None) => {
+            let name = vm.type_name(part);
+            return Err(Raised::type_error(format!(
+                "argument should be integer or bytes-like object, not '{name}'"
+            )));
+        }
+    };
+    let data = data_of(vm, args.receiver(vm))?;
+    let position = match range {
+        Some(range) => position_of(vm, data, part, range)?,
+        None => None,
+    };
+    Ok(position.map_or(Value::from_i32(-1), |position| vm.int(position)))
+}
+
+/// Reads one byte that is given as an integer. Returns `None` for other types.
+fn byte_argument(vm: &mut Vm, value: Value) -> Result<Option<u8>, Raised> {
+    if !slice::is_index(vm, value) {
+        return Ok(None);
+    }
+    let byte = u8::try_from(vm.index_clamped(value)?);
+    byte.map(Some)
+        .map_err(|_| Raised::value_error("byte must be in range(0, 256)"))
+}
+
+/// The first position of `part` inside of `range`.
+fn position_of(
+    vm: &Vm,
+    data: &[u8],
+    part: &[u8],
+    range: Range<usize>,
+) -> Result<Option<usize>, Raised> {
+    let Range { mut start, end } = range;
+    let Some(first) = part.first() else {
+        return Ok(Some(start));
+    };
+    loop {
+        // Many places can look right at first, and then this takes long.
+        vm.check_stop()?;
+        let rest = data.get(start..end).unwrap_or_default();
+        let Some(skipped) = rest.iter().position(|byte| byte == first) else {
+            return Ok(None);
+        };
+        let rest = rest.get(skipped..).unwrap_or_default();
+        if rest.len() < part.len() {
+            return Ok(None);
+        }
+        start = start.saturating_add(skipped);
+        if rest.starts_with(part) {
+            return Ok(Some(start));
+        }
+        start = start.saturating_add(1);
+    }
+}
+
+/// `bytes.split(sep=None, maxsplit=-1)`
+fn split(vm: &mut Vm, args: Args) -> Result<Value, Raised> {
+    let mut limit = limit_argument(vm, args.get(vm, 2))?;
+    let separator = args
+        .get(vm, 1)
+        .filter(|&separator| separator != Value::NONE);
+    if let Some(separator) = separator
+        && data_of(vm, separator)?.is_empty()
+    {
+        return Err(Raised::value_error("empty separator"));
+    }
+    let result = list::new(vm, Vec::new());
+    let mut start = 0_usize;
+    loop {
+        vm.check_stop()?;
+        let data = data_of(vm, args.receiver(vm))?;
+        // The end of the next piece, and the start of the rest.
+        let (end, next) = if let Some(separator) = separator {
+            let separator = data_of(vm, separator)?;
+            let position = if limit == 0 {
+                None
+            } else {
+                position_of(vm, data, separator, start..data.len())?
+            };
+            position.map_or((data.len(), None), |position| {
+                (position, Some(position.saturating_add(separator.len())))
+            })
+        } else {
+            let rest = data.get(start..).unwrap_or_default();
+            let Some(spaces) = rest.iter().position(|&byte| !is_space_byte(byte)) else {
+                return Ok(result);
+            };
+            start = start.saturating_add(spaces);
+            let rest = rest.get(spaces..).unwrap_or_default();
+            let length = if limit == 0 {
+                None
+            } else {
+                rest.iter().position(|&byte| is_space_byte(byte))
+            };
+            let end = length.map(|length| start.saturating_add(length));
+            (end.unwrap_or(data.len()), end)
+        };
+        let piece = copy(vm, data.get(start..end).unwrap_or_default())?;
+        list::append(vm, result, piece)?;
+        let Some(next) = next else {
+            return Ok(result);
+        };
+        start = next;
+        limit = limit.saturating_sub(1);
+    }
+}
+
+/// `separator.join(iterable)`
+fn join(vm: &mut Vm, args: Args) -> Result<Value, Raised> {
+    let iterable = args.required(vm, 1);
+    if !vm.has_special(iterable, Special::Iter) && !vm.has_special(iterable, Special::GetItem) {
+        return Err(Raised::type_error("can only join an iterable"));
+    }
+    let items = vm.list_from(iterable)?;
+    let items = list::items(vm, items);
+    let separator = data_of(vm, args.receiver(vm))?;
+    let mut size = separator
+        .len()
+        .saturating_mul(items.len().saturating_sub(1));
+    for (index, &item) in items.iter().enumerate() {
+        let Some(item) = vm.heap.get::<Bytes>(item) else {
+            let name = vm.type_name(item);
+            return Err(Raised::type_error(format!(
+                "sequence item {index}: expected a bytes-like object, {name} found"
+            )));
+        };
+        size = size.saturating_add(item.data.len());
+    }
+    let mut data = with_capacity(vm, size)?;
+    for (index, &item) in items.iter().enumerate() {
+        if index > 0 {
+            data.extend_from_slice(separator);
+        }
+        data.extend_from_slice(data_of(vm, item)?);
+    }
+    Ok(new(vm, data))
+}
+
+/// `bytes.replace(old, new, count=-1)`
+fn replace(vm: &mut Vm, args: Args) -> Result<Value, Raised> {
+    data_of(vm, args.required(vm, 1))?;
+    data_of(vm, args.required(vm, 2))?;
+    let limit = limit_argument(vm, args.get(vm, 3))?;
+    let data = data_of(vm, args.receiver(vm))?;
+    let old = data_of(vm, args.required(vm, 1))?;
+    let replacement = data_of(vm, args.required(vm, 2))?;
+    // An empty text is before each byte and at the end.
+    let step = usize::from(old.is_empty());
+
+    // The first round finds the size, and the second one writes.
+    let mut result = Vec::new();
+    for writes in [false, true] {
+        let (mut start, mut search, mut size) = (0_usize, 0_usize, data.len());
+        for _ in 0..limit {
+            if search > data.len() {
+                break;
+            }
+            let Some(position) = position_of(vm, data, old, search..data.len())? else {
+                break;
+            };
+            size = size
+                .saturating_sub(old.len())
+                .saturating_add(replacement.len());
+            if writes {
+                result.extend_from_slice(data.get(start..position).unwrap_or_default());
+                result.extend_from_slice(replacement);
+            }
+            start = position.saturating_add(old.len());
+            search = start.saturating_add(step);
+        }
+        if writes {
+            result.extend_from_slice(data.get(start..).unwrap_or_default());
+        } else {
+            result = with_capacity(vm, size)?;
+        }
+    }
+    Ok(new(vm, result))
+}
+
+/// `bytes.strip(bytes=None)`
+fn strip(vm: &mut Vm, args: Args) -> Result<Value, Raised> {
+    let data = data_of(vm, args.receiver(vm))?;
+    let removed = match args.get(vm, 1).filter(|&removed| removed != Value::NONE) {
+        Some(removed) => Some(data_of(vm, removed)?),
+        None => None,
+    };
+    let stays = |&byte: &u8| {
+        let is_removed = removed.map_or_else(|| is_space_byte(byte), |set| set.contains(&byte));
+        !is_removed
+    };
+    let start = data.iter().position(stays).unwrap_or(data.len());
+    let end = data
+        .iter()
+        .rposition(stays)
+        .map_or(start, |last| last.saturating_add(1));
+    copy(vm, data.get(start..end).unwrap_or_default())
+}
+
+/// `bytes.hex(sep, bytes_per_sep=1)`
+fn hex(vm: &mut Vm, args: Args) -> Result<Value, Raised> {
+    let group = match args.get(vm, 2) {
+        Some(group) => {
+            let group = vm.index(group)?;
+            let group = match vm.as_int(group) {
+                Some(IntRef::Small(group)) => i32::try_from(group).ok(),
+                _ => None,
+            };
+            group.ok_or_else(|| {
+                let message = "Python int too large to convert to C int";
+                Raised::new(ErrorKind::OverflowError, message)
+            })?
+        }
+        None => 1,
+    };
+    let separator = match args.get(vm, 1) {
+        Some(separator) => Some(hex_separator(vm, separator)?),
+        None => None,
+    };
+    let size = usize::try_from(group.unsigned_abs()).unwrap_or(usize::MAX);
+    let separator = separator.filter(|_| size > 0);
+    let data = data_of(vm, args.receiver(vm))?;
+    let mut text = TextBuilder::new();
+    for (index, byte) in data.iter().enumerate() {
+        // The groups are complete at the right, or at the left for a negative number.
+        let counted = if group < 0 {
+            index
+        } else {
+            data.len().saturating_sub(index)
+        };
+        if let Some(separator) = separator
+            && index > 0
+            && counted.is_multiple_of(size)
+        {
+            text.push_char(vm, separator)?;
+        }
+        for digit in [byte >> 4, byte & 15] {
+            let digit = char::from_digit(digit.into(), 16).unwrap_or_default();
+            text.push_char(vm, digit)?;
+        }
+    }
+    text.finish(vm)
+}
+
+/// The character between two groups of `hex`.
+fn hex_separator(vm: &mut Vm, value: Value) -> Result<char, Raised> {
+    if vm.len(value)? != 1 {
+        return Err(Raised::value_error("sep must be length 1."));
+    }
+    let separator = if let Some(text) = vm.heap.str(value) {
+        text.as_str().chars().next()
+    } else if let Some(bytes) = vm.heap.get::<Bytes>(value) {
+        bytes.data.first().copied().map(char::from)
+    } else {
+        return Err(Raised::type_error("sep must be str or bytes."));
+    };
+    separator
+        .filter(char::is_ascii)
+        .ok_or_else(|| Raised::value_error("sep must be ASCII."))
+}
+
+/// `bytes.fromhex(string)`
+fn from_hex(vm: &mut Vm, args: Args) -> Result<Value, Raised> {
+    let text = args.get(vm, 1);
+    let text = text_argument(vm, "fromhex", None, text)?.unwrap_or_default();
+    let wrong = |position: usize| {
+        Err(Raised::value_error(format!(
+            "non-hexadecimal number found in fromhex() arg at position {position}"
+        )))
+    };
+    // `CPython` looks for other characters first.
+    if let Some(position) = text.chars().position(|character| !character.is_ascii()) {
+        return wrong(position);
+    }
+    let mut data = with_capacity(vm, text.len() / 2)?;
+    let mut bytes = text.bytes().enumerate();
+    let digit = |byte: u8| {
+        char::from(byte)
+            .to_digit(16)
+            .and_then(|digit| u8::try_from(digit).ok())
+    };
+    while let Some((position, first)) = bytes.next() {
+        if is_space_byte(first) {
+            continue;
+        }
+        let Some(first) = digit(first) else {
+            return wrong(position);
+        };
+        let Some(second) = bytes.next().and_then(|(_, second)| digit(second)) else {
+            return wrong(position.saturating_add(1));
+        };
+        data.push(first << 4 | second);
+    }
+    let bytes = new(vm, data);
+    let class = args.receiver(vm);
+    match vm.heap.get::<Type>(class) {
+        Some(class) if class.id == TypeId::BYTES => Ok(bytes),
+        _ => vm.call(class, &[bytes]),
+    }
+}
 
 pub fn len(vm: &Vm, value: Value) -> Result<usize, Raised> {
     Ok(vm.object::<Bytes>(value)?.data.len())
@@ -78,16 +676,47 @@ pub fn compare(
 /// Returns [`MaybeValue::NONE`] where `CPython` does not support the operands either.
 pub fn binary(vm: &mut Vm, op: Operator, left: Value, right: Value) -> Result<MaybeValue, Raised> {
     let is_own = |vm: &Vm, value| vm.heap.get::<Bytes>(value).is_some();
-    let is_known = match op {
-        Operator::Add => is_own(vm, left) && is_own(vm, right),
-        Operator::Mul if is_own(vm, left) => vm.repeat_count(right)?.is_some(),
-        Operator::Mul if is_own(vm, right) => vm.repeat_count(left)?.is_some(),
-        _ => false,
+    let data = match op {
+        Operator::Add if is_own(vm, left) && is_own(vm, right) => {
+            let (left, right) = (data_of(vm, left)?, data_of(vm, right)?);
+            let mut data = with_capacity(vm, left.len().saturating_add(right.len()))?;
+            data.extend_from_slice(left);
+            data.extend_from_slice(right);
+            data
+        }
+        Operator::Mul if is_own(vm, left) || is_own(vm, right) => {
+            let (bytes, count) = if is_own(vm, left) {
+                (left, right)
+            } else {
+                (right, left)
+            };
+            let Some(count) = vm.repeat_count(count)? else {
+                return Ok(MaybeValue::NONE);
+            };
+            repeat(vm, data_of(vm, bytes)?, count)?
+        }
+        Operator::Mod if is_own(vm, left) => {
+            return Err(Raised::not_supported("the operator '%' of 'bytes'"));
+        }
+        _ => return Ok(MaybeValue::NONE),
     };
-    if !is_known {
-        return Ok(MaybeValue::NONE);
+    Ok(MaybeValue::some(new(vm, data)))
+}
+
+fn repeat(vm: &Vm, part: &[u8], count: isize) -> Result<Vec<u8>, Raised> {
+    let size = (part.len(), part.len());
+    let count = slice::repetitions(vm, size, count, Some("repeated bytes are too long"))?;
+    let size = part.len().saturating_mul(count);
+    let mut data = with_capacity(vm, size)?;
+    if count > 0 {
+        data.extend_from_slice(part);
     }
-    Err(Raised::not_supported("calculating with 'bytes'"))
+    // Each step copies everything that is there.
+    while !data.is_empty() && data.len() < size {
+        let missing = size.saturating_sub(data.len());
+        data.extend_from_within(..missing.min(data.len()));
+    }
+    Ok(data)
 }
 
 /// The FNV-1a hash, which is the same in every run.
@@ -129,24 +758,14 @@ pub fn write_repr(vm: &mut Vm, text: &mut TextBuilder, value: Value) -> Result<(
 
 /// Searches for a part, or for one byte that is given as an integer.
 pub fn contains(vm: &mut Vm, bytes: Value, part: Value) -> Result<bool, Raised> {
-    if slice::is_index(vm, part) {
-        let byte = vm.index_clamped(part)?;
-        let byte =
-            u8::try_from(byte).map_err(|_| Raised::value_error("byte must be in range(0, 256)"))?;
-        return Ok(vm.object::<Bytes>(bytes)?.data.contains(&byte));
+    match byte_argument(vm, part) {
+        Ok(Some(byte)) => return Ok(data_of(vm, bytes)?.contains(&byte)),
+        // `CPython` goes on if `__index__` fails.
+        Err(raised) if !raised.is(ErrorKind::TypeError) => return Err(raised),
+        _ => {}
     }
-    let Some(part) = vm.heap.get::<Bytes>(part) else {
-        let name = vm.type_name(part);
-        return Err(Raised::type_error(format!(
-            "a bytes-like object is required, not '{name}'"
-        )));
-    };
-    let data = &vm.object::<Bytes>(bytes)?.data;
-    if part.data.is_empty() {
-        return Ok(true);
-    }
-    let mut windows = data.windows(part.data.len());
-    Ok(windows.any(|window| *window == *part.data))
+    let (data, part) = (data_of(vm, bytes)?, data_of(vm, part)?);
+    Ok(position_of(vm, data, part, 0..data.len())?.is_some())
 }
 
 const READ: Sequence = Sequence {
@@ -156,6 +775,17 @@ const READ: Sequence = Sequence {
 };
 
 pub fn get_item(vm: &mut Vm, bytes: Value, key: Value) -> Result<Value, Raised> {
+    if vm.heap.get::<Slice>(key).is_some() {
+        let length = len(vm, bytes)?;
+        let indices = slice::indices(vm, key, length)?;
+        let data = data_of(vm, bytes)?;
+        let mut part = with_capacity(vm, indices.count)?;
+        let chosen = indices
+            .positions()
+            .filter_map(|position| data.get(position));
+        part.extend(chosen);
+        return Ok(new(vm, part));
+    }
     let position = slice::item_position(vm, bytes, key, &READ)?;
     let byte = vm.object::<Bytes>(bytes)?.data.get(position);
     Ok(Value::from_i32(byte.copied().unwrap_or(0).into()))
