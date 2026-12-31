@@ -285,11 +285,12 @@ pub fn strip(vm: &mut Vm, args: Args, name: &str, ends: (bool, bool)) -> Result<
         },
     };
     let text = read(vm, value)?.as_str();
-    // For a few characters, a search is faster than a table.
-    let is_long_set = set.is_some_and(|set| set.len() > 16);
-    let text = if text.len() > 4096 || is_long_set {
+    // At worst, a search looks at the whole set for each character. A table avoids that, but
+    // it is slower for a few characters or a short text.
+    let is_long_search = set.is_some_and(|set| text.len().saturating_mul(set.len()) > 0x1_0000);
+    let text = if text.len() > 4096 || is_long_search {
         let table = match set {
-            Some(set) if is_long_set => Some(CharTable::new(vm, set)?),
+            Some(set) if is_long_search && set.len() > 16 => Some(CharTable::new(vm, set)?),
             _ => None,
         };
         let table = table.as_ref();

@@ -350,6 +350,8 @@ fn a_request_to_stop_ends_every_long_loop() {
     let (lines, tabs, spaces) = (new("a\n"), new("a\t"), new("a "));
     let (percent, fields) = (new("%%"), new("{0}"));
     let small = |part: &str| text(&vm, part);
+    // Even for one character, a set of this size needs a table.
+    let (long_set, wide_set) = (small(&"ab".repeat(40_000)), small(&"é".repeat(40_000)));
     let (a, b, ab, x, empty) = (small("a"), small("b"), small("ab"), small("x"), small(""));
     let items = list(&vm, vec![a; 3000]);
     let affixes = vm.heap.alloc_tuple(&vec![x; 3000]).unwrap();
@@ -359,8 +361,8 @@ fn a_request_to_stop_ends_every_long_loop() {
         ("lstrip", &[letters, ab]),
         ("rstrip", &[letters, ab]),
         ("strip", &[spaces]),
-        ("strip", &[x, letters]),
-        ("strip", &[x, wide]),
+        ("strip", &[x, long_set]),
+        ("strip", &[x, wide_set]),
         ("split", &[letters, a]),
         ("split", &[letters, ab]),
         ("split", &[spaces]),
