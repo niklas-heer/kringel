@@ -5,7 +5,7 @@ use crate::heap::{Bytes, IteratorState, TypeId};
 use crate::native::{NativeSpec, Parameters};
 use crate::protocol::avoid_minus_one;
 use crate::types::slice::Sequence;
-use crate::types::str::{TextBuilder, choose_quote};
+use crate::types::str::{TextBuilder, choose_quote, repr_with};
 use crate::types::{Comparison, Operator, TypeSpec, iterators, methods, slice};
 use crate::value::Value;
 use crate::vm::Vm;
@@ -100,15 +100,15 @@ pub fn hash(vm: &mut Vm, value: Value) -> Result<i64, Raised> {
 }
 
 pub fn repr(vm: &mut Vm, value: Value) -> Result<Value, Raised> {
+    repr_with(vm, value, write_repr)
+}
+
+pub fn write_repr(vm: &mut Vm, text: &mut TextBuilder, value: Value) -> Result<(), Raised> {
     let data = &vm.object::<Bytes>(value)?.data;
     let quote = choose_quote(data);
-    let mut buffer = [0; 4];
-    let quote_text = quote.encode_utf8(&mut buffer);
-    let mut text = TextBuilder::new();
     text.push(vm, "b")?;
-    text.push(vm, quote_text)?;
+    text.push_char(vm, quote)?;
     for &byte in data {
-        let mut buffer = [0; 4];
         let character = char::from(byte);
         match byte {
             b'\n' => text.push(vm, "\\n")?,
@@ -119,13 +119,12 @@ pub fn repr(vm: &mut Vm, value: Value) -> Result<Value, Raised> {
                 if character == quote {
                     text.push(vm, "\\")?;
                 }
-                text.push(vm, character.encode_utf8(&mut buffer))?;
+                text.push_char(vm, character)?;
             }
             _ => text.push(vm, &format!("\\x{byte:02x}"))?,
         }
     }
-    text.push(vm, quote_text)?;
-    text.finish(vm)
+    text.push_char(vm, quote)
 }
 
 /// Searches for a part, or for one byte that is given as an integer.

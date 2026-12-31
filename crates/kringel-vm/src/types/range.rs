@@ -4,7 +4,7 @@ use crate::error::{ErrorKind, Raised};
 use crate::heap::{IteratorState, Range, TypeId};
 use crate::native::{NativeSpec, Parameters};
 use crate::types::int::{self, IntRef};
-use crate::types::str::TextBuilder;
+use crate::types::str::{TextBuilder, repr_with};
 use crate::types::{Comparison, Operator, TypeSpec, UnaryOperator, iterators, methods, slice};
 use crate::value::Value;
 use crate::vm::Vm;
@@ -173,11 +173,14 @@ pub fn hash(_vm: &mut Vm, _range: Value) -> Result<i64, Raised> {
     Err(Raised::not_supported("the hash of a 'range'"))
 }
 
-pub fn repr(vm: &mut Vm, range: Value) -> Result<Value, Raised> {
+pub fn repr(vm: &mut Vm, value: Value) -> Result<Value, Raised> {
+    repr_with(vm, value, write_repr)
+}
+
+pub fn write_repr(vm: &mut Vm, text: &mut TextBuilder, range: Value) -> Result<(), Raised> {
     let &Range {
         start, stop, step, ..
     } = vm.object(range)?;
-    let mut text = TextBuilder::new();
     text.push(vm, "range(")?;
     text.push_repr(vm, start)?;
     text.push(vm, ", ")?;
@@ -186,8 +189,7 @@ pub fn repr(vm: &mut Vm, range: Value) -> Result<Value, Raised> {
         text.push(vm, ", ")?;
         text.push_repr(vm, step)?;
     }
-    text.push(vm, ")")?;
-    text.finish(vm)
+    text.push(vm, ")")
 }
 
 /// Computes the answer for an integer. Any other object is compared with each item.

@@ -7,7 +7,7 @@ use crate::heap::{IteratorState, List, Str, TypeId};
 use crate::native::{Args, NativeSpec, Parameters};
 use crate::types::int::IntRef;
 use crate::types::slice::Sequence;
-use crate::types::str::TextBuilder;
+use crate::types::str::{TextBuilder, repr_with};
 use crate::types::{Comparison, Operator, Special, TypeSpec, iterators, methods, slice};
 use crate::value::Value;
 use crate::vm::Vm;
@@ -206,7 +206,7 @@ impl Vm {
 /// Reads the items of a value whose type the caller has checked.
 pub type ReadItems = fn(&Vm, Value) -> &[Value];
 
-fn items(vm: &Vm, list: Value) -> &[Value] {
+pub fn items(vm: &Vm, list: Value) -> &[Value] {
     vm.heap
         .get::<List>(list)
         .map_or(&[], |list| list.items.as_slice())
@@ -346,18 +346,20 @@ pub fn in_place(
     Err(Raised::not_supported("changing a 'list' with an operator"))
 }
 
-pub fn repr(vm: &mut Vm, list: Value) -> Result<Value, Raised> {
+pub fn repr(vm: &mut Vm, value: Value) -> Result<Value, Raised> {
+    repr_with(vm, value, write_repr)
+}
+
+pub fn write_repr(vm: &mut Vm, text: &mut TextBuilder, list: Value) -> Result<(), Raised> {
     if !vm.enter_repr(list) {
-        return vm.heap.alloc_str_ascii("[...]");
+        return text.push(vm, "[...]");
     }
-    let mut text = TextBuilder::new();
     let result = text
         .push(vm, "[")
-        .and_then(|()| write_items(vm, &mut text, list, items))
+        .and_then(|()| write_items(vm, text, list, items))
         .and_then(|()| text.push(vm, "]"));
     vm.leave_repr(list);
-    result?;
-    text.finish(vm)
+    result
 }
 
 pub fn contains(vm: &mut Vm, list: Value, item: Value) -> Result<bool, Raised> {

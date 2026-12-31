@@ -4,7 +4,7 @@ use crate::error::Raised;
 use crate::heap::{IteratorState, TypeId};
 use crate::native::{NativeSpec, Parameters};
 use crate::types::slice::Sequence;
-use crate::types::str::TextBuilder;
+use crate::types::str::{TextBuilder, repr_with};
 use crate::types::{Comparison, Operator, TypeSpec, iterators, list, methods, slice};
 use crate::value::Value;
 use crate::vm::Vm;
@@ -138,23 +138,25 @@ pub fn hash(vm: &mut Vm, tuple: Value) -> Result<i64, Raised> {
     })
 }
 
-pub fn repr(vm: &mut Vm, tuple: Value) -> Result<Value, Raised> {
+pub fn repr(vm: &mut Vm, value: Value) -> Result<Value, Raised> {
+    repr_with(vm, value, write_repr)
+}
+
+pub fn write_repr(vm: &mut Vm, text: &mut TextBuilder, tuple: Value) -> Result<(), Raised> {
     if !vm.enter_repr(tuple) {
-        return vm.heap.alloc_str_ascii("(...)");
+        return text.push(vm, "(...)");
     }
     let end = if items(vm, tuple).len() == 1 {
         ",)"
     } else {
         ")"
     };
-    let mut text = TextBuilder::new();
     let result = text
         .push(vm, "(")
-        .and_then(|()| list::write_items(vm, &mut text, tuple, items))
+        .and_then(|()| list::write_items(vm, text, tuple, items))
         .and_then(|()| text.push(vm, end));
     vm.leave_repr(tuple);
-    result?;
-    text.finish(vm)
+    result
 }
 
 pub fn contains(vm: &mut Vm, tuple: Value, item: Value) -> Result<bool, Raised> {

@@ -7,7 +7,7 @@ use crate::heap::{Dict, DictPart, DictView, HeapType, IteratorState, Set, TypeId
 use crate::native::{Args, NativeSpec, Parameters};
 use crate::table::{Search, Table};
 use crate::types::iterators::{SIZE_CHANGED, to_u32, to_usize};
-use crate::types::str::TextBuilder;
+use crate::types::str::{TextBuilder, repr_with};
 use crate::types::{Comparison, Operator, Special, TypeSpec, iterators, methods, tuple};
 use crate::value::Value;
 use crate::vm::Vm;
@@ -546,17 +546,20 @@ fn iterator(vm: &Vm, dict: Value, part: DictPart) -> Result<Value, Raised> {
     }))
 }
 
-pub fn repr(vm: &mut Vm, dict: Value) -> Result<Value, Raised> {
-    if !vm.enter_repr(dict) {
-        return vm.heap.alloc_str_ascii("{...}");
-    }
-    let text = repr_entries(vm, dict);
-    vm.leave_repr(dict);
-    text?.finish(vm)
+pub fn repr(vm: &mut Vm, value: Value) -> Result<Value, Raised> {
+    repr_with(vm, value, write_repr)
 }
 
-fn repr_entries(vm: &mut Vm, dict: Value) -> Result<TextBuilder, Raised> {
-    let mut text = TextBuilder::new();
+pub fn write_repr(vm: &mut Vm, text: &mut TextBuilder, dict: Value) -> Result<(), Raised> {
+    if !vm.enter_repr(dict) {
+        return text.push(vm, "{...}");
+    }
+    let result = write_entries(vm, text, dict);
+    vm.leave_repr(dict);
+    result
+}
+
+fn write_entries(vm: &mut Vm, text: &mut TextBuilder, dict: Value) -> Result<(), Raised> {
     text.push(vm, "{")?;
     let mut index = 0;
     while let Some(entry) = next_entry::<Dict>(vm, dict, index)? {
@@ -569,8 +572,7 @@ fn repr_entries(vm: &mut Vm, dict: Value) -> Result<TextBuilder, Raised> {
         text.push(vm, ": ")?;
         text.push_repr(vm, entry.item)?;
     }
-    text.push(vm, "}")?;
-    Ok(text)
+    text.push(vm, "}")
 }
 
 pub fn contains(vm: &mut Vm, dict: Value, key: Value) -> Result<bool, Raised> {
@@ -624,23 +626,25 @@ pub fn view_contains(vm: &mut Vm, view: Value, item: Value) -> Result<bool, Rais
 }
 
 pub fn repr_view(vm: &mut Vm, view: Value) -> Result<Value, Raised> {
-    if !vm.enter_repr(view) {
-        return vm.heap.alloc_str_ascii("...");
-    }
-    let text = repr_view_items(vm, view);
-    vm.leave_repr(view);
-    text?.finish(vm)
+    repr_with(vm, view, write_view_repr)
 }
 
-fn repr_view_items(vm: &mut Vm, view: Value) -> Result<TextBuilder, Raised> {
+pub fn write_view_repr(vm: &mut Vm, text: &mut TextBuilder, view: Value) -> Result<(), Raised> {
+    if !vm.enter_repr(view) {
+        return text.push(vm, "...");
+    }
+    let result = write_view_items(vm, text, view);
+    vm.leave_repr(view);
+    result
+}
+
+fn write_view_items(vm: &mut Vm, text: &mut TextBuilder, view: Value) -> Result<(), Raised> {
     // Like in `CPython`, the list keeps what the view has now.
     let items = vm.list_from(view)?;
-    let mut text = TextBuilder::new();
     text.push(vm, vm.type_name(view))?;
     text.push(vm, "(")?;
     text.push_repr(vm, items)?;
-    text.push(vm, ")")?;
-    Ok(text)
+    text.push(vm, ")")
 }
 
 /// The next item of an iterator over a dictionary or a view, or `None` at the end.

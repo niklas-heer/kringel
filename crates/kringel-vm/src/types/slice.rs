@@ -5,7 +5,7 @@ use std::ops::Range;
 use crate::error::{ErrorKind, Raised};
 use crate::heap::{Slice, TypeId};
 use crate::native::{NativeSpec, Parameters};
-use crate::types::str::TextBuilder;
+use crate::types::str::{TextBuilder, repr_with};
 use crate::types::{Comparison, Special, TypeSpec, methods};
 use crate::value::Value;
 use crate::vm::Vm;
@@ -229,6 +229,32 @@ pub fn search_range(
     Ok((start <= end).then_some(start..end))
 }
 
+/// How often `sequence * count` copies the sequence. A negative count gives 0, and so does an
+/// empty sequence.
+///
+/// This checks the size of the result, which has `length` items and `bytes` bytes for each
+/// copy. A result with too many items is an `OverflowError` with the message `too_long`.
+/// Lists and tuples have no such message and raise `MemoryError`.
+pub fn repetitions(
+    vm: &Vm,
+    (length, bytes): (usize, usize),
+    count: isize,
+    too_long: Option<&'static str>,
+) -> Result<usize, Raised> {
+    let count = usize::try_from(count).unwrap_or(0);
+    if length == 0 {
+        return Ok(0);
+    }
+    let items = length.checked_mul(count);
+    if items.is_none_or(|items| isize::try_from(items).is_err()) {
+        return Err(too_long.map_or_else(Raised::memory_error, |message| {
+            Raised::new(ErrorKind::OverflowError, message)
+        }));
+    }
+    vm.reserve(bytes.saturating_mul(count))?;
+    Ok(count)
+}
+
 pub fn compare(
     vm: &mut Vm,
     _op: Comparison,
@@ -245,15 +271,17 @@ pub fn hash(_vm: &mut Vm, _slice: Value) -> Result<i64, Raised> {
     Err(Raised::not_supported("the hash of a 'slice'"))
 }
 
-pub fn repr(vm: &mut Vm, slice: Value) -> Result<Value, Raised> {
+pub fn repr(vm: &mut Vm, value: Value) -> Result<Value, Raised> {
+    repr_with(vm, value, write_repr)
+}
+
+pub fn write_repr(vm: &mut Vm, text: &mut TextBuilder, slice: Value) -> Result<(), Raised> {
     let &Slice { start, stop, step } = vm.object(slice)?;
-    let mut text = TextBuilder::new();
     text.push(vm, "slice(")?;
     text.push_repr(vm, start)?;
     text.push(vm, ", ")?;
     text.push_repr(vm, stop)?;
     text.push(vm, ", ")?;
     text.push_repr(vm, step)?;
-    text.push(vm, ")")?;
-    text.finish(vm)
+    text.push(vm, ")")
 }

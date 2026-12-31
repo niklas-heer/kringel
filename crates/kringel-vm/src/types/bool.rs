@@ -3,6 +3,7 @@
 use crate::error::Raised;
 use crate::heap::TypeId;
 use crate::native::{NativeSpec, Parameters};
+use crate::types::str::TextBuilder;
 use crate::types::{Operator, TypeSpec, int, methods};
 use crate::value::Value;
 use crate::vm::Vm;
@@ -24,9 +25,19 @@ pub static TYPE: TypeSpec = TypeSpec {
 };
 
 pub fn repr(vm: &Vm, value: Value) -> Result<Value, Raised> {
-    let is_true = value == Value::TRUE;
-    vm.heap
-        .alloc_str_ascii(if is_true { "True" } else { "False" })
+    vm.heap.alloc_str_ascii(name(value))
+}
+
+pub fn write_repr(vm: &Vm, text: &mut TextBuilder, value: Value) -> Result<(), Raised> {
+    text.push(vm, name(value))
+}
+
+fn name(value: Value) -> &'static str {
+    if value == Value::TRUE {
+        "True"
+    } else {
+        "False"
+    }
 }
 
 pub fn format(vm: &mut Vm, value: Value, spec: Value) -> Result<Value, Raised> {

@@ -1,16 +1,17 @@
 //! What the built-in types have in common: text, hashes, comparison, length and items.
 //! Most tests ask `CPython` for the right results.
 
-use std::collections::BTreeSet;
 use std::fmt::Write;
 
 use num_bigint::BigInt;
 
 use super::*;
 use crate::builtins::BUILT_INS;
+use crate::error::ErrorKind;
 use crate::heap::{Bytes, Float, Set};
+use crate::types::str::characters::{decimal_digit, is_space, is_space_byte};
 use crate::types::testing::cpython;
-use crate::types::{Comparison, Operator, dict, list as lists, set, slice};
+use crate::types::{Comparison, dict, list as lists, set, slice};
 
 /// A value that both Python and this engine can create.
 #[derive(Debug, Clone)]
@@ -236,18 +237,21 @@ fn literals() -> Vec<Literal> {
     all
 }
 
-/// Evaluates something for all literals and compares the results with `CPython`. Returns
-/// what this engine does not support yet.
-fn compare_with_cpython(
+/// Compares results with those of `CPython`. Returns how many cases it skipped because this
+/// engine does not support them yet.
+///
+/// Do not check what is missing here, because several tasks work on that at the same time.
+/// Each has a file of its own for it.
+pub fn compare_with_cpython(
     vm: &mut Vm,
     cases: impl IntoIterator<Item = (String, Result<Value, Raised>)>,
-) -> BTreeSet<String> {
-    let mut missing = BTreeSet::new();
+) -> usize {
+    let mut skipped = 0_usize;
     let (mut expressions, mut results) = (Vec::new(), Vec::new());
     for (expression, result) in cases {
         let result = show(vm, result);
-        if let Some(feature) = result.strip_prefix("NotImplementedError: ") {
-            missing.insert(feature.to_owned());
+        if result.starts_with("NotImplementedError: ") {
+            skipped = skipped.strict_add(1);
         } else {
             expressions.push(expression);
             results.push(result);
@@ -262,14 +266,7 @@ fn compare_with_cpython(
             "{expression}"
         );
     }
-    missing
-}
-
-fn unsupported(features: &[&str]) -> BTreeSet<String> {
-    let features = features.iter();
-    features
-        .map(|feature| format!("{feature} is not supported yet"))
-        .collect()
+    skipped
 }
 
 #[test]
@@ -290,8 +287,7 @@ fn text_length_and_truth_match_cpython() {
         let length = vm.len(value).map(|length| vm.int(length));
         cases.push((format!("len({python})"), length));
     }
-    let missing = compare_with_cpython(&mut vm, cases);
-    assert_eq!(missing, BTreeSet::new());
+    assert_eq!(compare_with_cpython(&mut vm, cases), 0);
 }
 
 /// Whether the hash is the same in every run of `CPython` and in this engine.
@@ -317,8 +313,7 @@ fn hashes_match_cpython() {
         let hash = vm.hash(value).map(|hash| vm.int(hash));
         cases.push((format!("hash({})", literal.python()), hash));
     }
-    let missing = compare_with_cpython(&mut vm, cases);
-    assert_eq!(missing, BTreeSet::new());
+    assert_eq!(compare_with_cpython(&mut vm, cases), 0);
 }
 
 /// Equal values must have equal hashes, or a dictionary does not find its keys.
@@ -370,16 +365,7 @@ fn comparisons_match_cpython() {
             }
         }
     }
-    let missing = compare_with_cpython(&mut vm, cases);
-    let expected = unsupported(&[
-        "comparing a 'range'",
-        "comparing a 'slice'",
-        "searching for a 'set' in a 'set'",
-        "the hash of a 'slice'",
-        "the hash of a 'range'",
-        "the order of two sets",
-    ]);
-    assert_eq!(missing, expected);
+    compare_with_cpython(&mut vm, cases);
 }
 
 #[test]
@@ -398,13 +384,7 @@ fn items_match_cpython() {
             cases.push((format!("ascii({container}[{key}])"), result));
         }
     }
-    let missing = compare_with_cpython(&mut vm, cases);
-    let expected = unsupported(&[
-        "a slice of a sequence",
-        "the hash of a 'slice'",
-        "the hash of a 'range'",
-    ]);
-    assert_eq!(missing, expected);
+    compare_with_cpython(&mut vm, cases);
 }
 
 #[test]
@@ -441,8 +421,7 @@ fn iteration_matches_cpython() {
             }
         }
     }
-    let missing = compare_with_cpython(&mut vm, cases);
-    assert_eq!(missing, BTreeSet::new());
+    assert_eq!(compare_with_cpython(&mut vm, cases), 0);
 }
 
 #[test]
@@ -498,8 +477,7 @@ fn slices_choose_the_same_items_as_cpython() {
             }
         }
     }
-    let missing = compare_with_cpython(&mut vm, cases);
-    assert_eq!(missing, BTreeSet::new());
+    assert_eq!(compare_with_cpython(&mut vm, cases), 0);
 }
 
 #[test]
@@ -555,6 +533,76 @@ fn printable_characters_match_cpython() {
         format!("{setup} and {{category(chr(n)) for n in ours - theirs}} <= {{'Cn'}}"),
     ];
     assert_eq!(cpython(&checks), ["0", "True"]);
+}
+
+/// Python 3.12 knows the digits and spaces. Rust has other rules or none.
+#[test]
+#[cfg_attr(miri, ignore = "Miri cannot start other programs")]
+fn spaces_and_digits_match_cpython() {
+    let characters = || (0..=0x10_FFFF).filter_map(char::from_u32);
+    let spaces: Vec<u32> = characters()
+        .filter(|&character| is_space(character))
+        .map(u32::from)
+        .collect();
+    let space_bytes: Vec<u8> = (0..=255).filter(|&byte| is_space_byte(byte)).collect();
+    let digits: Vec<(u32, u32)> = characters()
+        .filter_map(|character| Some((u32::from(character), decimal_digit(character)?)))
+        .collect();
+    let checks = [
+        format!("[n for n in range(0x110000) if chr(n).isspace()] == {spaces:?}"),
+        format!("[n for n in range(256) if bytes([n]).isspace()] == {space_bytes:?}"),
+        format!("[(n, int(chr(n))) for n in range(0x110000) if chr(n).isdecimal()] == {digits:?}"),
+    ];
+    assert_eq!(cpython(&checks), ["True"; 3]);
+}
+
+/// An error and an empty result need no memory, so every count is fine.
+#[test]
+fn a_repeated_sequence_has_a_limit() {
+    let (vm, _) = new_vm(false);
+    let text = Some("repeated string is too long");
+    let too_long = Raised::new(ErrorKind::OverflowError, "repeated string is too long");
+    for (size, count, message, expected) in [
+        ((2, 2), 3, text, Ok(3)),
+        ((2, 2), 0, text, Ok(0)),
+        ((2, 2), -1, text, Ok(0)),
+        ((0, 0), isize::MAX, text, Ok(0)),
+        ((2, 2), isize::MAX, text, Err(too_long)),
+        ((2, 16), isize::MAX, None, Err(Raised::memory_error())),
+        // The number of items is fine here, but not the number of bytes.
+        ((1, 8), isize::MAX, text, Err(Raised::memory_error())),
+    ] {
+        assert_eq!(slice::repetitions(&vm, size, count, message), expected);
+    }
+}
+
+/// A list that contains another one twice has a text that is much larger than the lists.
+/// It must not keep the text of every part.
+#[test]
+fn a_nested_text_needs_little_memory() {
+    let (mut vm, _) = new_vm(false);
+    let depth = if cfg!(miri) { 4 } else { 14 };
+    let kinds: [fn(&mut Vm, Value) -> Value; 4] = [
+        |vm, item| list(vm, vec![item, item]),
+        |vm, item| vm.heap.alloc_tuple(&[item, item]).unwrap(),
+        |vm, item| {
+            let table = dict::new(vm);
+            dict::set_item(vm, table, int(1), item).unwrap();
+            dict::set_item(vm, table, int(2), item).unwrap();
+            table
+        },
+        |vm, item| slice::new(vm, item, item, Value::NONE),
+    ];
+    for nest in kinds {
+        let mut value = text(&vm, "it's");
+        for _ in 0..depth {
+            value = nest(&mut vm, value);
+        }
+        let before = vm.heap.bytes();
+        let length = repr(&mut vm, value).len();
+        let used = vm.heap.bytes().strict_sub(before);
+        assert!(used < length.strict_add(200), "{used} bytes for {length}");
+    }
 }
 
 fn repr(vm: &mut Vm, value: Value) -> String {
@@ -780,16 +828,6 @@ fn values_of_subclasses_work_like_plain_ones() {
     assert_eq!(vm.get_item(items, int(-1)), Ok(int(1)));
     assert_eq!(vm.contains(items, int(1)), Ok(true));
 
-    let missing = method(&vm, native!("__missing__", ANY, |_, _| Ok(int(7))));
-    let dict_class = class(&mut vm, "D", TypeId::DICT, &[("__missing__", missing)]);
-    let callee = vm.type_object(dict_class).value;
-    let table = vm.call(callee, &[]).unwrap();
-    let result = vm.get_item(table, int(1));
-    assert_eq!(
-        show(&mut vm, result),
-        "NotImplementedError: '__missing__' is not supported yet"
-    );
-
     let set = vm.heap.alloc_with_type(
         Set {
             table: crate::table::Table::new(),
@@ -886,12 +924,6 @@ fn sorted_knows_integers_and_strings() {
         let result = vm.call_keywords(sorted, &[numbers], keywords)?;
         // Equal items keep their order.
         assert_eq!(repr(vm, result), "[3, 2, True, 1, -1]");
-        let mixed = list(vm, vec![int(1), Value::NONE]);
-        let result = vm.call(sorted, &[mixed]);
-        assert_eq!(
-            show(vm, result),
-            "NotImplementedError: sorting these values is not supported yet"
-        );
         Ok(())
     });
     assert_eq!(result, Ok(()));
@@ -926,34 +958,4 @@ fn methods_of_collections() {
     assert_eq!(dict::remove(&mut vm, table, int(1)), Ok(None));
     let result = vm.delete_item(table, int(1)).map(|()| Value::NONE);
     assert_eq!(show(&mut vm, result), "KeyError: 1");
-}
-
-/// A `TypeError` would be wrong while the types cannot repeat their items.
-#[test]
-fn every_kind_of_integer_can_repeat_a_sequence() {
-    let (mut vm, _) = new_vm(false);
-    let index = method(&vm, native!("__index__", ANY, |_, _| Ok(int(2))));
-    let index = object(&mut vm, &[("__index__", index)]);
-    let data = Bytes {
-        data: Box::from(*b"ab"),
-    };
-    let (word, data) = (text(&vm, "ab"), vm.heap.alloc(data));
-    let pair = vm.heap.alloc_tuple(&[int(1), int(2)]).unwrap();
-    let items = list(&vm, vec![int(1)]);
-    for sequence in [word, data, pair, items] {
-        for (left, right) in [(sequence, index), (index, sequence), (sequence, int(2))] {
-            let result = vm.binary(Operator::Mul, left, right);
-            assert!(show(&mut vm, result).starts_with("NotImplementedError: "));
-        }
-        let result = vm.binary(Operator::Mul, sequence, Value::NONE);
-        assert_eq!(
-            show(&mut vm, result),
-            "TypeError: can't multiply sequence by non-int of type 'NoneType'"
-        );
-        let result = vm.in_place(Operator::Mul, sequence, Value::NONE);
-        assert_eq!(
-            show(&mut vm, result),
-            "TypeError: can't multiply sequence by non-int of type 'NoneType'"
-        );
-    }
 }

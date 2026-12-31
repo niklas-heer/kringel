@@ -7,6 +7,7 @@ use crate::heap::{Heap, TypeId};
 use crate::int::{int_slot, int_to_string, is_nonzero_int, negate};
 use crate::native::{NativeSpec, Parameters};
 use crate::protocol::avoid_minus_one;
+use crate::types::str::{TextBuilder, format_without_spec};
 use crate::types::{Comparison, Operator, TypeSpec, UnaryOperator, methods};
 use crate::value::Value;
 use crate::vm::Vm;
@@ -114,15 +115,13 @@ pub fn repr(vm: &Vm, value: Value) -> Result<Value, Raised> {
     vm.heap.alloc_str_ascii(&int_to_string(&vm.heap, value)?)
 }
 
+pub fn write_repr(vm: &Vm, text: &mut TextBuilder, value: Value) -> Result<(), Raised> {
+    text.push(vm, &int_to_string(&vm.heap, value)?)
+}
+
 pub fn format(vm: &mut Vm, value: Value, spec: Value) -> Result<Value, Raised> {
-    let is_empty = vm
-        .heap
-        .str(spec)
-        .is_none_or(|spec| spec.as_str().is_empty());
-    if is_empty {
-        return vm.str(value);
-    }
-    Err(Raised::not_supported("formatting an 'int'"))
+    let text = format_without_spec(vm, value, spec)?;
+    text.ok_or_else(|| Raised::not_supported("formatting an 'int'"))
 }
 
 /// The number modulo 2^61 - 1, like in `CPython`. Equal numbers of all types must have

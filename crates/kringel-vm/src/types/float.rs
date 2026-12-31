@@ -10,6 +10,7 @@ use crate::heap::{Float, TypeId};
 use crate::native::{NativeSpec, Parameters};
 use crate::protocol::{avoid_minus_one, identity_hash};
 use crate::types::int::IntRef;
+use crate::types::str::{TextBuilder, format_without_spec};
 use crate::types::{Comparison, Operator, TypeSpec, UnaryOperator, methods};
 use crate::value::Value;
 use crate::vm::Vm;
@@ -180,13 +181,11 @@ pub fn repr(vm: &mut Vm, value: Value) -> Result<Value, Raised> {
     vm.heap.alloc_str_ascii(&float_repr(number))
 }
 
+pub fn write_repr(vm: &Vm, text: &mut TextBuilder, value: Value) -> Result<(), Raised> {
+    text.push(vm, &float_repr(vm.as_float(value).unwrap_or_default()))
+}
+
 pub fn format(vm: &mut Vm, value: Value, spec: Value) -> Result<Value, Raised> {
-    let is_empty = vm
-        .heap
-        .str(spec)
-        .is_none_or(|spec| spec.as_str().is_empty());
-    if is_empty {
-        return vm.str(value);
-    }
-    Err(Raised::not_supported("formatting a 'float'"))
+    let text = format_without_spec(vm, value, spec)?;
+    text.ok_or_else(|| Raised::not_supported("formatting a 'float'"))
 }

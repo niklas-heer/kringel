@@ -3,6 +3,7 @@
 use crate::error::Raised;
 use crate::heap::TypeId;
 use crate::native::{NativeSpec, Parameters};
+use crate::types::str::TextBuilder;
 use crate::types::{TypeSpec, methods};
 use crate::value::Value;
 use crate::vm::Vm;
@@ -47,9 +48,17 @@ const NEW: NativeSpec = NativeSpec::new(
 );
 
 pub fn repr(vm: &Vm, value: Value) -> Result<Value, Raised> {
-    vm.heap.alloc_str_ascii(match value {
+    vm.heap.alloc_str_ascii(name(value))
+}
+
+pub fn write_repr(vm: &Vm, text: &mut TextBuilder, value: Value) -> Result<(), Raised> {
+    text.push(vm, name(value))
+}
+
+fn name(value: Value) -> &'static str {
+    match value {
         Value::ELLIPSIS => "Ellipsis",
         Value::NOT_IMPLEMENTED => "NotImplemented",
         _ => "None",
-    })
+    }
 }

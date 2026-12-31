@@ -8,8 +8,8 @@ use crate::native::{Args, NativeSpec, Parameters};
 use crate::table::Table;
 use crate::types::dict::{find, insert_entry, next_entry};
 use crate::types::iterators::{SIZE_CHANGED, to_u32, to_usize};
-use crate::types::str::TextBuilder;
-use crate::types::{Comparison, Operator, TypeSpec, iterators, methods};
+use crate::types::str::{TextBuilder, repr_with};
+use crate::types::{Comparison, Operator, TypeSpec, iterators, list, methods};
 use crate::value::Value;
 use crate::vm::Vm;
 
@@ -222,40 +222,36 @@ pub fn hash(_vm: &mut Vm, _set: Value) -> Result<i64, Raised> {
     Err(Raised::not_supported("the hash of a 'frozenset'"))
 }
 
-pub fn repr(vm: &mut Vm, set: Value) -> Result<Value, Raised> {
+pub fn repr(vm: &mut Vm, value: Value) -> Result<Value, Raised> {
+    repr_with(vm, value, write_repr)
+}
+
+pub fn write_repr(vm: &mut Vm, text: &mut TextBuilder, set: Value) -> Result<(), Raised> {
     let is_active = !vm.enter_repr(set);
     if is_active || len(vm, set)? == 0 {
         if !is_active {
             vm.leave_repr(set);
         }
-        let content = if is_active { "..." } else { "" };
-        let name = vm.type_name(set);
-        return vm.heap.alloc_str(&format!("{name}({content})"));
+        text.push(vm, vm.type_name(set))?;
+        return text.push(vm, if is_active { "(...)" } else { "()" });
     }
-    let text = repr_items(vm, set);
+    let result = write_set_items(vm, text, set);
     vm.leave_repr(set);
-    text?.finish(vm)
+    result
 }
 
-fn repr_items(vm: &mut Vm, set: Value) -> Result<TextBuilder, Raised> {
+fn write_set_items(vm: &mut Vm, text: &mut TextBuilder, set: Value) -> Result<(), Raised> {
+    // Like in `CPython`, the list keeps what the set has now. It also uses the `__iter__`
+    // of a subclass.
+    let items = vm.list_from(set)?;
     let is_plain = vm.type_of(set) == TypeId::SET;
-    let mut text = TextBuilder::new();
     if !is_plain {
         text.push(vm, vm.type_name(set))?;
         text.push(vm, "(")?;
     }
     text.push(vm, "{")?;
-    let mut index = 0;
-    while let Some(entry) = next_entry::<Set>(vm, set, index)? {
-        if index > 0 {
-            text.push(vm, ", ")?;
-        }
-        index = entry.next;
-        vm.check_stop()?;
-        text.push_repr(vm, entry.key)?;
-    }
-    text.push(vm, if is_plain { "}" } else { "})" })?;
-    Ok(text)
+    list::write_items(vm, text, items, list::items)?;
+    text.push(vm, if is_plain { "}" } else { "})" })
 }
 
 pub fn contains(vm: &mut Vm, set: Value, item: Value) -> Result<bool, Raised> {
