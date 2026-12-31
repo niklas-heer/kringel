@@ -1217,11 +1217,11 @@ fn errors_belong_to_groups() {
 /// not ask back.
 #[test]
 fn the_shared_conversions_work_on_every_number() {
-    static METHODS: [NativeSpec; 3] = [methods::INT, methods::FLOAT, methods::INDEX];
+    let methods: [&'static NativeSpec; 3] = [&methods::INT, &methods::FLOAT, &methods::INDEX];
     let (mut vm, _) = new_vm(true);
     let subclass = class(&mut vm, "F", TypeId::FLOAT, &[]);
     let float = vm.alloc_as(crate::heap::Float { value: 2.5 }, subclass);
-    let [to_int, to_float, index] = METHODS.each_ref().map(|code| function(&vm, code));
+    let [to_int, to_float, index] = methods.map(|code| function(&vm, code));
     for (method, value, expected) in [
         (to_int, int(5), int(5)),
         (to_int, Value::TRUE, int(1)),

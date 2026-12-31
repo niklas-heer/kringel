@@ -12,19 +12,19 @@ use crate::vm::Vm;
 pub static UNSET: TypeSpec = TypeSpec::built_in(TypeId::UNSET);
 
 pub static TYPE: TypeSpec = TypeSpec {
-    methods: &[methods::REPR, methods::BOOL],
+    methods: &[&methods::REPR, &methods::BOOL],
     new: Some(NEW),
     ..TypeSpec::built_in(TypeId::NONE)
 };
 
 pub static ELLIPSIS: TypeSpec = TypeSpec {
-    methods: &[methods::REPR],
+    methods: &[&methods::REPR],
     new: Some(NEW),
     ..TypeSpec::built_in(TypeId::ELLIPSIS)
 };
 
 pub static NOT_IMPLEMENTED: TypeSpec = TypeSpec {
-    methods: &[methods::REPR],
+    methods: &[&methods::REPR],
     new: Some(NEW),
     missing: "__bool__",
     ..TypeSpec::built_in(TypeId::NOT_IMPLEMENTED)

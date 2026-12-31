@@ -11,15 +11,15 @@ use crate::vm::Vm;
 
 pub static TYPE: TypeSpec = TypeSpec {
     methods: &[
-        methods::LEN,
-        methods::BOOL,
-        methods::ITER,
-        methods::CONTAINS,
-        methods::GET_ITEM,
-        methods::REPR,
-        methods::HASH,
-        methods::EQ,
-        methods::NE,
+        &methods::LEN,
+        &methods::BOOL,
+        &methods::ITER,
+        &methods::CONTAINS,
+        &methods::GET_ITEM,
+        &methods::REPR,
+        &methods::HASH,
+        &methods::EQ,
+        &methods::NE,
     ],
     new: Some(NativeSpec::new(
         "__new__",

@@ -492,7 +492,7 @@ pub struct TypeSpec {
     /// Only `object` has no base.
     pub base: Option<TypeId>,
     /// The first parameter of each is `self`. Special methods belong here too.
-    pub methods: &'static [NativeSpec],
+    pub methods: &'static [&'static NativeSpec],
     pub static_methods: &'static [NativeSpec],
     /// The first parameter of each is the class.
     pub class_methods: &'static [NativeSpec],
@@ -1143,7 +1143,7 @@ impl Vm {
             .saturating_add(usize::from(!spec.hashable));
         let mut attributes = NameTable::with_capacity(count)?;
         let mut own_specials = 0_u128;
-        for method in spec.methods {
+        for &method in spec.methods {
             let function = NativeFunction {
                 function: method,
                 kind: NativeKind::Method(id),

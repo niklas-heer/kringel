@@ -1,6 +1,6 @@
 //! The special methods that built-in types share.
 //!
-//! A type lists those that it has, such as `methods: &[methods::LEN, methods::ITER]`. Each
+//! A type lists those that it has, such as `methods: &[&methods::LEN, &methods::ITER]`. Each
 //! one finds the function of the type like `protocol.rs` does. So a subclass, a call such
 //! as `list.__len__(x)` and `len(x)` all run the same code.
 
@@ -77,19 +77,19 @@ fn unary_method(vm: &mut Vm, args: Args, op: UnaryOperator) -> Result<Value, Rai
 
 const ONE: Parameters = Parameters::positional(&["self", "other"]);
 
-pub const LEN: NativeSpec = special(Special::Len, Parameters::SELF, |vm, args| {
+pub static LEN: NativeSpec = special(Special::Len, Parameters::SELF, |vm, args| {
     let (id, object) = receiver(vm, args);
     let length = vm.built_in_len(id, object)?.ok_or_else(missing)?;
     Ok(vm.int(length))
 });
 
-pub const BOOL: NativeSpec = special(Special::Bool, Parameters::SELF, |vm, args| {
+pub static BOOL: NativeSpec = special(Special::Bool, Parameters::SELF, |vm, args| {
     let (id, object) = receiver(vm, args);
     vm.built_in_truth(id, object).map(Truth::into_value)
 });
 
 /// For numbers. `Vm::to_int` asks this method for a subclass, so this does not ask back.
-pub const INT: NativeSpec = special(Special::Int, Parameters::SELF, |vm, args| {
+pub static INT: NativeSpec = special(Special::Int, Parameters::SELF, |vm, args| {
     let value = args.receiver(vm);
     if let Some(number) = vm.exact_int(value) {
         return Ok(number);
@@ -99,7 +99,7 @@ pub const INT: NativeSpec = special(Special::Int, Parameters::SELF, |vm, args| {
 });
 
 /// Like [`INT`], for `Vm::to_float`.
-pub const FLOAT: NativeSpec = special(Special::Float, Parameters::SELF, |vm, args| {
+pub static FLOAT: NativeSpec = special(Special::Float, Parameters::SELF, |vm, args| {
     let value = args.receiver(vm);
     if let Some(number) = vm.as_float(value) {
         return Ok(Value::float(number));
@@ -107,40 +107,40 @@ pub const FLOAT: NativeSpec = special(Special::Float, Parameters::SELF, |vm, arg
     vm.int_to_float(value).map(Value::float)
 });
 
-pub const INDEX: NativeSpec = special(Special::Index, Parameters::SELF, |vm, args| {
+pub static INDEX: NativeSpec = special(Special::Index, Parameters::SELF, |vm, args| {
     vm.exact_int(args.receiver(vm)).ok_or_else(missing)
 });
 
-pub const ITER: NativeSpec = special(Special::Iter, Parameters::SELF, |vm, args| {
+pub static ITER: NativeSpec = special(Special::Iter, Parameters::SELF, |vm, args| {
     let (id, object) = receiver(vm, args);
     vm.built_in_iter(id, object)?.ok_or_else(missing)
 });
 
-pub const NEXT: NativeSpec = special(Special::Next, Parameters::SELF, |vm, args| {
+pub static NEXT: NativeSpec = special(Special::Next, Parameters::SELF, |vm, args| {
     let (id, object) = receiver(vm, args);
     let item = vm.built_in_next(id, object)?;
     item.ok_or_else(|| Raised::new(ErrorKind::StopIteration, ""))
 });
 
-pub const CONTAINS: NativeSpec = special(Special::Contains, ONE, |vm, args| {
+pub static CONTAINS: NativeSpec = special(Special::Contains, ONE, |vm, args| {
     let (id, object) = receiver(vm, args);
     let item = args.required(vm, 1);
     let result = vm.built_in_contains(id, object, item)?;
     result.into_maybe_value().ok_or_else(missing)
 });
 
-pub const HASH: NativeSpec = special(Special::Hash, Parameters::SELF, |vm, args| {
+pub static HASH: NativeSpec = special(Special::Hash, Parameters::SELF, |vm, args| {
     let (id, object) = receiver(vm, args);
     let hash = vm.built_in_hash(id, object)?;
     Ok(vm.int(hash))
 });
 
-pub const REPR: NativeSpec = special(Special::Repr, Parameters::SELF, |vm, args| {
+pub static REPR: NativeSpec = special(Special::Repr, Parameters::SELF, |vm, args| {
     let (id, object) = receiver(vm, args);
     vm.built_in_repr(id, object)
 });
 
-pub const FORMAT: NativeSpec = special(
+pub static FORMAT: NativeSpec = special(
     Special::Format,
     Parameters::positional(&["self", "format_spec"]),
     |vm, args| {
@@ -153,7 +153,7 @@ pub const FORMAT: NativeSpec = special(
     },
 );
 
-pub const GET_ITEM: NativeSpec = special(
+pub static GET_ITEM: NativeSpec = special(
     Special::GetItem,
     Parameters::positional(&["self", "key"]),
     |vm, args| {
@@ -163,7 +163,7 @@ pub const GET_ITEM: NativeSpec = special(
     },
 );
 
-pub const SET_ITEM: NativeSpec = special(
+pub static SET_ITEM: NativeSpec = special(
     Special::SetItem,
     Parameters::positional(&["self", "key", "value"]),
     |vm, args| {
@@ -176,7 +176,7 @@ pub const SET_ITEM: NativeSpec = special(
     },
 );
 
-pub const DEL_ITEM: NativeSpec = special(
+pub static DEL_ITEM: NativeSpec = special(
     Special::DelItem,
     Parameters::positional(&["self", "key"]),
     |vm, args| {
@@ -192,7 +192,7 @@ pub const DEL_ITEM: NativeSpec = special(
 macro_rules! comparisons {
     ($($name:ident = $op:ident,)+) => {
         $(
-            pub const $name: NativeSpec = special(Special::$op, ONE, |vm, args| {
+            pub static $name: NativeSpec = special(Special::$op, ONE, |vm, args| {
                 compare_method(vm, args, Comparison::$op)
             });
         )+
@@ -212,11 +212,11 @@ comparisons! {
 macro_rules! operators {
     ($($name:ident $reflected:ident = $op:ident $right:ident,)+) => {
         $(
-            pub const $name: NativeSpec = special(Special::$op, ONE, |vm, args| {
+            pub static $name: NativeSpec = special(Special::$op, ONE, |vm, args| {
                 binary_method(vm, args, Operator::$op, false)
             });
 
-            pub const $reflected: NativeSpec = special(Special::$right, ONE, |vm, args| {
+            pub static $reflected: NativeSpec = special(Special::$right, ONE, |vm, args| {
                 binary_method(vm, args, Operator::$op, true)
             });
         )+
@@ -241,7 +241,7 @@ operators! {
 macro_rules! in_place_operators {
     ($($name:ident = $method:ident $op:ident,)+) => {
         $(
-            pub const $name: NativeSpec = special(Special::$method, ONE, |vm, args| {
+            pub static $name: NativeSpec = special(Special::$method, ONE, |vm, args| {
                 in_place_method(vm, args, Operator::$op)
             });
         )+
@@ -260,7 +260,7 @@ in_place_operators! {
 macro_rules! unary_operators {
     ($($name:ident = $op:ident,)+) => {
         $(
-            pub const $name: NativeSpec = special(Special::$op, Parameters::SELF, |vm, args| {
+            pub static $name: NativeSpec = special(Special::$op, Parameters::SELF, |vm, args| {
                 unary_method(vm, args, UnaryOperator::$op)
             });
         )+

@@ -10,7 +10,7 @@ use crate::vm::Vm;
 
 pub static TYPE: TypeSpec = TypeSpec {
     base: Some(TypeId::INT),
-    methods: &[methods::REPR],
+    methods: &[&methods::REPR],
     new: Some(NativeSpec::new(
         "__new__",
         Parameters::positional(&["cls", "object"]).optional(1),

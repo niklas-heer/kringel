@@ -10,7 +10,7 @@ use crate::types::{
 use crate::value::Value;
 use crate::vm::Vm;
 
-const METHODS: &[NativeSpec] = &[methods::ITER, methods::NEXT];
+const METHODS: &[&NativeSpec] = &[&methods::ITER, &methods::NEXT];
 
 /// What most iterators do not have yet.
 const HINT: &str = "__length_hint__";

@@ -18,25 +18,25 @@ use crate::vm::Vm;
 
 pub static TYPE: TypeSpec = TypeSpec {
     methods: &[
-        methods::LEN,
-        methods::ITER,
-        methods::CONTAINS,
-        methods::GET_ITEM,
-        methods::REPR,
-        methods::FORMAT,
-        methods::HASH,
-        methods::EQ,
-        methods::NE,
-        methods::LT,
-        methods::LE,
-        methods::GT,
-        methods::GE,
-        methods::ADD,
-        methods::MUL,
-        methods::RMUL,
-        methods::MOD,
-        methods::RMOD,
-        NativeSpec::new("__str__", Parameters::SELF, |vm, args| {
+        &methods::LEN,
+        &methods::ITER,
+        &methods::CONTAINS,
+        &methods::GET_ITEM,
+        &methods::REPR,
+        &methods::FORMAT,
+        &methods::HASH,
+        &methods::EQ,
+        &methods::NE,
+        &methods::LT,
+        &methods::LE,
+        &methods::GT,
+        &methods::GE,
+        &methods::ADD,
+        &methods::MUL,
+        &methods::RMUL,
+        &methods::MOD,
+        &methods::RMOD,
+        &NativeSpec::new("__str__", Parameters::SELF, |vm, args| {
             let value = args.receiver(vm);
             if vm.type_of(value) == TypeId::STR {
                 return Ok(value);

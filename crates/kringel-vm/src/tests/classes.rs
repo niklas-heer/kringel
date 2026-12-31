@@ -202,11 +202,11 @@ static CELSIUS: TypeSpec = TypeSpec {
     name: "celsius",
     base: Some(TypeId::OBJECT),
     methods: &[
-        NativeSpec::new("double", Parameters::SELF, |vm, args| {
+        &NativeSpec::new("double", Parameters::SELF, |vm, args| {
             let degrees = degrees(vm, args)?;
             vm.binary(crate::types::Operator::Mul, degrees, int(2))
         }),
-        NativeSpec::new("__len__", Parameters::SELF, degrees),
+        &NativeSpec::new("__len__", Parameters::SELF, degrees),
     ],
     static_methods: &[NativeSpec::new("freezing", Parameters::NONE, |_, _| {
         Ok(int(0))
@@ -286,15 +286,15 @@ fn every_listed_method_belongs_to_its_type() {
         vm.heap.alloc_tuple(&[]).unwrap(),
     ];
     let shared = [
-        methods::LEN,
-        methods::ITER,
-        methods::REPR,
-        methods::GET_ITEM,
-        methods::NEG,
+        &methods::LEN,
+        &methods::ITER,
+        &methods::REPR,
+        &methods::GET_ITEM,
+        &methods::NEG,
     ];
     for value in values {
         let id = vm.type_of(value);
-        for method in &shared {
+        for &method in &shared {
             let name = vm.intern(method.name);
             let Some(function) = vm.type_object(id).attributes.get(name) else {
                 continue;

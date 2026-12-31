@@ -13,7 +13,7 @@ use crate::value::{MaybeBool, Value};
 use crate::vm::Vm;
 
 pub static TYPE: TypeSpec = TypeSpec {
-    methods: &[methods::REPR],
+    methods: &[&methods::REPR],
     properties: &[
         PropertySpec::new(
             "__name__",
@@ -166,21 +166,21 @@ const NATIVE_NAMES: &[PropertySpec] = &[
 ];
 
 pub static BUILT_IN_FUNCTION: TypeSpec = TypeSpec {
-    methods: &[methods::REPR],
+    methods: &[&methods::REPR],
     properties: NATIVE_NAMES,
     missing: "__call__ __module__ __self__ __text_signature__",
     ..TypeSpec::built_in(TypeId::BUILT_IN_FUNCTION)
 };
 
 pub static METHOD_DESCRIPTOR: TypeSpec = TypeSpec {
-    methods: &[methods::REPR],
+    methods: &[&methods::REPR],
     properties: NATIVE_NAMES,
     missing: "__call__ __get__ __objclass__ __text_signature__",
     ..TypeSpec::built_in(TypeId::METHOD_DESCRIPTOR)
 };
 
 pub static BOUND_METHOD: TypeSpec = TypeSpec {
-    methods: &[methods::REPR, methods::EQ, methods::NE, methods::HASH],
+    methods: &[&methods::REPR, &methods::EQ, &methods::NE, &methods::HASH],
     properties: &[
         PropertySpec::new(
             "__self__",

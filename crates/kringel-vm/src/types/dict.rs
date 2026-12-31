@@ -14,32 +14,32 @@ use crate::vm::Vm;
 
 pub static TYPE: TypeSpec = TypeSpec {
     methods: &[
-        methods::LEN,
-        methods::ITER,
-        methods::CONTAINS,
-        methods::GET_ITEM,
-        methods::SET_ITEM,
-        methods::DEL_ITEM,
-        methods::REPR,
-        methods::EQ,
-        methods::NE,
-        methods::OR,
-        methods::ROR,
-        methods::IOR,
-        NativeSpec::new(
+        &methods::LEN,
+        &methods::ITER,
+        &methods::CONTAINS,
+        &methods::GET_ITEM,
+        &methods::SET_ITEM,
+        &methods::DEL_ITEM,
+        &methods::REPR,
+        &methods::EQ,
+        &methods::NE,
+        &methods::OR,
+        &methods::ROR,
+        &methods::IOR,
+        &NativeSpec::new(
             "__init__",
             Parameters::positional(&["self", "iterable"])
                 .optional(1)
                 .extra_keywords(),
             init,
         ),
-        NativeSpec::new("keys", Parameters::SELF, |vm, args| {
+        &NativeSpec::new("keys", Parameters::SELF, |vm, args| {
             Ok(view(vm, args.receiver(vm), DictPart::Keys))
         }),
-        NativeSpec::new("values", Parameters::SELF, |vm, args| {
+        &NativeSpec::new("values", Parameters::SELF, |vm, args| {
             Ok(view(vm, args.receiver(vm), DictPart::Values))
         }),
-        NativeSpec::new("items", Parameters::SELF, |vm, args| {
+        &NativeSpec::new("items", Parameters::SELF, |vm, args| {
             Ok(view(vm, args.receiver(vm), DictPart::Items))
         }),
     ],
@@ -62,24 +62,24 @@ pub static TYPE: TypeSpec = TypeSpec {
 
 pub static KEYS: TypeSpec = TypeSpec {
     methods: &[
-        methods::LEN,
-        methods::ITER,
-        methods::CONTAINS,
-        methods::REPR,
-        methods::EQ,
-        methods::NE,
-        methods::LT,
-        methods::LE,
-        methods::GT,
-        methods::GE,
-        methods::AND,
-        methods::RAND,
-        methods::OR,
-        methods::ROR,
-        methods::SUB,
-        methods::RSUB,
-        methods::XOR,
-        methods::RXOR,
+        &methods::LEN,
+        &methods::ITER,
+        &methods::CONTAINS,
+        &methods::REPR,
+        &methods::EQ,
+        &methods::NE,
+        &methods::LT,
+        &methods::LE,
+        &methods::GT,
+        &methods::GE,
+        &methods::AND,
+        &methods::RAND,
+        &methods::OR,
+        &methods::ROR,
+        &methods::SUB,
+        &methods::RSUB,
+        &methods::XOR,
+        &methods::RXOR,
     ],
     hashable: false,
     missing: "__reversed__ isdisjoint mapping",
@@ -87,31 +87,31 @@ pub static KEYS: TypeSpec = TypeSpec {
 };
 
 pub static VALUES: TypeSpec = TypeSpec {
-    methods: &[methods::LEN, methods::ITER, methods::REPR],
+    methods: &[&methods::LEN, &methods::ITER, &methods::REPR],
     missing: "__reversed__ mapping",
     ..TypeSpec::built_in(TypeId::DICT_VALUES)
 };
 
 pub static ITEMS: TypeSpec = TypeSpec {
     methods: &[
-        methods::LEN,
-        methods::ITER,
-        methods::CONTAINS,
-        methods::REPR,
-        methods::EQ,
-        methods::NE,
-        methods::LT,
-        methods::LE,
-        methods::GT,
-        methods::GE,
-        methods::AND,
-        methods::RAND,
-        methods::OR,
-        methods::ROR,
-        methods::SUB,
-        methods::RSUB,
-        methods::XOR,
-        methods::RXOR,
+        &methods::LEN,
+        &methods::ITER,
+        &methods::CONTAINS,
+        &methods::REPR,
+        &methods::EQ,
+        &methods::NE,
+        &methods::LT,
+        &methods::LE,
+        &methods::GT,
+        &methods::GE,
+        &methods::AND,
+        &methods::RAND,
+        &methods::OR,
+        &methods::ROR,
+        &methods::SUB,
+        &methods::RSUB,
+        &methods::XOR,
+        &methods::RXOR,
     ],
     hashable: false,
     missing: "__reversed__ isdisjoint mapping",

@@ -28,20 +28,20 @@ pub static OBJECT: TypeSpec = TypeSpec {
         new_object,
     )),
     methods: &[
-        NativeSpec::new(
+        &NativeSpec::new(
             "__init__",
             Parameters::SELF.rest().extra_keywords(),
             init_object,
         ),
-        NativeSpec::new("__repr__", Parameters::SELF, |vm, args| {
+        &NativeSpec::new("__repr__", Parameters::SELF, |vm, args| {
             let object = args.receiver(vm);
             default_repr(vm, object)
         }),
-        NativeSpec::new("__str__", Parameters::SELF, |vm, args| {
+        &NativeSpec::new("__str__", Parameters::SELF, |vm, args| {
             let object = args.receiver(vm);
             vm.repr(object)
         }),
-        NativeSpec::new(
+        &NativeSpec::new(
             "__format__",
             Parameters::positional(&["self", "format_spec"]),
             |vm, args| {
@@ -49,11 +49,11 @@ pub static OBJECT: TypeSpec = TypeSpec {
                 default_format(vm, object, spec)
             },
         ),
-        NativeSpec::new("__hash__", Parameters::SELF, |vm, args| {
+        &NativeSpec::new("__hash__", Parameters::SELF, |vm, args| {
             let hash = identity_hash(args.receiver(vm));
             Ok(vm.int(hash))
         }),
-        NativeSpec::new("__eq__", ONE, |vm, args| {
+        &NativeSpec::new("__eq__", ONE, |vm, args| {
             let is_same = args.receiver(vm) == args.required(vm, 1);
             Ok(if is_same {
                 Value::TRUE
@@ -61,7 +61,7 @@ pub static OBJECT: TypeSpec = TypeSpec {
                 Value::NOT_IMPLEMENTED
             })
         }),
-        NativeSpec::new("__ne__", ONE, not_equal),
+        &NativeSpec::new("__ne__", ONE, not_equal),
     ],
     properties: &[PropertySpec::new(
         "__class__",
@@ -82,8 +82,8 @@ pub static TYPE: TypeSpec = TypeSpec {
         new_type,
     )),
     methods: &[
-        methods::REPR,
-        NativeSpec::new(
+        &methods::REPR,
+        &NativeSpec::new(
             "__call__",
             Parameters::SELF.rest().extra_keywords(),
             call_type,
@@ -188,13 +188,13 @@ pub static SUPER: TypeSpec = TypeSpec {
 
 pub static MAPPING_PROXY: TypeSpec = TypeSpec {
     methods: &[
-        methods::LEN,
-        methods::ITER,
-        methods::CONTAINS,
-        methods::GET_ITEM,
-        methods::REPR,
-        methods::EQ,
-        methods::NE,
+        &methods::LEN,
+        &methods::ITER,
+        &methods::CONTAINS,
+        &methods::GET_ITEM,
+        &methods::REPR,
+        &methods::EQ,
+        &methods::NE,
     ],
     missing: "__class_getitem__ __ior__ __or__ __reversed__ __ror__ copy get items keys values",
     ..TypeSpec::built_in(TypeId::MAPPING_PROXY)
