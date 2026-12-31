@@ -35,9 +35,11 @@
               and no index in a linked instruction is negative"
 )]
 
+use std::alloc::{Layout, handle_alloc_error};
 use std::collections::BTreeMap;
 use std::io::Write;
 use std::iter;
+use std::ptr;
 use std::slice;
 use std::sync::Arc;
 
@@ -45,9 +47,9 @@ use kringel_bytecode::{
     Constant, Instruction, LineEntry, Op, VerifiedProgram, is_missing_built_in,
 };
 
-use crate::builtins::{BUILT_INS, BuiltInCode};
+use crate::builtins::{BUILT_INS, Context};
 use crate::error::{ErrorKind, PythonError, Raised, RunError, TraceEntry};
-use crate::heap::{Heap, HeapType, Interrupt, TypeId};
+use crate::heap::{Function, Heap, Interrupt, NativeFunction, NativeKind};
 use crate::int::{negate, parse_int, small};
 use crate::types::{BinaryOp, TypeTable, binary, is_true};
 use crate::value::Value;
@@ -81,37 +83,36 @@ impl Code {
     }
 }
 
-/// A Python function.
-pub struct Function {
-    code: Arc<Code>,
-}
+/// The position of a function in [`Codes`].
+///
+/// Only `Op::MakeFunction` creates one, so by rule 1 the position exists.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CodeId(u32);
 
-impl Function {
-    pub fn name(&self) -> &str {
-        &self.code.name
+#[cfg(test)]
+impl CodeId {
+    /// Nothing may call a function with this code.
+    pub const fn for_tests() -> Self {
+        Self(u32::MAX)
     }
 }
 
-// SAFETY: A function holds no values. The constants of its program belong to the
-// engine, which keeps them.
-unsafe impl HeapType for Function {
-    const TYPE: TypeId = TypeId::FUNCTION;
+/// The functions of all loaded programs.
+///
+#[allow(
+    clippy::vec_box,
+    reason = "frames point to a function, so it must not move when another program is loaded"
+)]
+pub struct Codes(Vec<Box<Code>>);
 
-    fn trace(&self, _visit: &mut dyn FnMut(Value)) {}
-}
+impl Codes {
+    pub fn name(&self, id: CodeId) -> &str {
+        self.get(id).map_or("", |code| &code.name)
+    }
 
-/// A function that is written in Rust.
-#[derive(Clone, Copy)]
-pub struct BuiltInFunction {
-    pub name: &'static str,
-    pub code: BuiltInCode,
-}
-
-// SAFETY: A built-in function holds no values.
-unsafe impl HeapType for BuiltInFunction {
-    const TYPE: TypeId = TypeId::BUILT_IN_FUNCTION;
-
-    fn trace(&self, _visit: &mut dyn FnMut(Value)) {}
+    fn get(&self, id: CodeId) -> Option<&Code> {
+        self.0.get(id.0 as usize).map(Box::as_ref)
+    }
 }
 
 /// A function that is running.
@@ -179,8 +180,7 @@ pub struct Interpreter {
     /// The running functions. The innermost one is last.
     frames: Vec<Frame>,
     paused_frames: Vec<Option<PausedFrame>>,
-    /// The functions of all loaded programs.
-    codes: Vec<Arc<Code>>,
+    codes: Codes,
     /// The constants of all loaded programs.
     constants: Vec<Value>,
     globals: Vec<Value>,
@@ -204,17 +204,22 @@ impl Interpreter {
             stack: vec![Value::UNSET; FIRST_STACK_SIZE],
             frames: Vec::new(),
             paused_frames: Vec::new(),
-            codes: Vec::new(),
+            codes: Codes(Vec::new()),
             constants: Vec::new(),
             globals: Vec::new(),
             global_names: Vec::new(),
             global_slots: BTreeMap::new(),
         };
-        for function in BUILT_INS {
-            let built_in = interpreter.heap.alloc(function);
+        for function in &BUILT_INS {
+            let built_in = interpreter.heap.alloc(NativeFunction {
+                function,
+                kind: NativeKind::Function,
+            });
             interpreter.add_global(function.name, Value::UNSET, built_in);
         }
-        let main = interpreter.heap.alloc("__main__".to_owned());
+        // The other objects above end the process in this case too.
+        let main = interpreter.heap.alloc_str("__main__");
+        let main = main.unwrap_or_else(|_| handle_alloc_error(Layout::new::<Value>()));
         interpreter.add_global("__name__", main, Value::UNSET);
         interpreter
     }
@@ -267,13 +272,14 @@ impl Interpreter {
 impl Interpreter {
     /// Loads a program and adds a frame for its module body.
     fn start(&mut self, program: &VerifiedProgram) -> Result<(), Raised> {
-        let code = self.load(program)?;
+        let index = self.load(program)?;
+        let code = self.codes.0.get(index).ok_or_else(too_many_programs)?;
         if self.frames.len() >= self.options.recursion_limit {
             return Err(recursion_error());
         }
         let frame = Frame {
             next: code.instructions.as_ptr(),
-            code: Arc::as_ptr(&code),
+            code: ptr::from_ref::<Code>(code),
             base: 0,
             is_entry: true,
         };
@@ -282,12 +288,13 @@ impl Interpreter {
         Ok(())
     }
 
-    /// Adds the contents of a program to the tables and returns its module body.
-    fn load(&mut self, program: &VerifiedProgram) -> Result<Arc<Code>, Raised> {
+    /// Adds the contents of a program to the tables and returns the position of its
+    /// module body in `codes`.
+    fn load(&mut self, program: &VerifiedProgram) -> Result<usize, Raised> {
         let program = program.program();
         let tables = Tables {
             first_constant: self.constants.len(),
-            first_code: self.codes.len(),
+            first_code: self.codes.0.len(),
             globals: program
                 .globals
                 .iter()
@@ -299,8 +306,8 @@ impl Interpreter {
                 Constant::None => Value::NONE,
                 Constant::False => Value::FALSE,
                 Constant::True => Value::TRUE,
-                Constant::Str(text) => self.heap.alloc(text.clone()),
-                Constant::Int(digits) => parse_int(&mut self.heap, digits),
+                Constant::Str(text) => self.heap.alloc_str(text)?,
+                Constant::Int(digits) => parse_int(&self.heap, digits),
                 Constant::Ellipsis => return Err(unsupported("the constant '...'")),
                 Constant::Bytes(_) => return Err(unsupported("a bytes constant")),
                 Constant::Float(_) => return Err(unsupported("a float constant")),
@@ -329,12 +336,9 @@ impl Interpreter {
                     .collect::<Result<_, _>>()?,
                 lines: function.lines.clone(),
             };
-            self.codes.push(Arc::new(code));
+            self.codes.0.push(Box::new(code));
         }
-        self.codes
-            .get(tables.first_code)
-            .map(Arc::clone)
-            .ok_or_else(too_many_programs)
+        Ok(tables.first_code)
     }
 
     /// Returns the position of a name in `globals`.
@@ -762,7 +766,7 @@ impl Interpreter {
                     let value = get!(b);
                     let result = match small::negate(value) {
                         Some(result) => result,
-                        None => check!(negate(&self.types, &mut self.heap, value)),
+                        None => check!(negate(&self.types, &self.heap, value)),
                     };
                     set!(a, result);
                 }
@@ -782,10 +786,14 @@ impl Interpreter {
                     }
                 }
                 Op::MakeFunction => {
-                    let index = instruction.value() as usize;
-                    // SAFETY: The code exists by rule 1.
-                    let code = Arc::clone(unsafe { self.codes.get_unchecked(index) });
-                    set!(a, self.heap.alloc(Function { code }));
+                    let function = Function {
+                        code: CodeId(instruction.value() as u32),
+                        defaults: Value::UNSET,
+                        keyword_defaults: Value::UNSET,
+                        closure: Box::default(),
+                        details: None,
+                    };
+                    set!(a, self.heap.alloc(function));
                 }
                 Op::Call => {
                     let target = get!(b);
@@ -803,7 +811,10 @@ impl Interpreter {
                         handle_interrupts!();
                         continue;
                     };
-                    let code = Arc::as_ptr(&function.code);
+                    let index = function.code.0 as usize;
+                    // SAFETY: The code exists by rule 1, see `CodeId`.
+                    let code: *const Code =
+                        &raw const **unsafe { self.codes.0.get_unchecked(index) };
                     // SAFETY: The code lives as long as the engine by rule 2.
                     let code = unsafe { &*code };
                     if code.parameters != c {
@@ -957,14 +968,19 @@ impl Interpreter {
 
     #[inline(never)]
     fn call_built_in(&mut self, callee: Value, arguments: &[Value]) -> Result<Value, Raised> {
-        let Some(function) = self.heap.get::<BuiltInFunction>(callee) else {
+        let Some(function) = self.heap.get::<NativeFunction>(callee) else {
             let name = &self.types.get(self.heap.type_of(callee)).name;
             return Err(Raised::new(
                 ErrorKind::TypeError,
                 format!("'{name}' object is not callable"),
             ));
         };
-        (function.code)(&self.heap, &mut *self.options.output, arguments)
+        let mut context = Context {
+            heap: &self.heap,
+            codes: &self.codes,
+            output: &mut *self.options.output,
+        };
+        (function.function.code)(&mut context, arguments)
     }
 
     #[cold]

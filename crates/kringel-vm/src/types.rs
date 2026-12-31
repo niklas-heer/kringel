@@ -1,7 +1,9 @@
 //! Python types, and how an operator finds the code that handles its operands.
 
+pub mod shape;
+
 use crate::error::{ErrorKind, Raised};
-use crate::heap::{Heap, TypeId};
+use crate::heap::{Heap, Str, TypeId};
 use crate::int::{int_slot, is_nonzero_int};
 use crate::value::Value;
 
@@ -76,23 +78,21 @@ pub struct TypeTable(Vec<TypeInfo>);
 impl TypeTable {
     /// Creates a table with the built-in types.
     pub fn new() -> Self {
-        let built_in = |name: &str, binary, reflected| TypeInfo {
-            name: name.to_owned(),
-            binary,
-            reflected,
+        let built_in = |(id, &name): (u32, &&str)| {
+            let (binary, reflected): (Option<BinarySlot>, Option<BinarySlot>) = match TypeId(id) {
+                // `bool` is a subclass of `int` and inherits its operators. The left
+                // operand's slot already handles every pair of the two.
+                TypeId::BOOL | TypeId::INT => (Some(int_slot), None),
+                TypeId::STR => (Some(str_slot), Some(str_slot)),
+                _ => (None, None),
+            };
+            TypeInfo {
+                name: name.to_owned(),
+                binary,
+                reflected,
+            }
         };
-        // The order must match the constants of `TypeId`.
-        Self(vec![
-            built_in("unset", None, None),
-            built_in("NoneType", None, None),
-            // `bool` is a subclass of `int` and inherits its operators. The left
-            // operand's slot already handles every pair of the two.
-            built_in("bool", Some(int_slot), None),
-            built_in("int", Some(int_slot), None),
-            built_in("str", Some(str_slot), Some(str_slot)),
-            built_in("function", None, None),
-            built_in("builtin_function_or_method", None, None),
-        ])
+        Self((0..).zip(TypeId::BUILT_IN_NAMES).map(built_in).collect())
     }
 
     #[cfg_attr(not(test), expect(dead_code, reason = "classes will use this"))]
@@ -195,7 +195,7 @@ fn str_slot(
             if !both_str {
                 return Ok(None);
             }
-            let equal = heap.get::<String>(left) == heap.get::<String>(right);
+            let equal = heap.str(left).map(Str::as_str) == heap.str(right).map(Str::as_str);
             return Ok(Some(Value::bool(equal == (op == BinaryOp::Eq))));
         }
         BinaryOp::Add | BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge => both_str,
@@ -221,8 +221,8 @@ pub fn is_true(heap: &Heap, value: Value) -> bool {
         TypeId::NONE => false,
         TypeId::BOOL | TypeId::INT => is_nonzero_int(heap, value),
         TypeId::STR => heap
-            .get::<String>(value)
-            .is_some_and(|text| !text.is_empty()),
+            .str(value)
+            .is_some_and(|text| !text.as_str().is_empty()),
         _ => true,
     }
 }
@@ -271,10 +271,10 @@ pub mod testing {
         }
 
         /// Creates the value of a literal, such as `None`, `-5` or `'a'`.
-        pub fn value(&mut self, literal: &str) -> Value {
+        pub fn value(&self, literal: &str) -> Value {
             if let Some(text) = literal.strip_prefix('\'') {
                 let text = text.strip_suffix('\'').unwrap();
-                return self.heap.alloc(text.to_owned());
+                return self.heap.alloc_str(text).unwrap();
             }
             match literal {
                 "None" => Value::NONE,
@@ -282,7 +282,7 @@ pub mod testing {
                 "True" => Value::TRUE,
                 digits => {
                     let number: BigInt = digits.parse().unwrap();
-                    parse_int(&mut self.heap, &number.to_str_radix(16))
+                    parse_int(&self.heap, &number.to_str_radix(16))
                 }
             }
         }
@@ -311,9 +311,9 @@ pub mod testing {
             self.show(result)
         }
 
-        pub fn negate(&mut self, operand: &str) -> String {
+        pub fn negate(&self, operand: &str) -> String {
             let operand = self.value(operand);
-            let result = negate(&self.types, &mut self.heap, operand);
+            let result = negate(&self.types, &self.heap, operand);
             self.show(result)
         }
     }
@@ -361,6 +361,7 @@ for line in sys.stdin.read().splitlines():
 
 #[cfg(test)]
 mod tests {
+    use super::shape::ShapeId;
     use super::testing::{ALL_OPS, Sandbox, cpython, expression};
     use super::*;
 
@@ -375,6 +376,8 @@ mod tests {
             (TypeId::STR, "str"),
             (TypeId::FUNCTION, "function"),
             (TypeId::BUILT_IN_FUNCTION, "builtin_function_or_method"),
+            (TypeId::FLOAT, "float"),
+            (TypeId::MAPPING_PROXY, "mappingproxy"),
         ] {
             assert_eq!(types.get(id).name, name);
         }
@@ -384,7 +387,8 @@ mod tests {
     #[test]
     fn registered_types_continue_after_the_built_in_types() {
         let mut types = TypeTable::new();
-        for (name, id) in [("First", 7), ("Second", 8)] {
+        let first = u32::try_from(TypeId::BUILT_IN_COUNT).unwrap();
+        for (name, id) in [("First", first), ("Second", first + 1)] {
             let registered = types.register(TypeInfo {
                 name: name.to_owned(),
                 binary: None,
@@ -398,7 +402,7 @@ mod tests {
     #[test]
     fn an_id_of_another_table_is_harmless() {
         let types = TypeTable::new();
-        for id in [7, u32::MAX] {
+        for id in [1000, u32::MAX] {
             let info = types.get(TypeId(id));
             assert!(info.binary.is_none() && info.reflected.is_none());
         }
@@ -537,7 +541,7 @@ mod tests {
 
     #[test]
     fn truth_of_values() {
-        let mut sandbox = Sandbox::new();
+        let sandbox = Sandbox::new();
         for (literal, expected) in [
             ("None", false),
             ("False", false),
@@ -552,7 +556,10 @@ mod tests {
             assert_eq!(is_true(&sandbox.heap, value), expected, "{literal}");
         }
         // An object of an unknown type is true, even if its Rust value is empty.
-        let instance = sandbox.heap.alloc_with_type(String::new(), TypeId(7));
+        let instance = sandbox
+            .heap
+            .alloc_str_subclass("", TypeId(1000), ShapeId(1000))
+            .unwrap();
         assert!(is_true(&sandbox.heap, instance));
     }
 
@@ -567,7 +574,8 @@ mod tests {
             binary,
             reflected,
         });
-        sandbox.heap.alloc_with_type("x".to_owned(), id)
+        let heap = &sandbox.heap;
+        heap.alloc_str_subclass("x", id, ShapeId(1000)).unwrap()
     }
 
     #[allow(clippy::unnecessary_wraps, reason = "slots have this signature")]

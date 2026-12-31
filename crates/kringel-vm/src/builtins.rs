@@ -5,27 +5,40 @@ use std::fmt::Write as _;
 use std::io::{self, Write};
 
 use crate::error::{ErrorKind, Raised};
-use crate::heap::Heap;
+use crate::heap::{Function, Heap, NativeFunction};
 use crate::int::int_to_string;
-use crate::interpreter::{BuiltInFunction, Function, unset_error};
+use crate::interpreter::{Codes, unset_error};
 use crate::value::Value;
 
-/// The code of a built-in function. It gets the arguments of the call.
-pub type BuiltInCode = fn(&Heap, &mut dyn Write, &[Value]) -> Result<Value, Raised>;
+/// A function that is written in Rust.
+pub struct BuiltInFunction {
+    pub name: &'static str,
+    pub code: BuiltInCode,
+}
 
-pub const BUILT_INS: [BuiltInFunction; 1] = [BuiltInFunction {
+/// The code of a built-in function. It gets the arguments of the call.
+pub type BuiltInCode = fn(&mut Context<'_>, &[Value]) -> Result<Value, Raised>;
+
+/// The parts of the engine that a built-in function can use.
+pub struct Context<'engine> {
+    pub heap: &'engine Heap,
+    pub codes: &'engine Codes,
+    pub output: &'engine mut dyn Write,
+}
+
+pub static BUILT_INS: [BuiltInFunction; 1] = [BuiltInFunction {
     name: "print",
     code: print,
 }];
 
-fn print(heap: &Heap, output: &mut dyn Write, arguments: &[Value]) -> Result<Value, Raised> {
+fn print(context: &mut Context<'_>, arguments: &[Value]) -> Result<Value, Raised> {
     let mut line = String::new();
     let mut result = Ok(Value::NONE);
     for (index, &argument) in arguments.iter().enumerate() {
         if index > 0 {
             line.push(' ');
         }
-        match to_text(heap, argument) {
+        match to_text(context, argument) {
             Ok(text) => line.push_str(&text),
             Err(error) => {
                 // CPython has already written the arguments before this one.
@@ -37,19 +50,21 @@ fn print(heap: &Heap, output: &mut dyn Write, arguments: &[Value]) -> Result<Val
     if result.is_ok() {
         line.push('\n');
     }
-    output
+    context
+        .output
         .write_all(line.as_bytes())
         .map_err(|error| write_error(&error))?;
     result
 }
 
 /// Converts a value like `str()` in Python.
-fn to_text(heap: &Heap, value: Value) -> Result<Cow<'_, str>, Raised> {
-    if let Some(text) = heap.get::<String>(value) {
-        return Ok(text.into());
+fn to_text<'text>(context: &'text Context<'_>, value: Value) -> Result<Cow<'text, str>, Raised> {
+    let heap = context.heap;
+    if let Some(text) = heap.str(value) {
+        return Ok(text.as_str().into());
     }
     if let Some(function) = heap.get::<Function>(value) {
-        let mut text = format!("<function {}", function.name());
+        let mut text = format!("<function {}", context.codes.name(function.code));
         if let Some(object) = value.as_heap_pointer() {
             // Writing to a string cannot fail.
             let _ = write!(text, " at {:#x}", object.addr());
@@ -57,8 +72,8 @@ fn to_text(heap: &Heap, value: Value) -> Result<Cow<'_, str>, Raised> {
         text.push('>');
         return Ok(text.into());
     }
-    if let Some(function) = heap.get::<BuiltInFunction>(value) {
-        return Ok(format!("<built-in function {}>", function.name).into());
+    if let Some(function) = heap.get::<NativeFunction>(value) {
+        return Ok(format!("<built-in function {}>", function.function.name).into());
     }
     match value {
         Value::UNSET => Err(unset_error()),
@@ -95,7 +110,7 @@ mod tests {
     /// The compiler would reject such a name, although the engine has it.
     #[test]
     fn no_built_in_is_also_listed_as_missing() {
-        for function in BUILT_INS {
+        for function in &BUILT_INS {
             assert!(!is_missing_built_in(function.name), "{}", function.name);
         }
     }

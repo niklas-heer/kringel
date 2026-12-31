@@ -71,6 +71,8 @@ impl Value {
     pub const NONE: Self = Self(ptr::without_provenance_mut(1));
     pub const FALSE: Self = Self(ptr::without_provenance_mut(2));
     pub const TRUE: Self = Self(ptr::without_provenance_mut(3));
+    pub const ELLIPSIS: Self = Self(ptr::without_provenance_mut(4));
+    pub const NOT_IMPLEMENTED: Self = Self(ptr::without_provenance_mut(5));
 
     /// Returns `None` unless `value` is in `-2^47 ..= 2^47 - 1`.
     #[inline]
@@ -214,11 +216,13 @@ mod tests {
         }
     }
 
-    const CONSTANTS: [Value; 4] = [
+    const CONSTANTS: [Value; 6] = [
         Value::UNSET,
         Value::NONE,
         Value::FALSE,
         Value::TRUE,
+        Value::ELLIPSIS,
+        Value::NOT_IMPLEMENTED,
     ];
 
     #[test]
@@ -298,6 +302,8 @@ mod tests {
             Value::NONE,
             Value::FALSE,
             Value::TRUE,
+            Value::ELLIPSIS,
+            Value::NOT_IMPLEMENTED,
             Value::small_int(0).unwrap(),
             Value::small_int(1).unwrap(),
         ];

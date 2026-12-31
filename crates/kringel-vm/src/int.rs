@@ -180,7 +180,7 @@ enum Number {
 
 impl Number {
     /// Creates a small integer if the number fits.
-    fn store(self, heap: &mut Heap) -> Value {
+    fn store(self, heap: &Heap) -> Value {
         let small = match &self {
             Self::Small(number) => i64::try_from(*number).ok(),
             Self::Big(number) => i64::try_from(number).ok(),
@@ -304,7 +304,7 @@ fn power(base: &Int<'_>, exponent: &Int<'_>) -> Result<Number, Raised> {
 }
 
 /// Evaluates `-value`.
-pub fn negate(types: &TypeTable, heap: &mut Heap, value: Value) -> Result<Value, Raised> {
+pub fn negate(types: &TypeTable, heap: &Heap, value: Value) -> Result<Value, Raised> {
     let number = match Int::read(heap, value) {
         Some(Int::Small(number)) => Number::Small(-i128::from(number)),
         Some(Int::Big(number)) => Number::Big(-number),
@@ -352,7 +352,7 @@ pub fn int_to_string(heap: &Heap, value: Value) -> Result<String, Raised> {
 ///
 /// The caller must check the format, as the loader of compiled programs does.
 /// Other text gives 0.
-pub fn parse_int(heap: &mut Heap, digits: &str) -> Value {
+pub fn parse_int(heap: &Heap, digits: &str) -> Value {
     let number = BigInt::parse_bytes(digits.as_bytes(), 16);
     debug_assert!(number.is_some(), "{digits:?} is not an integer");
     Number::Big(number.unwrap_or_default()).store(heap)
@@ -554,7 +554,7 @@ mod tests {
 
     #[test]
     fn negation() {
-        let mut sandbox = Sandbox::new();
+        let sandbox = Sandbox::new();
         for (operand, expected) in [
             ("5", "-5"),
             ("0", "0"),
@@ -644,7 +644,7 @@ mod tests {
 
     #[test]
     fn int_to_string_rejects_other_types() {
-        let mut sandbox = Sandbox::new();
+        let sandbox = Sandbox::new();
         let text = sandbox.value("'1'");
         for value in [Value::NONE, Value::UNSET, text] {
             let error = int_to_string(&sandbox.heap, value).unwrap_err();
