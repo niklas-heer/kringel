@@ -61,7 +61,7 @@ pub use objects::{
     MappingProxy, NativeFunction, NativeKind, Property, Range, Set, Slice, StaticMethod, Super,
     Trace, Type,
 };
-pub use text::Str;
+pub use text::{Str, StrWriter};
 
 use crate::error::{ErrorKind, Raised};
 use crate::types::shape::ShapeId;

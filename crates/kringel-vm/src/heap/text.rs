@@ -14,7 +14,9 @@
 
 use std::alloc::{self, Layout};
 use std::cell::Cell;
+use std::mem::{self, MaybeUninit};
 use std::ptr;
+use std::slice;
 
 use super::objects::Attributes;
 use super::{HAS_ATTRIBUTES, Header, Heap, Kind, TypeId, memory_error, type_matches_kind};
@@ -55,8 +57,8 @@ const _: () = assert!(align_of::<Attributes>() == MIN_ALIGNMENT);
 impl Str {
     #[inline]
     pub const fn as_str(&self) -> &str {
-        // SAFETY: `Heap::alloc_text` copied the bytes from whole `&str`s, and nothing
-        // changes them.
+        // SAFETY: Every string constructor copies bytes only from valid `&str`s, and
+        // nothing changes them afterwards.
         unsafe { str::from_utf8_unchecked(&self.text) }
     }
 
@@ -210,6 +212,61 @@ unsafe fn as_str_ref<'a>(object: *mut Header) -> &'a Str {
     unsafe { &*text }
 }
 
+/// Writes UTF-8 chunks directly into a newly allocated heap string.
+///
+/// Only valid `&str` slices can be appended, so the written prefix is always initialized
+/// and valid UTF-8.
+pub struct StrWriter<'buf> {
+    buffer: &'buf mut [MaybeUninit<u8>],
+    written: usize,
+}
+
+impl StrWriter<'_> {
+    /// Copies `text` into the string buffer. Returns `false` if it does not fit.
+    #[inline]
+    pub fn push_str(&mut self, text: &str) -> bool {
+        let bytes = text.as_bytes();
+        let Some(end) = self.written.checked_add(bytes.len()) else {
+            return false;
+        };
+        let Some(target) = self.buffer.get_mut(self.written..end) else {
+            return false;
+        };
+        target.write_copy_of_slice(bytes);
+        self.written = end;
+        true
+    }
+
+    /// The number of bytes written so far.
+    #[inline]
+    pub const fn written(&self) -> usize {
+        self.written
+    }
+
+    /// The number of bytes still available in the buffer.
+    #[inline]
+    pub const fn remaining(&self) -> usize {
+        self.buffer.len().saturating_sub(self.written)
+    }
+}
+
+/// Owns a raw string allocation until it is linked into the heap.
+///
+/// If an error or panic unwinds before the string joins `Heap::first`, dropping this
+/// guard frees the buffer without leaving uninitialized memory reachable.
+struct RawStringAllocation {
+    memory: *mut u8,
+    layout: Layout,
+}
+
+impl Drop for RawStringAllocation {
+    fn drop(&mut self) {
+        // SAFETY: `self.memory` came from `alloc::alloc(self.layout)` and was not linked
+        // into the heap.
+        unsafe { alloc::dealloc(self.memory, self.layout) };
+    }
+}
+
 impl Heap {
     /// Copies `text` to the heap.
     ///
@@ -218,7 +275,49 @@ impl Heap {
     /// Raises `MemoryError` if the text has 4 GiB or more, or if there is not enough
     /// memory.
     pub fn alloc_str(&self, text: &str) -> Result<Value, Raised> {
-        self.alloc_text(&[text], TypeId::STR, None)
+        self.alloc_str_with_chars(text, text.chars().count())
+    }
+
+    /// Copies ASCII `text` to the heap without scanning for multi-byte characters.
+    ///
+    /// # Errors
+    ///
+    /// Fails like [`Heap::alloc_str`].
+    pub fn alloc_str_ascii(&self, text: &str) -> Result<Value, Raised> {
+        debug_assert!(text.is_ascii(), "alloc_str_ascii requires ASCII text");
+        self.alloc_str_with_chars(text, text.len())
+    }
+
+    /// Copies `text` to the heap using a caller-supplied character count, skipping the
+    /// UTF-8 character scan.
+    ///
+    /// A wrong `chars` value never causes undefined behavior; it only makes
+    /// [`Str::char_len`] and [`Str::is_ascii`] inaccurate.
+    ///
+    /// # Errors
+    ///
+    /// Fails like [`Heap::alloc_str`].
+    pub fn alloc_str_with_chars(&self, text: &str, chars: usize) -> Result<Value, Raised> {
+        let (byte_len, allocation) = self.alloc_str_buffer(text.len())?;
+        // SAFETY: `allocation` has room for `text.len()` bytes right after `Prefix`, and
+        // `text` cannot overlap freshly allocated memory.
+        unsafe {
+            ptr::copy_nonoverlapping(
+                text.as_ptr(),
+                allocation.memory.add(size_of::<Prefix>()),
+                text.len(),
+            );
+        }
+        // SAFETY: All `text.len()` bytes after `Prefix` are valid UTF-8 from `text`.
+        unsafe {
+            self.finish_plain_str(
+                allocation,
+                Lengths {
+                    bytes: byte_len,
+                    chars: u32::try_from(chars).unwrap_or(u32::MAX),
+                },
+            )
+        }
     }
 
     /// Like [`Heap::alloc_str`], for an instance of a subclass of `str`.
@@ -245,6 +344,144 @@ impl Heap {
     /// Fails like [`Heap::alloc_str`].
     pub fn alloc_str_joined(&self, parts: &[&str]) -> Result<Value, Raised> {
         self.alloc_text(parts, TypeId::STR, None)
+    }
+
+    /// Concatenates two heap strings in one allocation without re-counting characters.
+    ///
+    /// # Errors
+    ///
+    /// Fails like [`Heap::alloc_str`].
+    pub fn alloc_str_concat(&self, left: &Str, right: &Str) -> Result<Value, Raised> {
+        let left_bytes = left.as_str().as_bytes();
+        let right_bytes = right.as_str().as_bytes();
+        let total = left_bytes
+            .len()
+            .checked_add(right_bytes.len())
+            .ok_or_else(memory_error)?;
+        let (byte_len, allocation) = self.alloc_str_buffer(total)?;
+        // SAFETY: `allocation` has room for `left_bytes.len() + right_bytes.len()` bytes
+        // after `Prefix`, and neither slice overlaps freshly allocated memory.
+        unsafe {
+            let target = allocation.memory.add(size_of::<Prefix>());
+            ptr::copy_nonoverlapping(left_bytes.as_ptr(), target, left_bytes.len());
+            ptr::copy_nonoverlapping(
+                right_bytes.as_ptr(),
+                target.add(left_bytes.len()),
+                right_bytes.len(),
+            );
+        }
+        // SAFETY: Both inputs are valid UTF-8, so their concatenation is valid UTF-8.
+        unsafe {
+            self.finish_plain_str(
+                allocation,
+                Lengths {
+                    bytes: byte_len,
+                    chars: left.lengths.chars.saturating_add(right.lengths.chars),
+                },
+            )
+        }
+    }
+
+    /// Allocates a string of `bytes` bytes and `chars` characters, filling it via `write`.
+    ///
+    /// Frees the buffer without adding it to the heap on error or panic. Never exposes
+    /// uninitialized bytes even if `write` writes fewer than `bytes` bytes. A wrong
+    /// `chars` value never causes undefined behavior.
+    ///
+    /// # Errors
+    ///
+    /// Raises `MemoryError` if `bytes` is 4 GiB or more or allocation fails, or propagates
+    /// an error returned by `write`.
+    pub fn alloc_str_with(
+        &self,
+        bytes: usize,
+        chars: usize,
+        write: impl FnOnce(&mut StrWriter<'_>) -> Result<(), Raised>,
+    ) -> Result<Value, Raised> {
+        let (byte_len, allocation) = self.alloc_str_buffer(bytes)?;
+        let written = {
+            // SAFETY: `allocation` has room for `bytes` bytes right after `Prefix`.
+            let text_start = unsafe { allocation.memory.add(size_of::<Prefix>()) };
+            // SAFETY: `text_start` points to `bytes` allocated, uniquely owned bytes.
+            let buffer =
+                unsafe { slice::from_raw_parts_mut(text_start.cast::<MaybeUninit<u8>>(), bytes) };
+            let mut writer = StrWriter { buffer, written: 0 };
+            write(&mut writer)?;
+            writer.written
+        };
+        if written != bytes {
+            return self.finish_short_str(&allocation, written);
+        }
+        // SAFETY: `write` initialized all `bytes` bytes after `Prefix` from valid `&str`
+        // chunks, and `allocation` has not joined the heap list yet.
+        unsafe {
+            self.finish_plain_str(
+                allocation,
+                Lengths {
+                    bytes: byte_len,
+                    chars: u32::try_from(chars).unwrap_or(u32::MAX),
+                },
+            )
+        }
+    }
+
+    fn alloc_str_buffer(&self, bytes: usize) -> Result<(u32, RawStringAllocation), Raised> {
+        let byte_len = u32::try_from(bytes).map_err(|_| memory_error())?;
+        let layout = layout_for(bytes, false).ok_or_else(memory_error)?;
+        let memory = self.allocate(layout)?;
+        Ok((byte_len, RawStringAllocation { memory, layout }))
+    }
+
+    /// Writes `Prefix` for a plain string whose text bytes are initialized and links it
+    /// into the heap.
+    ///
+    /// # Safety
+    ///
+    /// `allocation` must have layout `layout_for(lengths.bytes, false)` and the
+    /// `lengths.bytes` bytes after `Prefix` must be initialized with valid UTF-8.
+    unsafe fn finish_plain_str(
+        &self,
+        allocation: RawStringAllocation,
+        lengths: Lengths,
+    ) -> Result<Value, Raised> {
+        let object = allocation.memory.cast::<Prefix>();
+        let header = self.new_header(TypeId::STR, ShapeId::of_type(TypeId::STR), Kind::Str, 0);
+        // SAFETY: `allocation` starts with room for `Prefix`, aligned to `MIN_ALIGNMENT`.
+        unsafe {
+            object.write(Prefix {
+                header,
+                lengths,
+                hash: Cell::new(0),
+            });
+        }
+        // SAFETY: Both `Prefix` and the text bytes are initialized, and the allocation
+        // has the layout `layout_of` will compute.
+        let value = unsafe { self.add_object(object.cast(), allocation.layout.size()) };
+        let Some(value) = value else {
+            // `allocation` drops here and frees the buffer.
+            return Err(memory_error());
+        };
+        mem::forget(allocation);
+        Ok(value)
+    }
+
+    /// Copies the initialized UTF-8 prefix of a short `alloc_str_with` write into an
+    /// exact-size string so no uninitialized bytes become visible.
+    #[cold]
+    #[inline(never)]
+    fn finish_short_str(
+        &self,
+        allocation: &RawStringAllocation,
+        written: usize,
+    ) -> Result<Value, Raised> {
+        // SAFETY: `StrWriter` initialized `written` bytes after `Prefix` from valid
+        // `&str` chunks, and `allocation` stays alive for the whole call.
+        let text = unsafe {
+            let start = allocation.memory.add(size_of::<Prefix>());
+            let bytes = slice::from_raw_parts(start, written);
+            str::from_utf8_unchecked(bytes)
+        };
+        self.alloc_str(text)
     }
 
     fn alloc_text(
@@ -504,5 +741,220 @@ mod tests {
                 slots.len()
             );
         }
+    }
+
+    #[test]
+    fn alloc_str_ascii_and_with_chars_skip_scan_safely() {
+        let (mut heap, _) = new_heap();
+        let ascii = heap.alloc_str_ascii("item-42").unwrap();
+        let ascii_str = heap.str_exact(ascii).unwrap();
+        assert_eq!(ascii_str.as_str(), "item-42");
+        assert_eq!(ascii_str.char_len(), 7);
+        assert!(ascii_str.is_ascii());
+
+        let exact = heap.alloc_str_with_chars("café", 4).unwrap();
+        let exact_str = heap.str_exact(exact).unwrap();
+        assert_eq!(exact_str.as_str(), "café");
+        assert_eq!(exact_str.char_len(), 4);
+        assert!(!exact_str.is_ascii());
+
+        // A wrong character count must never cause UB, only a wrong char_len / is_ascii.
+        let wrong_small = heap.alloc_str_with_chars("café", 1).unwrap();
+        let wrong_large = heap.alloc_str_with_chars("café", usize::MAX).unwrap();
+        let wrong_match = heap.alloc_str_with_chars("café", 5).unwrap();
+        assert_eq!(heap.str(wrong_small).unwrap().as_str(), "café");
+        assert_eq!(heap.str(wrong_small).unwrap().char_len(), 1);
+        assert_eq!(heap.str(wrong_large).unwrap().as_str(), "café");
+        assert_eq!(
+            heap.str(wrong_large).unwrap().char_len(),
+            to_usize(u32::MAX)
+        );
+        assert_eq!(heap.str(wrong_match).unwrap().as_str(), "café");
+        assert_eq!(heap.str(wrong_match).unwrap().char_len(), 5);
+        assert!(heap.str(wrong_match).unwrap().is_ascii());
+
+        collect(
+            &mut heap,
+            [ascii, exact, wrong_small, wrong_large, wrong_match].into_iter(),
+        );
+        assert_eq!(heap.live_objects(), 5);
+        collect(&mut heap, iter::empty());
+        assert_eq!((heap.live_objects(), heap.bytes()), (0, 0));
+    }
+
+    #[test]
+    fn alloc_str_concat_combines_heap_strings() {
+        let (mut heap, _) = new_heap();
+        let empty = heap.alloc_str_ascii("").unwrap();
+        let left = heap.alloc_str("größe ").unwrap();
+        let right = heap.alloc_str("10 €").unwrap();
+        let joined = heap
+            .alloc_str_concat(heap.str(left).unwrap(), heap.str(right).unwrap())
+            .unwrap();
+        let joined_str = heap.str_exact(joined).unwrap();
+        assert_eq!(joined_str.as_str(), "größe 10 €");
+        assert_eq!(joined_str.char_len(), "größe 10 €".chars().count());
+        assert!(!joined_str.is_ascii());
+
+        // Concatenating a string with itself or empty works cleanly.
+        let doubled = heap
+            .alloc_str_concat(heap.str(left).unwrap(), heap.str(left).unwrap())
+            .unwrap();
+        assert_eq!(heap.str(doubled).unwrap().as_str(), "größe größe ");
+        let with_empty = heap
+            .alloc_str_concat(heap.str(empty).unwrap(), heap.str(empty).unwrap())
+            .unwrap();
+        assert_eq!(heap.str(with_empty).unwrap().as_str(), "");
+        assert_eq!(heap.str(with_empty).unwrap().char_len(), 0);
+        assert!(heap.str(with_empty).unwrap().is_ascii());
+
+        collect(&mut heap, iter::once(joined));
+        assert_eq!(heap.live_objects(), 1);
+        assert_eq!(heap.str(joined).unwrap().as_str(), "größe 10 €");
+        collect(&mut heap, iter::empty());
+        assert_eq!((heap.live_objects(), heap.bytes()), (0, 0));
+    }
+
+    #[test]
+    fn alloc_str_with_writes_directly_and_handles_short_writes() {
+        let (mut heap, _) = new_heap();
+        let parts: Vec<Value> = ["alpha", "béta", "γ"]
+            .into_iter()
+            .map(|text| heap.alloc_str(text).unwrap())
+            .collect();
+        let sep = heap.alloc_str(", ").unwrap();
+        let sep_str = heap.str(sep).unwrap();
+        let total_bytes: usize = parts
+            .iter()
+            .map(|&v| heap.str(v).unwrap().as_str().len())
+            .sum::<usize>()
+            + sep_str.as_str().len() * (parts.len() - 1);
+        let total_chars: usize = parts
+            .iter()
+            .map(|&v| heap.str(v).unwrap().char_len())
+            .sum::<usize>()
+            + sep_str.char_len() * (parts.len() - 1);
+
+        let joined = heap
+            .alloc_str_with(total_bytes, total_chars, |writer| {
+                assert_eq!(writer.written(), 0);
+                assert_eq!(writer.remaining(), total_bytes);
+                for (index, &part) in parts.iter().enumerate() {
+                    if index > 0 {
+                        assert!(writer.push_str(sep_str.as_str()));
+                    }
+                    assert!(writer.push_str(heap.str(part).unwrap().as_str()));
+                }
+                assert_eq!(writer.written(), total_bytes);
+                assert_eq!(writer.remaining(), 0);
+                assert!(!writer.push_str("x"));
+                assert!(writer.push_str(""));
+                Ok(())
+            })
+            .unwrap();
+        let joined_str = heap.str_exact(joined).unwrap();
+        assert_eq!(joined_str.as_str(), "alpha, béta, γ");
+        assert_eq!(joined_str.char_len(), "alpha, béta, γ".chars().count());
+
+        // Short write copies only initialized UTF-8 bytes into an exact-size string.
+        let short = heap
+            .alloc_str_with(64, 64, |writer| {
+                assert!(writer.push_str("hi "));
+                assert!(writer.push_str("é"));
+                assert!(!writer.push_str(&"z".repeat(64)));
+                Ok(())
+            })
+            .unwrap();
+        let short_str = heap.str_exact(short).unwrap();
+        assert_eq!(short_str.as_str(), "hi é");
+        assert_eq!(short_str.char_len(), 4);
+
+        // Zero-byte write and empty short write.
+        let empty = heap.alloc_str_with(0, 0, |_| Ok(())).unwrap();
+        assert_eq!(heap.str(empty).unwrap().as_str(), "");
+        let empty_short = heap.alloc_str_with(16, 16, |_| Ok(())).unwrap();
+        assert_eq!(heap.str(empty_short).unwrap().as_str(), "");
+
+        collect(&mut heap, [joined, short, empty, empty_short].into_iter());
+        assert_eq!(heap.live_objects(), 4);
+        collect(&mut heap, iter::empty());
+        assert_eq!((heap.live_objects(), heap.bytes()), (0, 0));
+    }
+
+    #[test]
+    fn alloc_str_with_cleans_up_on_error_panic_and_nested_alloc() {
+        let (mut heap, _) = new_heap();
+        let kept = heap.alloc_str("kept").unwrap();
+        let before = (heap.live_objects(), heap.bytes());
+
+        // Error frees the raw buffer without touching the heap list or counters.
+        let err = heap
+            .alloc_str_with(32, 32, |writer| {
+                assert!(writer.push_str("partial"));
+                Err(Raised::new(ErrorKind::ValueError, "boom"))
+            })
+            .unwrap_err();
+        assert_eq!(err.kind, ErrorKind::ValueError);
+        assert_eq!((heap.live_objects(), heap.bytes()), before);
+
+        // Panic unwinds and frees the raw buffer cleanly.
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = heap.alloc_str_with(32, 32, |writer| {
+                let _ = writer.push_str("partial");
+                panic!("writer panicked");
+            });
+        }));
+        assert!(panicked.is_err());
+        assert_eq!((heap.live_objects(), heap.bytes()), before);
+
+        // Nested heap allocation inside the writer preserves the intrusive object list.
+        let mut nested = Value::NONE;
+        let outer = heap
+            .alloc_str_with(4, 4, |writer| {
+                nested = heap.alloc_str("inner").unwrap();
+                assert!(writer.push_str("abcd"));
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(heap.str(nested).unwrap().as_str(), "inner");
+        assert_eq!(heap.str(outer).unwrap().as_str(), "abcd");
+        assert_eq!(heap.live_objects(), 3);
+
+        // OOM during alloc_str_with / alloc_str_ascii / alloc_str_concat.
+        let snap = (heap.live_objects(), heap.bytes());
+        heap.fails_to_allocate.set(true);
+        assert_eq!(
+            heap.alloc_str_ascii("a").unwrap_err().kind,
+            ErrorKind::MemoryError
+        );
+        assert_eq!(
+            heap.alloc_str_with_chars("a", 1).unwrap_err().kind,
+            ErrorKind::MemoryError
+        );
+        assert_eq!(
+            heap.alloc_str_concat(heap.str(kept).unwrap(), heap.str(outer).unwrap())
+                .unwrap_err()
+                .kind,
+            ErrorKind::MemoryError
+        );
+        assert_eq!(
+            heap.alloc_str_with(8, 8, |_| Ok(())).unwrap_err().kind,
+            ErrorKind::MemoryError
+        );
+        assert_eq!((heap.live_objects(), heap.bytes()), snap);
+        heap.fails_to_allocate.set(false);
+
+        // Oversized request fails with MemoryError.
+        assert_eq!(
+            heap.alloc_str_with(to_usize(u32::MAX) + 1, 0, |_| Ok(()))
+                .unwrap_err()
+                .kind,
+            ErrorKind::MemoryError
+        );
+
+        collect(&mut heap, [kept, nested, outer].into_iter());
+        assert_eq!(heap.live_objects(), 3);
+        collect(&mut heap, iter::empty());
+        assert_eq!((heap.live_objects(), heap.bytes()), (0, 0));
     }
 }
