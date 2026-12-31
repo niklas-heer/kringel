@@ -262,7 +262,7 @@ pub struct ShapeId(pub u32);     // below 256: an exact built-in type. u32::MAX:
 
 - [ ] **Step 1: Write failing tests:** the sizes above, `get` and `get_mut` for exact and subclass objects, tracing of every field of every type, `owned_bytes` after a collection, growth that requests a collection, strings with 0, 1 and 100,000 bytes and with text that is not ASCII, shapes that two instances share and that split, a fifth attribute, a deleted attribute, 129 attributes, and floats including `-0.0`, infinities and NaNs with every sign and payload.
 - [ ] **Step 2: Implement.** Strings, integers and functions of step 1 move to the new layout.
-- [ ] **Step 3: Run** `mise run check` and `mise run miri`. Expected: pass. `fib` and `loop` need at most 3% more instructions than in `evidence/step-1-results.md`.
+- [ ] **Step 3: Run** `mise run check` and `mise run miri`. Expected: pass. `fib` and `loop` need at most 3% more instructions than before this task, which is 179.8 and 243.5 million. Step 1 needed 162.9 and 209.9 million. The difference comes from the shared arm for new instructions in the main loop, and Task 10 removes it.
 - [ ] **Step 4: Commit** in at least three parts.
 
 ### Task 3: Number formatting
@@ -347,7 +347,7 @@ impl Lowering {
     fn store_name(&mut self, position, name: &str, value: u16) -> Lowered;
     fn delete_name(&mut self, position, name: &str) -> Lowered;
     fn name_index(&mut self, name: &str) -> usize;      // Program::names
-    fn site(&mut self, name: &str) -> Result<u16, CompileError>;
+    fn site(&mut self, name: &str) -> Result<u16, CompileError>;   // a new site on every call
     fn function(&mut self, ...);  fn lambda(&mut self, ...);  fn class(&mut self, ...);  fn comprehension(&mut self, ...);
                                                         // empty here, called from statements.rs and expressions.rs
     fn enter_scope(&mut self, scope: ScopeId, ...);  fn leave_scope(&mut self) -> usize;   // the function's index
@@ -541,6 +541,7 @@ pub enum Raised { Error { kind: ErrorKind, message: String }, Stopped }   // ste
 - This task also implements stepping through every built-in iterator: ranges, lists, tuples, strings, bytes, dictionaries and their views, sets, and `__getitem__`. Tasks 11 to 14 need it for their cases.
 - `/` with a zero on the right leaves the fast path, also for `0.0` and `-0.0`.
 - `__init__` and `__call__` run in ordinary frames without a nested main loop. The frame of `__init__` starts at the register of the class, which then holds the new instance as `self`. A copy waits in one extra register after the frame's last one, so `self = 1` inside `__init__` does not matter. A flag tells the frame that this register exists, and the frame's end counts it. A result other than `None` raises `TypeError: __init__() should return None, not 'int'`.
+- Every instruction gets its own arm in the main loop, so the shared `_` arm of Task 1 and its cost disappear. The name indexes of `DeleteAttr` and of the namespace instructions are linked at load time. The documentation of `VerifiedProgram` lists what the engine still has to check.
 - The engine checks at runtime that `SetClosure` gives the right number of cells, that a cell register holds a cell and that a class body still has its namespace. A damaged file leads to an error.
 
 - [ ] **Step 1: Write failing cases:** each kind of parameter, each error message of a wrong call (missing, too many, unexpected, repeated, positional-only by keyword), `def f(a, /, **kw)` called with `a` twice, closures that share a variable, `nonlocal`, an unset free variable, defaults that are shared between calls, `f(*a, **b)` with any iterable and mapping, a decorator with arguments, keyword calls whose result goes to the last register, comprehensions with captured variables inside a loop, in-place operators on an object with `__iadd__` that two names share, classes with inheritance, and each special method on a small class.
