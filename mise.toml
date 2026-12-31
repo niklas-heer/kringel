@@ -21,8 +21,10 @@ run = "cargo +nightly-2026-09-06 miri test --locked -p kringel-bytecode -p kring
 
 [tasks.asan]
 description = "Run the case programs and the tests of the engine with AddressSanitizer, which finds uses of freed memory"
-# With `--target`, build scripts and macros of the compiler run without it.
-env = { RUSTFLAGS = "-Zsanitizer=address", KRINGEL_CASE_SECONDS = "60" }
+# With `--target`, build scripts and macros of the compiler run without it. On Linux, local
+# variables would move to another place than the stack, and the engine could not measure how
+# deep its calls are. `ASAN_OPTIONS` turns that off.
+env = { RUSTFLAGS = "-Zsanitizer=address", ASAN_OPTIONS = "detect_stack_use_after_return=0", KRINGEL_CASE_SECONDS = "60" }
 run = """
 host=$(rustc +nightly-2026-09-06 -vV | sed -n 's/^host: //p')
 # Two tests compare all letters with CPython. This compiler has older Unicode tables.
