@@ -8,8 +8,8 @@ use crate::error::{ErrorKind, Raised};
 use crate::format::{FormatSpec, format_float, format_int};
 use crate::heap::{Bytes, Heap, Type, TypeId};
 use crate::int::{
-    divide_with_rest, int_slot, int_to_string, invert, is_nonzero_int, negate, power_modulo,
-    read_int, round_to_tens,
+    MAX_BITS, check_size, divide_with_rest, int_slot, int_to_string, invert, is_nonzero_int, large,
+    negate, power_modulo, read_int, round_to_tens,
 };
 use crate::native::{Args, NativeSpec, Parameters};
 use crate::protocol::avoid_minus_one;
@@ -350,27 +350,36 @@ fn to_bytes(vm: &mut Vm, args: Args) -> Result<Value, Raised> {
         return Err(overflow("can't convert negative int to unsigned"));
     }
     let number = match number {
-        IntRef::Small(number) => number.into(),
-        IntRef::Big(number) => number.clone(),
+        IntRef::Small(number) => Cow::Owned(number.into()),
+        IntRef::Big(number) => Cow::Borrowed(number),
     };
-    // The bytes of a negative number are those of `-number - 1` with all bits inverted.
-    let number = if is_negative { !number } else { number };
-    let bits = number.bits();
+    // A negative number is `-number - 1` with all bits inverted. This needs one bit less for a
+    // power of two.
+    let is_power = number
+        .trailing_zeros()
+        .is_some_and(|zeros| zeros.saturating_add(1) == number.bits());
+    let bits = number
+        .bits()
+        .saturating_sub((is_negative && is_power).into());
     let room = u64::try_from(length).unwrap_or(u64::MAX).saturating_mul(8);
     // The sign needs a bit too, except for no bytes at all.
     if bits > room.saturating_sub(is_signed.into()) {
         return Err(overflow("int too big to convert"));
     }
     let mut data = bytes::with_capacity(vm, length)?;
-    if bits > 0 {
-        data.extend(number.magnitude().to_bytes_le());
-    }
-    data.resize(length, 0);
-    if is_negative {
-        for byte in &mut data {
-            *byte = !*byte;
+    let mut carry = is_negative;
+    for (index, mut word) in number.iter_u64_digits().enumerate() {
+        if index.is_multiple_of(large::DIGITS) {
+            vm.check_stop()?;
         }
+        if is_negative {
+            (word, carry) = (!word).overflowing_add(carry.into());
+        }
+        // The last bytes of the last word can be too many.
+        let room = length.saturating_sub(data.len()).min(8);
+        data.extend(word.to_le_bytes().get(..room).unwrap_or_default());
     }
+    data.resize(length, if is_negative { 0xFF } else { 0 });
     if !is_little {
         data.reverse();
     }
@@ -388,6 +397,12 @@ fn from_bytes(vm: &mut Vm, args: Args) -> Result<Value, Raised> {
     let is_little = is_little_endian(order)?;
     let data = bytes::from_object(vm, args.required(vm, 1))?;
     let data = &vm.object::<Bytes>(data)?.data;
+    // Bytes without a meaning at the start count too.
+    let bits = u64::try_from(data.len())
+        .unwrap_or(u64::MAX)
+        .saturating_mul(8);
+    check_size(bits, MAX_BITS)?;
+    vm.check_stop()?;
     let number = match (is_signed, is_little) {
         (false, false) => BigInt::from_bytes_be(Sign::Plus, data),
         (false, true) => BigInt::from_bytes_le(Sign::Plus, data),
@@ -426,15 +441,9 @@ pub fn format(vm: &mut Vm, value: Value, spec: Value) -> Result<Value, Raised> {
         let text = format_float(number, &spec, vm.type_name(value))?;
         return vm.heap.alloc_str(&text);
     }
-    let bits = vm.as_int(value).map_or(0, IntRef::bits);
-    let digits = match spec.kind {
-        Some('b') => bits,
-        Some('o') => bits / 3,
-        Some('x' | 'X') => bits / 4,
-        // The decimal format has a limit of its own.
-        _ => 0,
-    };
-    vm.reserve(usize::try_from(digits).unwrap_or(usize::MAX))?;
+    if let Some(text) = format_large(vm, value, &spec)? {
+        return Ok(text);
+    }
     let name = vm.type_name(value);
     let text = match vm.as_int(value) {
         Some(IntRef::Small(number)) => format_int(&number.into(), &spec, name)?,
@@ -442,6 +451,37 @@ pub fn format(vm: &mut Vm, value: Value, spec: Value) -> Result<Value, Raised> {
         None => return Err(no_integer()),
     };
     vm.heap.alloc_str(&text)
+}
+
+/// The formats `b`, `o` and `x` of a large number, whose digits are only some of its bits each.
+/// Returns `None` for other formats, and if there is something to fill.
+fn format_large(vm: &Vm, value: Value, spec: &FormatSpec) -> Result<Option<Value>, Raised> {
+    let digit_bits = match spec.kind {
+        Some('b') => 1,
+        Some('o') => 3,
+        Some('x' | 'X') => 4,
+        _ => return Ok(None),
+    };
+    let number = match vm.as_int(value) {
+        Some(number @ IntRef::Big(large)) if large::is_slow(number) => large,
+        _ => return Ok(None),
+    };
+    let digits = number.bits().div_ceil(digit_bits.into());
+    let width = u64::try_from(spec.width.unwrap_or(0)).unwrap_or(u64::MAX);
+    if width > digits {
+        vm.check_stop()?;
+        vm.reserve(usize::try_from(digits).unwrap_or(usize::MAX))?;
+        return Ok(None);
+    }
+    // The format of a single digit gives the errors, the sign and the prefix.
+    let mut start_spec = spec.clone();
+    start_spec.width = None;
+    let one = BigInt::from_biguint(number.sign(), 1_u32.into());
+    let start = format_int(&one, &start_spec, vm.type_name(value))?;
+    let start = start.strip_suffix('1').unwrap_or(&start);
+    let (is_upper, has_groups) = (spec.kind == Some('X'), spec.grouping.is_some());
+    let magnitude = number.magnitude();
+    large::write_digits(vm, magnitude, digit_bits, is_upper, has_groups, start).map(Some)
 }
 
 /// The number modulo 2^61 - 1, like in `CPython`. Equal numbers of all types must have
@@ -454,10 +494,32 @@ pub fn hash(vm: &Vm, value: Value) -> i64 {
     const MODULUS: i64 = (1 << 61) - 1;
     let hash = match vm.as_int(value) {
         Some(IntRef::Small(number)) => number % MODULUS,
-        Some(IntRef::Big(number)) => i64::try_from(number % MODULUS).unwrap_or_default(),
+        Some(IntRef::Big(number)) => hash_large(number),
         None => 0,
     };
     avoid_minus_one(hash)
+}
+
+/// The hash of a large number. This is fast enough to need no check for a request to stop.
+#[allow(
+    clippy::arithmetic_side_effects,
+    reason = "the remainder has at most 62 bits, so that nothing overflows"
+)]
+fn hash_large(number: &BigInt) -> i64 {
+    const MODULUS: u128 = (1 << 61) - 1;
+    let mut rest = 0;
+    for word in number.iter_u64_digits().rev() {
+        // The remainder of 2^61 is 1, so the bits above can be added to the bits below.
+        let sum = rest << 64 | u128::from(word);
+        let sum = (sum & MODULUS) + (sum >> 61);
+        rest = (sum & MODULUS) + (sum >> 61);
+    }
+    let hash = i64::try_from(rest % MODULUS).unwrap_or_default();
+    if number.sign() == Sign::Minus {
+        -hash
+    } else {
+        hash
+    }
 }
 
 pub fn compare(
@@ -504,6 +566,9 @@ pub fn binary_operator(
 }
 
 pub fn unary(vm: &mut Vm, op: UnaryOperator, value: Value) -> Result<MaybeValue, Raised> {
+    if vm.as_int(value).is_some_and(large::is_slow) {
+        vm.check_stop()?;
+    }
     Ok(MaybeValue::from_option(match op {
         UnaryOperator::Neg => negate(vm, value),
         UnaryOperator::Pos => vm.exact_int(value),

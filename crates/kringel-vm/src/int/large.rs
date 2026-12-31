@@ -1,13 +1,34 @@
-//! Products and quotients of very large integers, which a request to stop can end.
+//! Calculations with very large integers, which a request to stop can end.
 //!
-//! `num-bigint` cannot stop in the middle, and needs minutes for the largest numbers. So
-//! this file splits the operands, checks for a request before each piece, and leaves the
-//! pieces to `num-bigint`.
+//! `num-bigint` cannot stop in the middle, and needs minutes for the largest products and
+//! quotients. So this file splits the operands, checks for a request before each piece, and
+//! leaves the pieces to `num-bigint`.
+//!
+//! In bases that are powers of two, each digit is some of the bits. Here are simple loops for
+//! them, which also need less memory.
 
 use num_bigint::BigUint;
 
 use crate::error::Raised;
+use crate::types::int::IntRef;
+use crate::value::Value;
 use crate::vm::Vm;
+
+/// Operators of numbers with more words of 64 bits check for a request to stop.
+const SMALL_WORDS: usize = if cfg!(test) { 2 } else { 256 };
+
+/// How many digits a loop writes or reads between two checks for a request to stop.
+pub const DIGITS: usize = if cfg!(test) { 1 << 6 } else { 1 << 16 };
+
+/// Whether an operator with this number needs a check for a request to stop. This does not use
+/// `bits`, which is slow compared with a sum.
+#[inline]
+pub fn is_slow(number: IntRef<'_>) -> bool {
+    let IntRef::Big(number) = number else {
+        return false;
+    };
+    number.magnitude().iter_u64_digits().len() > SMALL_WORDS
+}
 
 /// The largest factor for a single multiplication of `num-bigint`, in bits. It takes about
 /// 0.15 seconds. The tests also need the splitting for small numbers.
@@ -90,6 +111,82 @@ pub fn divide(vm: &Vm, left: &BigUint, right: &BigUint) -> Result<(BigUint, BigU
         quotient -= 1_u32;
     }
     Ok((quotient, rest - product))
+}
+
+/// Creates the text of `number` in base 2, 8 or 16, whose digits have `digit_bits` bits.
+/// `start` is the sign and the prefix. The number must not be 0.
+pub fn write_digits(
+    vm: &Vm,
+    number: &BigUint,
+    digit_bits: u32,
+    is_upper: bool,
+    has_groups: bool,
+    start: &str,
+) -> Result<Value, Raised> {
+    let count = number.bits().div_ceil(digit_bits.into());
+    let separators = if has_groups { (count - 1) / 4 } else { 0 };
+    let length = usize::try_from(count + separators).unwrap_or(usize::MAX);
+    let length = length.saturating_add(start.len());
+    vm.heap.alloc_str_with(length, length, |text| {
+        text.push_str(start);
+        let mut digits = number.iter_u64_digits().rev();
+        // The lowest `end - 64` bits of `bits` are not written yet. That is less than 0 at the
+        // start if the highest word has more zeros in front than the first digit.
+        let mut bits = 0_u128;
+        let mut end = 64 + count * u64::from(digit_bits) - 64 * number.bits().div_ceil(64);
+        let mut piece = String::with_capacity(DIGITS + 1);
+        for index in (0..count).rev() {
+            while end < 64 + u64::from(digit_bits) {
+                bits = bits << 64 | u128::from(digits.next().unwrap_or(0));
+                end += 64;
+            }
+            end -= u64::from(digit_bits);
+            let digit = bits >> (end - 64) & ((1 << digit_bits) - 1);
+            let digit = u32::try_from(digit).ok();
+            let digit = digit.and_then(|digit| char::from_digit(digit, 16));
+            let digit = digit.unwrap_or('0');
+            piece.push(if is_upper {
+                digit.to_ascii_uppercase()
+            } else {
+                digit
+            });
+            if has_groups && index % 4 == 0 && index > 0 {
+                piece.push('_');
+            }
+            if piece.len() >= DIGITS || index == 0 {
+                vm.check_stop()?;
+                text.push_str(&piece);
+                piece.clear();
+            }
+        }
+        Ok(())
+    })
+}
+
+/// Reads digits of `digit_bits` bits. The caller has checked them, and that there is an
+/// underscore only between two of them or at the start.
+pub fn read_digits(vm: &Vm, text: &str, digit_bits: u32) -> Result<BigUint, Raised> {
+    let lowest = |bits: u64| u32::try_from(bits & u64::from(u32::MAX)).unwrap_or_default();
+    let size = text.len() * usize::try_from(digit_bits).unwrap_or_default() / 32 + 1;
+    let mut words = Vec::with_capacity(size);
+    let (mut bits, mut available) = (0_u64, 0);
+    for piece in text.as_bytes().rchunks(DIGITS) {
+        vm.check_stop()?;
+        for &character in piece.iter().rev() {
+            let Some(digit) = char::from(character).to_digit(32) else {
+                continue;
+            };
+            bits |= u64::from(digit) << available;
+            available += digit_bits;
+            if available >= 32 {
+                words.push(lowest(bits));
+                bits >>= 32;
+                available -= 32;
+            }
+        }
+    }
+    words.push(lowest(bits));
+    Ok(BigUint::new(words))
 }
 
 /// The results must be those of `num-bigint`. The pieces are small in tests, so these numbers

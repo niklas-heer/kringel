@@ -9,7 +9,7 @@
     reason = "the i128 results of two i64 operands cannot overflow, and big integers grow"
 )]
 
-mod large;
+pub mod large;
 
 use std::borrow::Cow;
 use std::cmp::Ordering;
@@ -25,9 +25,10 @@ use crate::types::int::IntRef;
 use crate::value::{MaybeValue, Value};
 use crate::vm::Vm;
 
-/// The largest result of `*`, `<<` and `**`, in bits. That is 128 MiB. `num-bigint` ends the
-/// process if there is not enough memory, so a program must not get close to that.
-const MAX_BITS: u64 = 1 << 30;
+/// The largest result of `*`, `<<`, `**`, `int(text)` and `from_bytes`, in bits. That is
+/// 128 MiB. `num-bigint` ends the process if there is not enough memory, so a program must not
+/// get close to that. Tests need little memory with a lower limit.
+pub const MAX_BITS: u64 = if cfg!(test) { 1 << 24 } else { 1 << 30 };
 
 /// The largest power that needs real multiplications, in bits. A request to stop ends them,
 /// but without one they take minutes at this size. A power of two is only a shift, so it can
@@ -195,6 +196,10 @@ pub fn int_slot(vm: &Vm, op: BinaryOp, left: Value, right: Value) -> Result<Mayb
     let (Some(left), Some(right)) = (vm.as_int(left), vm.as_int(right)) else {
         return Ok(MaybeValue::NONE);
     };
+    // The main loop checks only at jumps and calls, and there can be many operators between.
+    if large::is_slow(left) || large::is_slow(right) {
+        vm.check_stop()?;
+    }
     let compare = |expected: fn(Ordering) -> bool| {
         let result = expected(left.compare(right));
         Ok(MaybeValue::some(Value::bool(result)))
@@ -261,7 +266,7 @@ pub fn int_slot(vm: &Vm, op: BinaryOp, left: Value, right: Value) -> Result<Mayb
 }
 
 /// Raises `MemoryError` before a calculation whose result would be too large.
-fn check_size(bits: u64, limit: u64) -> Result<(), Raised> {
+pub fn check_size(bits: u64, limit: u64) -> Result<(), Raised> {
     if bits > limit {
         return Err(Raised::memory_error());
     }
@@ -325,6 +330,7 @@ fn round_down(quotient: BigInt, remainder: BigInt, right: &BigInt) -> (BigInt, B
 
 /// Like [`floor_divide_big`], but a request to stop ends it.
 fn divide_big(vm: &Vm, left: &BigInt, right: &BigInt) -> Result<(BigInt, BigInt), Raised> {
+    vm.check_stop()?;
     if left.bits() <= large::DIVISION_BITS {
         return Ok(floor_divide_big(left, right));
     }
@@ -336,6 +342,7 @@ fn divide_big(vm: &Vm, left: &BigInt, right: &BigInt) -> Result<(BigInt, BigInt)
 
 /// `left * right`, which a request to stop ends.
 fn multiply_big(vm: &Vm, left: &BigInt, right: &BigInt) -> Result<BigInt, Raised> {
+    vm.check_stop()?;
     if left.bits().max(right.bits()) <= large::PIECE_BITS {
         return Ok(left * right);
     }
@@ -673,6 +680,9 @@ pub fn read_int(vm: &Vm, text: &str, base: u32) -> Result<Option<Value>, Raised>
     };
 
     let mut count = 0_usize;
+    // The size of the number, if the base is a power of two.
+    let digit_bits = radix.trailing_zeros();
+    let mut bits = 0_u64;
     let mut small = Some(0_i64);
     // An underscore stands between two digits, or between the prefix and a digit.
     let mut can_separate = has_prefix;
@@ -685,7 +695,16 @@ pub fn read_int(vm: &Vm, text: &str, base: u32) -> Result<Option<Value>, Raised>
             return Ok(None);
         };
         can_separate = true;
+        if count.is_multiple_of(large::DIGITS) {
+            vm.check_stop()?;
+        }
         count += 1;
+        let is_first = bits == 0;
+        bits += u64::from(if is_first {
+            digit.bit_width()
+        } else {
+            digit_bits
+        });
         small = small.and_then(|number| {
             let number = number.checked_mul(radix.into())?;
             number.checked_add(digit.into())
@@ -703,12 +722,17 @@ pub fn read_int(vm: &Vm, text: &str, base: u32) -> Result<Option<Value>, Raised>
         )));
     }
     let is_negative = text.starts_with('-');
-    let large = || {
+    let number = if let Some(number) = small {
+        Number::Small(number.into())
+    } else if radix.is_power_of_two() {
+        check_size(bits, MAX_BITS)?;
+        Number::Big(large::read_digits(vm, digits, digit_bits)?.into())
+    } else {
         // This skips underscores, except for one at the start.
         let digits = digits.strip_prefix('_').unwrap_or(digits);
         Number::Big(BigInt::parse_bytes(digits.as_bytes(), radix).unwrap_or_default())
     };
-    let number = match small.map_or_else(large, |number| Number::Small(number.into())) {
+    let number = match number {
         Number::Small(number) if is_negative => Number::Small(-number),
         Number::Big(number) if is_negative => Number::Big(-number),
         number => number,

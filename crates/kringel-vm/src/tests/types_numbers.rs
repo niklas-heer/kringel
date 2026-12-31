@@ -14,7 +14,7 @@ use super::*;
 use crate::error::ErrorKind;
 use crate::heap::Bytes;
 use crate::types::testing::Random;
-use crate::types::{Comparison, Operator, UnaryOperator};
+use crate::types::{Comparison, Operator, UnaryOperator, dict};
 
 const OPERATORS: [Operator; 7] = [
     Operator::Add,
@@ -291,40 +291,66 @@ fn operators_of_subclasses_give_built_in_types() {
 fn a_stop_request_ends_long_calculations() {
     let (mut vm, _) = new_vm(false);
     let mut random = Random(9);
-    // The pieces are small in tests, so both are large numbers.
-    let [long, short] = [700, 350].map(|count| big(&vm, &random.digits(count)));
+    // The pieces are small in tests, so the first two are large numbers. The others are not,
+    // but a program can use many of them without a loop.
+    let [long, short, medium, other] =
+        [700, 350, 80, 40].map(|count| big(&vm, &random.digits(count)));
     let data = bytes(&vm, &b"ab".repeat(50));
     let part = bytes(&vm, b"b");
-    let half = int(-200);
     let binary = [
+        Operator::Add,
+        Operator::Sub,
         Operator::Mul,
         Operator::TrueDiv,
         Operator::FloorDiv,
         Operator::Mod,
         Operator::Pow,
+        Operator::LShift,
+        Operator::RShift,
+        Operator::And,
     ];
-    let methods: [(&str, Value, Vec<Value>); 7] = [
+    let [ones, nines] = ["1", "9"].map(|digit| text(&vm, &digit.repeat(5_000)));
+    let [b, o, x] = ["b", "+_o", "#x"].map(|spec| text(&vm, spec));
+    let big_endian = text(&vm, "big");
+    let to_int = vm.type_value(TypeId::INT);
+    let methods: Vec<(&str, Value, Vec<Value>)> = vec![
         ("__divmod__", long, vec![short]),
-        ("__round__", long, vec![half]),
+        ("__divmod__", medium, vec![other]),
+        ("__round__", long, vec![int(-200)]),
         ("__pow__", int(3), vec![int(100), int(7)]),
         ("__pow__", int(3), vec![int(-1), short]),
+        ("__neg__", medium, vec![]),
+        ("__format__", long, vec![b]),
+        ("__format__", long, vec![o]),
+        ("__format__", long, vec![x]),
+        ("to_bytes", int(5), vec![int(1000), big_endian]),
+        ("from_bytes", to_int, vec![data]),
+        ("__call__", to_int, vec![ones, int(2)]),
+        ("__call__", to_int, vec![nines]),
         ("find", data, vec![part]),
         ("split", data, vec![part]),
         ("replace", data, vec![part, data]),
     ];
     for is_stopped in [false, true] {
-        for op in binary {
-            let right = if op == Operator::Pow { int(4) } else { short };
-            if is_stopped {
-                vm.interrupt().request_stop();
+        for (left, right) in [(long, short), (medium, other)] {
+            for op in binary {
+                let is_count = matches!(op, Operator::Pow | Operator::LShift | Operator::RShift);
+                let right = if is_count { int(4) } else { right };
+                if is_stopped {
+                    vm.interrupt().request_stop();
+                }
+                let result = vm.binary(op, left, right);
+                assert_eq!(result == Err(Raised::Stopped), is_stopped, "{op:?}");
+                assert_eq!(vm.take_stop_request(), is_stopped);
             }
-            let result = vm.binary(op, long, right);
-            assert_eq!(result == Err(Raised::Stopped), is_stopped, "{op:?}");
-            assert_eq!(vm.take_stop_request(), is_stopped);
         }
         for (name, receiver, arguments) in &methods {
-            let method = vm.intern(name);
-            let method = vm.get_attr(*receiver, method).unwrap();
+            let symbol = vm.intern(name);
+            let method = if *name == "__call__" {
+                *receiver
+            } else {
+                vm.get_attr(*receiver, symbol).unwrap()
+            };
             if is_stopped {
                 vm.interrupt().request_stop();
             }
@@ -333,4 +359,136 @@ fn a_stop_request_ends_long_calculations() {
             assert_eq!(vm.take_stop_request(), is_stopped);
         }
     }
+}
+
+/// The limit for the size is lower in tests.
+#[test]
+#[cfg_attr(miri, ignore = "it is slow and uses no unsafe code")]
+fn reading_a_number_that_is_too_large_raises_at_once() {
+    let (mut vm, _) = new_vm(false);
+    let to_int = vm.type_value(TypeId::INT);
+    let from_bytes = vm.intern("from_bytes");
+    let from_bytes = vm.get_attr(to_int, from_bytes).unwrap();
+    let limit = 1 << 21;
+    for (extra, is_too_large) in [(0, false), (1, true)] {
+        let data = bytes(&vm, &vec![1; limit + extra]);
+        let digits = text(&vm, &"f".repeat(2 * limit + extra));
+        // Zeros in front do not count.
+        let zeros = text(&vm, &format!("{}1", "0".repeat(2 * limit + extra)));
+        for result in [
+            vm.call(from_bytes, &[data]),
+            vm.call(to_int, &[digits, int(16)]),
+        ] {
+            let error = result.err();
+            let is_memory_error = error.is_some_and(|error| error.is(ErrorKind::MemoryError));
+            assert_eq!(is_memory_error, is_too_large);
+        }
+        assert_eq!(vm.call(to_int, &[zeros, int(16)]), Ok(int(1)));
+    }
+}
+
+/// The formats and bases that are powers of two have code of their own for large numbers.
+#[test]
+fn conversions_are_the_same_as_those_of_num_bigint() {
+    let (mut vm, _) = new_vm(false);
+    let mut random = Random(16);
+    let to_int = vm.type_value(TypeId::INT);
+    for _ in 0..if cfg!(miri) { 2 } else { 500 } {
+        let bits = 1 + random.below(3_000);
+        let digits = random.digits(bits / 4 + 1);
+        let shift = random.below(200);
+        let number = digits.parse::<BigInt>().unwrap() << shift;
+        let value = vm.big_int(number.clone());
+        let (sign, magnitude) = (
+            if digits.starts_with('-') { "-" } else { "" },
+            number.magnitude(),
+        );
+        for (spec, radix) in [("b", 2), ("o", 8), ("x", 16)] {
+            let spec = text(&vm, spec);
+            let result = vm.format(value, spec).unwrap();
+            let expected = format!("{sign}{}", magnitude.to_str_radix(radix));
+            assert_eq!(vm.heap.str(result).unwrap().as_str(), expected);
+        }
+        for base in [2, 4, 8, 16, 32] {
+            let mut digits = magnitude.to_str_radix(base);
+            if random.below(2) == 0 {
+                digits.make_ascii_uppercase();
+            }
+            digits.insert_str(0, &"0".repeat(usize::try_from(random.below(90)).unwrap()));
+            for position in (1..digits.len()).rev() {
+                if random.below(50) == 0 {
+                    digits.insert(position, '_');
+                }
+            }
+            let digits = text(&vm, &format!("{sign}{digits}"));
+            let result = vm.call(to_int, &[digits, int(base.into())]).unwrap();
+            assert_eq!(vm.compare(Comparison::Eq, result, value), Ok(Value::TRUE));
+        }
+    }
+}
+
+#[test]
+#[cfg_attr(miri, ignore = "Miri cannot start other programs")]
+fn conversions_of_large_integers_match_cpython() {
+    let (mut vm, _) = new_vm(false);
+    let mut random = Random(61);
+    let to_int = vm.type_value(TypeId::INT);
+    let [to_bytes, from_bytes] = ["to_bytes", "from_bytes"].map(|name| vm.intern(name));
+    let from_bytes = vm.get_attr(to_int, from_bytes).unwrap();
+    let signed = text(&vm, "signed");
+    let signed_as = [Value::FALSE, Value::TRUE].map(|is_signed| {
+        let keywords = dict::new(&vm);
+        vm.add_keyword(keywords, signed, is_signed).unwrap();
+        keywords
+    });
+    let mut cases = Vec::new();
+    for round in 0..600_u64 {
+        // Numbers next to a power of two have many equal bits.
+        let count = 1 + random.below(300);
+        let number: BigInt = if round % 3 == 0 {
+            let power = BigInt::from(1) << (8 * random.below(130) + random.below(2) * 7);
+            let sign = if round % 2 == 0 { 1 } else { -1 };
+            (power + random.below(3) - 1_u32) * sign
+        } else {
+            random.digits(count).parse().unwrap()
+        };
+        let value = vm.big_int(number.clone());
+        let specs = [
+            "#x", "_b", "+#_o", "X", "#050X", "_x", " b", "<9000b", "*^3000_b", "05000_x", ".3x",
+            ",b", "zx",
+        ];
+        let spec = specs[usize::try_from(random.below(13)).unwrap()];
+        let format = text(&vm, spec);
+        let result = vm.format(value, format);
+        cases.push((format!("format({number}, '{spec}')"), result));
+        cases.push((
+            format!("hash({number})"),
+            vm.hash(value).map(|hash| vm.int(hash)),
+        ));
+
+        let length = number.bits() / 8 + random.below(3);
+        let order = if random.below(2) == 0 {
+            "big"
+        } else {
+            "little"
+        };
+        let signed = random.below(3) > 0;
+        let arguments = format!(
+            "'{order}', signed={}",
+            if signed { "True" } else { "False" }
+        );
+        let arguments = arguments.as_str();
+        let signed = signed_as[usize::from(signed)];
+        let order = text(&vm, order);
+        let method = vm.get_attr(value, to_bytes).unwrap();
+        let length_value = vm.int(length);
+        let data = vm.call_keywords(method, &[length_value, order], signed);
+        if let Ok(data) = data {
+            let back = vm.call_keywords(from_bytes, &[data, order], signed);
+            let expression = format!("({number}).to_bytes({length}, {arguments})");
+            cases.push((format!("int.from_bytes({expression}, {arguments})"), back));
+        }
+        cases.push((format!("({number}).to_bytes({length}, {arguments})"), data));
+    }
+    assert_eq!(compare_with_cpython(&mut vm, cases), 0);
 }
