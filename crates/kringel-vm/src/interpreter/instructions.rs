@@ -13,9 +13,9 @@ use kringel_bytecode::{Instruction, Op};
 use super::items::check_set;
 use super::{CodeId, Frame, Interpreter};
 use crate::error::{ErrorKind, Raised};
-use crate::heap::{CellObject, Dict, Function, List, NativeFunction, Set, Slice, Type};
+use crate::heap::{CellObject, Dict, Function, List, NativeFunction, Set, Slice, Type, TypeId};
 use crate::types::shape::Symbol;
-use crate::types::{Special, dict, function, is_built_in, list, set};
+use crate::types::{Special, dict, function, is_built_in, list, set, tuple};
 use crate::value::Value;
 use crate::vm::Vm;
 
@@ -723,19 +723,17 @@ impl Vm {
     pub(super) fn begin_spread(&mut self, instruction: Instruction) -> Result<Value, Raised> {
         let Instruction { a, b, c, .. } = instruction;
         let callee = self.set_value(b)?;
-        let mut arguments = self.set_value(b + 1)?;
-        if self.heap.tuple_exact(arguments).is_none() {
-            let list = list::new(self, Vec::new());
-            let extended = self.with_roots(&[list], |vm| list::extend(vm, list, arguments));
-            if let Err(raised) = extended {
+        let iterable = self.set_value(b + 1)?;
+        let arguments = match tuple::from_iterable(self, iterable, TypeId::TUPLE) {
+            Ok(arguments) => arguments,
+            Err(raised) => {
                 let function = self.callee_name(callee)?;
-                let name = self.type_name(arguments);
-                return Err(self.describe_not_iterable(raised, arguments, || {
+                let name = self.type_name(iterable);
+                return Err(self.describe_not_iterable(raised, iterable, || {
                     format!("{function} argument after * must be an iterable, not {name}")
                 }));
             }
-            arguments = self.heap.alloc_tuple(&self.object::<List>(list)?.items)?;
-        }
+        };
         let keywords = if c == 0 {
             Value::UNSET
         } else {
