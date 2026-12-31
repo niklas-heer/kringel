@@ -39,6 +39,10 @@ fn value_error(message: impl Into<String>) -> Raised {
     Raised::new(ErrorKind::ValueError, message)
 }
 
+fn memory_error() -> Raised {
+    Raised::new(ErrorKind::MemoryError, "")
+}
+
 /// Where the padding goes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Align {
@@ -236,7 +240,7 @@ fn take_number(chars: &mut Chars<'_>, max: usize, message: &str) -> Result<Optio
 fn text_with_capacity(bytes: usize) -> Result<String, Raised> {
     let mut text = String::new();
     if bytes > MAX_BYTES || text.try_reserve_exact(bytes).is_err() {
-        return Err(Raised::new(ErrorKind::MemoryError, ""));
+        return Err(memory_error());
     }
     Ok(text)
 }
@@ -287,24 +291,14 @@ pub fn format_str(value: &str, spec: &FormatSpec, type_name: &str) -> Result<Str
         .and_then(|precision| value.char_indices().nth(precision))
         .map_or(value.len(), |(index, _)| index);
     let shown = value.get(..end).unwrap_or(value);
-    let padding = spec
-        .width
-        .unwrap_or(0)
-        .saturating_sub(shown.chars().count());
-    let left = match spec.align {
-        Some(Align::Right) => padding,
-        Some(Align::Center) => padding / 2,
-        _ => 0,
-    };
-    let fill = spec.fill();
-    let bytes = padding
-        .saturating_mul(fill.len_utf8())
-        .saturating_add(shown.len());
-    let mut text = text_with_capacity(bytes)?;
-    push_repeated(&mut text, fill, left);
-    text.push_str(shown);
-    push_repeated(&mut text, fill, padding.saturating_sub(left));
-    Ok(text)
+    Number {
+        is_negative: false,
+        prefix: "",
+        digits: "",
+        rest: shown,
+        group_size: 3,
+    }
+    .write(spec, Align::Left)
 }
 
 /// Formats an integer.
@@ -353,7 +347,7 @@ pub fn format_int(value: &BigInt, spec: &FormatSpec, type_name: &str) -> Result<
         rest: "",
         group_size: if radix == 10 { 3 } else { 4 },
     }
-    .write(spec)
+    .write(spec, Align::Right)
 }
 
 /// Writes the character with the number `value`.
@@ -388,7 +382,7 @@ fn format_character(value: &BigInt, spec: &FormatSpec) -> Result<String, Raised>
         rest: character.encode_utf8(&mut [0; 4]),
         group_size: 3,
     }
-    .write(spec)
+    .write(spec, Align::Right)
 }
 
 /// The decimal digits without a sign.
@@ -423,6 +417,8 @@ fn int_to_float(value: &BigInt) -> Result<f64, Raised> {
 }
 
 /// A number whose digits are known, but not its sign, separators and padding.
+///
+/// Text uses it too. All of the text is in `rest`.
 struct Number<'a> {
     is_negative: bool,
     prefix: &'a str,
@@ -435,7 +431,9 @@ struct Number<'a> {
 }
 
 impl Number<'_> {
-    fn write(&self, spec: &FormatSpec) -> Result<String, Raised> {
+    /// Adds the sign, the separators and the padding. A specification without an
+    /// alignment uses `default_align`.
+    fn write(&self, spec: &FormatSpec, default_align: Align) -> Result<String, Raised> {
         let sign = match spec.sign {
             _ if self.is_negative => "-",
             Some(Sign::Plus) => "+",
@@ -444,10 +442,10 @@ impl Number<'_> {
         };
         let width = spec.width.unwrap_or(0);
         let fill = spec.fill();
-        let align = spec.align.unwrap_or(if spec.zero {
-            Align::AfterSign
-        } else {
-            Align::Right
+        let align = spec.align.unwrap_or(match default_align {
+            // Only numbers have this default, and `0` pads them after the sign.
+            Align::Right if spec.zero => Align::AfterSign,
+            other => other,
         });
 
         let other_chars = sign
@@ -554,6 +552,11 @@ fn write_float(value: f64, spec: &FormatSpec, kind: char) -> Result<String, Rais
     {
         return Err(value_error("precision too big"));
     }
+    // Check this before writing the digits, which can take gigabytes. The precision
+    // is below this limit already.
+    if spec.width.is_some_and(|width| width > MAX_BYTES) {
+        return Err(memory_error());
+    }
     let value = if kind == '%' { value * 100.0 } else { value };
     let precision = spec.precision.unwrap_or(6);
     let magnitude = value.abs();
@@ -590,7 +593,7 @@ fn write_float(value: f64, spec: &FormatSpec, kind: char) -> Result<String, Rais
         rest,
         group_size: 3,
     }
-    .write(spec)
+    .write(spec, Align::Right)
 }
 
 /// Whether a written number has only zeros before its exponent.
@@ -831,29 +834,34 @@ pub enum PercentPart<'a> {
     },
 }
 
-/// Splits a format for the `%` operator.
+/// Splits a format for the `%` operator. The iterator ends after the first error.
 ///
-/// This finds every mistake in the format before any argument is used. `CPython`
-/// finds them one by one, so it can report a wrong argument first.
-pub fn parse_percent(format: &str) -> Result<Vec<PercentPart<'_>>, Raised> {
-    let mut parts = Vec::new();
+/// The caller must format each part before it asks for the next one. `CPython`
+/// does the same, so `'%d %y' % 'a'` complains about the argument for `%d` and
+/// never reaches the mistake in `%y`.
+///
+/// Within one part, a mistake in the format comes before one in its arguments.
+/// `CPython` takes the arguments for the key and for `*` while it reads the part.
+pub fn parse_percent(format: &str) -> impl Iterator<Item = Result<PercentPart<'_>, Raised>> {
     let mut rest = format;
-    while let Some((text, after)) = rest.split_once('%') {
+    iter::from_fn(move || {
+        let text_end = rest.find('%').unwrap_or(rest.len());
+        let (text, others) = rest.split_at_checked(text_end)?;
         if !text.is_empty() {
-            parts.push(PercentPart::Text(text));
+            rest = others;
+            return Some(Ok(PercentPart::Text(text)));
         }
-        let mut chars = after.chars();
-        if take_char(&mut chars, '%') {
-            parts.push(PercentPart::Text("%"));
+        let mut chars = others.chars();
+        // This is the `%`, or the end of the format.
+        chars.next()?;
+        let part = if take_char(&mut chars, '%') {
+            Ok(PercentPart::Text("%"))
         } else {
-            parts.push(parse_percent_value(format, &mut chars)?);
-        }
-        rest = chars.as_str();
-    }
-    if !rest.is_empty() {
-        parts.push(PercentPart::Text(rest));
-    }
-    Ok(parts)
+            parse_percent_value(format, &mut chars)
+        };
+        rest = if part.is_ok() { chars.as_str() } else { "" };
+        Some(part)
+    })
 }
 
 /// Reads what follows a `%`. `chars` is the end of `format`.
@@ -882,10 +890,7 @@ fn parse_percent_value<'a>(format: &str, chars: &mut Chars<'a>) -> Result<Percen
     // C needs these for the size of the number. Python ignores one of them.
     take(chars, |size| matches!(size, 'h' | 'l' | 'L').then_some(()));
 
-    let index = format
-        .chars()
-        .count()
-        .saturating_sub(chars.as_str().chars().count());
+    let from_kind = chars.as_str();
     let kind = chars
         .next()
         .ok_or_else(|| value_error("incomplete format"))?;
@@ -896,6 +901,10 @@ fn parse_percent_value<'a>(format: &str, chars: &mut Chars<'a>) -> Result<Percen
             '?'
         };
         let code = u32::from(kind);
+        let index = format
+            .chars()
+            .count()
+            .saturating_sub(from_kind.chars().count());
         return Err(value_error(format!(
             "unsupported format character '{shown}' ({code:#x}) at index {index}"
         )));
@@ -1400,6 +1409,8 @@ def show(function, *arguments):
             "\u{1f600}>1500000000d",
             "\u{1f600}<1500000000",
             "\u{1f600}=1500000000e",
+            // Without an early check, this writes gigabytes of digits first.
+            "9223372036854775807.2147483647e",
         ] {
             assert_eq!(one.format(text), "MemoryError: ", "int, {text}");
         }
@@ -1407,6 +1418,8 @@ def show(function, *arguments):
             "1000000000000",
             "\u{1f600}^1500000000.1f",
             "01000000000000,.3f",
+            "9223372036854775807.2147483647e",
+            "4294967296.2147483647",
         ] {
             assert_eq!(Operand::Float(1.0).format(text), "MemoryError: ", "{text}");
         }
@@ -1417,6 +1430,10 @@ def show(function, *arguments):
         assert_eq!(
             one.format("1000000000000y"),
             "ValueError: Unknown format code 'y' for object of type 'int'"
+        );
+        assert_eq!(
+            one.format("1000000000000.2147483648f"),
+            "ValueError: precision too big"
         );
     }
 
@@ -1536,13 +1553,43 @@ def show(function, *arguments):
                 )],
             ),
         ] {
-            assert_eq!(parse_percent(format), Ok(expected), "{format:?}");
+            let parts: Result<Vec<_>, _> = parse_percent(format).collect();
+            assert_eq!(parts, Ok(expected), "{format:?}");
         }
         for kind in "diouxXeEfFgGcrsa".chars() {
-            assert_eq!(
-                parse_percent(&format!("%{kind}")),
-                Ok(vec![value(None, none, kind)])
-            );
+            let format = format!("%{kind}");
+            let mut parts = parse_percent(&format);
+            assert_eq!(parts.next(), Some(Ok(value(None, none, kind))));
+            assert_eq!(parts.next(), None);
+        }
+    }
+
+    /// The caller can use an argument before the next part turns out to be wrong.
+    #[test]
+    fn a_percent_mistake_comes_after_the_parts_before_it() {
+        let none = PercentFlags::default();
+        for (mistake, message) in [
+            (
+                "%y %s",
+                "unsupported format character 'y' (0x79) at index 7",
+            ),
+            ("%(a %s", "incomplete format key"),
+            ("%99999999999999999999d %s", "width too big"),
+            ("%", "incomplete format"),
+        ] {
+            let format = format!("é%d%% {mistake}");
+            let mut parts = parse_percent(&format);
+            for expected in [
+                PercentPart::Text("é"),
+                value(None, none, 'd'),
+                PercentPart::Text("%"),
+                PercentPart::Text(" "),
+            ] {
+                assert_eq!(parts.next(), Some(Ok(expected)), "{format:?}");
+            }
+            assert_eq!(parts.next(), Some(Err(value_error(message))), "{format:?}");
+            assert_eq!(parts.next(), None, "{format:?}");
+            assert_eq!(parts.next(), None, "{format:?}");
         }
     }
 
@@ -1582,6 +1629,7 @@ def show(function, *arguments):
             "%99999999999999999999d",
             "%9223372036854775808d",
             "%%%",
+            "%d é%s %y %d",
         ];
         // Every key exists, so only the format can be wrong.
         let expected = cpython(&format!(
@@ -1591,7 +1639,8 @@ def show(function, *arguments):
         ));
         assert_eq!(expected.len(), formats.len());
         for (format, expected) in formats.iter().zip(expected) {
-            let error = parse_percent(format).map(|parts| format!("{parts:?}"));
+            let parts: Result<Vec<_>, _> = parse_percent(format).collect();
+            let error = parts.map(|parts| format!("{parts:?}"));
             assert_eq!(show(error), expected, "{format:?}");
         }
     }
