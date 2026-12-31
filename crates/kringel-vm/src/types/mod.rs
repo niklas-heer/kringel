@@ -17,8 +17,10 @@
 
 pub mod attribute;
 pub mod bool;
+pub mod build;
 pub mod bytes;
 pub mod class;
+pub mod descriptor;
 pub mod dict;
 pub mod float;
 pub mod function;
@@ -27,11 +29,13 @@ pub mod iterators;
 pub mod list;
 pub mod methods;
 pub mod none;
+pub mod proxy;
 pub mod range;
 pub mod set;
 pub mod shape;
 pub mod slice;
 pub mod str;
+pub mod super_type;
 pub mod tuple;
 
 pub use int::BinaryOp;
@@ -43,7 +47,7 @@ use std::cell::Cell;
 use std::sync::OnceLock;
 
 use crate::error::Raised;
-use crate::heap::{NativeFunction, NativeKind, Property, Type, TypeId};
+use crate::heap::{Member, MemberDescriptor, NativeFunction, NativeKind, Type, TypeId};
 use crate::native::{NativeCode, NativeSpec, Parameters};
 use crate::table::{Search, Table};
 use crate::value::{MaybeValue, Value};
@@ -544,6 +548,9 @@ pub struct PropertySpec {
     pub get: NativeSpec,
     /// Gets `self` and the new value.
     pub set: Option<NativeSpec>,
+    /// Whether `CPython` reads a field of the object without a function. Programs see another
+    /// type and another error.
+    pub is_member: bool,
 }
 
 impl PropertySpec {
@@ -563,6 +570,15 @@ impl PropertySpec {
                 }),
                 None => None,
             },
+            is_member: false,
+        }
+    }
+
+    /// An attribute that programs cannot change.
+    pub const fn member(name: &'static str, get: NativeCode) -> Self {
+        Self {
+            is_member: true,
+            ..Self::new(name, get, None)
         }
     }
 }
@@ -724,7 +740,6 @@ impl TypeFlags {
         self.contains(Self::HAS_DEFAULT_INIT)
     }
 
-    #[allow(dead_code, reason = "read by Task 15 attribute caches")]
     #[inline]
     pub const fn has_custom_getattribute(self) -> bool {
         self.contains(Self::HAS_CUSTOM_GETATTRIBUTE)
@@ -735,13 +750,11 @@ impl TypeFlags {
         self.contains(Self::HAS_GETATTR)
     }
 
-    #[allow(dead_code, reason = "read by Task 15 attribute caches")]
     #[inline]
     pub const fn has_custom_setattr(self) -> bool {
         self.contains(Self::HAS_CUSTOM_SETATTR)
     }
 
-    #[allow(dead_code, reason = "read by Task 15 attribute caches")]
     #[inline]
     pub const fn has_custom_delattr(self) -> bool {
         self.contains(Self::HAS_CUSTOM_DELATTR)
@@ -764,6 +777,9 @@ pub struct TypeObject {
     /// The name with the classes and functions around it, if it is another one.
     qualified_name: Option<String>,
     pub bases: Cow<'static, [TypeId]>,
+    /// The base whose parts the instances have, see [`Vm::best_base`]. [`TypeId::UNSET`] for
+    /// `object`.
+    pub base: TypeId,
     /// The classes in which attributes are searched, from the class itself to `object`.
     pub mro: Cow<'static, [TypeId]>,
     pub subclasses: Vec<TypeId>,
@@ -775,8 +791,11 @@ pub struct TypeObject {
     pub layout: TypeId,
     /// The shape of a new instance, or `None` if instances have no attributes.
     pub root_shape: Option<ShapeId>,
-    /// Whether `__new__` is the one of `object`.
-    pub has_default_new: bool,
+    /// The last class from `base` on that added something to the instances, such as
+    /// `__slots__`. An object can only have the parts of two classes if one of them builds on
+    /// the other.
+    pub solid: TypeId,
+    pub instances: InstanceParts,
     pub can_be_base: bool,
     /// Whether this type and every built-in type in its MRO have their attribute tables
     /// populated. Always `true` for user classes; built-in types fill lazily on first use.
@@ -787,6 +806,35 @@ pub struct TypeObject {
     has_special: u128,
     /// Allocated for user classes only. Built-in types use `has_special`, `attributes` and MRO.
     specials: Option<Box<[Value; Special::COUNT]>>,
+}
+
+/// What the instances of a class have besides their contents.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InstanceParts {
+    /// Whether programs can add any attribute.
+    pub has_dict: bool,
+    /// Whether `CPython` lets a weak reference point to them.
+    pub has_weakref: bool,
+}
+
+impl InstanceParts {
+    const ALL: Self = Self {
+        has_dict: true,
+        has_weakref: true,
+    };
+
+    const fn of_built_in(id: TypeId) -> Self {
+        Self {
+            has_dict: matches!(
+                id,
+                TypeId::TYPE | TypeId::FUNCTION | TypeId::CLASS_METHOD | TypeId::STATIC_METHOD
+            ),
+            has_weakref: matches!(
+                id,
+                TypeId::TYPE | TypeId::FUNCTION | TypeId::SET | TypeId::FROZEN_SET
+            ),
+        }
+    }
 }
 
 impl TypeObject {
@@ -800,12 +848,14 @@ impl TypeObject {
             name,
             qualified_name: None,
             bases,
+            base: TypeId::OBJECT,
             mro,
             subclasses: Vec::new(),
             attributes: NameTable::new(),
             layout,
             root_shape: None,
-            has_default_new: false,
+            solid: layout,
+            instances: InstanceParts::ALL,
             can_be_base: true,
             filled: false,
             flags: TypeFlags::EMPTY,
@@ -840,6 +890,7 @@ impl TypeObject {
         if method == Special::Hash && !self.flags.is_hashable() {
             return Value::NONE;
         }
+        debug_assert!(self.filled, "the type has no attributes yet");
         if let Some(value) = self.attributes.get(method.symbol()) {
             return value;
         }
@@ -1017,12 +1068,14 @@ impl TypeTable {
                 name: Cow::Borrowed(spec.name),
                 qualified_name: None,
                 bases: Cow::Borrowed(meta.bases()),
+                base: spec.base.unwrap_or(TypeId::UNSET),
                 mro: Cow::Borrowed(meta.mro()),
                 subclasses,
                 attributes: NameTable::new(),
                 layout: spec.id,
                 root_shape: None,
-                has_default_new: meta.flags.has_default_new(),
+                solid: spec.id,
+                instances: InstanceParts::of_built_in(spec.id),
                 can_be_base: spec.can_be_base,
                 filled: false,
                 flags: meta.flags,
@@ -1097,6 +1150,21 @@ impl TypeTable {
         self.values.get(index_of(id))
     }
 
+    /// The number that the next new class gets.
+    pub fn next_id(&self) -> Result<TypeId, Raised> {
+        TypeId::from_index(self.types.len())
+    }
+
+    /// Says what the instances of a new class have. No instance may exist yet.
+    pub fn set_parts(&mut self, id: TypeId, parts: InstanceParts, adds_slots: bool) {
+        if let Some(object) = self.get_mut(id) {
+            object.instances = parts;
+            if adds_slots {
+                object.solid = id;
+            }
+        }
+    }
+
     /// Changes the name of a class. The qualified name stays.
     pub fn rename(&mut self, id: TypeId, name: String) {
         if let Some(object) = self.get_mut(id) {
@@ -1118,6 +1186,7 @@ impl TypeTable {
     #[inline]
     pub fn lookup(&self, id: TypeId, name: Symbol) -> Option<Value> {
         let class = self.get(id);
+        debug_assert!(class.filled, "the type has no attributes yet");
         if let Some(value) = class.attributes.get(name) {
             return Some(value);
         }
@@ -1195,9 +1264,10 @@ impl TypeTable {
         let layout = self.get(id).layout;
         let default_new = self.special(TypeId::OBJECT, Special::New);
         let default_init = self.special(TypeId::OBJECT, Special::Init);
-        let default_getattribute = self.special(TypeId::OBJECT, Special::GetAttribute);
-        let default_setattr = self.special(TypeId::OBJECT, Special::SetAttr);
-        let default_delattr = self.special(TypeId::OBJECT, Special::DelAttr);
+        // `type` and `super` have their own ways to find an attribute, and `attribute.rs` knows
+        // them. So only a method that differs from the one of the built-in type counts.
+        let is_custom =
+            |method| !is_built_in(id) && self.special(id, method) != self.special(layout, method);
 
         let has_default_new = if is_built_in(id) {
             id == TypeId::OBJECT
@@ -1207,19 +1277,22 @@ impl TypeTable {
         };
         let has_default_init =
             default_init != Value::UNSET && self.special(id, Special::Init) == default_init;
-        let has_custom_getattribute =
-            self.special(id, Special::GetAttribute) != default_getattribute;
+        let has_custom_getattribute = is_custom(Special::GetAttribute);
         let has_getattr = self.special(id, Special::GetAttr) != Value::UNSET;
-        let has_custom_setattr = self.special(id, Special::SetAttr) != default_setattr;
-        let has_custom_delattr = self.special(id, Special::DelAttr) != default_delattr;
-        let is_data_descriptor = layout == TypeId::PROPERTY
-            || self.special(id, Special::Set) != Value::UNSET
+        let has_custom_setattr = is_custom(Special::SetAttr);
+        let has_custom_delattr = is_custom(Special::DelAttr);
+        let is_data_descriptor = matches!(
+            layout,
+            TypeId::PROPERTY | TypeId::MEMBER_DESCRIPTOR | TypeId::GETSET_DESCRIPTOR
+        ) || self.special(id, Special::Set) != Value::UNSET
             || self.special(id, Special::Delete) != Value::UNSET;
         let has_get_descriptor = matches!(
             layout,
             TypeId::FUNCTION
                 | TypeId::METHOD_DESCRIPTOR
                 | TypeId::PROPERTY
+                | TypeId::MEMBER_DESCRIPTOR
+                | TypeId::GETSET_DESCRIPTOR
                 | TypeId::CLASS_METHOD
                 | TypeId::STATIC_METHOD
         ) || self.special(id, Special::Get) != Value::UNSET;
@@ -1229,6 +1302,8 @@ impl TypeTable {
                 | TypeId::BUILT_IN_FUNCTION
                 | TypeId::METHOD_DESCRIPTOR
                 | TypeId::BOUND_METHOD
+                | TypeId::BUILT_IN_METHOD
+                | TypeId::METHOD_WRAPPER
                 | TypeId::STATIC_METHOD
         ) || self.special(id, Special::Call) != Value::UNSET;
         let hashable = self.special(id, Special::Hash) != Value::NONE;
@@ -1306,7 +1381,12 @@ impl Vm {
     #[cold]
     #[inline(never)]
     fn alloc_type_value(&self, id: TypeId, slot: &Cell<Value>) -> Value {
-        let value = self.heap.alloc(Type { id });
+        let value = if id == TypeId::BUILT_IN_METHOD {
+            // Programs see one type for functions with and without an object.
+            self.type_value(TypeId::BUILT_IN_FUNCTION)
+        } else {
+            self.heap.alloc(Type { id })
+        };
         slot.set(value);
         value
     }
@@ -1439,21 +1519,7 @@ impl Vm {
             }
         }
         for property in spec.properties {
-            let getter = NativeFunction {
-                function: &property.get,
-                kind: NativeKind::Method(id),
-            };
-            let getter = self.heap.alloc(getter);
-            let setter = property.set.as_ref().map_or(Value::UNSET, |function| {
-                let kind = NativeKind::Method(id);
-                self.heap.alloc(NativeFunction { function, kind })
-            });
-            let value = self.heap.alloc(Property {
-                getter,
-                setter,
-                deleter: Value::UNSET,
-                doc: Value::UNSET,
-            });
+            let value = self.computed(id, property);
             let name = self.intern(property.name);
             attributes.set(name, value)?;
         }
@@ -1467,16 +1533,36 @@ impl Vm {
         Ok(())
     }
 
+    /// Creates the descriptor of an attribute that Rust code computes.
+    pub fn computed(&self, class: TypeId, spec: &'static PropertySpec) -> Value {
+        let id = if spec.is_member {
+            TypeId::MEMBER_DESCRIPTOR
+        } else {
+            TypeId::GETSET_DESCRIPTOR
+        };
+        let member = Member::Computed(spec);
+        self.heap
+            .alloc_with_type(MemberDescriptor { class, member }, id)
+    }
+
+    /// Creates the descriptor of a name in the `__slots__` of a class. The value is an
+    /// attribute with a name of its own, because each class has its own slot for a name.
+    pub fn slot(&mut self, class: TypeId, name: Symbol) -> Value {
+        let text = self.symbol_name(name);
+        let place = format!("{}{} {text}", proxy::HIDDEN, class.0);
+        let place = self.intern(&place);
+        let member = Member::Slot { name, place };
+        self.heap.alloc(MemberDescriptor { class, member })
+    }
+
     /// Creates a class.
     ///
     /// `class.mro` is the order in which Python searches the bases, without the new class.
     /// This does not check it. `class.rs` computes it for a `class` statement.
     pub fn add_class(&mut self, class: NewClass) -> Result<TypeId, Raised> {
-        let id = TypeId::from_index(self.types.types.len())?;
-        let mut layouts = class.mro.iter().map(|&base| self.types.get(base).layout);
-        let layout = layouts
-            .find(|&layout| layout != TypeId::OBJECT)
-            .unwrap_or(TypeId::OBJECT);
+        let id = self.types.next_id()?;
+        let base = self.best_base(&class.bases)?;
+        let TypeObject { layout, solid, .. } = *self.types.get(base);
         let value = self.alloc_as(Type { id }, class.metaclass);
         for &base in &class.bases {
             if let Some(base) = self.types.get_mut(base) {
@@ -1493,6 +1579,8 @@ impl Vm {
         );
         self.types.types.push(TypeObject {
             attributes: class.attributes,
+            base,
+            solid,
             root_shape: Some(self.shapes.add_root()),
             filled: true,
             ..object
@@ -1579,6 +1667,18 @@ impl Vm {
             // `object.__new__` cannot create an object with the parts of this type.
             value = Value::UNSET;
         }
+        if special == Special::New
+            && !is_built_in(id)
+            && self.special_of(self.types.get(id).base, Special::New) != value
+            && self.is_built_in_new(value)
+        {
+            // `__new__ = object.__new__` in a class changes nothing: `CPython` keeps the function
+            // of the base, unless that is written in Python.
+            let inherited = self.special_of(self.types.get(id).base, Special::New);
+            if self.is_built_in_new(inherited) {
+                value = inherited;
+            }
+        }
         let Some(object) = self.types.get_mut(id) else {
             return;
         };
@@ -1592,8 +1692,18 @@ impl Vm {
         let flags = self.types.compute_flags(id);
         if let Some(object) = self.types.get_mut(id) {
             object.flags = flags;
-            object.has_default_new = flags.has_default_new();
         }
+    }
+
+    fn is_built_in_new(&self, value: Value) -> bool {
+        self.heap
+            .get::<NativeFunction>(value)
+            .is_some_and(|new| match new.kind {
+                NativeKind::StaticMethod(id) => built_in_spec(id)
+                    .and_then(|spec| spec.new.as_ref())
+                    .is_some_and(|own| std::ptr::eq(own, new.function)),
+                _ => false,
+            })
     }
 
     /// Updates the tables of a class and of its subclasses.
@@ -1646,17 +1756,19 @@ fn built_in_flags(spec: &TypeSpec, overridden: u128, has_special: u128) -> TypeF
     let id = spec.id;
     let has_default_new = id == TypeId::OBJECT;
     let has_default_init = (overridden & special_bit(Special::Init)) == 0;
-    let has_custom_getattribute = (overridden & special_bit(Special::GetAttribute)) != 0;
     let has_getattr = (has_special & special_bit(Special::GetAttr)) != 0;
-    let has_custom_setattr = (overridden & special_bit(Special::SetAttr)) != 0;
-    let has_custom_delattr = (overridden & special_bit(Special::DelAttr)) != 0;
-    let is_data_descriptor = id == TypeId::PROPERTY
-        || (has_special & (special_bit(Special::Set) | special_bit(Special::Delete))) != 0;
+    let is_data_descriptor =
+        matches!(
+            id,
+            TypeId::PROPERTY | TypeId::MEMBER_DESCRIPTOR | TypeId::GETSET_DESCRIPTOR
+        ) || (has_special & (special_bit(Special::Set) | special_bit(Special::Delete))) != 0;
     let has_get_descriptor = matches!(
         id,
         TypeId::FUNCTION
             | TypeId::METHOD_DESCRIPTOR
             | TypeId::PROPERTY
+            | TypeId::MEMBER_DESCRIPTOR
+            | TypeId::GETSET_DESCRIPTOR
             | TypeId::CLASS_METHOD
             | TypeId::STATIC_METHOD
     ) || (has_special & special_bit(Special::Get)) != 0;
@@ -1666,15 +1778,14 @@ fn built_in_flags(spec: &TypeSpec, overridden: u128, has_special: u128) -> TypeF
             | TypeId::BUILT_IN_FUNCTION
             | TypeId::METHOD_DESCRIPTOR
             | TypeId::BOUND_METHOD
+            | TypeId::BUILT_IN_METHOD
+            | TypeId::METHOD_WRAPPER
             | TypeId::STATIC_METHOD
     ) || (has_special & special_bit(Special::Call)) != 0;
     TypeFlags::EMPTY
         .with(TypeFlags::HAS_DEFAULT_NEW, has_default_new)
         .with(TypeFlags::HAS_DEFAULT_INIT, has_default_init)
-        .with(TypeFlags::HAS_CUSTOM_GETATTRIBUTE, has_custom_getattribute)
         .with(TypeFlags::HAS_GETATTR, has_getattr)
-        .with(TypeFlags::HAS_CUSTOM_SETATTR, has_custom_setattr)
-        .with(TypeFlags::HAS_CUSTOM_DELATTR, has_custom_delattr)
         .with(TypeFlags::IS_DATA_DESCRIPTOR, is_data_descriptor)
         .with(TypeFlags::HAS_GET_DESCRIPTOR, has_get_descriptor)
         .with(TypeFlags::HAS_CALL, has_call)
@@ -1765,11 +1876,15 @@ static BUILT_IN_TYPES: &[&TypeSpec] = &[
     &function::CELL,
     &function::BOUND_METHOD,
     &function::METHOD_DESCRIPTOR,
-    &class::PROPERTY,
-    &class::CLASS_METHOD,
-    &class::STATIC_METHOD,
-    &class::SUPER,
-    &class::MAPPING_PROXY,
+    &descriptor::PROPERTY,
+    &descriptor::CLASS_METHOD,
+    &descriptor::STATIC_METHOD,
+    &super_type::SUPER,
+    &proxy::MAPPING_PROXY,
+    &function::MEMBER_DESCRIPTOR,
+    &function::GETSET_DESCRIPTOR,
+    &function::BUILT_IN_METHOD,
+    &function::METHOD_WRAPPER,
 ];
 
 const _: () = assert!(BUILT_IN_TYPES.len() == TypeId::BUILT_IN_COUNT);

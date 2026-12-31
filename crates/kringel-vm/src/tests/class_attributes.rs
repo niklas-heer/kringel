@@ -19,7 +19,8 @@ values = [
     iter([]), reversed([]), iter(()), iter(range(1)), iter(range(1 << 70)), iter(b""),
     iter({}), iter({}.values()), iter({}.items()), reversed({}), reversed({}.values()),
     reversed({}.items()), iter(set()), iter(C()), iter(len, 0), types.CellType(),
-    C().__getitem__, str.join, C.__dict__,
+    C().__getitem__, str.join, C.__dict__, range.start, type.__dict__["__name__"],
+    [].__len__,
 ]
 for value in values:
     found[type(value).__name__] = type(value)

@@ -29,21 +29,9 @@ pub static TYPE: TypeSpec = TypeSpec {
         ),
     ],
     properties: &[
-        PropertySpec::new(
-            "start",
-            |vm, args| part(vm, args, |slice| slice.start),
-            Some(read_only),
-        ),
-        PropertySpec::new(
-            "stop",
-            |vm, args| part(vm, args, |slice| slice.stop),
-            Some(read_only),
-        ),
-        PropertySpec::new(
-            "step",
-            |vm, args| part(vm, args, |slice| slice.step),
-            Some(read_only),
-        ),
+        PropertySpec::member("start", |vm, args| part(vm, args, |slice| slice.start)),
+        PropertySpec::member("stop", |vm, args| part(vm, args, |slice| slice.stop)),
+        PropertySpec::member("step", |vm, args| part(vm, args, |slice| slice.step)),
     ],
     new: Some(NativeSpec::new(
         "__new__",
@@ -66,11 +54,6 @@ pub static TYPE: TypeSpec = TypeSpec {
 #[allow(clippy::similar_names, reason = "these are the names in Python")]
 pub fn new(vm: &Vm, start: Value, stop: Value, step: Value) -> Value {
     vm.heap.alloc(Slice { start, stop, step })
-}
-
-/// Without a setter, the message would be another one than in `CPython`.
-pub fn read_only(_: &mut Vm, _: Args) -> Result<Value, Raised> {
-    Err(Raised::attribute_error("readonly attribute"))
 }
 
 fn part(vm: &Vm, args: Args, read: fn(&Slice) -> Value) -> Result<Value, Raised> {

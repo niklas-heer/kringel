@@ -45,7 +45,6 @@ use crate::heap::{Heap, HeapType, Interrupt, NativeFunction, NativeKind, TypeId}
 use crate::interpreter::Interpreter;
 use crate::native::{Keywords, NativeSpec};
 use crate::table::{Search, Table};
-use crate::types::attribute::Binding;
 use crate::types::shape::{Shapes, Symbol};
 use crate::types::{Special, TypeObject, TypeTable};
 use crate::value::{MaybeValue, Value};
@@ -237,7 +236,7 @@ impl Vm {
         if entry == Value::UNSET {
             return Ok(MaybeValue::NONE);
         }
-        self.call_special_entry(owner, value, method, entry, arguments)
+        self.call_special_entry(owner, value, entry, arguments)
             .map(MaybeValue::some)
     }
 
@@ -247,21 +246,13 @@ impl Vm {
         &mut self,
         owner: TypeId,
         value: Value,
-        method: Special,
         entry: Value,
         arguments: &[Value],
     ) -> Result<Value, Raised> {
         if self.takes_object(entry) {
             return self.call_special_method(entry, value, arguments);
         }
-        let bound = self.bind(
-            entry,
-            Binding {
-                name: method.symbol(),
-                object: value,
-                owner,
-            },
-        )?;
+        let bound = self.bind(entry, value, owner)?;
         self.call_values(bound, None, arguments, Keywords::None)
     }
 

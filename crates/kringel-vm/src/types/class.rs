@@ -1,4 +1,4 @@
-//! `object`, `type`, creating instances, and the types that only classes use.
+//! `object`, `type` and creating instances. `build.rs` creates classes.
 
 #![allow(
     clippy::arithmetic_side_effects,
@@ -6,17 +6,14 @@
 )]
 
 use crate::error::Raised;
-use crate::heap::{
-    CellObject, ClassMethod, Dict, Instance, NativeFunction, NativeKind, StaticMethod, Type, TypeId,
-};
+use crate::heap::{Instance, NativeFunction, NativeKind, StaticMethod, Type, TypeId};
 use crate::native::{Args, Keywords, NativeSpec, Parameters};
 use crate::protocol::identity_hash;
-use crate::types::attribute::Binding;
 use crate::types::{
-    Comparison, NameTable, NewClass, PropertySpec, Special, TypeSpec, built_in_spec, dict,
-    is_built_in, methods,
+    PropertySpec, Special, TypeSpec, attribute, build, built_in_spec, descriptor, dict,
+    is_built_in, list, methods, proxy,
 };
-use crate::value::{MaybeBool, Value};
+use crate::value::Value;
 use crate::vm::Vm;
 
 const ONE: Parameters = Parameters::positional(&["self", "other"]);
@@ -36,7 +33,7 @@ pub static OBJECT: TypeSpec = TypeSpec {
         ),
         &NativeSpec::new("__repr__", Parameters::SELF, |vm, args| {
             let object = args.receiver(vm);
-            default_repr(vm, object)
+            repr_object(vm, object)
         }),
         &NativeSpec::new("__str__", Parameters::SELF, |vm, args| {
             let object = args.receiver(vm);
@@ -63,15 +60,35 @@ pub static OBJECT: TypeSpec = TypeSpec {
             })
         }),
         &NativeSpec::new("__ne__", ONE, not_equal),
+        &NativeSpec::new("__lt__", ONE, no_order),
+        &NativeSpec::new("__le__", ONE, no_order),
+        &NativeSpec::new("__gt__", ONE, no_order),
+        &NativeSpec::new("__ge__", ONE, no_order),
+        &attribute::GET_ATTRIBUTE_OF_OBJECT,
+        &attribute::SET_ATTRIBUTE_OF_OBJECT,
+        &attribute::DELETE_ATTRIBUTE_OF_OBJECT,
     ],
+    class_methods: &[NativeSpec::new(
+        "__init_subclass__",
+        Parameters::positional(&["cls"]),
+        |_vm, _args| Ok(Value::NONE),
+    )],
     properties: &[PropertySpec::new(
         "__class__",
         |vm, args| Ok(vm.type_value(vm.type_of(args.receiver(vm)))),
-        Some(|_vm, _args| Err(Raised::not_supported("changing '__class__'"))),
+        Some(|vm, args| {
+            let given = args.required(vm, 1);
+            if vm.heap.get::<Type>(given).is_none() {
+                let given = vm.type_name(given);
+                return Err(Raised::type_error(format!(
+                    "__class__ must be set to a class, not '{given}' object"
+                )));
+            }
+            Err(Raised::not_supported("changing '__class__'"))
+        }),
     )],
     can_be_base: true,
-    missing: "__delattr__ __dir__ __doc__ __ge__ __getattribute__ __getstate__ __gt__ \
-              __init_subclass__ __le__ __lt__ __reduce__ __reduce_ex__ __setattr__ __sizeof__ \
+    missing: "__dir__ __doc__ __getstate__ __reduce__ __reduce_ex__ __sizeof__ \
               __subclasshook__",
     ..TypeSpec::built_in(TypeId::OBJECT)
 };
@@ -80,10 +97,46 @@ pub static TYPE: TypeSpec = TypeSpec {
     new: Some(NativeSpec::new(
         "__new__",
         Parameters::positional(&["cls"]).rest().extra_keywords(),
-        new_type,
+        build::new_type,
     )),
+    class_methods: &[NativeSpec::new(
+        "__prepare__",
+        Parameters::positional(&["cls"]).rest().extra_keywords(),
+        |vm, _args| Ok(dict::new(vm)),
+    )],
     methods: &[
         &methods::REPR,
+        &attribute::GET_ATTRIBUTE,
+        &attribute::SET_ATTRIBUTE,
+        &attribute::DELETE_ATTRIBUTE,
+        &NativeSpec::new(
+            "__init__",
+            Parameters::SELF.rest().extra_keywords(),
+            |vm, args| {
+                let count = args.rest_len();
+                if count != 1 && count != 3 {
+                    return Err(Raised::type_error("type.__init__() takes 1 or 3 arguments"));
+                }
+                if count == 1 && has_keywords(vm, args) {
+                    return Err(Raised::type_error(
+                        "type.__init__() takes no keyword arguments",
+                    ));
+                }
+                Ok(Value::NONE)
+            },
+        ),
+        &NativeSpec::new("mro", Parameters::SELF, |vm, args| {
+            let class = vm.object::<Type>(args.receiver(vm))?.id;
+            let order = vm.type_object(class).mro.iter();
+            let order = order.map(|&id| vm.type_value(id)).collect();
+            Ok(list::new(vm, order))
+        }),
+        &NativeSpec::new("__subclasses__", Parameters::SELF, |vm, args| {
+            let class = vm.object::<Type>(args.receiver(vm))?.id;
+            let classes = vm.type_object(class).subclasses.iter();
+            let classes = classes.map(|&id| vm.type_value(id)).collect();
+            Ok(list::new(vm, classes))
+        }),
         &NativeSpec::new(
             "__call__",
             Parameters::SELF.rest().extra_keywords(),
@@ -127,7 +180,17 @@ pub static TYPE: TypeSpec = TypeSpec {
                 let bases = &vm.type_object(class).bases;
                 class_tuple(vm, bases)
             },
-            Some(|_vm, _args| Err(Raised::not_supported("changing '__bases__'"))),
+            Some(|vm, args| {
+                let given = args.required(vm, 1);
+                if vm.tuple(given).is_none() {
+                    let class = vm.object::<Type>(args.receiver(vm))?.id;
+                    let (class, given) = (&vm.type_object(class).name, vm.type_name(given));
+                    return Err(Raised::type_error(format!(
+                        "can only assign tuple to {class}.__bases__, not {given}"
+                    )));
+                }
+                Err(Raised::not_supported("changing '__bases__'"))
+            }),
         ),
         PropertySpec::new(
             "__mro__",
@@ -137,69 +200,90 @@ pub static TYPE: TypeSpec = TypeSpec {
             },
             None,
         ),
+        PropertySpec::member("__base__", |vm, args| {
+            let class = vm.object::<Type>(args.receiver(vm))?.id;
+            Ok(match vm.type_object(class).base {
+                TypeId::UNSET => Value::NONE,
+                base => vm.type_value(base),
+            })
+        }),
+        PropertySpec::new("__dict__", proxy::view, None),
+        PropertySpec::new(
+            "__module__",
+            read_module,
+            Some(|vm, args| write_entry(vm, args, "__module__")),
+        ),
+        PropertySpec::new(
+            "__doc__",
+            read_doc,
+            Some(|vm, args| write_entry(vm, args, "__doc__")),
+        ),
+        PropertySpec::new(
+            "__annotations__",
+            read_annotations,
+            Some(|vm, args| write_entry(vm, args, "__annotations__")),
+        ),
     ],
     can_be_base: true,
-    missing: "__annotations__ __base__ __basicsize__ __dict__ __dictoffset__ __flags__ \
-              __instancecheck__ __itemsize__ __module__ __or__ __prepare__ __ror__ \
-              __subclasscheck__ __subclasses__ __text_signature__ __type_params__ \
-              __weakrefoffset__ mro",
+    missing: "__basicsize__ __dictoffset__ __flags__ __instancecheck__ \
+              __itemsize__ __or__ __ror__ __subclasscheck__ __text_signature__ __type_params__ \
+              __weakrefoffset__",
     ..TypeSpec::built_in(TypeId::TYPE)
 };
 
-pub static PROPERTY: TypeSpec = TypeSpec {
-    new: Some(NEW_LATER),
-    missing: "__delete__ __get__ __isabstractmethod__ __set__ __set_name__ deleter fdel fget \
-              fset getter setter",
-    ..TypeSpec::built_in(TypeId::PROPERTY)
-};
+/// Changes an attribute that has a function only for reading.
+fn write_entry(vm: &mut Vm, args: Args, name: &str) -> Result<Value, Raised> {
+    let class = vm.object::<Type>(args.receiver(vm))?.id;
+    let name = vm.intern(name);
+    vm.set_class_attribute(class, name, args.required(vm, 1))?;
+    Ok(Value::NONE)
+}
 
-pub static CLASS_METHOD: TypeSpec = TypeSpec {
-    new: Some(NativeSpec::new(
-        "__new__",
-        Parameters::positional(&["cls", "function"]),
-        |vm, args| {
-            let class = args.class(vm, TypeId::CLASS_METHOD)?;
-            let function = args.required(vm, 1);
-            Ok(vm.alloc_as(ClassMethod { function }, class))
-        },
-    )),
-    missing: "__dict__ __func__ __get__ __isabstractmethod__ __wrapped__",
-    ..TypeSpec::built_in(TypeId::CLASS_METHOD)
-};
+/// Returns an attribute that the class itself has, and not only a base.
+fn own_entry(vm: &mut Vm, class: TypeId, name: &str) -> Option<Value> {
+    let name = vm.intern(name);
+    vm.type_object(class).attributes.get(name)
+}
 
-pub static STATIC_METHOD: TypeSpec = TypeSpec {
-    new: Some(NativeSpec::new(
-        "__new__",
-        Parameters::positional(&["cls", "function"]),
-        |vm, args| {
-            let class = args.class(vm, TypeId::STATIC_METHOD)?;
-            let function = args.required(vm, 1);
-            Ok(vm.alloc_as(StaticMethod { function }, class))
-        },
-    )),
-    missing: "__call__ __dict__ __func__ __get__ __isabstractmethod__ __wrapped__",
-    ..TypeSpec::built_in(TypeId::STATIC_METHOD)
-};
+fn read_module(vm: &mut Vm, args: Args) -> Result<Value, Raised> {
+    let class = vm.object::<Type>(args.receiver(vm))?.id;
+    if is_built_in(class) {
+        return vm.heap.alloc_str("builtins");
+    }
+    own_entry(vm, class, "__module__").ok_or_else(|| Raised::attribute_error("__module__"))
+}
 
-pub static SUPER: TypeSpec = TypeSpec {
-    new: Some(NEW_LATER),
-    missing: "__get__ __self__ __self_class__ __thisclass__",
-    ..TypeSpec::built_in(TypeId::SUPER)
-};
+fn read_doc(vm: &mut Vm, args: Args) -> Result<Value, Raised> {
+    let class = vm.object::<Type>(args.receiver(vm))?.id;
+    if is_built_in(class) {
+        let class = &vm.type_object(class).name;
+        return Err(Raised::not_supported(&format!(
+            "the attribute '__doc__' of '{class}'"
+        )));
+    }
+    let Some(doc) = own_entry(vm, class, "__doc__") else {
+        return Ok(Value::NONE);
+    };
+    vm.bind(doc, Value::UNSET, class)
+}
 
-pub static MAPPING_PROXY: TypeSpec = TypeSpec {
-    methods: &[
-        &methods::LEN,
-        &methods::ITER,
-        &methods::CONTAINS,
-        &methods::GET_ITEM,
-        &methods::REPR,
-        &methods::EQ,
-        &methods::NE,
-    ],
-    missing: "__class_getitem__ __ior__ __or__ __reversed__ __ror__ copy get items keys values",
-    ..TypeSpec::built_in(TypeId::MAPPING_PROXY)
-};
+/// A class without annotations gets a dictionary for them when a program asks.
+fn read_annotations(vm: &mut Vm, args: Args) -> Result<Value, Raised> {
+    let class = vm.object::<Type>(args.receiver(vm))?.id;
+    if is_built_in(class) {
+        let class = &vm.type_object(class).name;
+        return Err(Raised::attribute_error(format!(
+            "type object '{class}' has no attribute '__annotations__'"
+        )));
+    }
+    if let Some(known) = own_entry(vm, class, "__annotations__") {
+        return vm.bind(known, Value::UNSET, class);
+    }
+    let new = dict::new(vm);
+    let name = vm.intern("__annotations__");
+    vm.set_class_attribute(class, name, new)?;
+    Ok(new)
+}
 
 /// Returns a class and its new name.
 fn new_name(vm: &Vm, args: Args, attribute: &str) -> Result<(TypeId, String), Raised> {
@@ -262,7 +346,7 @@ impl Vm {
     ) -> Result<(Value, bool), Raised> {
         let class = self.type_object(id);
         let has_default_init = class.flags.has_default_init();
-        if class.has_default_new {
+        if class.flags.has_default_new() {
             if has_default_init && (count > 0 || !keywords.is_empty(self)) {
                 return Err(self.no_arguments(id));
             }
@@ -270,7 +354,8 @@ impl Vm {
         }
         // Built-in constructors with `object.__init__` (such as `range`, `int`, `str`)
         // run directly from `TypeSpec::new` without filling their attribute tables.
-        if is_built_in(id) && has_default_init {
+        // `type.__init__` only checks the arguments, and `type.__new__` has done that.
+        if is_built_in(id) && (has_default_init || id == TypeId::TYPE) {
             let Some(new) = built_in_spec(id).and_then(|spec| spec.new.as_ref()) else {
                 let name = &self.type_object(id).name;
                 return Err(Raised::type_error(format!(
@@ -303,8 +388,10 @@ impl Vm {
             let object = self.call_with(new, position, count + 1, keywords)?;
             return Ok((object, false));
         }
+        let new = self.constructor(id, new)?;
         // `__init__` needs the arguments too, and a call can change its registers.
-        let object = self.with_registers(count + 1, &[class], |vm, copy| {
+        let object = self.with_registers(count + 2, &[new, class], |vm, copy| {
+            let copy = copy + 1;
             for index in 1..=count {
                 let value = vm.interpreter.register(position + index);
                 vm.interpreter.set_register(copy + index, value);
@@ -317,6 +404,16 @@ impl Vm {
             .flags
             .has_default_init();
         Ok((object, has_init && self.is_instance(object, id)))
+    }
+
+    /// Returns the function to create an object, from the entry `__new__` of a class. It is
+    /// called with the class as its first argument.
+    pub fn constructor(&mut self, id: TypeId, new: Value) -> Result<Value, Raised> {
+        if self.type_of(new) == TypeId::STATIC_METHOD {
+            // This is the usual way, because every function in a class becomes one.
+            return Ok(self.object::<StaticMethod>(new)?.function);
+        }
+        self.bind(new, Value::UNSET, id)
     }
 
     /// Calls `__init__` with the `count` arguments after the register at `position`.
@@ -334,12 +431,7 @@ impl Vm {
                 vm.interpreter.set_register(position, object);
                 vm.call_with(init, position, count + 1, keywords)?
             } else {
-                let binding = Binding {
-                    name: Special::Init.symbol(),
-                    object,
-                    owner: vm.type_of(object),
-                };
-                let init = vm.bind(init, binding)?;
+                let init = vm.bind(init, object, vm.type_of(object))?;
                 vm.interpreter.set_register(own + 1, init);
                 vm.call_with(init, position + 1, count, keywords)?
             };
@@ -365,256 +457,18 @@ impl Vm {
     }
 }
 
-/// Creating classes.
-impl Vm {
-    /// Runs a class statement: `body` fills a new namespace, and the class gets its
-    /// contents. `keywords` is a dictionary or unset. All values must be in registers.
-    pub fn build_class(
-        &mut self,
-        body: Value,
-        name: Value,
-        bases: Value,
-        keywords: Value,
-    ) -> Result<Value, Raised> {
-        if keywords != Value::UNSET && !Keywords::Dict(keywords).is_empty(self) {
-            return Err(Raised::not_supported("keywords in a class statement"));
-        }
-        let mut base_ids = Vec::new();
-        for &base in self.tuple(bases).unwrap_or_default() {
-            if self.type_of(base) != TypeId::TYPE {
-                let name = self.type_name(base);
-                return Err(Raised::not_supported(&format!(
-                    "a base of the type '{name}'"
-                )));
-            }
-            base_ids.push(self.object::<Type>(base)?.id);
-        }
-        if base_ids.is_empty() {
-            base_ids.push(TypeId::OBJECT);
-        }
-        let namespace = dict::new(self);
-        self.with_roots(&[namespace], |vm| {
-            vm.call_values(body, None, &[namespace], Keywords::None)?;
-            // From here on, only a `__hash__` of a key could run Python code, and all keys
-            // are strings.
-            vm.without_collection(|vm| vm.class_from(name, &base_ids, namespace))
-        })
-    }
-
-    /// Creates a class with the contents of a namespace.
-    fn class_from(
-        &mut self,
-        name: Value,
-        bases: &[TypeId],
-        namespace: Value,
-    ) -> Result<Value, Raised> {
-        self.check_bases(bases)?;
-        let mut attributes = NameTable::new();
-        let mut qualified_name = None;
-        let mut cell = None;
-        let mut index = 0;
-        while let Some(entry) = dict::next_entry::<Dict>(self, namespace, index)? {
-            index = entry.next;
-            let Some(text) = self.heap.str(entry.key) else {
-                continue;
-            };
-            let text = text.as_str().to_owned();
-            let symbol = self.intern(&text);
-            self.check_class_attribute(symbol)?;
-            let value = match text.as_str() {
-                "__qualname__" => {
-                    qualified_name = Some(self.checked_name(entry.item)?);
-                    continue;
-                }
-                "__classcell__" => {
-                    cell = Some(self.checked_cell(entry.item)?);
-                    continue;
-                }
-                "__new__" => self.wrap_function(entry.item, false),
-                "__init_subclass__" | "__class_getitem__" => self.wrap_function(entry.item, true),
-                _ => entry.item,
-            };
-            if self.has_special(value, Special::SetName) {
-                return Err(Raised::not_supported("'__set_name__'"));
-            }
-            attributes.set(symbol, value)?;
-        }
-        let doc = self.intern("__doc__");
-        if attributes.get(doc).is_none() {
-            attributes.set(doc, Value::NONE)?;
-        }
-        let mro = self.resolution_order(bases)?;
-        if mro
-            .iter()
-            .any(|&class| self.has_special_of(class, Special::InitSubclass))
-        {
-            return Err(Raised::not_supported("'__init_subclass__' of a base"));
-        }
-        // Equal objects need equal hashes, so a class must define both.
-        let hash = Special::Hash.symbol();
-        if attributes.get(Special::Eq.symbol()).is_some() && attributes.get(hash).is_none() {
-            attributes.set(hash, Value::NONE)?;
-        }
-        let name = self.heap.str(name).map_or("", |name| name.as_str());
-        let id = self.add_class(NewClass {
-            name: name.to_owned(),
-            bases: bases.to_vec(),
-            mro,
-            metaclass: TypeId::TYPE,
-            attributes,
-        })?;
-        self.types.set_qualified_name(id, qualified_name);
-        let class = self.type_value(id);
-        if let Some(cell) = cell {
-            self.object_mut::<CellObject>(cell)?.value = class;
-        }
-        Ok(class)
-    }
-
-    fn checked_name(&self, name: Value) -> Result<String, Raised> {
-        let Some(text) = self.heap.str(name) else {
-            let given = self.type_name(name);
-            return Err(Raised::type_error(format!(
-                "type __qualname__ must be a str, not {given}"
-            )));
-        };
-        Ok(text.as_str().to_owned())
-    }
-
-    fn checked_cell(&mut self, cell: Value) -> Result<Value, Raised> {
-        if self.heap.get::<CellObject>(cell).is_some() {
-            return Ok(cell);
-        }
-        let class = repr_type(self, self.type_value(self.type_of(cell)))?;
-        let class = self.heap.str(class).map_or("", |class| class.as_str());
-        Err(Raised::type_error(format!(
-            "__classcell__ must be a nonlocal cell, not {class}"
-        )))
-    }
-
-    /// A few methods work without an instance, even if the program does not say so.
-    fn wrap_function(&self, value: Value, is_class_method: bool) -> Value {
-        if self.type_of(value) != TypeId::FUNCTION {
-            return value;
-        }
-        let function = value;
-        if is_class_method {
-            self.heap.alloc(ClassMethod { function })
-        } else {
-            self.heap.alloc(StaticMethod { function })
-        }
-    }
-
-    /// Checks whether instances can have the parts of all these types.
-    fn check_bases(&self, bases: &[TypeId]) -> Result<(), Raised> {
-        let mut layout = TypeId::OBJECT;
-        for &base in bases {
-            let class = self.type_object(base);
-            let name = &class.name;
-            if !class.can_be_base {
-                return Err(if is_later_base(base) {
-                    Raised::not_supported(&format!("'{name}' as a base"))
-                } else {
-                    Raised::type_error(format!("type '{name}' is not an acceptable base type"))
-                });
-            }
-            if class.layout == TypeId::TYPE {
-                return Err(Raised::not_supported("a metaclass"));
-            }
-            if class.layout != TypeId::OBJECT {
-                if layout != TypeId::OBJECT && layout != class.layout {
-                    return Err(Raised::type_error(
-                        "multiple bases have instance lay-out conflict",
-                    ));
-                }
-                layout = class.layout;
-            }
-        }
-        Ok(())
-    }
-
-    /// Computes the order in which attributes are searched, without the class itself. This
-    /// is the C3 algorithm: every class comes before its bases, and the order of the bases
-    /// stays in each class.
-    fn resolution_order(&self, bases: &[TypeId]) -> Result<Vec<TypeId>, Raised> {
-        let duplicate = bases.iter().enumerate().find(|&(index, base)| {
-            let later = bases.iter().skip(index.saturating_add(1));
-            later.into_iter().any(|other| other == base)
-        });
-        if let Some((_, &base)) = duplicate {
-            let name = &self.type_object(base).name;
-            return Err(Raised::type_error(format!("duplicate base class {name}")));
-        }
-        let mut lists: Vec<&[TypeId]> = bases
-            .iter()
-            .map(|&base| self.type_object(base).mro.as_ref())
-            .collect();
-        if let &[only] = lists.as_slice() {
-            return Ok(only.to_vec());
-        }
-        lists.push(bases);
-        let mut order = Vec::new();
-        loop {
-            lists.retain(|list| !list.is_empty());
-            if lists.is_empty() {
-                return Ok(order);
-            }
-            let is_free = |class: &TypeId| {
-                let mut rest = lists.iter().filter_map(|list| list.get(1..));
-                !rest.any(|rest| rest.contains(class))
-            };
-            let mut heads = lists.iter().filter_map(|list| list.first());
-            let Some(&next) = heads.find(|class| is_free(class)) else {
-                return Err(self.no_order(&lists));
-            };
-            for list in &mut lists {
-                if let Some((first, rest)) = list.split_first()
-                    && *first == next
-                {
-                    *list = rest;
-                }
-            }
-            order.push(next);
-        }
-    }
-
-    #[cold]
-    fn no_order(&self, lists: &[&[TypeId]]) -> Raised {
-        let mut classes: Vec<TypeId> = Vec::new();
-        for &class in lists.iter().filter_map(|list| list.first()) {
-            if !classes.contains(&class) {
-                classes.push(class);
-            }
-        }
-        let names = classes.iter().map(|&id| self.type_object(id).name.as_ref());
-        let names = names.collect::<Vec<_>>().join(", ");
-        Raised::type_error(format!(
-            "Cannot create a consistent method resolution\norder (MRO) for bases {names}"
-        ))
-    }
-}
-
-/// Whether `CPython` accepts this type as a base, but the engine does not yet.
-const fn is_later_base(id: TypeId) -> bool {
-    matches!(
-        id,
-        TypeId::PROPERTY
-            | TypeId::CLASS_METHOD
-            | TypeId::STATIC_METHOD
-            | TypeId::SUPER
-            | TypeId::ENUMERATE
-            | TypeId::ZIP
-            | TypeId::MAP
-            | TypeId::FILTER
-            | TypeId::REVERSED
-    )
+fn has_keywords(vm: &Vm, args: Args) -> bool {
+    let keywords = args.extra_keywords(vm);
+    keywords.is_some_and(|keywords| !Keywords::Dict(keywords).is_empty(vm))
 }
 
 fn has_more_arguments(vm: &Vm, args: Args) -> bool {
-    let keywords = args
-        .extra_keywords(vm)
-        .map_or(Keywords::None, Keywords::Dict);
-    args.rest_len() > 0 || !keywords.is_empty(vm)
+    args.rest_len() > 0 || has_keywords(vm, args)
+}
+
+/// `object` has no order.
+const fn no_order(_vm: &mut Vm, _args: Args) -> Result<Value, Raised> {
+    Ok(Value::NOT_IMPLEMENTED)
 }
 
 /// `object.__new__(cls)`
@@ -622,7 +476,7 @@ fn new_object(vm: &mut Vm, args: Args) -> Result<Value, Raised> {
     let id = args.class(vm, TypeId::OBJECT)?;
     let class = vm.type_object(id);
     if has_more_arguments(vm, args) {
-        if !class.has_default_new {
+        if !class.flags.has_default_new() {
             return Err(Raised::type_error(
                 "object.__new__() takes exactly one argument (the type to instantiate)",
             ));
@@ -650,7 +504,7 @@ fn init_object(vm: &mut Vm, args: Args) -> Result<Value, Raised> {
                 "object.__init__() takes exactly one argument (the instance to initialize)",
             ));
         }
-        if class.has_default_new {
+        if class.flags.has_default_new() {
             let name = &class.name;
             return Err(Raised::type_error(format!(
                 "{name}.__init__() takes exactly one argument (the instance to initialize)"
@@ -668,23 +522,6 @@ fn not_equal(vm: &mut Vm, args: Args) -> Result<Value, Raised> {
         None | Some(Value::NOT_IMPLEMENTED) => Ok(Value::NOT_IMPLEMENTED),
         Some(answer) => vm.truth(answer).map(|is_equal| Value::bool(!is_equal)),
     }
-}
-
-/// `type(object)` returns the class of an object. With three arguments, it creates one.
-fn new_type(vm: &mut Vm, args: Args) -> Result<Value, Raised> {
-    let class = args.class(vm, TypeId::TYPE)?;
-    let count = args.rest_len();
-    if let Some(object) = args.rest(vm, 0)
-        && count == 1
-        && class == TypeId::TYPE
-        && args.extra_keywords(vm).is_none()
-    {
-        return Ok(vm.type_value(vm.type_of(object)));
-    }
-    if count == 3 {
-        return Err(Raised::not_supported("creating a class with 'type'"));
-    }
-    Err(Raised::type_error("type() takes 1 or 3 arguments"))
 }
 
 /// `type.__call__(cls, ...)`
@@ -709,8 +546,16 @@ fn full_name(vm: &Vm, id: TypeId) -> String {
     }
 }
 
-/// `repr` of an object without a rule of its own, such as `<C object at 0x7f0012345678>`.
-pub fn default_repr(vm: &Vm, value: Value) -> Result<Value, Raised> {
+/// `repr` of an object of a built-in type without a function of its own in `protocol.rs`.
+pub fn default_repr(vm: &mut Vm, value: Value) -> Result<Value, Raised> {
+    if vm.wrapped_function(value) != Value::UNSET {
+        return vm.with_stack(|vm| descriptor::repr_wrapper(vm, value));
+    }
+    repr_object(vm, value)
+}
+
+/// `object.__repr__`, such as `<C object at 0x7f0012345678>`.
+fn repr_object(vm: &Vm, value: Value) -> Result<Value, Raised> {
     let name = full_name(vm, vm.type_of(value));
     let address = address(value);
     vm.heap
@@ -741,37 +586,4 @@ pub fn repr_type(vm: &Vm, value: Value) -> Result<Value, Raised> {
     let id = vm.object::<Type>(value)?.id;
     vm.heap
         .alloc_str(&format!("<class '{}'>", full_name(vm, id)))
-}
-
-pub fn repr_super(_vm: &mut Vm, _value: Value) -> Result<Value, Raised> {
-    Err(Raised::not_supported("the repr of 'super'"))
-}
-
-pub fn proxy_len(_vm: &mut Vm, _proxy: Value) -> Result<usize, Raised> {
-    Err(Raised::not_supported("the length of a 'mappingproxy'"))
-}
-
-pub fn proxy_iter(_vm: &mut Vm, _proxy: Value) -> Result<Value, Raised> {
-    Err(Raised::not_supported("iterating over a 'mappingproxy'"))
-}
-
-pub fn proxy_contains(_vm: &mut Vm, _proxy: Value, _key: Value) -> Result<bool, Raised> {
-    Err(Raised::not_supported("searching in a 'mappingproxy'"))
-}
-
-pub fn proxy_get_item(_vm: &mut Vm, _proxy: Value, _key: Value) -> Result<Value, Raised> {
-    Err(Raised::not_supported("reading from a 'mappingproxy'"))
-}
-
-pub fn repr_proxy(_vm: &mut Vm, _proxy: Value) -> Result<Value, Raised> {
-    Err(Raised::not_supported("the repr of a 'mappingproxy'"))
-}
-
-pub fn compare_proxies(
-    _vm: &mut Vm,
-    _op: Comparison,
-    _left: Value,
-    _right: Value,
-) -> Result<MaybeBool, Raised> {
-    Err(Raised::not_supported("comparing a 'mappingproxy'"))
 }

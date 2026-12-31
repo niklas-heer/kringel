@@ -35,21 +35,9 @@ pub static TYPE: TypeSpec = TypeSpec {
         &NativeSpec::new("__reversed__", Parameters::SELF, reversed),
     ],
     properties: &[
-        PropertySpec::new(
-            "start",
-            |vm, args| part(vm, args, |range| range.start),
-            Some(slice::read_only),
-        ),
-        PropertySpec::new(
-            "stop",
-            |vm, args| part(vm, args, |range| range.stop),
-            Some(slice::read_only),
-        ),
-        PropertySpec::new(
-            "step",
-            |vm, args| part(vm, args, |range| range.step),
-            Some(slice::read_only),
-        ),
+        PropertySpec::member("start", |vm, args| part(vm, args, |range| range.start)),
+        PropertySpec::member("stop", |vm, args| part(vm, args, |range| range.stop)),
+        PropertySpec::member("step", |vm, args| part(vm, args, |range| range.step)),
     ],
     new: Some(NativeSpec::new(
         "__new__",

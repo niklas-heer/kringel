@@ -893,7 +893,7 @@ impl Vm {
             return (Value::UNSET, ptr::null());
         };
         let class = self.type_object(id);
-        if crate::types::is_built_in(id) || !class.has_default_new {
+        if crate::types::is_built_in(id) || !class.flags.has_default_new() {
             return (Value::UNSET, ptr::null());
         }
         let init = class.special(Special::Init);

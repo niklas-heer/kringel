@@ -1,0 +1,631 @@
+# A property with all three functions, through decorators.
+class C:
+    def __init__(self): self._x = 1
+    @property
+    def x(self):
+        "the doc"
+        return self._x
+    @x.setter
+    def x(self, value): self._x = value * 2
+    @x.deleter
+    def x(self):
+        print("delete")
+        self._x = 0
+c = C()
+print(c.x)
+c.x = 5
+print(c.x)
+c.x += 1
+print(c.x)
+del c.x
+print(c.x, C.x.__doc__, C.x.fget.__name__, C.x.fset.__name__, C.x.fdel.__name__)
+print(type(C.x), C.x.__get__(c), C.x.__get__(None, C) is C.x)
+# ---
+# raises: AttributeError
+# A property as a call, with keywords and a docstring.
+class C:
+    def get(self): return "got"
+    def put(self, value): print("put", value)
+    a = property(get, put, doc="text")
+    b = property(fset=put)
+    d = property()
+    e = property(None, None, None, None)
+c = C()
+print(c.a, C.a.__doc__, C.b.__doc__, C.d.fget, C.d.fset, C.d.fdel, C.e.__doc__)
+c.a = 1
+c.b = 2
+print(c.b)
+# ---
+# raises: AttributeError
+# A property without a setter, with its name.
+class C:
+    @property
+    def x(self): return 1
+C().x = 5
+# ---
+# raises: AttributeError
+class C:
+    @property
+    def x(self): return 1
+del C().x
+# ---
+# raises: AttributeError
+class C:
+    x = property()
+C().x
+# ---
+# raises: AttributeError
+# The message has the name from the class statement, not the one of the access.
+class C:
+    @property
+    def x(self): return 1
+    y = x
+print(C().y)
+C().y = 5
+# ---
+# raises: AttributeError
+# A property that comes later has no name.
+class C: pass
+C.x = property()
+C().x
+# ---
+# raises: AttributeError
+class C: pass
+C.x = property(lambda self: 1)
+C().x = 1
+# ---
+# raises: AttributeError
+class C: pass
+C.x = property(lambda self: 1)
+del C().x
+# ---
+# `getter`, `setter` and `deleter` return a new property.
+class C:
+    def one(self): return 1
+    def two(self): return 2
+    p = property(one)
+    q = p.getter(two)
+    r = p.setter(lambda self, value: print("set", value))
+    s = r.deleter(lambda self: print("del"))
+c = C()
+print(c.p, c.q, c.r, c.s, C.p is C.q, C.r.fget is C.p.fget, C.p.fset)
+c.r = 1
+c.s = 2
+del c.s
+# ---
+# The docstring of a new getter wins if the old one came from a getter.
+class C:
+    def one(self): "one"
+    def two(self): "two"
+    p = property(one)
+    q = p.getter(two)
+    r = property(one, doc="own").getter(two)
+print(C.p.__doc__, C.q.__doc__, C.r.__doc__)
+# ---
+# raises: AttributeError
+# Property objects belong to no instance.
+p = property(lambda self: self * 2)
+print(p.__get__(4), p.__get__(4, int), p.fget(3))
+p.__set__(1, 2)
+# ---
+p = property(lambda self: self * 2, lambda self, value: print("set", self, value), lambda self: print("del", self))
+print(p.__set__(1, 2), p.__delete__(3))
+# ---
+# raises: AttributeError
+property().fget = 1
+# ---
+# raises: TypeError
+property(1, 2, 3, 4, 5)
+# ---
+# raises: TypeError
+property(x=1)
+# ---
+# A subclass of property.
+class Upper(property):
+    def __get__(self, object, owner=None):
+        if object is None: return self
+        return super().__get__(object, owner), type(self).__name__
+class C:
+    @Upper
+    def x(self): return "text"
+print(C().x, type(C.x).__name__, isinstance(C.x, property))
+# ---
+class P(property):
+    extra = 5
+class C:
+    @P
+    def x(self):
+        "doc"
+        return 1
+    @x.setter
+    def x(self, value): print("set", value)
+c = C()
+c.x = 3
+print(c.x, type(C.x), C.x.extra, C.x.__doc__)
+# ---
+# A class method gets the class, also through an instance and a subclass.
+class A:
+    @classmethod
+    def f(cls, *args, **keywords): return cls.__name__, args, keywords
+class B(A): pass
+print(A.f(1), A().f(2), B.f(3, x=4), B().f())
+f = B.f
+print(f(), f.__self__, f.__func__.__name__, A.__dict__["f"].__func__ is f.__func__)
+# ---
+class A:
+    @staticmethod
+    def f(*args): return args
+class B(A):
+    g = staticmethod(len)
+print(A.f(1), A().f(2), B.f(3), B().g("abc"), B.g("ab"))
+s = staticmethod(lambda x: x + 1)
+print(s(1), s.__func__(2), s.__get__(None, int)(3))
+# ---
+# A class method of another descriptor.
+class A:
+    @classmethod
+    @property
+    def x(cls): return cls.__name__
+class B(A): pass
+print(A.x, B.x, B().x)
+# ---
+class A:
+    f = classmethod(staticmethod(lambda *args: args))
+    g = staticmethod(classmethod(lambda cls: cls))
+    h = classmethod(classmethod(lambda cls: cls))
+print(A.f(1), A().f(2), type(A.g), A.h())
+# ---
+# raises: TypeError
+# A class method of something that is no descriptor.
+class A:
+    f = classmethod(5)
+print(type(A.f))
+A.f()
+# ---
+# raises: TypeError
+class A:
+    f = classmethod(len)
+A.f()
+# ---
+# raises: TypeError
+# The parts and the calls of descriptors.
+c = classmethod(print)
+s = staticmethod(print)
+print(c.__func__ is print, s.__func__ is print, callable(c), callable(s))
+c.__get__(1)("from an instance", 2)
+c.__get__(None, int)("from a class")
+s.__get__(1)("static")
+c()
+# ---
+def f(self, x): return self, x
+print(f.__get__(1)(2), f.__get__(1, int)(3), f.__get__(None, int)(4, 5), f.__get__(None, int) is f)
+g = f.__get__([])
+print(type(g).__name__, g.__self__, g.__func__ is f, g(1))
+# ---
+# raises: TypeError
+def f(self): pass
+f.__get__(None)
+# ---
+# raises: TypeError
+def f(self): pass
+f.__get__(None, None)
+# ---
+# raises: TypeError
+def f(self): pass
+f.__get__()
+# ---
+# Methods of built-in types bind too.
+a = list.append.__get__([1])
+a(2)
+print(a.__self__, [5].append.__self__)
+b = [].append
+print(type(b), type(b) is type(len), b == b, b == [].append, type(b).__name__)
+# ---
+# raises: TypeError
+list.append.__get__(5)
+# ---
+print(list.append.__get__(None, int))
+# ---
+# Every kind of descriptor against an attribute of the instance.
+class Get:
+    def __get__(self, object, owner): return "from get"
+class Set:
+    def __set__(self, object, value): print("set", value)
+class GetSet(Get, Set): pass
+class Delete:
+    def __delete__(self, object): print("delete")
+class GetDelete(Get, Delete): pass
+class C:
+    get = Get()
+    set = Set()
+    get_set = GetSet()
+    delete = Delete()
+    get_delete = GetDelete()
+c = C()
+print(c.get, type(c.set), c.get_set, type(c.delete), c.get_delete)
+d = c.__dict__
+c.get = 1
+print(c.get)
+del c.get
+print(c.get)
+c.set = 2
+print(type(c.set))
+c.get_set = 3
+print(c.get_set)
+del c.delete
+del c.get_delete
+print(C.get, type(C.set), C.get_set)
+# ---
+# A data descriptor without `__get__` gives way when reading.
+class Set:
+    def __init__(self, place): self.place = place
+    def __set__(self, object, value): object.values[self.place] = value
+class C:
+    x = Set("x")
+    def __init__(self): self.values = {}
+c = C()
+print(type(c.x))
+c.x = 5
+print(c.values, type(c.x))
+C.x = 1
+c.x = 7
+print(c.x)
+C.x = Set("x")
+c.x = 8
+print(c.x, c.values)
+# ---
+# raises: AttributeError
+class D:
+    def __delete__(self, object): pass
+class C: x = D()
+C().x = 1
+# ---
+# raises: AttributeError
+class D:
+    def __set__(self, object, value): pass
+class C: x = D()
+del C().x
+# ---
+# What a descriptor gets.
+class D:
+    def __get__(self, object, owner=None): return type(object).__name__, owner
+    def __set__(self, object, value): print("set", type(object).__name__, value)
+    def __delete__(self, object): print("delete", type(object).__name__)
+class A: x = D()
+class B(A): pass
+print(A.x, A().x, B.x, B().x)
+B().x = 1
+del B().x
+A.x = 5
+print(A.x, B.x)
+# ---
+# `__get__` in an instance of the descriptor does not count.
+class D: pass
+d = D()
+d.__get__ = lambda *args: 1
+class C: x = d
+print(C().x is d, C.x is d)
+# ---
+# `__get__` that is no function.
+class Callable:
+    def __call__(self, *args): return len(args)
+class D: __get__ = Callable()
+class C: x = D()
+print(C().x, C.x)
+# ---
+# `__set_name__`: order and arguments.
+class D:
+    def __set_name__(self, owner, name): print(owner.__name__, name, owner.last)
+class C:
+    b = D()
+    a = D()
+    last = 5
+C.late = D()
+# ---
+class D:
+    def __set_name__(self, owner, name): self.name = f"_{name}"
+    def __get__(self, object, owner):
+        if object is None: return self
+        return object.__dict__[self.name]
+    def __set__(self, object, value): object.__dict__["x"]
+class C: x = D()
+print(C.x.name)
+# ---
+# `__set_name__` can change the class.
+class D:
+    def __set_name__(self, owner, name):
+        owner.added = name
+        print(self is owner.__dict__[name])
+class C: x = D()
+print(C.added)
+# ---
+# raises: TypeError
+class D:
+    def __set_name__(self, owner): pass
+class C: x = D()
+# ---
+class D: pass
+d = D()
+d.__set_name__ = print
+class C: x = d
+print("nothing")
+# ---
+# Validation as in many programs.
+class Positive:
+    def __set_name__(self, owner, name): self.name = name; self.values = {}
+    def __get__(self, object, owner): return self if object is None else self.values[object]
+    def __set__(self, object, value):
+        if value < 0: print("negative", self.name); return
+        self.values[object] = value
+class Account:
+    balance = Positive()
+    limit = Positive()
+    def __init__(self, balance): self.balance = balance; self.limit = 10
+a, b = Account(5), Account(6)
+a.balance = -1
+a.balance += 10
+print(a.balance, b.balance, a.limit, Account.limit.name)
+# ---
+# A cached property writes to the instance.
+class cached:
+    def __init__(self, function): self.function = function
+    def __set_name__(self, owner, name): self.name = name
+    def __get__(self, object, owner):
+        value = self.function(object)
+        if self.name == "area": object.area = value
+        return value
+class Square:
+    def __init__(self, side): self.side = side
+    @cached
+    def area(self):
+        print("compute")
+        return self.side ** 2
+s = Square(3)
+print(s.area, s.area, s.__dict__)
+del s.area
+print(s.area)
+# ---
+# `__getattr__` runs for an AttributeError from a property.
+class C:
+    @property
+    def x(self): return self.missing
+    def __getattr__(self, name): return f"default for {name}"
+print(C().x, C().y)
+# ---
+# raises: AttributeError
+class C:
+    @property
+    def x(self): return self.missing
+C().x
+# ---
+# raises: AttributeError
+# `__getattribute__` sees every access.
+class C:
+    y = 5
+    def __init__(self): self.x = 1
+    def __getattribute__(self, name):
+        print("get", name)
+        return object.__getattribute__(self, name)
+    def f(self): return "f"
+c = C()
+print(c.x, c.y, c.f(), type(c).__name__, c.__class__)
+print(c.nothing)
+# ---
+class C:
+    def __getattribute__(self, name):
+        print("attribute", name)
+        return super().__getattribute__(name)
+    def __getattr__(self, name): return f"default {name}"
+c = C()
+c.x = 1
+print(c.x, c.y, c.method)
+# ---
+class A:
+    def __getattribute__(self, name): return f"all {name}"
+class B(A):
+    def f(self): pass
+b = B()
+b.x = 1
+print(b.x, b.f, b.__class__, b.__dict__, isinstance(b, B))
+A.__getattribute__ = object.__getattribute__
+print(b.x, b.f())
+del A.__getattribute__
+print(b.x)
+# ---
+# raises: TypeError
+# Special methods do not go through `__getattribute__`.
+class C:
+    def __getattribute__(self, name): print(name); return None
+    def __len__(self): return 3
+    def __call__(self): return "called"
+c = C()
+print(len(c), c())
+c.x()
+# ---
+# raises: AttributeError
+# `__setattr__` and `__delattr__`.
+class C:
+    def __setattr__(self, name, value):
+        print("set", name, value)
+        object.__setattr__(self, name, value)
+    def __delattr__(self, name):
+        print("delete", name)
+        super().__delattr__(name)
+c = C()
+c.x = 1
+c.x += 1
+print(c.x, c.__dict__)
+del c.x
+print(c.__dict__)
+del c.x
+# ---
+class A: pass
+a = A()
+a.x = 1
+A.__setattr__ = lambda self, name, value: print("ignored", name, value)
+a.x = 2
+print(a.x)
+del A.__setattr__
+a.x = 3
+print(a.x)
+# ---
+# Read-only objects.
+class Frozen:
+    def __init__(self, x): object.__setattr__(self, "x", x)
+    def __setattr__(self, name, value): print("no")
+    def __delattr__(self, name): print("no")
+f = Frozen(5)
+f.x = 6
+del f.x
+print(f.x)
+# ---
+# raises: TypeError
+class C:
+    def __init__(self): self.x = 1
+    def __setattr__(self, name): pass
+C()
+# ---
+# raises: AttributeError
+c = type("C", (), {})()
+print(object.__setattr__(c, "x", 1), object.__getattribute__(c, "x"), object.__delattr__(c, "x"))
+object.__getattribute__(c, "x")
+# ---
+# raises: TypeError
+class C: pass
+object.__setattr__(C, "x", 1)
+# ---
+# raises: TypeError
+class C: pass
+object.__delattr__(C, "x")
+# ---
+# raises: TypeError
+class C: pass
+object.__getattribute__(C(), 5)
+# ---
+# raises: TypeError
+class C: pass
+object.__setattr__(C(), 5, 5)
+# ---
+# raises: AttributeError
+class C: x = 5
+print(type.__getattribute__(C, "x"))
+type.__setattr__(C, "y", 6)
+print(C.y)
+type.__delattr__(C, "y")
+C.y
+# ---
+# raises: AttributeError
+object.__setattr__(5, "x", 1)
+# ---
+# raises: AttributeError
+object().x = 1
+# ---
+# raises: TypeError
+type.__setattr__(int, "x", 1)
+# ---
+# raises: TypeError
+# Functions keep some attributes to themselves.
+def f(): pass
+f.__code__ = 5
+# ---
+# raises: AttributeError
+def f(): pass
+f.__globals__ = 5
+# ---
+# raises: AttributeError
+def f(): pass
+f.__builtins__ = 5
+# ---
+# raises: TypeError
+def f(): pass
+f.__type_params__ = 5
+# ---
+# raises: AttributeError
+def f(): pass
+f.__closure__ = 5
+# ---
+def f(): pass
+f.__get__ = 5
+f.__call__ = 6
+print(f.__get__, f.__call__, f.__dict__, f())
+# ---
+# raises: AttributeError
+len.__self__ = 5
+# ---
+# raises: AttributeError
+len.__name__ = 5
+# ---
+# raises: AttributeError
+len.x = 5
+# ---
+# raises: AttributeError
+[].append.x = 5
+# ---
+# raises: AttributeError
+[].append.__name__ = 5
+# ---
+# raises: AttributeError
+class A:
+    def f(self): pass
+A().f.x = 5
+# ---
+# raises: AttributeError
+class A:
+    def f(self): pass
+A().f.__self__ = 5
+# ---
+# raises: AttributeError
+class A: pass
+A().__weakref__ = 5
+# ---
+class A: pass
+print(A().__weakref__)
+# ---
+# raises: TypeError
+class A: pass
+a = A()
+a.__dict__ = 5
+# ---
+# A name in the class wins over a method of its metaclass.
+class M(type):
+    def f(cls): return "metaclass"
+    def g(cls): return "metaclass"
+    x = 1
+class A(metaclass=M):
+    def f(*args): return "class", len(args)
+print(A.f(), A.g(), A.x)
+# ---
+class A:
+    def mro(*args): return "class", len(args)
+    __subclasses__ = lambda: "own"
+print(A.mro(), A.__subclasses__())
+# ---
+# raises: TypeError
+# `__call__` with `__get__` binds before the message about keywords.
+class D:
+    def __get__(self, object, owner): print("bind"); return lambda: 1
+class C: __call__ = D()
+C()(**{1: 2})
+# ---
+class D:
+    def __get__(self, object, owner): print("bind"); return lambda *args: args
+class C: __call__ = D()
+print(C()(5), callable(C()))
+# ---
+# Attributes of built-in types.
+f = range.start
+print(f, f.__get__(range(6)), type(f), f.__name__, f.__objclass__, f.__qualname__)
+g = type.__name__ and type.__dict__["__name__"]
+print(g, type(g), g.__get__(int), g.__objclass__, g.__get__(None, int) is g)
+# ---
+# raises: TypeError
+type.__dict__["__name__"].__get__("x")
+# ---
+# raises: AttributeError
+type.__dict__["__mro__"].__set__(int, 6)
+# ---
+# raises: AttributeError
+(5).real = 1
+# ---
+print(list.append.__objclass__, list.append.__name__, list.append.__qualname__)
+print(type.__dict__["__name__"].__get__(int), type(type.__dict__["__mro__"]).__name__)

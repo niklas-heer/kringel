@@ -59,9 +59,6 @@ use crate::vm::Vm;
 /// The stack starts with this many registers.
 const FIRST_STACK_SIZE: usize = 128;
 
-/// No name has this number, because the table of names would be larger than the memory.
-const NO_NAME: Symbol = Symbol(u32::MAX);
-
 /// A loaded function. Its instructions refer to the tables of the engine.
 struct Code {
     name: String,
@@ -221,8 +218,8 @@ pub struct Interpreter {
     /// The name of each global, and its value while the program has not assigned it. The
     /// positions are those in `globals`, which has only what every access needs.
     built_ins: NameTable,
-    /// The name `__dict__`, if a program uses it. See [`Vm::set_attr_in_registers`].
-    dict_name: Symbol,
+    /// The entry `__classcell__` of the last class body that ran. See [`Vm::build_class`].
+    class_cell: Value,
 }
 
 impl Interpreter {
@@ -238,13 +235,14 @@ impl Interpreter {
             globals: Vec::new(),
             is_own: Vec::new(),
             built_ins: NameTable::new(),
-            dict_name: NO_NAME,
+            class_cell: Value::UNSET,
         }
     }
 
-    #[inline]
-    pub const fn dict_name(&self) -> Symbol {
-        self.dict_name
+    /// Replaces what [`Interpreter::class_cell`] holds. It is no root, so take the cell out
+    /// before anything else runs.
+    pub const fn replace_class_cell(&mut self, cell: Value) -> Value {
+        std::mem::replace(&mut self.class_cell, cell)
     }
 
     /// Forgets all frames and reserved registers. They are left over if the output

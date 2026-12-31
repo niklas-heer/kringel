@@ -129,11 +129,12 @@ fn objects_have_their_planned_size() {
         (Kind::BoundMethod, 32),
         (Kind::Type, 24),
         (Kind::Instance, 16),
-        (Kind::Property, 48),
+        (Kind::Property, 56),
         (Kind::ClassMethod, 24),
         (Kind::StaticMethod, 24),
         (Kind::Super, 32),
         (Kind::MappingProxy, 24),
+        (Kind::Member, 40),
     ];
     for (kind, size) in sizes {
         assert_eq!(fixed_size(kind), size, "{kind:?}");
@@ -284,11 +285,21 @@ fn all_objects() -> Vec<(Kind, Create)> {
         BoundMethod: |new| BoundMethod { function: new(), receiver: new() },
         Type: |new| Type { id: TypeId::INT },
         Instance: |new| Instance {},
-        Property: |new| Property { getter: new(), setter: new(), deleter: new(), doc: new() },
+        Property: |new| Property {
+            getter: new(),
+            setter: new(),
+            deleter: new(),
+            doc: new(),
+            name: new(),
+        },
         ClassMethod: |new| ClassMethod { function: new() },
         StaticMethod: |new| StaticMethod { function: new() },
         Super: |new| Super { class: TypeId::INT, object_type: TypeId::BOOL, object: new() },
         MappingProxy: |new| MappingProxy { object: new() },
+        Member: |new| MemberDescriptor {
+            class: TypeId::INT,
+            member: Member::Slot { name: Symbol(0), place: Symbol(1) },
+        },
     ];
     objects.push((Kind::Tuple, |heap, new, class| {
         let items = [new(), new()];
@@ -1482,6 +1493,11 @@ fn every_built_in_type_has_a_name() {
     let names = TypeId::BUILT_IN_NAMES;
     assert_eq!(names.len(), TypeId::BUILT_IN_COUNT);
     for (index, name) in names.iter().enumerate() {
+        if index == usize::from(TypeId::BUILT_IN_METHOD.0) {
+            // Two ids for one type of Python: `len` and `[].append`.
+            assert_eq!(*name, names[usize::from(TypeId::BUILT_IN_FUNCTION.0)]);
+            continue;
+        }
         assert!(!names[..index].contains(name), "{name} repeats");
     }
 }

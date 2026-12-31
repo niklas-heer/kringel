@@ -58,8 +58,8 @@ use num_bigint::BigInt;
 pub use objects::{
     Attributes, BoundMethod, Bytes, CellObject, ClassMethod, Dict, DictPart, DictView, Float,
     Function, FunctionDetails, HeapType, Instance, IteratorObject, IteratorState, List,
-    MappingProxy, NativeFunction, NativeKind, Property, Range, Set, Slice, StaticMethod, Super,
-    Trace, Type,
+    MappingProxy, Member, MemberDescriptor, NativeFunction, NativeKind, Property, Range, Set,
+    Slice, StaticMethod, Super, Trace, Type,
 };
 pub use text::{Str, StrWriter};
 
@@ -165,6 +165,13 @@ built_in_types! {
     STATIC_METHOD = "staticmethod",
     SUPER = "super",
     MAPPING_PROXY = "mappingproxy",
+    MEMBER_DESCRIPTOR = "member_descriptor",
+    GETSET_DESCRIPTOR = "getset_descriptor",
+    /// A method that is written in Rust, with its object. `CPython` uses one type for
+    /// these and for functions, so [`Vm::type_value`](crate::vm::Vm::type_value) returns
+    /// the same class for both.
+    BUILT_IN_METHOD = "builtin_function_or_method",
+    METHOD_WRAPPER = "method-wrapper",
 }
 
 /// Requests to the interpreter, which another thread can make too.
@@ -245,6 +252,7 @@ macro_rules! with_all_kinds {
             StaticMethod: StaticMethod,
             Super: Super,
             MappingProxy: MappingProxy,
+            Member: MemberDescriptor,
             // Tests use it to watch and disturb the collector.
             #[cfg(test)]
             Probe: tests::Probe,
@@ -347,7 +355,9 @@ const fn type_matches_kind(type_id: TypeId, kind: Kind) -> bool {
         TypeId::CELL => Some(Kind::Cell),
         TypeId::FUNCTION => Some(Kind::Function),
         TypeId::BUILT_IN_FUNCTION | TypeId::METHOD_DESCRIPTOR => Some(Kind::NativeFunction),
-        TypeId::BOUND_METHOD => Some(Kind::BoundMethod),
+        TypeId::BOUND_METHOD | TypeId::BUILT_IN_METHOD | TypeId::METHOD_WRAPPER => {
+            Some(Kind::BoundMethod)
+        }
         TypeId::TYPE => Some(Kind::Type),
         TypeId::OBJECT => Some(Kind::Instance),
         TypeId::PROPERTY => Some(Kind::Property),
@@ -355,6 +365,7 @@ const fn type_matches_kind(type_id: TypeId, kind: Kind) -> bool {
         TypeId::STATIC_METHOD => Some(Kind::StaticMethod),
         TypeId::SUPER => Some(Kind::Super),
         TypeId::MAPPING_PROXY => Some(Kind::MappingProxy),
+        TypeId::MEMBER_DESCRIPTOR | TypeId::GETSET_DESCRIPTOR => Some(Kind::Member),
         _ => None,
     };
     if let Some(expected) = expected {

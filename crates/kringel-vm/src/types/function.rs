@@ -2,18 +2,19 @@
 
 use crate::error::Raised;
 use crate::heap::{
-    BoundMethod, CellObject, Dict, Function, FunctionDetails, NativeFunction, NativeKind, Str,
-    TypeId,
+    BoundMethod, CellObject, Dict, Function, FunctionDetails, Member, MemberDescriptor,
+    NativeFunction, NativeKind, Str, TypeId,
 };
-use crate::native::Args;
+use crate::native::{Args, NativeSpec, Parameters};
 use crate::types::class::address;
+use crate::types::descriptor::{CALL, GET_METHOD, known_instance};
 use crate::types::shape::Symbol;
 use crate::types::{Comparison, PropertySpec, TypeSpec, dict, methods};
 use crate::value::{MaybeBool, Value};
 use crate::vm::Vm;
 
 pub static TYPE: TypeSpec = TypeSpec {
-    methods: &[&methods::REPR],
+    methods: &[&methods::REPR, &GET_METHOD, &CALL],
     properties: &[
         PropertySpec::new(
             "__name__",
@@ -139,67 +140,197 @@ pub static TYPE: TypeSpec = TypeSpec {
             None,
         ),
     ],
-    missing: "__builtins__ __call__ __code__ __get__ __globals__ __type_params__",
+    missing: "__builtins__ __code__ __globals__ __type_params__",
     ..TypeSpec::built_in(TypeId::FUNCTION)
 };
 
 /// The name of the module of every function, because there is only one module.
 const MODULE: &str = "__main__";
 
-const NATIVE_NAMES: &[PropertySpec] = &[
-    PropertySpec::new(
-        "__name__",
-        |vm, args| {
-            let function = vm.object::<NativeFunction>(args.receiver(vm))?;
-            vm.heap.alloc_str(function.function.name)
-        },
-        None,
-    ),
-    PropertySpec::new(
-        "__qualname__",
-        |vm, args| {
-            let name = native_name(vm, args.receiver(vm))?;
-            vm.heap.alloc_str(&name)
-        },
-        None,
-    ),
-];
+const NAME: PropertySpec = PropertySpec::new(
+    "__name__",
+    |vm, args| {
+        let function = vm.innermost_function(args.receiver(vm));
+        let (_, name) = owner_and_name(vm, function)?;
+        vm.heap.alloc_str(name)
+    },
+    None,
+);
+
+const QUALIFIED_NAME: PropertySpec = PropertySpec::new(
+    "__qualname__",
+    |vm, args| {
+        let name = native_name(vm, args.receiver(vm))?;
+        vm.heap.alloc_str(&name)
+    },
+    None,
+);
+
+/// The name of something that belongs to a class. `CPython` reads it without a function.
+const MEMBER_NAME: PropertySpec = PropertySpec {
+    is_member: true,
+    ..NAME
+};
+
+const OWNER: PropertySpec = PropertySpec::member("__objclass__", |vm, args| {
+    let function = vm.innermost_function(args.receiver(vm));
+    let (owner, _) = owner_and_name(vm, function)?;
+    Ok(vm.type_value(owner))
+});
+
+const RECEIVER: PropertySpec = PropertySpec::new("__self__", receiver, None);
 
 pub static BUILT_IN_FUNCTION: TypeSpec = TypeSpec {
-    methods: &[&methods::REPR],
-    properties: NATIVE_NAMES,
-    missing: "__call__ __module__ __self__ __text_signature__",
-    ..TypeSpec::built_in(TypeId::BUILT_IN_FUNCTION)
-};
-
-pub static METHOD_DESCRIPTOR: TypeSpec = TypeSpec {
-    methods: &[&methods::REPR],
-    properties: NATIVE_NAMES,
-    missing: "__call__ __get__ __objclass__ __text_signature__",
-    ..TypeSpec::built_in(TypeId::METHOD_DESCRIPTOR)
-};
-
-pub static BOUND_METHOD: TypeSpec = TypeSpec {
-    methods: &[&methods::REPR, &methods::EQ, &methods::NE, &methods::HASH],
+    methods: &[&methods::REPR, &CALL],
     properties: &[
+        NAME,
+        QUALIFIED_NAME,
         PropertySpec::new(
-            "__self__",
-            |vm, args| Ok(vm.object::<BoundMethod>(args.receiver(vm))?.receiver),
-            None,
-        ),
-        PropertySpec::new(
-            "__func__",
+            "__module__",
             |vm, args| {
-                let function = vm.object::<BoundMethod>(args.receiver(vm))?.function;
-                if vm.heap.get::<NativeFunction>(function).is_some() {
-                    return Err(Raised::attribute_error(
-                        "'builtin_function_or_method' object has no attribute '__func__'",
-                    ));
+                let function = vm.object::<NativeFunction>(args.receiver(vm))?;
+                match function.kind {
+                    NativeKind::Function => vm.heap.alloc_str("builtins"),
+                    _ => Ok(Value::NONE),
                 }
-                Ok(function)
             },
             None,
         ),
+    ],
+    missing: "__self__ __text_signature__",
+    ..TypeSpec::built_in(TypeId::BUILT_IN_FUNCTION)
+};
+
+/// A method of a built-in type together with its object, such as `[].append`.
+pub static BUILT_IN_METHOD: TypeSpec = TypeSpec {
+    base: Some(TypeId::BUILT_IN_FUNCTION),
+    methods: BOUND,
+    properties: &[
+        RECEIVER,
+        NAME,
+        QUALIFIED_NAME,
+        PropertySpec::new("__module__", |_vm, _args| Ok(Value::NONE), None),
+    ],
+    ..TypeSpec::built_in(TypeId::BUILT_IN_METHOD)
+};
+
+/// Like [`BUILT_IN_METHOD`], for the special methods of an operator, such as `[].__len__`.
+pub static METHOD_WRAPPER: TypeSpec = TypeSpec {
+    methods: BOUND,
+    properties: &[
+        PropertySpec {
+            is_member: true,
+            ..RECEIVER
+        },
+        NAME,
+        QUALIFIED_NAME,
+        PropertySpec {
+            is_member: false,
+            ..OWNER
+        },
+    ],
+    missing: "__text_signature__",
+    ..TypeSpec::built_in(TypeId::METHOD_WRAPPER)
+};
+
+/// The methods of everything that is a function with its first argument.
+const BOUND: &[&NativeSpec] = &[
+    &methods::REPR,
+    &methods::EQ,
+    &methods::NE,
+    &methods::HASH,
+    &CALL,
+];
+
+pub static METHOD_DESCRIPTOR: TypeSpec = TypeSpec {
+    methods: &[&methods::REPR, &GET_METHOD, &CALL],
+    properties: &[MEMBER_NAME, QUALIFIED_NAME, OWNER],
+    missing: "__text_signature__",
+    ..TypeSpec::built_in(TypeId::METHOD_DESCRIPTOR)
+};
+
+const GET_MEMBER: NativeSpec = NativeSpec::new(
+    "__get__",
+    Parameters::positional(&["self", "instance", "owner"]).optional(1),
+    |vm, args| {
+        let (member, object) = (args.receiver(vm), known_instance(vm, args)?);
+        if object == Value::UNSET {
+            return Ok(member);
+        }
+        vm.read_member(member, object)
+    },
+);
+
+const SET_MEMBER: NativeSpec = NativeSpec::new(
+    "__set__",
+    Parameters::positional(&["self", "instance", "value"]),
+    |vm, args| {
+        let (member, object) = (args.receiver(vm), args.required(vm, 1));
+        vm.write_member(member, object, Some(args.required(vm, 2)))?;
+        Ok(Value::NONE)
+    },
+);
+
+const DELETE_MEMBER: NativeSpec = NativeSpec::new(
+    "__delete__",
+    Parameters::positional(&["self", "instance"]),
+    |vm, args| {
+        vm.write_member(args.receiver(vm), args.required(vm, 1), None)?;
+        Ok(Value::NONE)
+    },
+);
+
+/// An attribute from `__slots__`, and some of those that Rust code computes.
+pub static MEMBER_DESCRIPTOR: TypeSpec = TypeSpec {
+    methods: &[&methods::REPR, &GET_MEMBER, &SET_MEMBER, &DELETE_MEMBER],
+    properties: &[
+        MEMBER_NAME,
+        QUALIFIED_NAME,
+        OWNER,
+        PropertySpec::new(
+            "__doc__",
+            |vm, args| match vm.object::<MemberDescriptor>(args.receiver(vm))?.member {
+                Member::Slot { .. } => Ok(Value::NONE),
+                Member::Computed(_) => Err(no_doc()),
+            },
+            None,
+        ),
+    ],
+    ..TypeSpec::built_in(TypeId::MEMBER_DESCRIPTOR)
+};
+
+pub static GETSET_DESCRIPTOR: TypeSpec = TypeSpec {
+    methods: &[&methods::REPR, &GET_MEMBER, &SET_MEMBER, &DELETE_MEMBER],
+    properties: &[
+        MEMBER_NAME,
+        QUALIFIED_NAME,
+        OWNER,
+        PropertySpec::new("__doc__", |_vm, _args| Err(no_doc()), None),
+    ],
+    ..TypeSpec::built_in(TypeId::GETSET_DESCRIPTOR)
+};
+
+fn no_doc() -> Raised {
+    Raised::not_supported("the docstring of a built-in attribute")
+}
+
+fn receiver(vm: &mut Vm, args: Args) -> Result<Value, Raised> {
+    Ok(vm.object::<BoundMethod>(args.receiver(vm))?.receiver)
+}
+
+pub static BOUND_METHOD: TypeSpec = TypeSpec {
+    methods: &[
+        &methods::REPR,
+        &methods::EQ,
+        &methods::NE,
+        &methods::HASH,
+        &CALL,
+    ],
+    properties: &[
+        PropertySpec::member("__self__", receiver),
+        PropertySpec::member("__func__", |vm, args| {
+            Ok(vm.object::<BoundMethod>(args.receiver(vm))?.function)
+        }),
         PropertySpec::new(
             "__doc__",
             |vm, args| {
@@ -210,7 +341,6 @@ pub static BOUND_METHOD: TypeSpec = TypeSpec {
             None,
         ),
     ],
-    missing: "__call__",
     ..TypeSpec::built_in(TypeId::BOUND_METHOD)
 };
 
@@ -377,18 +507,48 @@ impl Vm {
     }
 }
 
-/// The name of a built-in function with its class, such as `list.append`.
-pub fn native_name(vm: &Vm, value: Value) -> Result<String, Raised> {
+/// The class and the name of a function or a descriptor that is written in Rust. The class is
+/// unset for a function that belongs to none.
+pub fn owner_and_name(vm: &Vm, value: Value) -> Result<(TypeId, &str), Raised> {
+    if let Some(&MemberDescriptor { class, member }) = vm.heap.get(value) {
+        return Ok((class, vm.member_name(member)));
+    }
     let function = vm.object::<NativeFunction>(value)?;
-    let name = function.function.name;
-    Ok(match function.kind {
+    let class = match function.kind {
         NativeKind::Method(class)
         | NativeKind::ClassMethod(class)
-        | NativeKind::StaticMethod(class) => {
-            format!("{}.{name}", vm.type_object(class).name)
+        | NativeKind::StaticMethod(class) => class,
+        NativeKind::Function => TypeId::UNSET,
+    };
+    Ok((class, function.function.name))
+}
+
+/// The name with the class, such as `list.append`.
+pub fn native_name(vm: &Vm, value: Value) -> Result<String, Raised> {
+    let (class, name) = owner_and_name(vm, vm.innermost_function(value))?;
+    if class == TypeId::UNSET {
+        return Ok(name.to_owned());
+    }
+    let class = vm.type_object(class).qualified_name();
+    Ok(format!("{class}.{name}"))
+}
+
+/// Whether `CPython` calls this method of a built-in type for an operator. Its other methods
+/// have another type, even if their name looks the same.
+pub fn is_slot_wrapper(class: TypeId, name: &str) -> bool {
+    if !name.starts_with("__") {
+        return false;
+    }
+    match name {
+        "__getitem__" => !matches!(class, TypeId::LIST | TypeId::DICT),
+        "__contains__" => !matches!(class, TypeId::DICT | TypeId::SET | TypeId::FROZEN_SET),
+        "__reversed__" | "__sizeof__" | "__format__" | "__round__" | "__trunc__" | "__floor__"
+        | "__ceil__" | "__getnewargs__" | "__dir__" | "__reduce__" | "__reduce_ex__"
+        | "__getstate__" | "__bytes__" | "__subclasses__" | "__set_name__" | "__length_hint__" => {
+            false
         }
-        NativeKind::Function => name.to_owned(),
-    })
+        _ => true,
+    }
 }
 
 /// `repr` of everything that is called directly.
@@ -400,33 +560,41 @@ pub fn repr(vm: &Vm, value: Value) -> Result<Value, Raised> {
             .heap
             .alloc_str(&format!("<function {name} at {address:#x}>"));
     }
-    let function = vm.object::<NativeFunction>(value)?;
-    let name = function.function.name;
-    let text = match function.kind {
-        NativeKind::Method(class) => {
-            let class = &vm.type_object(class).name;
-            let kind = if name.starts_with("__") {
-                "slot wrapper"
-            } else {
-                "method"
-            };
-            format!("<{kind} '{name}' of '{class}' objects>")
+    if let Some(method) = vm.heap.get::<BoundMethod>(value) {
+        let (_, name) = owner_and_name(vm, method.function)?;
+        return repr_built_in_method(vm, name, method.receiver, vm.type_of(value));
+    }
+    let (class, name) = owner_and_name(vm, value)?;
+    let class_name = &vm.type_object(class).name;
+    let kind = match vm.type_of(value) {
+        TypeId::MEMBER_DESCRIPTOR => "member",
+        TypeId::GETSET_DESCRIPTOR => "attribute",
+        TypeId::METHOD_DESCRIPTOR if is_slot_wrapper(class, name) => "slot wrapper",
+        TypeId::METHOD_DESCRIPTOR => "method",
+        _ if class == TypeId::UNSET => {
+            return vm.heap.alloc_str(&format!("<built-in function {name}>"));
         }
-        _ => format!("<built-in function {name}>"),
+        _ => {
+            let class = vm.type_value(class);
+            return repr_built_in_method(vm, name, class, TypeId::BUILT_IN_METHOD);
+        }
     };
-    vm.heap.alloc_str(&text)
+    vm.heap
+        .alloc_str(&format!("<{kind} '{name}' of '{class_name}' objects>"))
+}
+
+fn repr_built_in_method(vm: &Vm, name: &str, receiver: Value, id: TypeId) -> Result<Value, Raised> {
+    let (class, address) = (vm.type_name(receiver), address(receiver));
+    vm.heap.alloc_str(&if id == TypeId::METHOD_WRAPPER {
+        format!("<method-wrapper '{name}' of {class} object at {address:#x}>")
+    } else {
+        format!("<built-in method {name} of {class} object at {address:#x}>")
+    })
 }
 
 pub fn repr_method(vm: &mut Vm, value: Value) -> Result<Value, Raised> {
     let method = vm.object::<BoundMethod>(value)?;
     let (function, receiver) = (method.function, method.receiver);
-    if let Some(function) = vm.heap.get::<NativeFunction>(function) {
-        let name = function.function.name;
-        let class = vm.type_name(receiver);
-        let address = address(receiver);
-        let text = format!("<built-in method {name} of {class} object at {address:#x}>");
-        return vm.heap.alloc_str(&text);
-    }
     // Any other object can have a name too.
     let name = vm.intern("__qualname__");
     let name = vm.find_attr(function, name)?;

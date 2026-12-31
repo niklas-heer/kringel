@@ -91,17 +91,20 @@ fn properties() {
     let (mut vm, _) = new_vm(true);
     let access = native!("access", ANY, access);
     let function = function(&vm, access);
-    let property = |vm: &Vm, getter, setter| {
+    let names = ["both", "readable", "writable"].map(|name| vm.intern(name));
+    let property = |vm: &mut Vm, getter, setter, name: &str| {
+        let name = vm.heap.alloc_str(name).unwrap();
         vm.heap.alloc(Property {
             getter,
             setter,
             deleter: Value::UNSET,
             doc: Value::UNSET,
+            name,
         })
     };
-    let both = property(&vm, function, function);
-    let readable = property(&vm, function, Value::UNSET);
-    let writable = property(&vm, Value::UNSET, function);
+    let both = property(&mut vm, function, function, "both");
+    let readable = property(&mut vm, function, Value::UNSET, "readable");
+    let writable = property(&mut vm, Value::UNSET, function, "writable");
     let object = object(
         &mut vm,
         &[
@@ -111,7 +114,6 @@ fn properties() {
         ],
     );
     let class = vm.type_value(vm.type_of(object));
-    let names = ["both", "readable", "writable"].map(|name| vm.intern(name));
     let [both_name, readable_name, writable_name] = names;
     assert_eq!(vm.get_attr(object, both_name), Ok(Value::NONE));
     assert_eq!(vm.set_attr(object, both_name, int(5)), Ok(()));

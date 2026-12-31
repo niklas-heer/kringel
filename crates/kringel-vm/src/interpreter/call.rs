@@ -11,15 +11,14 @@
 
 use std::ptr;
 
-use kringel_bytecode::Instruction;
+use kringel_bytecode::{Instruction, Op};
 
 use super::arguments::Given;
 use super::{Code, Frame, FrameKind, Interpreter, PausedFrame, SavedFrame};
 use crate::error::Raised;
-use crate::heap::{BoundMethod, Function, NativeFunction, NativeKind, StaticMethod, Type, TypeId};
+use crate::heap::{BoundMethod, Function, NativeFunction, NativeKind, Type, TypeId};
 use crate::native::{Keywords, NativeSpec};
 use crate::types::Special;
-use crate::types::attribute::Binding;
 use crate::value::Value;
 use crate::vm::Vm;
 
@@ -40,6 +39,15 @@ impl Frame {
     pub(super) fn end(&self) -> usize {
         self.base + usize::from(self.code().registers)
     }
+}
+
+/// A function in which `super()` runs.
+pub struct RunningMethod {
+    /// The first argument, or a cell with it. Unset if the program deleted it.
+    pub first: Value,
+    pub is_first_in_cell: bool,
+    /// The cell with the class around the function.
+    pub class_cell: Option<Value>,
 }
 
 impl Code {
@@ -69,6 +77,30 @@ impl Interpreter {
     pub fn shrink_stack(&mut self) {
         self.stack.truncate(super::FIRST_STACK_SIZE);
         self.stack.shrink_to_fit();
+    }
+
+    /// What `super()` needs to know about the innermost function. Returns `None` if it has no
+    /// first parameter.
+    pub fn running_method(&self) -> Option<RunningMethod> {
+        let frame = self.frames.last()?;
+        let code = frame.code();
+        if code.positional == 0 {
+            return None;
+        }
+        // The function starts with an instruction for each parameter that needs a cell. It
+        // puts the cell into the register of the parameter.
+        let mut start = code.instructions.iter();
+        let is_first_in_cell = start
+            .by_ref()
+            .take_while(|instruction| instruction.op == Op::MakeCell)
+            .any(|instruction| instruction.a == 0 && instruction.b != 0);
+        let free = code.free.iter().position(|name| name == "__class__");
+        let cell = free.map(|index| frame.base + usize::from(code.first_free) + index);
+        Some(RunningMethod {
+            first: self.register(frame.base),
+            is_first_in_cell,
+            class_cell: cell.map(|register| self.register(register)),
+        })
     }
 
     /// The number of running functions.
@@ -365,7 +397,7 @@ impl Vm {
             return self.call_function(callee, given);
         }
         if self.heap.get::<BoundMethod>(callee).is_some()
-            || self.heap.get::<StaticMethod>(callee).is_some()
+            || self.type_of(callee) == TypeId::STATIC_METHOD
         {
             return self.with_stack(|vm| vm.call_wrapper(callee, start, count, keywords));
         }
@@ -389,11 +421,8 @@ impl Vm {
                 vm.call_with(function, position, count + 1, keywords)
             });
         }
-        if let Some(method) = self.heap.get::<StaticMethod>(callee) {
-            let function = method.function;
-            return self.call_with(function, start, count, keywords);
-        }
-        Err(Raised::unset())
+        let function = self.static_function(callee)?;
+        self.call_with(function, start, count, keywords)
     }
 
     fn call_other(
@@ -412,14 +441,7 @@ impl Vm {
                 vm.call_with(entry, position, count + 1, keywords)
             });
         }
-        let bound = self.bind(
-            entry,
-            Binding {
-                name: Special::Call.symbol(),
-                object: callee,
-                owner: self.type_of(callee),
-            },
-        )?;
+        let bound = self.bind(entry, callee, self.type_of(callee))?;
         // The register keeps `bound` alive.
         self.with_first(bound, start, count, |vm, position| {
             vm.call_registers(position, count, keywords)
@@ -512,7 +534,9 @@ impl Vm {
             (callee, first) = (method.function, method.receiver);
         } else if let Some(class) = self.heap.get_exact::<Type>(callee) {
             return self.begin_instance(class.id, given, result);
-        } else if self.heap.get::<Function>(callee).is_none() {
+        } else if self.heap.get::<Function>(callee).is_none()
+            && self.heap.get::<NativeFunction>(callee).is_none()
+        {
             let call = self.special_value_of(self.type_of(callee), Special::Call)?;
             if let Some(id) = self.heap.get::<Type>(callee).map(|class| class.id)
                 && call == self.special_value_of(TypeId::TYPE, Special::Call)?

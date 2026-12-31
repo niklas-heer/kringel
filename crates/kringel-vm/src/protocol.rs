@@ -22,7 +22,7 @@ use crate::heap::{Float, IteratorState, Type, TypeId};
 use crate::types::int::IntRef;
 use crate::types::{
     Comparison, Operator, Special, UnaryOperator, bool, bytes, class, dict, float, function, int,
-    is_built_in, iterators, list, none, range, set, slice, str, tuple,
+    is_built_in, iterators, list, none, proxy, range, set, slice, str, super_type, tuple,
 };
 use crate::value::{MaybeBool, MaybeLen, MaybeValue, Truth, Value};
 use crate::vm::Vm;
@@ -190,7 +190,7 @@ impl Vm {
             TypeId::DICT_KEYS | TypeId::DICT_VALUES | TypeId::DICT_ITEMS => {
                 dict::view_len(self, value)
             }
-            TypeId::MAPPING_PROXY => class::proxy_len(self, value),
+            TypeId::MAPPING_PROXY => proxy::proxy_len(self, value),
             _ => return Ok(MaybeLen::NONE),
         };
         length.map(MaybeLen::some)
@@ -238,7 +238,7 @@ impl Vm {
             }
             _ => {}
         }
-        let iterator = self.call_special_entry(id, value, Special::Iter, entry, &[])?;
+        let iterator = self.call_special_entry(id, value, entry, &[])?;
         if !self.has_special(iterator, Special::Next) {
             return Err(self.non_iterator_returned(iterator));
         }
@@ -264,7 +264,7 @@ impl Vm {
             TypeId::DICT_KEYS | TypeId::DICT_VALUES | TypeId::DICT_ITEMS => {
                 dict::view_iter(self, value)
             }
-            TypeId::MAPPING_PROXY => class::proxy_iter(self, value),
+            TypeId::MAPPING_PROXY => proxy::proxy_iter(self, value),
             _ if iterators::is_iterator(id) => Ok(value),
             _ => return Ok(MaybeValue::NONE),
         };
@@ -333,8 +333,7 @@ impl Vm {
             return Err(self.not_container(container));
         }
         if entry != Value::UNSET {
-            let result =
-                self.call_special_entry(id, container, Special::Contains, entry, &[item])?;
+            let result = self.call_special_entry(id, container, entry, &[item])?;
             return self.truth(result).map(Truth::from_bool);
         }
         self.contains_by_iteration(container, item)
@@ -363,7 +362,7 @@ impl Vm {
             TypeId::DICT => dict::contains(self, container, item),
             TypeId::SET | TypeId::FROZEN_SET => set::contains(self, container, item),
             TypeId::DICT_KEYS | TypeId::DICT_ITEMS => dict::view_contains(self, container, item),
-            TypeId::MAPPING_PROXY => class::proxy_contains(self, container, item),
+            TypeId::MAPPING_PROXY => proxy::proxy_contains(self, container, item),
             _ => return Ok(MaybeBool::NONE),
         };
         result.map(MaybeBool::some)
@@ -468,7 +467,9 @@ impl Vm {
             TypeId::STR => str::compare(self, op, left, right),
             TypeId::BYTES => bytes::compare(self, op, left, right),
             TypeId::RANGE => range::compare(self, op, left, right),
-            TypeId::BOUND_METHOD => function::compare_methods(self, op, left, right),
+            TypeId::BOUND_METHOD | TypeId::BUILT_IN_METHOD | TypeId::METHOD_WRAPPER => {
+                function::compare_methods(self, op, left, right)
+            }
             // These compare their items, which can be collections too.
             TypeId::LIST
             | TypeId::TUPLE
@@ -485,7 +486,7 @@ impl Vm {
                 TypeId::DICT => dict::compare(vm, op, left, right),
                 TypeId::SET | TypeId::FROZEN_SET => set::compare(vm, op, left, right),
                 TypeId::DICT_KEYS | TypeId::DICT_ITEMS => dict::compare_views(vm, op, left, right),
-                _ => class::compare_proxies(vm, op, left, right),
+                _ => proxy::compare_proxies(vm, op, left, right),
             }),
             _ => Ok(MaybeBool::NONE),
         }
@@ -544,7 +545,7 @@ impl Vm {
         let hash = if entry == Value::UNSET {
             Value::NONE
         } else {
-            self.call_special_entry(id, value, Special::Hash, entry, &[])?
+            self.call_special_entry(id, value, entry, &[])?
         };
         match self.as_int(hash) {
             // The result of `__hash__` does not need to be the hash of itself.
@@ -565,13 +566,17 @@ impl Vm {
             TypeId::RANGE => range::hash(self, value),
             // These hash what they hold, which can hold the next one. A method can even have
             // another method as its function.
-            TypeId::BOUND_METHOD | TypeId::TUPLE | TypeId::SLICE | TypeId::FROZEN_SET => self
-                .with_stack(|vm| match id {
-                    TypeId::BOUND_METHOD => function::hash_method(vm, value),
-                    TypeId::TUPLE => tuple::hash(vm, value),
-                    TypeId::SLICE => slice::hash(vm, value),
-                    _ => set::hash(vm, value),
-                }),
+            TypeId::BOUND_METHOD
+            | TypeId::BUILT_IN_METHOD
+            | TypeId::METHOD_WRAPPER
+            | TypeId::TUPLE
+            | TypeId::SLICE
+            | TypeId::FROZEN_SET => self.with_stack(|vm| match id {
+                TypeId::TUPLE => tuple::hash(vm, value),
+                TypeId::SLICE => slice::hash(vm, value),
+                TypeId::FROZEN_SET => set::hash(vm, value),
+                _ => function::hash_method(vm, value),
+            }),
             // `CPython` asks the dictionary behind it.
             TypeId::MAPPING_PROXY => Err(Raised::type_error("unhashable type: 'dict'")),
             _ if !self.type_object(id).flags.is_hashable() => Err(self.unhashable(value)),
@@ -629,9 +634,13 @@ impl Vm {
             TypeId::FLOAT => float::repr(self, value),
             TypeId::STR => str::repr(self, value),
             TypeId::BYTES => bytes::repr(self, value),
-            TypeId::FUNCTION | TypeId::BUILT_IN_FUNCTION | TypeId::METHOD_DESCRIPTOR => {
-                function::repr(self, value)
-            }
+            TypeId::FUNCTION
+            | TypeId::BUILT_IN_FUNCTION
+            | TypeId::METHOD_DESCRIPTOR
+            | TypeId::BUILT_IN_METHOD
+            | TypeId::METHOD_WRAPPER
+            | TypeId::MEMBER_DESCRIPTOR
+            | TypeId::GETSET_DESCRIPTOR => function::repr(self, value),
             TypeId::TYPE => class::repr_type(self, value),
             // These contain other values, which can contain them again.
             TypeId::RANGE => range::repr(self, value),
@@ -656,8 +665,8 @@ impl Vm {
                 TypeId::DICT_KEYS | TypeId::DICT_VALUES | TypeId::DICT_ITEMS => {
                     dict::repr_view(vm, value)
                 }
-                TypeId::MAPPING_PROXY => class::repr_proxy(vm, value),
-                _ => class::repr_super(vm, value),
+                TypeId::MAPPING_PROXY => proxy::repr_proxy(vm, value),
+                _ => super_type::repr(vm, value),
             }),
             _ => class::default_repr(self, value),
         }
@@ -667,6 +676,9 @@ impl Vm {
         let id = self.type_of(value);
         if id == TypeId::STR {
             return Ok(value);
+        }
+        if id == TypeId::MAPPING_PROXY {
+            return self.with_stack_in(REPR_RECURSION, |vm| proxy::str_proxy(vm, value));
         }
         if is_built_in(id) {
             return self.built_in_repr(id, value);
@@ -822,7 +834,7 @@ impl Vm {
             TypeId::TUPLE => tuple::get_item(self, object, key),
             TypeId::RANGE => range::get_item(self, object, key),
             TypeId::DICT => dict::get_item(self, object, key),
-            TypeId::MAPPING_PROXY => class::proxy_get_item(self, object, key),
+            TypeId::MAPPING_PROXY => proxy::proxy_get_item(self, object, key),
             _ => return Ok(MaybeValue::NONE),
         };
         item.map(MaybeValue::some)
@@ -891,6 +903,9 @@ impl Vm {
     #[cold]
     #[inline(never)]
     fn no_item_change(&self, object: Value, key: Value, other: Special) -> Raised {
+        if let Some(raised) = proxy::no_proxy_change(self, object) {
+            return raised;
+        }
         if self.has_special(object, other) {
             return Raised::attribute_error(match other {
                 Special::SetItem => "__delitem__",
@@ -1236,7 +1251,7 @@ impl Vm {
                 )))
             };
         }
-        let result = self.call_special_entry(owner, value, method, entry, &[argument])?;
+        let result = self.call_special_entry(owner, value, entry, &[argument])?;
         if result == Value::NOT_IMPLEMENTED {
             if is_inherited && method == Special::Add {
                 return Err(self.no_concatenation(value, argument));

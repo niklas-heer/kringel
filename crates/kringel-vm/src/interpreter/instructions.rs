@@ -584,34 +584,60 @@ impl Vm {
         self.unbound_local(register)
     }
 
-    /// Returns the namespace of the running class body.
-    fn namespace(&self) -> Result<Value, Raised> {
+    /// Returns the namespace of the running class body, and whether it is an ordinary
+    /// dictionary. `__prepare__` of a metaclass can return any other mapping.
+    fn namespace(&self) -> Result<(Value, bool), Raised> {
         let namespace = self.interpreter.local(0);
-        self.expect::<Dict>(namespace, "namespace")?;
-        Ok(namespace)
+        if namespace == Value::UNSET {
+            return Err(self.unexpected(namespace, "namespace"));
+        }
+        Ok((namespace, self.type_of(namespace) == TypeId::DICT))
     }
 
     /// `LoadNamespace`. Returns an unset value if the name is missing.
-    fn load_namespace(&self, name: Symbol) -> Result<Value, Raised> {
-        let namespace = self.namespace()?;
+    fn load_namespace(&mut self, name: Symbol) -> Result<Value, Raised> {
+        let (namespace, is_dict) = self.namespace()?;
         let key = self.symbol_value(name);
-        let found = self.find_name(namespace, key);
-        Ok(found.map_or(Value::UNSET, |(_, value)| value))
+        if is_dict {
+            let found = self.find_name(namespace, key);
+            return Ok(found.map_or(Value::UNSET, |(_, value)| value));
+        }
+        match self.without_collection(|vm| vm.get_item(namespace, key)) {
+            Err(raised) if raised.is(ErrorKind::KeyError) => Ok(Value::UNSET),
+            result => result,
+        }
     }
 
     /// `StoreNamespace`
     fn store_namespace(&mut self, name: Symbol, register: u16) -> Result<(), Raised> {
-        let namespace = self.namespace()?;
+        let (namespace, is_dict) = self.namespace()?;
         let value = self.set_value(register)?;
         let key = self.symbol_value(name);
-        self.without_collection(|vm| vm.insert(namespace, key, value))?;
-        Ok(())
+        if self.symbol_name(name) == "__classcell__" {
+            // `CPython` returns the cell from the class body. A mapping can lose it.
+            self.interpreter.replace_class_cell(value);
+        }
+        self.without_collection(|vm| {
+            if is_dict {
+                return vm.insert(namespace, key, value).map(drop);
+            }
+            vm.set_item(namespace, key, value)
+        })
     }
 
     /// `DeleteNamespace`
     fn delete_namespace(&mut self, name: Symbol) -> Result<(), Raised> {
-        let namespace = self.namespace()?;
+        let (namespace, is_dict) = self.namespace()?;
         let key = self.symbol_value(name);
+        if !is_dict {
+            let deleted = self.without_collection(|vm| vm.delete_item(namespace, key));
+            return deleted.map_err(|raised| {
+                if raised.is(ErrorKind::KeyError) {
+                    return self.name_error(name);
+                }
+                raised
+            });
+        }
         let Some((index, _)) = self.find_name(namespace, key) else {
             return Err(self.name_error(name));
         };
@@ -780,6 +806,10 @@ impl Vm {
     #[cold]
     #[inline(never)]
     fn wrong_keywords(&mut self, callee: Value) -> Result<Raised, Raised> {
+        self.without_collection(|vm| vm.wrong_keywords_of(callee))
+    }
+
+    fn wrong_keywords_of(&mut self, callee: Value) -> Result<Raised, Raised> {
         let mut callee = callee;
         for _ in 0..self.recursion_limit() {
             let id = self.type_of(callee);
@@ -790,6 +820,8 @@ impl Vm {
                     | TypeId::BUILT_IN_FUNCTION
                     | TypeId::METHOD_DESCRIPTOR
                     | TypeId::BOUND_METHOD
+                    | TypeId::BUILT_IN_METHOD
+                    | TypeId::METHOD_WRAPPER
                     | TypeId::STATIC_METHOD
             ) {
                 break;
@@ -803,12 +835,16 @@ impl Vm {
             {
                 break;
             }
-            callee = call;
+            callee = if self.takes_object(call) {
+                call
+            } else {
+                self.bind(call, callee, id)?
+            };
         }
         if let Some(class) = self.heap.get::<Type>(callee) {
             let id = class.id;
             let class = self.type_object(id);
-            if class.has_default_new && class.flags.has_default_init() {
+            if class.flags.has_default_new() && class.flags.has_default_init() {
                 return Ok(self.no_arguments(id));
             }
         }

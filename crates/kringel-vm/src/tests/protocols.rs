@@ -1280,6 +1280,7 @@ fn class_epoch_tracks_cache_invalidating_changes() {
         setter: Value::UNSET,
         deleter: Value::UNSET,
         doc: Value::UNSET,
+        name: Value::UNSET,
     });
     let get_fn = method(&vm, native!("__get__", ANY, |_, _| Ok(Value::NONE)));
     let set_fn = method(&vm, native!("__set__", ANY, |_, _| Ok(Value::NONE)));
@@ -1358,11 +1359,10 @@ fn type_flags_for_built_in_types() {
             .has_get_descriptor()
     );
     assert!(!vm.type_object(TypeId::CLASS_METHOD).flags.has_call());
-    assert!(
-        !vm.type_object(TypeId::BUILT_IN_FUNCTION)
-            .flags
-            .has_get_descriptor()
-    );
+    for id in [TypeId::BUILT_IN_FUNCTION, TypeId::BUILT_IN_METHOD] {
+        assert!(!vm.type_object(id).flags.has_get_descriptor());
+        assert!(vm.type_object(id).flags.has_call());
+    }
     assert!(vm.type_object(TypeId::BUILT_IN_FUNCTION).flags.has_call());
     assert!(
         !vm.type_object(TypeId::BOUND_METHOD)
@@ -1436,7 +1436,6 @@ fn type_flags_track_user_class_changes() {
         .unwrap();
     let child_flags = vm.type_object(child).flags;
     assert!(!child_flags.has_default_new());
-    assert!(!vm.type_object(child).has_default_new);
     assert!(!child_flags.has_default_init());
     assert!(!child_flags.is_hashable());
 
@@ -1448,7 +1447,6 @@ fn type_flags_track_user_class_changes() {
         .unwrap();
     let child_flags = vm.type_object(child).flags;
     assert!(child_flags.has_default_new());
-    assert!(vm.type_object(child).has_default_new);
     assert!(child_flags.has_default_init());
     assert!(child_flags.is_hashable());
 }

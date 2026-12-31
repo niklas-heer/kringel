@@ -542,7 +542,7 @@ impl NativeCall {
                     .then(|| vm.heap.get::<Type>(vm.interpreter.register(self.start)))
                     .flatten();
                 let id = class.map_or(id, |class| class.id);
-                format!("{}.{name}", vm.type_object(id).name)
+                format!("{}.{name}", vm.type_object(id).qualified_name())
             }
             _ => name.to_owned(),
         }
@@ -640,11 +640,17 @@ impl NativeCall {
     fn wrong_count(&self, vm: &Vm, minimum: usize, maximum: usize, given: usize) -> Raised {
         let is_exact = minimum == maximum && !self.function.parameters.rest;
         if self.is_operator() {
-            let expected = if given < minimum { minimum } else { maximum };
+            // `CPython` leaves out the name here, also when a space follows it.
+            let (bound, expected) = match given < minimum {
+                _ if minimum == maximum => ("", maximum),
+                true => (" at least ", minimum),
+                false => (" at most ", maximum),
+            };
             let plural = plural(expected);
-            return Raised::type_error(format!(
-                "expected {expected} argument{plural}, got {given}"
-            ));
+            return Raised::type_error(match bound {
+                "" => format!("expected {expected} argument{plural}, got {given}"),
+                _ => format!(" expected{bound}{expected} argument{plural}, got {given}"),
+            });
         }
         let is_constructor = self.name(vm) != self.function.name;
         if is_exact && maximum == 0 {

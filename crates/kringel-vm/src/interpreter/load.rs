@@ -111,10 +111,6 @@ impl Vm {
             globals.push(self.interpreter.global_slot(name)?);
         }
         let names: Vec<Symbol> = program.names.iter().map(|name| self.intern(name)).collect();
-        let dict = program.names.iter().position(|name| name == "__dict__");
-        if let Some(&name) = dict.and_then(|index| names.get(index)) {
-            self.interpreter.dict_name = name;
-        }
         let tables = Tables {
             first_constant: self.interpreter.constants.len(),
             first_code: self.interpreter.codes.len(),

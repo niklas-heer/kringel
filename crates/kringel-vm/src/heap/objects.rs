@@ -12,6 +12,7 @@ use crate::builtins::BuiltInFunction;
 use crate::error::{ErrorKind, Raised};
 use crate::interpreter::CodeId;
 use crate::table::{Search, Table};
+use crate::types::PropertySpec;
 use crate::types::shape::{ShapeId, Symbol};
 use crate::value::Value;
 
@@ -57,6 +58,7 @@ macro_rules! plain {
 }
 
 plain!(
+    Member,
     bool,
     u32,
     i64,
@@ -540,7 +542,10 @@ heap_type! {
         pub getter: Value,
         pub setter: Value,
         pub deleter: Value,
+        /// Unset if the docstring is the one of the getter.
         pub doc: Value,
+        /// The name in the class, for error messages.
+        pub name: Value,
     }
 }
 
@@ -572,6 +577,24 @@ heap_type! {
     /// A view of the attributes of a class or an instance, which programs cannot change.
     pub struct MappingProxy: MAPPING_PROXY {
         pub object: Value,
+    }
+}
+
+/// Where a [`MemberDescriptor`] finds the value.
+#[derive(Clone, Copy)]
+pub enum Member {
+    /// `__slots__` has the name. The value is an attribute with the name `place`, which no
+    /// program can write.
+    Slot { name: Symbol, place: Symbol },
+    /// Rust code computes the value.
+    Computed(&'static PropertySpec),
+}
+
+heap_type! {
+    /// An attribute that `__slots__` or a built-in type defines.
+    pub struct MemberDescriptor: MEMBER_DESCRIPTOR {
+        pub class: TypeId,
+        pub member: Member,
     }
 }
 
