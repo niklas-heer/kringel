@@ -43,13 +43,19 @@ fn show(program: &Program, function: &Function, instruction: Instruction) -> Str
     let Instruction { op, a, b, c } = instruction;
     let value = instruction.value();
     let index = usize::try_from(value).unwrap_or_default();
+    let attribute = |site: u16| {
+        let name = function.sites[usize::from(site)];
+        &program.names[usize::try_from(name).unwrap()]
+    };
     match op {
-        Op::LoadConst => match &program.constants[index] {
-            Constant::Str(text) => format!("{op:?} {a} {text:?}"),
-            other => format!("{op:?} {a} {other:?}"),
-        },
+        Op::LoadConst => format!("{op:?} {a} {}", constant(program, index)),
+        Op::KeywordNames => format!("{op:?} {}", constant(program, index)),
         Op::LoadGlobal | Op::StoreGlobal => format!("{op:?} {a} {}", program.globals[index]),
-        Op::LoadNamespace | Op::StoreNamespace => format!("{op:?} {a} {}", program.names[index]),
+        Op::DeleteGlobal => format!("{op:?} {}", program.globals[index]),
+        Op::GetAttr | Op::SetAttr | Op::LoadMethod => format!("{op:?} {a} {b} {}", attribute(c)),
+        Op::DeleteAttr | Op::LoadNamespace | Op::StoreNamespace => {
+            format!("{op:?} {a} {}", program.names[index])
+        }
         Op::MakeFunction => format!("{op:?} {a} {}", program.functions[index].name),
         Op::LoadInt | Op::LoadSpecial | Op::JumpIfFalse | Op::JumpIfTrue | Op::JumpIfSet => {
             format!("{op:?} {a} {value}")
@@ -66,13 +72,25 @@ fn show(program: &Program, function: &Function, instruction: Instruction) -> Str
         | Op::SetAdd
         | Op::ListExtend
         | Op::ListToTuple
+        | Op::SetUpdate
+        | Op::DictUpdate
         | Op::KeywordsUpdate
         | Op::SetDefaults
         | Op::SetKeywordDefaults
         | Op::SetAnnotations => format!("{op:?} {a} {b}"),
-        _ => {
-            assert!(function.sites.is_empty(), "attributes have names too");
-            format!("{op:?} {a} {b} {c}")
+        _ => format!("{op:?} {a} {b} {c}"),
+    }
+}
+
+fn constant(program: &Program, index: usize) -> String {
+    match &program.constants[index] {
+        Constant::Str(text) => format!("{text:?}"),
+        Constant::Float(bits) => format!("{:?}", f64::from_bits(*bits)),
+        Constant::Tuple(entries) => {
+            let entries = entries.iter().map(|entry| usize::try_from(*entry).unwrap());
+            let entries: Vec<_> = entries.map(|entry| constant(program, entry)).collect();
+            format!("({})", entries.join(", "))
         }
+        other => format!("{other:?}"),
     }
 }

@@ -2,8 +2,10 @@
 
 use kringel_bytecode::Constant;
 use num_bigint::{BigInt, BigUint, Sign};
-use ruff_python_ast::{Expr, ExprNumberLiteral, ExprStringLiteral, Int, Number, UnaryOp};
-use ruff_text_size::Ranged;
+use ruff_python_ast::{
+    Expr, ExprNumberLiteral, ExprStringLiteral, Int, Number, StringLiteral, UnaryOp,
+};
+use ruff_text_size::{Ranged, TextRange};
 
 use crate::{CompileError, Source};
 
@@ -14,21 +16,47 @@ const MAX_DECIMAL_DIGITS: usize = 4300;
 pub const NONE: i32 = 0;
 const FALSE: i32 = 1;
 const TRUE: i32 = 2;
+const ELLIPSIS: i32 = 3;
 
 /// A value that is known when compiling.
 pub enum Literal {
     Special(i32),
     Small(i32),
     Large(Constant),
+    Tuple(Vec<Self>),
 }
 
-/// Returns the value of a literal, or of `-` before a number.
+/// Returns the constant for an operand of `Op::LoadSpecial`.
+pub const fn special_constant(value: i32) -> Constant {
+    match value {
+        FALSE => Constant::False,
+        TRUE => Constant::True,
+        ELLIPSIS => Constant::Ellipsis,
+        _ => Constant::None,
+    }
+}
+
+/// Returns the value of a literal, of `-` before a number, or of a tuple of these.
+///
+/// Nothing else is computed when compiling.
 pub fn literal(source: &Source<'_>, expression: &Expr) -> Result<Option<Literal>, CompileError> {
     let literal = match expression {
         Expr::NoneLiteral(_) => Literal::Special(NONE),
         Expr::BooleanLiteral(literal) => Literal::Special(if literal.value { TRUE } else { FALSE }),
         Expr::NumberLiteral(number) => number_value(source, number, false)?,
         Expr::StringLiteral(string) => string_value(source, string)?,
+        Expr::BytesLiteral(bytes) => Literal::Large(Constant::Bytes(bytes.value.bytes().collect())),
+        Expr::EllipsisLiteral(_) => Literal::Special(ELLIPSIS),
+        Expr::Tuple(tuple) => {
+            let mut entries = Vec::with_capacity(tuple.elts.len());
+            for entry in &tuple.elts {
+                let Some(entry) = self::literal(source, entry)? else {
+                    return Ok(None);
+                };
+                entries.push(entry);
+            }
+            Literal::Tuple(entries)
+        }
         Expr::UnaryOp(operation) if operation.op == UnaryOp::USub => {
             let Expr::NumberLiteral(number) = &*operation.operand else {
                 return Ok(None);
@@ -42,16 +70,28 @@ pub fn literal(source: &Source<'_>, expression: &Expr) -> Result<Option<Literal>
 
 fn string_value(source: &Source<'_>, string: &ExprStringLiteral) -> Result<Literal, CompileError> {
     for part in &string.value {
-        let range = part.start().to_usize()..part.end().to_usize();
-        let text = source.text.get(range).unwrap_or_default();
-        // Ruff replaces these with another character.
-        if !part.flags.prefix().is_raw() && has_surrogate(text) {
-            return Err(source.unsupported(part.start(), "a string with a surrogate"));
-        }
+        check_string(source, part)?;
     }
     Ok(Literal::Large(Constant::Str(
         string.value.to_str().to_owned(),
     )))
+}
+
+/// Checks one part of a string.
+pub fn check_string(source: &Source<'_>, string: &StringLiteral) -> Result<(), CompileError> {
+    check_text(source, string.range, string.flags.prefix().is_raw())
+}
+
+/// Returns an error for text that Ruff changes, because it replaces surrogates with
+/// another character.
+pub fn check_text(source: &Source<'_>, range: TextRange, is_raw: bool) -> Result<(), CompileError> {
+    let text = source
+        .text
+        .get(range.start().to_usize()..range.end().to_usize());
+    if !is_raw && has_surrogate(text.unwrap_or_default()) {
+        return Err(source.unsupported(range.start(), "a string with a surrogate"));
+    }
+    Ok(())
 }
 
 fn number_value(
@@ -61,8 +101,10 @@ fn number_value(
 ) -> Result<Literal, CompileError> {
     let number = match &number.value {
         Number::Int(int) => integer(source, number, int)?,
-        Number::Float(_) => {
-            return Err(source.unsupported(number.start(), "a floating-point number"));
+        Number::Float(value) => {
+            // `-value` changes only the sign, also for `0.0`.
+            let value = if is_negative { -value } else { *value };
+            return Ok(Literal::Large(Constant::Float(value.to_bits())));
         }
         Number::Complex { .. } => {
             return Err(source.unsupported(number.start(), "a complex number"));
