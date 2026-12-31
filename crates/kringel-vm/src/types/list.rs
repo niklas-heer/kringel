@@ -349,7 +349,7 @@ impl Vm {
         key: Option<Value>,
         reverse: bool,
     ) -> Result<Vec<Value>, Raised> {
-        if key.is_none() && sort_known(self, &mut items, reverse, |&item| item) {
+        if key.is_none() && sort_items(self, &mut items, reverse) {
             return Ok(items);
         }
         let items = new(self, items);
@@ -370,7 +370,7 @@ fn sort(vm: &mut Vm, args: Args) -> Result<Value, Raised> {
         return Ok(Value::NONE);
     }
     let mut all = mem::take(&mut object.items);
-    if key.is_none() && sort_known(vm, &mut all, reverse, |&item| item) {
+    if key.is_none() && sort_items(vm, &mut all, reverse) {
         vm.object_mut::<List>(list)?.items = all;
         return Ok(Value::NONE);
     }
@@ -439,6 +439,11 @@ fn sort_pairs(
     let mut sorted = vec_for(vm, pairs.len())?;
     sorted.extend(pairs.iter().map(|&(_, item)| item));
     Ok(sorted)
+}
+
+/// [`sort_known`] without keys. As a function of its own, it is only once in the program.
+fn sort_items(vm: &Vm, items: &mut [Value], reverse: bool) -> bool {
+    sort_known(vm, items, reverse, |&item| item)
 }
 
 /// Sorts entries whose keys are all small integers, or all exact strings. No program can

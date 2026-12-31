@@ -217,6 +217,18 @@ fn a_failed_comparison_loses_no_item() {
     }
 }
 
+#[test]
+fn a_stop_request_ends_a_sort() {
+    let (mut vm, _) = new_vm(false);
+    let pairs: Vec<Value> = (0..3)
+        .map(|number| vm.heap.alloc_tuple(&[int(number)]).unwrap())
+        .collect();
+    vm.interrupt().request_stop();
+    let result = vm.sort(pairs, None, false);
+    assert_eq!(result, Err(Raised::Stopped));
+    assert!(vm.take_stop_request());
+}
+
 /// A search stops now and then to look for a request. It must not miss an item there.
 #[test]
 fn a_search_finds_items_at_every_position() {
