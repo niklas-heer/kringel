@@ -14,24 +14,10 @@
 mod common;
 mod listing;
 
-use common::{describe, error, python};
+use common::{ERRORS, FAILING_LINES, describe, error, python};
 use kringel_bytecode::Op;
 use kringel_compiler::CompileErrorKind;
-use listing::{assert_instructions, function, program};
-
-/// Prints the `SyntaxError` for each source.
-const ERRORS: &str = r#"
-import sys, warnings
-warnings.simplefilter("ignore")
-results = []
-for source in sys.stdin.buffer.read().decode().split("\0"):
-    try:
-        compile(source, "app.py", "exec")
-        results.append("no error")
-    except SyntaxError as error:
-        results.append(f"line {error.lineno}: {type(error).__name__}: {error.msg}")
-sys.stdout.buffer.write("\0".join(results).encode())
-"#;
+use listing::{assert_instructions, function, line_of, program};
 
 #[test]
 fn each_kind_adds_its_items_to_a_new_collection() {
@@ -342,6 +328,23 @@ fn it_can_be_nested_as_deep_as_the_parser_allows() {
     assert_eq!(program(&source).functions[0].locals.len(), 190);
     let source = format!("{}a{}", "[x for x in ".repeat(190), "]".repeat(190));
     assert_eq!(program(&source).functions[0].locals.len(), 190);
+}
+
+/// Each step has its own line, and not that of the whole comprehension.
+#[test]
+fn a_failing_step_has_the_line_of_cpython() {
+    const ITERATOR: &str = "class I:\n def __iter__(self): return self\n def __next__(self): 1()\n";
+    let next = format!("{ITERATOR}[\n0\nfor x in\nI()]");
+    let cases = [
+        ("[\n0\nfor x in\n1]", Op::GetIter),
+        (&next, Op::ForIter),
+        ("{\n[]\nfor x in\n'a'}", Op::SetAdd),
+        ("{\n[]:\n0\nfor x in\n'a'}", Op::DictSet),
+    ];
+    let sources = cases.map(|(source, _)| source);
+    for ((source, op), expected) in cases.iter().zip(python(FAILING_LINES, &sources)) {
+        assert_eq!(line_of(source, *op), expected, "{source}");
+    }
 }
 
 #[test]

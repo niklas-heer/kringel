@@ -35,7 +35,7 @@ impl Lowering<'_> {
         // The target can be a local that the comprehension still reads.
         let result = self.push_register(position)?;
 
-        // This is not recursive, because the number of `for` has no limit.
+        // This is not recursive, because there can be hundreds of `for`.
         let mut rounds: Vec<Round> = Vec::new();
         for generator in generators {
             let iterator = self.iterator(&generator.iter)?;
@@ -79,7 +79,6 @@ impl Lowering<'_> {
 
     /// Adds one element to the result.
     fn add_element(&mut self, comprehension: &Expr, result: u16) -> Lowered {
-        let mark = self.body.next_register;
         let (position, instruction) = match comprehension {
             Expr::ListComp(node) => {
                 let element = self.operand(&node.elt)?;
@@ -104,7 +103,6 @@ impl Lowering<'_> {
             // Python 3.12 does not have this.
             _ => return Err(self.unsupported(comprehension, "'**' in a comprehension")),
         };
-        self.body.next_register = mark;
         self.emit(position, instruction)
     }
 }
