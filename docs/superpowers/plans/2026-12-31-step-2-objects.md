@@ -671,6 +671,8 @@ pub enum Raised { Error { kind: ErrorKind, message: String }, Stopped }   // ste
 - `__new__` may be any descriptor, for example a `classmethod`. `class B(list): __new__ = object.__new__` works as in CPython.
 - A name in the class wins over a method of the metaclass with the same name.
 - `[].append` has the type `builtin_function_or_method`.
+- Setting `__code__`, `__globals__`, `__builtins__` or `__type_params__` of a function, or `__weakref__` of an object, never creates an ordinary attribute without an error. It raises CPython's error, or says that it is not supported yet. The same goes for `len.__module__ = 5`.
+- `C()(**{1: 2})` binds a `__call__` with `__get__` before it looks for the message (`wrong_keywords` in `interpreter/instructions.rs`).
 
 - [ ] **Step 1: Write failing cases:** the class programs in `evidence/features.py`, the method resolution order of a diamond and of an impossible hierarchy, each descriptor kind against an instance attribute, subclasses of built-in types with only what row 4 provides, `super` in nested functions, class methods and `__init_subclass__`, a class attribute that changes after an instruction has cached it, a method that is replaced on the class, on a base class and on an instance, also after `del x.a`, and each rule above.
 - [ ] **Step 2: Implement.**
