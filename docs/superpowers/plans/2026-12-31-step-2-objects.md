@@ -688,6 +688,7 @@ pub enum Raised { Error { kind: ErrorKind, message: String }, Stopped }   // ste
 - [ ] **Step 1: Extend the random programs** with floats, strings, collections, comprehensions, closures and small classes. Run 5,000 programs with four processes and three seeds.
 - [ ] **Step 2: Check the design's list.** For each item under "Python support" that belongs to step 2, name the case that covers its normal, edge and error use, in `tests/cases/README.md`. Add the missing ones.
 - [ ] **Step 3: Fix every difference,** or record it in the README with its reason.
+- [ ] **Step 3b: Remove outdated `# waits for:` lines** with `KRINGEL_STRICT_WAITS=1`, and make the strict rule the default again. During row 5, such a program may also succeed, so that parallel tasks do not have to edit each other's case files.
 - [ ] **Step 4: Run** `python3.12 evidence/features.py`. Expected: every feature passes that needs no exceptions, generators or imports.
 - [ ] **Step 5: Commit.**
 
