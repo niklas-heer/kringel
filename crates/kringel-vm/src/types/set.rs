@@ -132,7 +132,7 @@ pub static FROZEN_SET: TypeSpec = TypeSpec {
     ],
     new: Some(NativeSpec::new(
         "__new__",
-        Parameters::positional(&["cls"]).rest(),
+        Parameters::positional(&["cls"]).rest().extra_keywords(),
         new_frozen,
     )),
     can_be_base: true,
@@ -529,6 +529,11 @@ fn init(vm: &mut Vm, args: Args) -> Result<Value, Raised> {
 /// `frozenset.__new__`
 fn new_frozen(vm: &mut Vm, args: Args) -> Result<Value, Raised> {
     let class = args.class(vm, TypeId::FROZEN_SET)?;
+    // An `__init__` of a subclass reads the keywords itself.
+    if args.extra_keywords(vm).is_some() && vm.types.get(class).flags.has_default_init() {
+        let message = "frozenset() takes no keyword arguments";
+        return Err(Raised::type_error(message));
+    }
     let iterable = only_argument(vm, args, class)?;
     if let Some(iterable) = iterable
         && class == TypeId::FROZEN_SET

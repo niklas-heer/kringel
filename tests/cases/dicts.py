@@ -786,3 +786,78 @@ D.fromkeys(a=1)
 # ---
 # raises: TypeError
 {}.__getitem__()
+# ---
+# The operators of `keys()` know the hashes of an exact dict. `items()` and subclasses do not.
+class K:
+    def __init__(self, name):
+        self.name = name
+
+    def __hash__(self):
+        print("hash", self.name)
+        return 1
+
+    def __eq__(self, other):
+        return self is other
+
+class D(dict):
+    pass
+
+d = {K("a"): 1, K("b"): 2}
+e = D(d)
+print("keys")
+print(len(d.keys() - [5]), len(d.keys() | [5]), len(d.keys() ^ [5]))
+print("items")
+print(len(d.items() - [5]), len(d.items() | [5]), len(d.items() ^ [5]))
+print("subclass")
+print(len(e.keys() - [5]), len(e.keys() | [5]), len(e.keys() ^ [5]))
+print("right")
+print(len({5} - d.keys()), len([5] | d.keys()), len(d.keys() - d.keys()))
+# ---
+# So a comparison there can change the dictionary.
+class K:
+    def __hash__(self):
+        return 1
+
+    def __eq__(self, other):
+        if changes:
+            d[changes.pop()] = 0
+        return False
+
+changes = []
+d = {K(): 1, K(): 2}
+changes.append(100)
+print(len(d.keys() | []) > 1, len(d))
+# ---
+# raises: RuntimeError
+class K:
+    def __hash__(self):
+        return 1
+
+    def __eq__(self, other):
+        if changes:
+            d[changes.pop()] = 0
+        return False
+
+changes = []
+d = {K(): 1, K(): 1}
+changes.append(100)
+d.items() | []
+# ---
+# Copying an empty subclass does not call its methods.
+class I(dict):
+    def __iter__(self):
+        print("iter")
+        return iter([1])
+
+    def keys(self):
+        print("keys")
+        return [1]
+
+    def __getitem__(self, key):
+        return key
+
+i = I()
+print(i.copy(), type(i.copy()).__name__, i | {}, i | {1: 2})
+print({} | i, dict(i), {**i})
+i[5] = 6
+print(i.copy(), i | {})

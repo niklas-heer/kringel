@@ -439,11 +439,14 @@ pub fn remove(vm: &mut Vm, dict: Value, key: Value) -> Result<Option<Value>, Rai
     remove_entry::<Dict>(vm, dict, hash, key)
 }
 
-/// `dict.copy()`. It reads a subclass with its own `__iter__` like any other mapping. The
-/// result is always a plain dictionary.
+/// `dict.copy()`. It reads a subclass with its own `__iter__` like any other mapping, unless
+/// it is empty. The result is always a plain dictionary.
 ///
 /// **A collection can happen inside.** The dictionary must be a root.
 fn copy(vm: &mut Vm, dict: Value) -> Result<Value, Raised> {
+    if len(vm, dict)? == 0 {
+        return Ok(new(vm));
+    }
     if is_plain(vm, dict) {
         let table = vm.object::<Dict>(dict)?.table.try_compact_clone();
         let table = table.map_err(|_| Raised::memory_error())?;
@@ -818,6 +821,14 @@ pub fn binary_views(
             set::toggle_all
         }
         _ => return Ok(MaybeValue::NONE),
+    };
+    // The keys of an exact dictionary have their hashes already, so take them from there.
+    let left = match vm.heap.get(left) {
+        Some(&DictView {
+            dict,
+            part: DictPart::Keys,
+        }) if vm.type_of(dict) == TypeId::DICT => dict,
+        _ => left,
     };
     let result = set::new(vm);
     vm.with_roots(&[result], |vm| {

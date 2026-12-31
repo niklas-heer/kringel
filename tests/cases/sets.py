@@ -477,3 +477,79 @@ for x in s:
 # ---
 # raises: TypeError
 {1}.__contains__()
+# ---
+# A subclass of frozenset with its own `__init__` can have keywords.
+class F(frozenset):
+    def __init__(self, items, name=None):
+        self.name = name
+
+f = F([1], name="x")
+print(type(f).__name__, sorted(f), f.name)
+print(sorted(F([1, 2])), F([1]).name)
+print(sorted(frozenset.__new__(F, [3], a=1)))
+
+class G(F):
+    pass
+
+print(sorted(G([4], name="y")), G([4], name="y").name)
+# ---
+class F(frozenset):
+    def __init__(self, *args, **kwargs):
+        print(args, kwargs)
+
+print(len(F(items=[1])))
+# ---
+# So it can with its own `__new__`, which decides what it passes on.
+class F(frozenset):
+    def __new__(cls, items, name=None):
+        return frozenset.__new__(cls, items)
+
+print(sorted(F([1], name="x")))
+
+class G(frozenset):
+    def __new__(cls, items, name=None):
+        return frozenset.__new__(cls, items, name=name)
+
+    def __init__(self, items, name=None):
+        self.name = name
+
+print(sorted(G([1], name="x")), G([1], name="x").name)
+# ---
+# raises: TypeError
+class F(frozenset):
+    def __new__(cls, items, name=None):
+        return frozenset.__new__(cls, items, name=name)
+
+F([1], name="x")
+# ---
+# raises: TypeError
+class F(frozenset):
+    pass
+
+F([1], name="x")
+# ---
+# raises: TypeError
+class F(frozenset):
+    __init__ = object.__init__
+
+F([1], name="x")
+# ---
+# The keywords come before the number of arguments.
+# raises: TypeError
+class F(frozenset):
+    pass
+
+F([1], [2], a=1)
+# ---
+# raises: TypeError
+class F(frozenset):
+    def __init__(self, *args, **kwargs):
+        pass
+
+F([1], [2], a=1)
+# ---
+# raises: TypeError
+frozenset([1], a=1)
+# ---
+# raises: TypeError
+frozenset.__new__(frozenset, [1], a=1)
