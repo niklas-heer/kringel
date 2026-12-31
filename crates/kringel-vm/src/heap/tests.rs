@@ -76,15 +76,17 @@ pub fn collect(heap: &mut Heap, roots: impl Iterator<Item = Value>) {
     unsafe { heap.collect(roots) };
 }
 
-/// Adds up the size of every object in the list.
+/// Adds up the size of every object in both heap lists.
 fn measured_bytes(heap: &Heap) -> usize {
     let mut bytes = 0;
-    let mut object = heap.first.get();
-    while !object.is_null() {
-        // SAFETY: The object is live by rule 1, and no reference to it exists.
-        unsafe {
-            bytes += size_of_object(object);
-            object = (*object).next;
+    for head in [heap.plain_first.get(), heap.tracked_first.get()] {
+        let mut object = head;
+        while !object.is_null() {
+            // SAFETY: The object is live by rule 1, and no reference to it exists.
+            unsafe {
+                bytes += size_of_object(object);
+                object = (*object).next;
+            }
         }
     }
     bytes
@@ -1552,4 +1554,94 @@ fn interrupt_bits_are_independent() {
     interrupt.request_stop();
     interrupt.clear_collection();
     assert!(interrupt.is_stop_requested() && !interrupt.is_collection_requested());
+}
+
+/// Slab-allocated types whose data needs `Drop` (`Probe`, size 40 <= 64) are dropped
+/// exactly once on sweep, reuse, and heap drop.
+#[test]
+fn slab_objects_with_drop_run_drop_exactly_once() {
+    assert!(size_of::<Object<Probe>>() <= slab::MAX_SLAB_SIZE);
+    let (mut heap, _) = new_heap();
+    let drops = Arc::default();
+
+    let kept = heap.alloc(Probe::new(Value::NONE, &drops));
+    for _ in 0..40 {
+        heap.alloc(Probe::new(kept, &drops));
+    }
+    assert_eq!(drops.load(Ordering::Relaxed), 0);
+
+    // Sweep frees the 40 unreachable probes once each and recycles their slab slots.
+    collect(&mut heap, iter::once(kept));
+    assert_eq!(heap.live_objects(), 1);
+    assert_eq!(drops.load(Ordering::Relaxed), 40);
+
+    // Reusing recycled slots for new probes drops only the newly swept ones.
+    let kept_second = heap.alloc(Probe::new(kept, &drops));
+    for _ in 0..40 {
+        heap.alloc(Probe::new(kept_second, &drops));
+    }
+    collect(&mut heap, [kept, kept_second].into_iter());
+    assert_eq!(heap.live_objects(), 2);
+    assert_eq!(drops.load(Ordering::Relaxed), 80);
+
+    // Dropping the heap drops the remaining 2 live slab probes once each.
+    drop(heap);
+    assert_eq!(drops.load(Ordering::Relaxed), 82);
+}
+
+/// After a peak across all three slab size classes, empty slabs are returned to the
+/// global allocator while surviving objects stay intact.
+#[test]
+fn empty_slabs_are_reclaimed_after_a_peak() {
+    let (mut heap, _) = new_heap();
+    let kept_32 = heap.alloc(Float { value: 3.5 });
+    let kept_48 = heap.alloc_str("kept-48-bytes").unwrap();
+    let kept_64 = heap.alloc_subclass(Instance {}, CLASS.0, CLASS.1);
+    let (shape, attrs) = heap.attributes_mut(kept_64).unwrap();
+    attrs.push(kept_48).unwrap();
+    *shape = ShapeId(401);
+
+    // Exceed `MIN_THRESHOLD` in each of the 32-, 48- and 64-byte classes.
+    let count_32 = (MIN_THRESHOLD / 32) + 64;
+    let count_48 = (MIN_THRESHOLD / 48) + 64;
+    let count_64 = (MIN_THRESHOLD / 64) + 64;
+    for _ in 0..count_32 {
+        heap.alloc(Float { value: 1.0 });
+    }
+    for _ in 0..count_48 {
+        heap.alloc_str("peak-item-48").unwrap();
+    }
+    for _ in 0..count_64 {
+        heap.alloc_subclass(Instance {}, CLASS.0, CLASS.1);
+    }
+    let peak_slab_bytes = heap.slabs.slab_bytes();
+    if slab::USE_SLABS {
+        assert!(peak_slab_bytes > 3 * MIN_THRESHOLD);
+    } else {
+        assert_eq!(peak_slab_bytes, 0);
+    }
+
+    collect(&mut heap, [kept_32, kept_48, kept_64].into_iter());
+    assert_eq!(heap.live_objects(), 3);
+    assert_eq!(heap.get::<Float>(kept_32).unwrap().value, 3.5);
+    assert_eq!(text(&heap, kept_48), "kept-48-bytes");
+    assert_eq!(heap.attributes(kept_64).unwrap().slot(0), kept_48);
+    if slab::USE_SLABS {
+        let after_peak = heap.slabs.slab_bytes();
+        assert!(
+            after_peak < peak_slab_bytes / 4,
+            "expected empty slabs reclaimed: peak={peak_slab_bytes}, after={after_peak}"
+        );
+    }
+
+    // Reallocate into surviving/new slabs to verify free lists and bump cursors are sound.
+    let fresh = heap.alloc_str("after-reclaim").unwrap();
+    collect(&mut heap, [kept_48, fresh].into_iter());
+    assert_eq!(text(&heap, kept_48), "kept-48-bytes");
+    assert_eq!(text(&heap, fresh), "after-reclaim");
+
+    // With zero live objects, every slab is freed.
+    collect(&mut heap, iter::empty());
+    assert_eq!(heap.live_objects(), 0);
+    assert_eq!(heap.slabs.slab_bytes(), 0);
 }

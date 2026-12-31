@@ -42,6 +42,7 @@
 
 mod cached;
 mod objects;
+mod slab;
 #[cfg(test)]
 mod tests;
 mod text;
@@ -49,7 +50,7 @@ mod tuple;
 
 use std::alloc::{self, Layout, handle_alloc_error};
 use std::cell::Cell;
-use std::mem::offset_of;
+use std::mem::{self, offset_of};
 use std::ptr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -62,6 +63,7 @@ pub use objects::{
     MappingProxy, Member, MemberDescriptor, NativeFunction, NativeKind, Property, Range, Set,
     Slice, StaticMethod, Super, Trace, Type,
 };
+pub use text::format_small_int;
 pub use text::{Str, StrWriter};
 
 use crate::error::{ErrorKind, Raised};
@@ -434,6 +436,10 @@ const HAS_ATTRIBUTES: u8 = 1;
 /// Flipped on every collection. Live objects match `Heap::mark_bit`, so surviving
 /// headers need no write during sweep.
 const MARK_BIT: u8 = 2;
+/// Bit offset of the 2-bit slab class tag in [`Header::flags`].
+/// `0` means global allocation; `1..=3` identify the 32-, 48- and 64-byte slab classes.
+const SLAB_SHIFT: u8 = 2;
+const SLAB_MASK: u8 = 0b11 << SLAB_SHIFT;
 
 /// The start of every object.
 #[repr(C)]
@@ -611,28 +617,15 @@ unsafe fn trace_and_count(object: *mut Header, marker: &mut Marker) -> usize {
         .saturating_add(attributes.owned_bytes())
 }
 
-/// Drops an object and frees its memory.
+/// Drops an object's attributes and data without freeing its memory.
 ///
 /// # Safety
 ///
-/// The pointer must belong to a live object that is not in the list of a heap any more.
-/// Nothing may use the object afterwards.
-unsafe fn free_object(object: *mut Header) {
-    /// Frees the memory even if dropping the data panics.
-    struct Memory(*mut Header, Layout);
-
-    impl Drop for Memory {
-        fn drop(&mut self) {
-            // SAFETY: The pointer and the layout belong to one object, and this runs
-            // once, at its end.
-            unsafe { alloc::dealloc(self.0.cast(), self.1) };
-        }
-    }
-
+/// The pointer must belong to a live object that has left its heap list, and nothing may
+/// use the object's attributes or data afterwards.
+unsafe fn drop_object_payload(object: *mut Header) {
     // SAFETY: The object is live.
     let kind = unsafe { (*object).kind };
-    // SAFETY: The object is live.
-    let memory = Memory(object, unsafe { layout_of(object) });
     // SAFETY: The object is live.
     if let Some(attributes) = unsafe { attributes_of(object) } {
         // SAFETY: Nothing uses the attributes afterwards.
@@ -645,6 +638,54 @@ unsafe fn free_object(object: *mut Header) {
         // SAFETY: By rule 5 the object has data of this type. Nothing uses it afterwards.
         Data => unsafe { ptr::drop_in_place(&raw mut (*object.cast::<Object<Data>>()).data) },
     );
+}
+
+/// Drops a tracked object and returns its memory to its slab free list or the global
+/// allocator.
+///
+/// # Safety
+///
+/// The pointer must belong to a live object that is not in any list of `heap` any more.
+/// Nothing may use the object afterwards.
+unsafe fn free_tracked_object(slabs: &slab::Slabs, object: *mut Header) {
+    /// Releases the memory even if dropping the payload panics.
+    struct Memory<'a> {
+        slabs: &'a slab::Slabs,
+        object: *mut Header,
+        slab_class: Option<usize>,
+        layout: Layout,
+    }
+
+    impl Drop for Memory<'_> {
+        fn drop(&mut self) {
+            if let Some(class) = self.slab_class {
+                // SAFETY: `self.object` belongs to `class` in `self.slabs` and is no
+                // longer live.
+                unsafe { self.slabs.free_slot(self.object.cast(), class) };
+            } else {
+                // SAFETY: The pointer and layout belong to one global allocation, freed
+                // once at the end of the object.
+                unsafe { alloc::dealloc(self.object.cast(), self.layout) };
+            }
+        }
+    }
+
+    // SAFETY: The object is live.
+    let slab_class = slab::class_from_flags(unsafe { (*object).flags });
+    let layout = if slab_class.is_some() {
+        Layout::new::<Header>()
+    } else {
+        // SAFETY: The object is live.
+        unsafe { layout_of(object) }
+    };
+    let memory = Memory {
+        slabs,
+        object,
+        slab_class,
+        layout,
+    };
+    // SAFETY: The object has left its list and nothing uses it afterwards.
+    unsafe { drop_object_payload(object) };
     drop(memory);
 }
 
@@ -653,8 +694,11 @@ unsafe fn free_object(object: *mut Header) {
 /// Creating an object needs only `&Heap`, so a new string can be made from one that is
 /// already there. Rule 4 explains why this is safe.
 pub struct Heap {
-    /// The newest object, or null.
-    first: Cell<*mut Header>,
+    /// Plain (no-drop) objects allocated in slabs. Not walked in `Heap::drop`, because
+    /// freeing the slabs reclaims them in bulk.
+    plain_first: Cell<*mut Header>,
+    /// Objects that need `Drop` (including `HAS_ATTRIBUTES`) or live outside slabs.
+    tracked_first: Cell<*mut Header>,
     live_objects: Cell<usize>,
     /// The size of all objects. A collection computes it again.
     bytes: Cell<usize>,
@@ -669,6 +713,8 @@ pub struct Heap {
     /// `request_collection` again until the next collection starts.
     collection_requested: Cell<bool>,
     interrupt: Arc<Interrupt>,
+    /// Slabs for objects up to 64 bytes. Dropped after `Heap::drop` finishes payload drops.
+    slabs: slab::Slabs,
     #[cfg(test)]
     fails_to_allocate: Cell<bool>,
 }
@@ -682,7 +728,8 @@ unsafe impl Send for Heap {}
 impl Heap {
     pub const fn new(interrupt: Arc<Interrupt>) -> Self {
         Self {
-            first: Cell::new(ptr::null_mut()),
+            plain_first: Cell::new(ptr::null_mut()),
+            tracked_first: Cell::new(ptr::null_mut()),
             live_objects: Cell::new(0),
             bytes: Cell::new(0),
             threshold: MIN_THRESHOLD,
@@ -690,6 +737,7 @@ impl Heap {
             is_collecting: false,
             collection_requested: Cell::new(false),
             interrupt,
+            slabs: slab::Slabs::new(),
             #[cfg(test)]
             fails_to_allocate: Cell::new(false),
         }
@@ -734,7 +782,8 @@ impl Heap {
         // SAFETY: `size_of::<Object<T>>()` satisfies the layout preconditions of
         // `alloc_raw`, `type_id` was validated against `T::KIND`, and `data` is
         // initialized below before returning `value`.
-        let (value, memory) = unsafe { self.alloc_raw(size_of::<Object<T>>(), bytes, meta) };
+        let (value, memory) =
+            unsafe { self.alloc_raw(size_of::<Object<T>>(), bytes, meta, mem::needs_drop::<T>()) };
         // SAFETY: `memory` has room for `Object<T>` and `data` is uninitialized.
         unsafe { ptr::write(&raw mut (*memory.cast::<Object<T>>()).data, object) };
         value
@@ -774,9 +823,10 @@ impl Heap {
         // SAFETY: `size_of::<ObjectWithAttributes<T>>()` satisfies the layout
         // preconditions of `alloc_raw` (including room for trailing `Attributes`),
         // `alloc_raw` validates `type_id` when `HAS_ATTRIBUTES` is set, and `data` is
-        // initialized below before returning.
+        // initialized below before returning. `Attributes` owns optional `Overflow`
+        // storage and must always be dropped.
         let (value, memory) =
-            unsafe { self.alloc_raw(size_of::<ObjectWithAttributes<T>>(), bytes, meta) };
+            unsafe { self.alloc_raw(size_of::<ObjectWithAttributes<T>>(), bytes, meta, true) };
         // SAFETY: `ObjectWithAttributes<T>` starts with `Object<T>`, and `data` is
         // uninitialized.
         unsafe { ptr::write(&raw mut (*memory.cast::<Object<T>>()).data, object) };
@@ -806,6 +856,7 @@ impl Heap {
         size: usize,
         bytes: usize,
         meta: HeaderMeta,
+        needs_drop: bool,
     ) -> (Value, *mut Header) {
         if meta.flags & HAS_ATTRIBUTES != 0 && meta.type_id.0 < BUILT_IN_COUNT_U16 {
             assert_type_matches_kind(meta.type_id, meta.kind);
@@ -813,18 +864,35 @@ impl Heap {
         // SAFETY: The caller guarantees `size` is a valid non-zero multiple of
         // `MIN_ALIGNMENT`.
         let layout = unsafe { Layout::from_size_align_unchecked(size, MIN_ALIGNMENT) };
-        // SAFETY: `layout.size()` is non-zero.
-        let raw = unsafe { alloc::alloc(layout) };
+        let (raw, slab_flag) = if slab::USE_SLABS
+            && let Some(class) = slab::class_index(size)
+        {
+            let Some(memory) = self.slabs.alloc(class) else {
+                handle_alloc_error(layout);
+            };
+            (memory, slab::flag_for_class(class))
+        } else {
+            // SAFETY: `layout.size()` is non-zero.
+            let memory = unsafe { alloc::alloc(layout) };
+            if memory.is_null() {
+                handle_alloc_error(layout);
+            }
+            (memory, 0)
+        };
         #[allow(
             clippy::cast_ptr_alignment,
-            reason = "layout alignment is MIN_ALIGNMENT, which equals align_of::<Header>()"
+            reason = "both slab slots and global layouts align to at least MIN_ALIGNMENT"
         )]
         let memory = raw.cast::<Header>();
-        if memory.is_null() {
-            handle_alloc_error(layout);
-        }
         // SAFETY: `memory` is freshly allocated and large enough for `Header`.
-        unsafe { memory.write(self.new_header(meta.type_id, meta.shape, meta.kind, meta.flags)) };
+        unsafe {
+            memory.write(self.new_header(
+                meta.type_id,
+                meta.shape,
+                meta.kind,
+                meta.flags | slab_flag,
+            ));
+        };
         if meta.flags & HAS_ATTRIBUTES != 0 {
             #[allow(
                 clippy::arithmetic_side_effects,
@@ -841,14 +909,15 @@ impl Heap {
             // SAFETY: `attributes` points to uninitialized room for `Attributes`.
             unsafe { attributes.write(Attributes::new()) };
         }
+        let is_plain_slab = slab_flag != 0 && !needs_drop;
         // SAFETY: The header (and attributes if flagged) are initialized; the caller
         // initializes the payload before returning `value` to any code that can read or
         // collect it.
-        let value = unsafe { self.add_object(memory, bytes) };
+        let value = unsafe { self.add_object(memory, bytes, is_plain_slab) };
         let Some(value) = value else {
-            // SAFETY: `memory` came from `alloc` with `layout` and did not join the list.
-            // Freshly initialized `Attributes` owns no heap memory.
-            unsafe { alloc::dealloc(memory.cast(), layout) };
+            // SAFETY: `raw` came from `slabs` or `alloc` with `layout` and did not join
+            // any list. Freshly initialized `Attributes` owns no heap memory.
+            unsafe { self.free_unlinked(raw, layout, slab_flag) };
             handle_alloc_error(layout);
         };
         (value, memory)
@@ -856,7 +925,7 @@ impl Heap {
 
     const fn new_header(&self, type_id: TypeId, shape: ShapeId, kind: Kind, flags: u8) -> Header {
         Header {
-            next: self.first.get(),
+            next: ptr::null_mut(),
             shape,
             type_id,
             kind,
@@ -864,41 +933,79 @@ impl Heap {
         }
     }
 
-    /// Adds a new object to the list. Returns `None` and does nothing if a [`Value`]
-    /// cannot hold its address.
+    /// Adds a new object to the appropriate intrusive list. Returns `None` and does
+    /// nothing if a [`Value`] cannot hold its address.
     ///
     /// # Safety
     ///
-    /// The header must come from [`Heap::new_header`] as the last object created on this
-    /// heap, and the pointer must be allowed to access the whole object with the layout
-    /// that [`layout_of`] returns. Any remaining fields (such as fixed-size payload data
-    /// written by `alloc_raw`'s caller) must be initialized before the returned [`Value`]
-    /// is used or any collection or drop can observe the object.
+    /// The header must come from [`Heap::new_header`], and the pointer must be allowed to
+    /// access the whole object with the layout that [`layout_of`] returns (or belong to
+    /// the slab class encoded in its flags). When `is_plain_slab` is true, the object
+    /// must live in a slab, have no `HAS_ATTRIBUTES`, and need no `Drop`. Any remaining
+    /// fields (such as fixed-size payload data written by `alloc_raw`'s caller) must be
+    /// initialized before the returned [`Value`] is used or any collection or drop can
+    /// observe the object.
     #[inline]
-    unsafe fn add_object(&self, object: *mut Header, bytes: usize) -> Option<Value> {
-        // SAFETY: The caller promises this. The object joins the list below, before
+    unsafe fn add_object(
+        &self,
+        object: *mut Header,
+        bytes: usize,
+        is_plain_slab: bool,
+    ) -> Option<Value> {
+        // SAFETY: The caller promises this. The object joins its list below, before
         // anything can use the value.
         let value = unsafe { Value::from_heap_pointer(object.cast()) }?;
-        self.first.set(object);
+        let head = if is_plain_slab {
+            &self.plain_first
+        } else {
+            &self.tracked_first
+        };
+        // SAFETY: `object` is a freshly allocated, exclusive header not in any list yet.
+        unsafe { (*object).next = head.get() };
+        head.set(object);
         self.live_objects.set(self.live_objects.get() + 1);
         self.grew(bytes);
         Some(value)
     }
 
-    /// Allocates non-zero memory for a variable-size object (string or tuple), returning
-    /// `MemoryError` on failure.
-    #[cfg_attr(not(test), expect(clippy::unused_self, reason = "tests use it"))]
-    fn allocate(&self, layout: Layout) -> Result<*mut u8, Raised> {
+    /// Allocates non-zero memory for a variable-size object (string or tuple), serving
+    /// objects up to 64 bytes from slabs when enabled. Returns `(memory, slab_flag)`.
+    #[inline]
+    fn alloc_buffer(&self, layout: Layout) -> Result<(*mut u8, u8), Raised> {
         #[cfg(test)]
         if self.fails_to_allocate.get() {
             return Err(memory_error());
+        }
+        if slab::USE_SLABS
+            && let Some(class) = slab::class_index(layout.size())
+        {
+            let memory = self.slabs.alloc(class).ok_or_else(memory_error)?;
+            return Ok((memory, slab::flag_for_class(class)));
         }
         // SAFETY: Every variable-size object has a non-empty prefix, so the size is not 0.
         let memory = unsafe { alloc::alloc(layout) };
         if memory.is_null() {
             return Err(memory_error());
         }
-        Ok(memory)
+        Ok((memory, 0))
+    }
+
+    /// Frees memory obtained from `alloc_buffer` or `slabs` before the object joined any
+    /// heap list (for example on error, panic, or pointer encoding failure).
+    ///
+    /// # Safety
+    ///
+    /// `memory` must have been obtained from `alloc_buffer(layout)` (or the slab class
+    /// encoded in `slab_flag`), must not be in any heap list, and must not be used again.
+    #[inline]
+    unsafe fn free_unlinked(&self, memory: *mut u8, layout: Layout, slab_flag: u8) {
+        if let Some(class) = slab::class_from_flags(slab_flag) {
+            // SAFETY: `memory` is an unlinked slot of `class` in `self.slabs`.
+            unsafe { self.slabs.free_slot(memory, class) };
+        } else {
+            // SAFETY: `memory` came from `alloc::alloc(layout)` and is not linked.
+            unsafe { alloc::dealloc(memory, layout) };
+        }
     }
 
     /// Counts memory that an object has gained since it was created.
@@ -1274,40 +1381,79 @@ impl Heap {
 
     #[cold]
     fn reset_marks(&mut self) {
-        let mut object = self.first.get();
-        while !object.is_null() {
-            // SAFETY: The object is in the list, so it is live by rule 1.
-            unsafe {
-                (*object).flags = ((*object).flags & !MARK_BIT) | self.mark_bit;
-                object = (*object).next;
+        for head in [self.plain_first.get(), self.tracked_first.get()] {
+            let mut object = head;
+            while !object.is_null() {
+                // SAFETY: The object is in a live list, so it is live by rule 1.
+                unsafe {
+                    (*object).flags = ((*object).flags & !MARK_BIT) | self.mark_bit;
+                    object = (*object).next;
+                }
             }
         }
     }
 
     fn free_unmarked(&mut self) {
-        // The place that holds the pointer to the current object.
-        let mut link: *mut *mut Header = self.first.as_ptr();
         let mark_bit = self.mark_bit;
+        // Sweep droppable and non-slab objects first so a panicking `Drop` leaves
+        // remaining plain objects intact for the next collection.
+        let mut link: *mut *mut Header = self.tracked_first.as_ptr();
         loop {
-            // SAFETY: `link` is `self.first` or the `next` field of an object
+            // SAFETY: `link` is `self.tracked_first` or the `next` field of an object
             // that stays in the list, so it is valid.
             let object = unsafe { *link };
             if object.is_null() {
                 break;
             }
-            // SAFETY: The object is in the list, so it is live by rule 1.
+            // SAFETY: The object is in `tracked_first`, so it is live by rule 1.
             if unsafe { (*object).flags } & MARK_BIT == mark_bit {
                 // SAFETY: As above. This only computes an address.
                 link = unsafe { &raw mut (*object).next };
                 continue;
             }
-            // SAFETY: `link` and the object are valid as above. This removes the
-            // object from the list first, which keeps rule 1 if its drop panics.
+            // SAFETY: `link` and the object are valid as above. Removing the object first
+            // preserves rule 1 even if its `Drop` panics.
             unsafe { *link = (*object).next };
             self.live_objects.set(self.live_objects.get() - 1);
-            // SAFETY: The object is live and no longer in the list. No root
-            // reaches it, so by the contract of `collect` nothing uses it again.
-            unsafe { free_object(object) };
+            // SAFETY: The object is live and no longer in the list. No root reaches it,
+            // so by the contract of `collect` nothing uses it again.
+            unsafe { free_tracked_object(&self.slabs, object) };
+        }
+        // Sweep plain slab objects without invoking any drop logic.
+        let mut link: *mut *mut Header = self.plain_first.as_ptr();
+        loop {
+            // SAFETY: `link` is `self.plain_first` or the `next` field of a surviving
+            // object, so it is valid.
+            let object = unsafe { *link };
+            if object.is_null() {
+                break;
+            }
+            // SAFETY: The object is in `plain_first`, so it is live by rule 1.
+            let flags = unsafe { (*object).flags };
+            if flags & MARK_BIT == mark_bit {
+                // SAFETY: As above. This only computes an address.
+                link = unsafe { &raw mut (*object).next };
+                continue;
+            }
+            // SAFETY: Unlink before returning the slot to its slab free list.
+            unsafe { *link = (*object).next };
+            self.live_objects.set(self.live_objects.get() - 1);
+            if let Some(class) = slab::class_from_flags(flags) {
+                // SAFETY: Every object on `plain_first` belongs to a slab and needs no
+                // `Drop`; no root reaches it.
+                unsafe { self.slabs.free_slot(object.cast(), class) };
+            }
+        }
+        if slab::USE_SLABS {
+            // SAFETY: All remaining live objects are in `plain_first` or `tracked_first`,
+            // and `&mut self` rules out any other references.
+            unsafe {
+                self.slabs.reclaim_empty(
+                    self.plain_first.get(),
+                    self.tracked_first.get(),
+                    self.threshold,
+                );
+            }
         }
     }
 }
@@ -1440,24 +1586,89 @@ impl Marker {
     /// Every pending object must be live, and no `&mut` to any object's data may exist.
     #[inline(never)]
     unsafe fn drain(&mut self) {
+        let mark_bit = self.mark_bit;
         while let Some(object) = self.pending.pop() {
             // SAFETY: The caller guarantees all pending objects are live and no `&mut`
             // exists. `Marker::mark` changes only headers.
+            let (kind, flags) = unsafe { ((*object).kind, (*object).flags) };
+            if kind == Kind::List && flags & HAS_ATTRIBUTES == 0 {
+                // Fast concrete loop for plain lists avoids a `dyn FnMut` indirect call
+                // and an out-of-line `mark_object` call per plain string element.
+                // SAFETY: By rule 5 this is a live plain `List`.
+                let list = unsafe { &(*object.cast::<Object<List>>()).data };
+                let size = size_of::<Object<List>>().saturating_add(list.owned_bytes());
+                self.bytes = self.bytes.saturating_add(size);
+                for &item in &list.items {
+                    if let Some(child) = item.as_heap_pointer() {
+                        let child = child.cast::<Header>();
+                        // SAFETY: Live heap value by rule 2.
+                        let child_flags = unsafe { (*child).flags };
+                        if child_flags & MARK_BIT == mark_bit {
+                            continue;
+                        }
+                        // SAFETY: Marking updates only the header flags.
+                        unsafe { (*child).flags = child_flags ^ MARK_BIT };
+                        // SAFETY: As above.
+                        if unsafe { (*child).kind } == Kind::Str
+                            && child_flags & HAS_ATTRIBUTES == 0
+                        {
+                            // SAFETY: Live plain string.
+                            let child_size = unsafe { text::plain_size(child) };
+                            self.bytes = self.bytes.saturating_add(child_size);
+                        } else {
+                            // SAFETY: Live non-plain-string object whose mark bit was
+                            // just flipped.
+                            unsafe { self.finish_marked_object(child, child_flags) };
+                        }
+                    }
+                }
+                continue;
+            }
+            // SAFETY: As above.
             let size = unsafe { trace_and_count(object, self) };
             self.bytes = self.bytes.saturating_add(size);
+        }
+    }
+
+    /// Finishes queueing or sizing an object whose mark bit was already flipped.
+    ///
+    /// # Safety
+    ///
+    /// `object` must be a live heap object with flags `flags` (prior to flipping) and no
+    /// `&mut` to its data may exist.
+    #[inline(never)]
+    unsafe fn finish_marked_object(&mut self, object: *mut Header, flags: u8) {
+        // SAFETY: `object` is live.
+        let kind = unsafe { (*object).kind };
+        if kind.is_leaf() && flags & HAS_ATTRIBUTES == 0 {
+            // SAFETY: `object` is a live leaf without attributes.
+            unsafe { self.count_other_leaf(object, kind) };
+        } else {
+            self.push_pending(object);
         }
     }
 }
 
 impl Drop for Heap {
     fn drop(&mut self) {
-        while !self.first.get().is_null() {
-            let object = self.first.get();
+        // Plain slab objects need no `Drop`; `self.slabs` frees their buffers in bulk
+        // right after this method returns.
+        self.plain_first.set(ptr::null_mut());
+        while !self.tracked_first.get().is_null() {
+            let object = self.tracked_first.get();
             // SAFETY: The object is live by rule 1. It leaves the list here.
-            self.first.set(unsafe { (*object).next });
-            // SAFETY: The object is live and no longer in the list. Its values
-            // end with the heap, so nothing uses it again.
-            unsafe { free_object(object) };
+            self.tracked_first.set(unsafe { (*object).next });
+            // SAFETY: The object is live and no longer in the list. Its values end with
+            // the heap, so nothing uses it again.
+            let is_in_slab = slab::class_from_flags(unsafe { (*object).flags }).is_some();
+            if is_in_slab {
+                // Drop payload only; `self.slabs` deallocates the slab buffer below.
+                // SAFETY: As above.
+                unsafe { drop_object_payload(object) };
+            } else {
+                // SAFETY: As above.
+                unsafe { free_tracked_object(&self.slabs, object) };
+            }
         }
     }
 }

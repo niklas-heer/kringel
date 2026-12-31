@@ -12,7 +12,7 @@
     reason = "every tuple allocation is aligned to 8 bytes, even when passing through `*mut u8`"
 )]
 
-use std::alloc::{self, Layout};
+use std::alloc::Layout;
 use std::ptr;
 use std::slice;
 
@@ -141,10 +141,11 @@ impl Heap {
         root_shape: Option<ShapeId>,
     ) -> Result<Value, Raised> {
         let layout = layout_for(items.len(), root_shape.is_some()).ok_or_else(memory_error)?;
-        let object = self.allocate(layout)?.cast::<Prefix>();
+        let (raw, slab_flag) = self.alloc_buffer(layout)?;
+        let object = raw.cast::<Prefix>();
         let (flags, shape) = root_shape.map_or_else(
-            || (0, ShapeId::of_type(type_id)),
-            |shape| (HAS_ATTRIBUTES, shape),
+            || (slab_flag, ShapeId::of_type(type_id)),
+            |shape| (HAS_ATTRIBUTES | slab_flag, shape),
         );
         let header = self.new_header(type_id, shape, Kind::Tuple, flags);
         // SAFETY: The memory is new and large enough for `layout`, which starts with a
@@ -169,12 +170,13 @@ impl Heap {
                     .write(Attributes::new());
             }
         }
+        let is_plain_slab = slab_flag != 0 && root_shape.is_none();
         // SAFETY: The object is complete, and the pointer may access all of it.
-        let value = unsafe { self.add_object(object.cast(), layout.size()) };
+        let value = unsafe { self.add_object(object.cast(), layout.size(), is_plain_slab) };
         value.ok_or_else(|| {
-            // SAFETY: The memory came from `alloc` with this layout, and no value points
-            // to it. The attributes are new, so they own nothing.
-            unsafe { alloc::dealloc(object.cast(), layout) };
+            // SAFETY: `raw` came from `alloc_buffer` with this layout and `slab_flag`,
+            // and no value points to it. New attributes own nothing.
+            unsafe { self.free_unlinked(raw, layout, slab_flag) };
             memory_error()
         })
     }

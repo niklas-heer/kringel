@@ -12,13 +12,14 @@
     reason = "the memory of every string is aligned to 8 bytes, but passes through `*mut u8`"
 )]
 
-use std::alloc::{self, Layout};
+use std::alloc::Layout;
 use std::cell::Cell;
 use std::mem::{self, MaybeUninit};
 use std::ptr;
 use std::slice;
 
 use super::objects::Attributes;
+use super::slab;
 use super::{HAS_ATTRIBUTES, Header, Heap, Kind, TypeId, memory_error, type_matches_kind};
 use crate::error::{ErrorKind, Raised};
 use crate::types::shape::ShapeId;
@@ -274,22 +275,172 @@ impl StrWriter<'_> {
 
 /// Owns a raw string allocation until it is linked into the heap.
 ///
-/// If an error or panic unwinds before the string joins `Heap::first`, dropping this
-/// guard frees the buffer without leaving uninitialized memory reachable.
-struct RawStringAllocation {
+/// If an error or panic unwinds before the string joins a heap list, dropping this guard
+/// frees the buffer (or returns the slab slot) without leaving uninitialized memory
+/// reachable.
+struct RawStringAllocation<'heap> {
+    heap: &'heap Heap,
     memory: *mut u8,
     layout: Layout,
+    slab_flag: u8,
 }
 
-impl Drop for RawStringAllocation {
+impl Drop for RawStringAllocation<'_> {
     fn drop(&mut self) {
-        // SAFETY: `self.memory` came from `alloc::alloc(self.layout)` and was not linked
-        // into the heap.
-        unsafe { alloc::dealloc(self.memory, self.layout) };
+        // SAFETY: `self.memory` came from `Heap::alloc_buffer` with `self.layout` and
+        // `self.slab_flag`, and was not linked into the heap.
+        unsafe {
+            self.heap
+                .free_unlinked(self.memory, self.layout, self.slab_flag);
+        };
     }
 }
 
+/// Copies `len <= 32` bytes without calling libc `memcpy`.
+///
+/// # Safety
+///
+/// `src` must be valid for reads of `len` bytes, `dst` must be valid for writes of `len`
+/// bytes, and the two ranges must not overlap.
+#[inline]
+unsafe fn copy_short(src: *const u8, dst: *mut u8, len: usize) {
+    debug_assert!(len <= 32);
+    // SAFETY: Every fixed-width copy stays strictly inside `0..len` on both `src` and
+    // `dst`, and the caller guarantees the ranges are valid and non-overlapping.
+    unsafe {
+        if len >= 16 {
+            ptr::copy_nonoverlapping(src, dst, 16);
+            ptr::copy_nonoverlapping(src.add(len - 16), dst.add(len - 16), 16);
+        } else if len >= 8 {
+            ptr::copy_nonoverlapping(src, dst, 8);
+            ptr::copy_nonoverlapping(src.add(len - 8), dst.add(len - 8), 8);
+        } else if len >= 4 {
+            ptr::copy_nonoverlapping(src, dst, 4);
+            ptr::copy_nonoverlapping(src.add(len - 4), dst.add(len - 4), 4);
+        } else if len >= 2 {
+            ptr::copy_nonoverlapping(src, dst, 2);
+            ptr::copy_nonoverlapping(src.add(len - 2), dst.add(len - 2), 2);
+        } else if len == 1 {
+            *dst = *src;
+        }
+    }
+}
+
+/// Two-digit ASCII pairs `00`..`99`, so integer formatting divides by 100 per step.
+const TWO_DIGITS: &[u8; 200] = b"\
+0001020304050607080910111213141516171819\
+2021222324252627282930313233343536373839\
+4041424344454647484950515253545556575859\
+6061626364656667686970717273747576777879\
+8081828384858687888990919293949596979899";
+
+/// Formats `number` into the tail of `buffer` and returns the ASCII slice.
+#[inline]
+pub fn format_small_int(number: i64, buffer: &mut [u8; 20]) -> &str {
+    let mut start = buffer.len();
+    let mut rest = number.unsigned_abs();
+    while rest >= 100 {
+        let pair = usize::try_from(rest % 100).unwrap_or(0) * 2;
+        rest /= 100;
+        start -= 2;
+        if let (Some(dst), Some(src)) = (
+            buffer.get_mut(start..start + 2),
+            TWO_DIGITS.get(pair..pair + 2),
+        ) {
+            dst.copy_from_slice(src);
+        }
+    }
+    if rest >= 10 {
+        let pair = usize::try_from(rest).unwrap_or(0) * 2;
+        start -= 2;
+        if let (Some(dst), Some(src)) = (
+            buffer.get_mut(start..start + 2),
+            TWO_DIGITS.get(pair..pair + 2),
+        ) {
+            dst.copy_from_slice(src);
+        }
+    } else {
+        start -= 1;
+        if let Some(byte) = buffer.get_mut(start) {
+            *byte = b'0' + u8::try_from(rest).unwrap_or(0);
+        }
+    }
+    if number < 0 {
+        start -= 1;
+        if let Some(byte) = buffer.get_mut(start) {
+            *byte = b'-';
+        }
+    }
+    let digits = buffer.get(start..).unwrap_or_default();
+    // SAFETY: `digits` contains only ASCII `'-'` and `'0'..='9'`.
+    unsafe { str::from_utf8_unchecked(digits) }
+}
+
+/// Largest text length whose plain `Str` (`Prefix` + rounded text) fits in a 64-byte slab.
+const MAX_SLAB_TEXT_BYTES: usize = slab::MAX_SLAB_SIZE - size_of::<Prefix>();
+
 impl Heap {
+    /// Allocates and finishes a plain `Str` of at most 32 bytes directly from a slab,
+    /// avoiding `Layout` construction and libc `memcpy`.
+    ///
+    /// # Safety
+    ///
+    /// `fill` must initialize `byte_len` valid UTF-8 bytes at the given pointer.
+    #[inline]
+    unsafe fn alloc_short_slab_str(
+        &self,
+        byte_len: usize,
+        chars: u32,
+        fill: impl FnOnce(*mut u8),
+    ) -> Result<Value, Raised> {
+        debug_assert!(slab::USE_SLABS && byte_len <= MAX_SLAB_TEXT_BYTES);
+        #[cfg(test)]
+        if self.fails_to_allocate.get() {
+            return Err(memory_error());
+        }
+        let size = attributes_offset(byte_len);
+        let Some(class) = slab::class_index(size) else {
+            return Err(memory_error());
+        };
+        let raw = self.slabs.alloc(class).ok_or_else(memory_error)?;
+        let slab_flag = slab::flag_for_class(class);
+        let object = raw.cast::<Prefix>();
+        let header = self.new_header(
+            TypeId::STR,
+            ShapeId::of_type(TypeId::STR),
+            Kind::Str,
+            slab_flag,
+        );
+        #[allow(
+            clippy::as_conversions,
+            clippy::cast_possible_truncation,
+            reason = "byte_len <= MAX_SLAB_TEXT_BYTES (32) always fits in u32"
+        )]
+        let lengths = Lengths {
+            bytes: byte_len as u32,
+            chars,
+        };
+        // SAFETY: `raw` is a fresh slab slot of at least `size >= size_of::<Prefix>() + byte_len`,
+        // aligned to `SLAB_ALIGNMENT >= align_of::<Prefix>()`.
+        unsafe {
+            object.write(Prefix {
+                header,
+                lengths,
+                hash: Cell::new(0),
+            });
+            fill(raw.add(size_of::<Prefix>()));
+        }
+        // SAFETY: `Prefix` and all `byte_len` UTF-8 bytes are initialized, and plain
+        // strings live in a slab with no attributes and no `Drop`.
+        let value = unsafe { self.add_object(object.cast(), size, true) };
+        let Some(value) = value else {
+            // SAFETY: `raw` is an unlinked slot of `class` in `self.slabs`.
+            unsafe { self.slabs.free_slot(raw, class) };
+            return Err(memory_error());
+        };
+        Ok(value)
+    }
+
     /// Copies `text` to the heap.
     ///
     /// # Errors
@@ -310,6 +461,18 @@ impl Heap {
         self.alloc_str_with_chars(text, text.len())
     }
 
+    /// Formats a small integer directly into a heap string without intermediate UTF-8
+    /// validation or heap buffers.
+    ///
+    /// # Errors
+    ///
+    /// Raises `MemoryError` if allocation fails.
+    pub fn alloc_str_small_int(&self, number: i64) -> Result<Value, Raised> {
+        let mut buffer = [0_u8; 20];
+        let text = format_small_int(number, &mut buffer);
+        self.alloc_str_with_chars(text, text.len())
+    }
+
     /// Copies `text` to the heap using a caller-supplied character count, skipping the
     /// UTF-8 character scan.
     ///
@@ -319,7 +482,23 @@ impl Heap {
     /// # Errors
     ///
     /// Fails like [`Heap::alloc_str`].
+    #[inline]
     pub fn alloc_str_with_chars(&self, text: &str, chars: usize) -> Result<Value, Raised> {
+        let len = text.len();
+        if slab::USE_SLABS && len <= MAX_SLAB_TEXT_BYTES {
+            let chars = u32::try_from(chars).unwrap_or(u32::MAX);
+            // SAFETY: `text` is valid UTF-8 and cannot overlap freshly allocated memory.
+            return unsafe {
+                self.alloc_short_slab_str(len, chars, |dst| {
+                    copy_short(text.as_ptr(), dst, len);
+                })
+            };
+        }
+        self.alloc_str_with_chars_slow(text, chars)
+    }
+
+    #[inline(never)]
+    fn alloc_str_with_chars_slow(&self, text: &str, chars: usize) -> Result<Value, Raised> {
         let (byte_len, allocation) = self.alloc_str_buffer(text.len())?;
         // SAFETY: `allocation` has room for `text.len()` bytes right after `Prefix`, and
         // `text` cannot overlap freshly allocated memory.
@@ -380,6 +559,21 @@ impl Heap {
             .len()
             .checked_add(right_bytes.len())
             .ok_or_else(memory_error)?;
+        let chars = left.lengths.chars.saturating_add(right.lengths.chars);
+        if slab::USE_SLABS && total <= MAX_SLAB_TEXT_BYTES {
+            // SAFETY: Both inputs are valid UTF-8, `left_bytes.len() + right_bytes.len() == total <= 32`,
+            // and neither slice can overlap the newly allocated slab slot.
+            return unsafe {
+                self.alloc_short_slab_str(total, chars, |dst| {
+                    copy_short(left_bytes.as_ptr(), dst, left_bytes.len());
+                    copy_short(
+                        right_bytes.as_ptr(),
+                        dst.add(left_bytes.len()),
+                        right_bytes.len(),
+                    );
+                })
+            };
+        }
         let (byte_len, allocation) = self.alloc_str_buffer(total)?;
         // SAFETY: `allocation` has room for `left_bytes.len() + right_bytes.len()` bytes
         // after `Prefix`, and neither slice overlaps freshly allocated memory.
@@ -398,7 +592,7 @@ impl Heap {
                 allocation,
                 Lengths {
                     bytes: byte_len,
-                    chars: left.lengths.chars.saturating_add(right.lengths.chars),
+                    chars,
                 },
             )
         }
@@ -447,11 +641,19 @@ impl Heap {
         }
     }
 
-    fn alloc_str_buffer(&self, bytes: usize) -> Result<(u32, RawStringAllocation), Raised> {
+    fn alloc_str_buffer(&self, bytes: usize) -> Result<(u32, RawStringAllocation<'_>), Raised> {
         let byte_len = u32::try_from(bytes).map_err(|_| memory_error())?;
         let layout = layout_for(bytes, false).ok_or_else(memory_error)?;
-        let memory = self.allocate(layout)?;
-        Ok((byte_len, RawStringAllocation { memory, layout }))
+        let (memory, slab_flag) = self.alloc_buffer(layout)?;
+        Ok((
+            byte_len,
+            RawStringAllocation {
+                heap: self,
+                memory,
+                layout,
+                slab_flag,
+            },
+        ))
     }
 
     /// Writes `Prefix` for a plain string whose text bytes are initialized and links it
@@ -463,11 +665,16 @@ impl Heap {
     /// `lengths.bytes` bytes after `Prefix` must be initialized with valid UTF-8.
     unsafe fn finish_plain_str(
         &self,
-        allocation: RawStringAllocation,
+        allocation: RawStringAllocation<'_>,
         lengths: Lengths,
     ) -> Result<Value, Raised> {
         let object = allocation.memory.cast::<Prefix>();
-        let header = self.new_header(TypeId::STR, ShapeId::of_type(TypeId::STR), Kind::Str, 0);
+        let header = self.new_header(
+            TypeId::STR,
+            ShapeId::of_type(TypeId::STR),
+            Kind::Str,
+            allocation.slab_flag,
+        );
         // SAFETY: `allocation` starts with room for `Prefix`, aligned to `MIN_ALIGNMENT`.
         unsafe {
             object.write(Prefix {
@@ -476,11 +683,14 @@ impl Heap {
                 hash: Cell::new(0),
             });
         }
+        let is_plain_slab = allocation.slab_flag != 0;
         // SAFETY: Both `Prefix` and the text bytes are initialized, and the allocation
-        // has the layout `layout_of` will compute.
-        let value = unsafe { self.add_object(object.cast(), allocation.layout.size()) };
+        // has the layout `layout_of` will compute (or belongs to `slab_flag`). Plain
+        // strings have no attributes and need no `Drop`.
+        let value =
+            unsafe { self.add_object(object.cast(), allocation.layout.size(), is_plain_slab) };
         let Some(value) = value else {
-            // `allocation` drops here and frees the buffer.
+            // `allocation` drops here and frees the buffer or returns the slab slot.
             return Err(memory_error());
         };
         mem::forget(allocation);
@@ -493,7 +703,7 @@ impl Heap {
     #[inline(never)]
     fn finish_short_str(
         &self,
-        allocation: &RawStringAllocation,
+        allocation: &RawStringAllocation<'_>,
         written: usize,
     ) -> Result<Value, Raised> {
         // SAFETY: `StrWriter` initialized `written` bytes after `Prefix` from valid
@@ -523,10 +733,11 @@ impl Heap {
                 .map_err(|_| memory_error())?,
         };
         let layout = layout_for(bytes, root_shape.is_some()).ok_or_else(memory_error)?;
-        let object = self.allocate(layout)?.cast::<Prefix>();
+        let (raw, slab_flag) = self.alloc_buffer(layout)?;
+        let object = raw.cast::<Prefix>();
         let (flags, shape) = root_shape.map_or_else(
-            || (0, ShapeId::of_type(type_id)),
-            |shape| (HAS_ATTRIBUTES, shape),
+            || (slab_flag, ShapeId::of_type(type_id)),
+            |shape| (HAS_ATTRIBUTES | slab_flag, shape),
         );
         let header = self.new_header(type_id, shape, Kind::Str, flags);
         // SAFETY: The memory is new and large enough for `layout`, which starts with a
@@ -557,12 +768,13 @@ impl Heap {
                     .write(Attributes::new());
             }
         }
+        let is_plain_slab = slab_flag != 0 && root_shape.is_none();
         // SAFETY: The object is complete, and the pointer may access all of it.
-        let value = unsafe { self.add_object(object.cast(), layout.size()) };
+        let value = unsafe { self.add_object(object.cast(), layout.size(), is_plain_slab) };
         value.ok_or_else(|| {
-            // SAFETY: The memory came from `alloc` with this layout, and no value
-            // points to it. The attributes are new, so they own nothing.
-            unsafe { alloc::dealloc(object.cast(), layout) };
+            // SAFETY: `raw` came from `alloc_buffer` with this layout and `slab_flag`,
+            // and no value points to it. New attributes own nothing.
+            unsafe { self.free_unlinked(raw, layout, slab_flag) };
             memory_error()
         })
     }

@@ -423,52 +423,9 @@ fn cannot_decode(vm: &Vm, object: Value) -> Raised {
     ))
 }
 
-/// The digits of a number on the stack.
-struct Digits {
-    bytes: [u8; Self::SIZE],
-    start: usize,
-}
-
-impl Digits {
-    /// The smallest `i64` has 19 digits and a sign.
-    const SIZE: usize = 20;
-
-    #[allow(
-        clippy::arithmetic_side_effects,
-        reason = "the divisor is not 0, and a digit plus `0` fits into a byte"
-    )]
-    fn new(number: i64) -> Self {
-        let mut bytes = [b'0'; Self::SIZE];
-        let mut start = Self::SIZE;
-        let mut rest = number.unsigned_abs();
-        for (index, byte) in bytes.iter_mut().enumerate().rev() {
-            *byte = b'0' + u8::try_from(rest % 10).unwrap_or(0);
-            start = index;
-            rest /= 10;
-            if rest == 0 {
-                break;
-            }
-        }
-        if number < 0 {
-            start = start.saturating_sub(1);
-            if let Some(byte) = bytes.get_mut(start) {
-                *byte = b'-';
-            }
-        }
-        Self { bytes, start }
-    }
-
-    fn as_str(&self) -> &str {
-        let digits = self.bytes.get(self.start..).unwrap_or_default();
-        str::from_utf8(digits).unwrap_or_default()
-    }
-}
-
 /// `str(number)`, without another allocation for the digits.
 pub fn from_small_int(vm: &Vm, number: i64) -> Result<Value, Raised> {
-    let digits = Digits::new(number);
-    let text = digits.as_str();
-    vm.heap.alloc_str_with_chars(text, text.len())
+    vm.heap.alloc_str_small_int(number)
 }
 
 /// Text that grows step by step, such as the `repr` of a collection.
@@ -511,7 +468,8 @@ impl TextBuilder {
     }
 
     pub fn push_int(&mut self, vm: &Vm, number: i64) -> Result<(), Raised> {
-        self.push(vm, Digits::new(number).as_str())
+        let mut buffer = [0_u8; 20];
+        self.push(vm, crate::heap::format_small_int(number, &mut buffer))
     }
 
     /// Adds `format(value, spec)`. No collection happens inside.
