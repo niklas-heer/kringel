@@ -690,6 +690,287 @@ fn exact_accessors_match_only_exact_built_in_types() {
 }
 
 #[test]
+fn mismatched_built_in_type_id_panics_and_leaves_heap_unchanged() {
+    let (mut heap, _) = new_heap();
+    let kept = heap.alloc_str("kept").unwrap();
+    let before = (heap.live_objects(), heap.bytes());
+
+    let bad_allocs: [fn(&Heap); 5] = [
+        |h: &Heap| {
+            let _ = h.alloc_with_type(Instance {}, TypeId::LIST);
+        },
+        |h: &Heap| {
+            let _ = h.alloc_with_type(
+                List {
+                    items: vec![Value::NONE],
+                    is_sorting: false,
+                },
+                TypeId::DICT,
+            );
+        },
+        |h: &Heap| {
+            let _ = h.alloc_with_type(Instance {}, TypeId::NONE);
+        },
+        |h: &Heap| {
+            let _ = h.alloc_subclass(Instance {}, TypeId::LIST, CLASS.1);
+        },
+        |h: &Heap| {
+            let _ = h.alloc_subclass(
+                List {
+                    items: vec![Value::NONE],
+                    is_sorting: false,
+                },
+                TypeId::DICT,
+                CLASS.1,
+            );
+        },
+    ];
+    for bad_alloc in bad_allocs {
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| bad_alloc(&heap)));
+        assert!(result.is_err());
+        assert_eq!((heap.live_objects(), heap.bytes()), before);
+        assert_eq!(heap.bytes(), measured_bytes(&heap));
+    }
+
+    assert_eq!(
+        heap.alloc_str_subclass("x", TypeId::LIST, CLASS.1)
+            .unwrap_err()
+            .kind,
+        ErrorKind::TypeError
+    );
+    assert_eq!(
+        heap.alloc_tuple_subclass(&[], TypeId::LIST, CLASS.1)
+            .unwrap_err()
+            .kind,
+        ErrorKind::TypeError
+    );
+    assert_eq!((heap.live_objects(), heap.bytes()), before);
+    assert_eq!(heap.bytes(), measured_bytes(&heap));
+
+    collect(&mut heap, iter::once(kept));
+    assert_eq!((heap.live_objects(), heap.bytes()), before);
+    collect(&mut heap, iter::empty());
+    assert_eq!((heap.live_objects(), heap.bytes()), (0, 0));
+}
+
+#[test]
+fn failed_push_cached_slot_leaves_shape_and_bytes_unchanged() {
+    let (mut heap, _) = new_heap();
+    let mut shapes = Shapes::new();
+    let root = shapes.add_root();
+    let mut chain = vec![root];
+    for index in 0..9 {
+        let next = shapes
+            .with_name(*chain.last().unwrap(), Symbol(index))
+            .unwrap();
+        chain.push(next);
+    }
+
+    // Failing on the 5th attribute in `push_cached_slot` keeps the old shape and leaves
+    // zero uncounted `Overflow` bytes behind.
+    let cached = heap.alloc_subclass(Instance {}, CLASS.0, root);
+    for slot in 0..4 {
+        assert_eq!(
+            heap.push_cached_slot(
+                cached,
+                chain[slot],
+                chain[slot + 1],
+                Value::from_i32(i32::try_from(slot).unwrap()),
+            ),
+            Ok(true)
+        );
+    }
+    let snap_4 = heap.bytes();
+    assert_eq!(heap.attributes(cached).unwrap().owned_bytes(), 0);
+    objects::fail_next_attribute_growth();
+    assert_eq!(
+        heap.push_cached_slot(cached, chain[4], chain[5], Value::from_i32(4))
+            .unwrap_err()
+            .kind,
+        ErrorKind::MemoryError
+    );
+    assert_eq!(heap.shape(cached), chain[4]);
+    assert_eq!(heap.attributes(cached).unwrap().owned_bytes(), 0);
+    assert_eq!(heap.bytes(), snap_4);
+    assert_eq!(heap.bytes(), measured_bytes(&heap));
+
+    // Retrying succeeds and grows overflow storage; failing again at slot 8 keeps s8.
+    for slot in 4..8 {
+        assert_eq!(
+            heap.push_cached_slot(
+                cached,
+                chain[slot],
+                chain[slot + 1],
+                Value::from_i32(i32::try_from(slot).unwrap()),
+            ),
+            Ok(true)
+        );
+    }
+    let snap_8 = heap.bytes();
+    objects::fail_next_attribute_growth();
+    assert_eq!(
+        heap.push_cached_slot(cached, chain[8], chain[9], Value::from_i32(8))
+            .unwrap_err()
+            .kind,
+        ErrorKind::MemoryError
+    );
+    assert_eq!(heap.shape(cached), chain[8]);
+    assert_eq!(heap.bytes(), snap_8);
+    assert_eq!(heap.bytes(), measured_bytes(&heap));
+}
+
+#[test]
+fn failed_set_attr_and_table_push_leave_state_unchanged() {
+    let (mut heap, _) = new_heap();
+    let mut shapes = Shapes::new();
+    let root = shapes.add_root();
+
+    // `Attributes::set` failing on 5th attribute and on 129th (table move) leaves shape,
+    // values, and heap byte accounting untouched.
+    let instance = heap.alloc_subclass(Instance {}, CLASS.0, root);
+    for number in 0..4 {
+        assert_eq!(
+            heap.set_attr(
+                instance,
+                &mut shapes,
+                Symbol(number),
+                Value::from_i32(i32::try_from(number).unwrap()),
+            ),
+            Ok(true)
+        );
+    }
+    let before_5 = (heap.shape(instance), heap.bytes());
+    objects::fail_next_attribute_growth();
+    assert_eq!(
+        heap.set_attr(instance, &mut shapes, Symbol(4), Value::from_i32(4))
+            .unwrap_err()
+            .kind,
+        ErrorKind::MemoryError
+    );
+    assert_eq!((heap.shape(instance), heap.bytes()), before_5);
+    assert_eq!(heap.get_attr(instance, &shapes, Symbol(4)), None);
+    assert_eq!(heap.bytes(), measured_bytes(&heap));
+
+    for number in 4..128 {
+        assert_eq!(
+            heap.set_attr(
+                instance,
+                &mut shapes,
+                Symbol(number),
+                Value::from_i32(i32::try_from(number).unwrap()),
+            ),
+            Ok(true)
+        );
+    }
+    let before_table = (heap.shape(instance), heap.bytes());
+    assert_ne!(before_table.0, ShapeId::IN_TABLE);
+    assert!(!heap.attributes(instance).unwrap().has_table());
+    objects::fail_next_attribute_growth();
+    assert_eq!(
+        heap.set_attr(instance, &mut shapes, Symbol(128), Value::from_i32(128))
+            .unwrap_err()
+            .kind,
+        ErrorKind::MemoryError
+    );
+    assert_eq!((heap.shape(instance), heap.bytes()), before_table);
+    assert!(!heap.attributes(instance).unwrap().has_table());
+    assert_eq!(heap.get_attr(instance, &shapes, Symbol(128)), None);
+    assert_eq!(
+        heap.get_attr(instance, &shapes, Symbol(127)),
+        Some(Value::from_i32(127))
+    );
+    assert_eq!(heap.bytes(), measured_bytes(&heap));
+
+    // Retrying transitions atomically to a table with all 129 attributes counted.
+    assert_eq!(
+        heap.set_attr(instance, &mut shapes, Symbol(128), Value::from_i32(128)),
+        Ok(true)
+    );
+    assert_eq!(heap.shape(instance), ShapeId::IN_TABLE);
+    assert!(heap.attributes(instance).unwrap().has_table());
+    assert_eq!(heap.bytes(), measured_bytes(&heap));
+
+    // Failing an insertion into an existing table also changes nothing.
+    let before_130 = heap.bytes();
+    objects::fail_next_attribute_growth();
+    assert_eq!(
+        heap.set_attr(instance, &mut shapes, Symbol(129), Value::from_i32(129))
+            .unwrap_err()
+            .kind,
+        ErrorKind::MemoryError
+    );
+    assert_eq!(heap.get_attr(instance, &shapes, Symbol(129)), None);
+    assert_eq!(heap.bytes(), before_130);
+    assert_eq!(heap.bytes(), measured_bytes(&heap));
+}
+
+#[test]
+fn push_rejects_table_backed_attributes_and_handles_shrunk_slots() {
+    let (mut heap, _) = new_heap();
+    let mut shapes = Shapes::new();
+    let root = shapes.add_root();
+    let instance = heap.alloc_subclass(Instance {}, CLASS.0, root);
+    for number in 0..129 {
+        assert_eq!(
+            heap.set_attr(
+                instance,
+                &mut shapes,
+                Symbol(number),
+                Value::from_i32(i32::try_from(number).unwrap()),
+            ),
+            Ok(true)
+        );
+    }
+    assert!(heap.attributes(instance).unwrap().has_table());
+
+    // Direct `Attributes::push` on table-backed attributes returns an error without
+    // changing anything.
+    let (_, attrs) = heap.attributes_mut(instance).unwrap();
+    let owned_before = attrs.owned_bytes();
+    assert_eq!(
+        attrs.push(Value::TRUE).unwrap_err().kind,
+        ErrorKind::RuntimeError
+    );
+    assert_eq!(attrs.owned_bytes(), owned_before);
+    assert_eq!(attrs.slot(0), Value::UNSET);
+    assert_eq!(
+        heap.get_attr(instance, &shapes, Symbol(128)),
+        Some(Value::from_i32(128))
+    );
+
+    // Shrinking overflow slots below `INLINE` and pushing again writes inline slots.
+    let shrinking = heap.alloc_subclass(Instance {}, CLASS.0, root);
+    for number in 0..5 {
+        assert_eq!(
+            heap.set_attr(
+                shrinking,
+                &mut shapes,
+                Symbol(number),
+                Value::from_i32(i32::try_from(number).unwrap()),
+            ),
+            Ok(true)
+        );
+    }
+    assert_eq!(
+        heap.remove_attr(shrinking, &mut shapes, Symbol(4)),
+        Ok(Some(Value::from_i32(4)))
+    );
+    assert_eq!(
+        heap.remove_attr(shrinking, &mut shapes, Symbol(3)),
+        Ok(Some(Value::from_i32(3)))
+    );
+    assert_eq!(
+        heap.set_attr(shrinking, &mut shapes, Symbol(3), Value::from_i32(33)),
+        Ok(true)
+    );
+    assert_eq!(
+        heap.get_attr(shrinking, &shapes, Symbol(3)),
+        Some(Value::from_i32(33))
+    );
+    assert_eq!(heap.bytes(), measured_bytes(&heap));
+}
+
+#[test]
 fn cached_slot_helpers_work_and_stay_sound_on_bad_inputs() {
     let (mut heap, _) = new_heap();
     let mut shapes = Shapes::new();
@@ -962,9 +1243,14 @@ fn owned_memory_of_attributes_has_the_expected_size() {
 
 #[test]
 fn growth_requests_a_collection() {
+    const MAX_ROUNDS: usize = 200;
+
     let (mut heap, interrupt) = new_heap();
     let items = list(&heap, vec![]);
-    while !interrupt.is_collection_requested() {
+    for _ in 0..MAX_ROUNDS {
+        if interrupt.is_collection_requested() {
+            break;
+        }
         assert!(heap.bytes() <= MIN_THRESHOLD);
         let list = heap.get_mut::<List>(items).unwrap();
         let before = list.owned_bytes();
@@ -974,6 +1260,10 @@ fn growth_requests_a_collection() {
         heap.grew(growth);
         assert_eq!(heap.bytes(), measured_bytes(&heap));
     }
+    assert!(
+        interrupt.is_collection_requested(),
+        "collection was not requested within {MAX_ROUNDS} rounds"
+    );
     let bytes = heap.bytes();
     assert!(bytes > MIN_THRESHOLD);
     collect(&mut heap, iter::once(items));

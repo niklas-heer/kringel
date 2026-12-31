@@ -233,9 +233,13 @@ impl Attributes {
                 return Ok(growth);
             }
         }
-        let move_growth = self.use_table(shape, shapes)?;
-        let insert_growth = self.set_in_table(name, value)?;
-        Ok(move_growth.saturating_add(insert_growth))
+        if self.has_table() {
+            *shape = ShapeId::IN_TABLE;
+            return self.set_in_table(name, value);
+        }
+        let growth = self.move_to_table(shapes.names(*shape).into_iter(), Some((name, value)))?;
+        *shape = ShapeId::IN_TABLE;
+        Ok(growth)
     }
 
     /// Removes an attribute and returns its value together with any owned-byte growth
@@ -279,7 +283,7 @@ impl Attributes {
             *shape = ShapeId::IN_TABLE;
             return Ok(0);
         }
-        let growth = self.move_to_table(shapes.names(*shape).into_iter())?;
+        let growth = self.move_to_table(shapes.names(*shape).into_iter(), None)?;
         *shape = ShapeId::IN_TABLE;
         Ok(growth)
     }

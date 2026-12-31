@@ -19,10 +19,10 @@
 //! 4. Objects are freed only through `&mut Heap`, so no reference from
 //!    [`Heap::get`] or [`Heap::str`] exists then. For the same reason, a reference from
 //!    [`Heap::get_mut`] is the only one to any object.
-//! 5. The kind and the flags of an object never change, and they say what is in its
-//!    memory: the data type that `match_kind!` names for the kind, a string for
-//!    [`Kind::Str`], or a tuple for [`Kind::Tuple`], then `Attributes` if the flags
-//!    contain `HAS_ATTRIBUTES`.
+//! 5. The kind and the `HAS_ATTRIBUTES` flag of an object never change (only `MARK_BIT`
+//!    flips during collections), and they say what is in its memory: the data type that
+//!    `match_kind!` names for the kind, a string for [`Kind::Str`], or a tuple for
+//!    [`Kind::Tuple`], then `Attributes` if the flags contain `HAS_ATTRIBUTES`.
 //! 6. Every built-in [`TypeId`] is paired only with its own [`Kind`]. All allocators
 //!    enforce this, so matching a built-in `type_id` guarantees the corresponding `kind`.
 
@@ -372,18 +372,17 @@ fn assert_type_matches_kind(type_id: TypeId, kind: Kind) {
     );
 }
 
-/// Packs `(shape, type_id, kind, flags)` into one register for [`Heap::alloc_raw`].
-#[inline]
-#[allow(
-    clippy::as_conversions,
-    reason = "widening fixed-size header fields into one u64 register"
-)]
-const fn pack_header_meta(shape: ShapeId, type_id: TypeId, kind: Kind, flags: u8) -> u64 {
-    (shape.0 as u64)
-        | ((type_id.0 as u64) << 32)
-        | ((kind as u8 as u64) << 48)
-        | ((flags as u64) << 56)
+/// The non-link fields of [`Header`], passed to [`Heap::alloc_raw`] as one 8-byte value.
+#[derive(Clone, Copy)]
+#[repr(C)]
+struct HeaderMeta {
+    shape: ShapeId,
+    type_id: TypeId,
+    kind: Kind,
+    flags: u8,
 }
+
+const _: () = assert!(size_of::<HeaderMeta>() == 8);
 
 #[allow(clippy::as_conversions, reason = "enum comparison in const fn")]
 const fn kind_eq(left: Kind, right: Kind) -> bool {
@@ -705,10 +704,15 @@ impl Heap {
             assert_type_matches_kind(type_id, T::KIND);
         }
         let bytes = size_of::<Object<T>>().saturating_add(object.owned_bytes());
-        let meta = pack_header_meta(ShapeId::of_type(type_id), type_id, T::KIND, 0);
+        let meta = HeaderMeta {
+            shape: ShapeId::of_type(type_id),
+            type_id,
+            kind: T::KIND,
+            flags: 0,
+        };
         // SAFETY: `size_of::<Object<T>>()` satisfies the layout preconditions of
-        // `alloc_raw`, `meta` was built by `pack_header_meta` with a validated `type_id`,
-        // and `data` is initialized below before returning `value`.
+        // `alloc_raw`, `type_id` was validated against `T::KIND`, and `data` is
+        // initialized below before returning `value`.
         let (value, memory) = unsafe { self.alloc_raw(size_of::<Object<T>>(), bytes, meta) };
         // SAFETY: `memory` has room for `Object<T>` and `data` is uninitialized.
         unsafe { ptr::write(&raw mut (*memory.cast::<Object<T>>()).data, object) };
@@ -735,11 +739,16 @@ impl Heap {
             assert!(size_of::<ObjectWithAttributes<T>>().is_multiple_of(MIN_ALIGNMENT));
         };
         let bytes = size_of::<ObjectWithAttributes<T>>().saturating_add(object.owned_bytes());
-        let meta = pack_header_meta(root_shape, type_id, T::KIND, HAS_ATTRIBUTES);
+        let meta = HeaderMeta {
+            shape: root_shape,
+            type_id,
+            kind: T::KIND,
+            flags: HAS_ATTRIBUTES,
+        };
         // SAFETY: `size_of::<ObjectWithAttributes<T>>()` satisfies the layout
-        // preconditions of `alloc_raw` (including room for trailing `Attributes`), `meta`
-        // was built by `pack_header_meta`, `alloc_raw` validates `type_id` when
-        // `HAS_ATTRIBUTES` is set, and `data` is initialized below before returning.
+        // preconditions of `alloc_raw` (including room for trailing `Attributes`),
+        // `alloc_raw` validates `type_id` when `HAS_ATTRIBUTES` is set, and `data` is
+        // initialized below before returning.
         let (value, memory) =
             unsafe { self.alloc_raw(size_of::<ObjectWithAttributes<T>>(), bytes, meta) };
         // SAFETY: `ObjectWithAttributes<T>` starts with `Object<T>`, and `data` is
@@ -760,28 +769,20 @@ impl Heap {
     ///
     /// - `size` must be non-zero, a multiple of [`MIN_ALIGNMENT`], at most `isize::MAX`,
     ///   and at least `size_of::<Header>() + size_of::<Attributes>()` when `HAS_ATTRIBUTES`
-    ///   is set in `meta`.
-    /// - `meta` must come from [`pack_header_meta`]. When `HAS_ATTRIBUTES` is not set,
-    ///   the caller must have validated `type_matches_kind(type_id, kind)` (rule 6).
+    ///   is set in `meta.flags`.
+    /// - When `HAS_ATTRIBUTES` is not set, the caller must have validated
+    ///   `type_matches_kind(meta.type_id, meta.kind)` (rule 6).
     /// - The caller must initialize the object's payload before returning `value` or
     ///   triggering a collection.
     #[inline(never)]
-    unsafe fn alloc_raw(&self, size: usize, bytes: usize, meta: u64) -> (Value, *mut Header) {
-        #[allow(
-            clippy::as_conversions,
-            clippy::cast_possible_truncation,
-            reason = "unpacking fields packed by `pack_header_meta`"
-        )]
-        let (shape, type_id, kind_byte, flags) = (
-            ShapeId(meta as u32),
-            TypeId((meta >> 32) as u16),
-            (meta >> 48) as u8,
-            (meta >> 56) as u8,
-        );
-        // SAFETY: `pack_header_meta` stored a valid `Kind` (`#[repr(u8)]`) in bits 48..56.
-        let kind: Kind = unsafe { std::mem::transmute(kind_byte) };
-        if flags & HAS_ATTRIBUTES != 0 && type_id.0 < BUILT_IN_COUNT_U16 {
-            assert_type_matches_kind(type_id, kind);
+    unsafe fn alloc_raw(
+        &self,
+        size: usize,
+        bytes: usize,
+        meta: HeaderMeta,
+    ) -> (Value, *mut Header) {
+        if meta.flags & HAS_ATTRIBUTES != 0 && meta.type_id.0 < BUILT_IN_COUNT_U16 {
+            assert_type_matches_kind(meta.type_id, meta.kind);
         }
         // SAFETY: The caller guarantees `size` is a valid non-zero multiple of
         // `MIN_ALIGNMENT`.
@@ -797,8 +798,8 @@ impl Heap {
             handle_alloc_error(layout);
         }
         // SAFETY: `memory` is freshly allocated and large enough for `Header`.
-        unsafe { memory.write(self.new_header(type_id, shape, kind, flags)) };
-        if flags & HAS_ATTRIBUTES != 0 {
+        unsafe { memory.write(self.new_header(meta.type_id, meta.shape, meta.kind, meta.flags)) };
+        if meta.flags & HAS_ATTRIBUTES != 0 {
             #[allow(
                 clippy::arithmetic_side_effects,
                 reason = "caller guarantees size >= size_of::<Header>() + size_of::<Attributes>()"
@@ -842,9 +843,11 @@ impl Heap {
     ///
     /// # Safety
     ///
-    /// The object must be complete, with a header from [`Heap::new_header`] as the last
-    /// thing that this heap has created, and the pointer must be allowed to access all of
-    /// it. Its memory must have the layout that [`layout_of`] returns.
+    /// The header must come from [`Heap::new_header`] as the last object created on this
+    /// heap, and the pointer must be allowed to access the whole object with the layout
+    /// that [`layout_of`] returns. Any remaining fields (such as fixed-size payload data
+    /// written by `alloc_raw`'s caller) must be initialized before the returned [`Value`]
+    /// is used or any collection or drop can observe the object.
     #[inline]
     unsafe fn add_object(&self, object: *mut Header, bytes: usize) -> Option<Value> {
         // SAFETY: The caller promises this. The object joins the list below, before
@@ -930,13 +933,20 @@ impl Heap {
     /// (not a subclass). Checks only `Header::type_id`.
     #[inline]
     pub fn get_exact<T: HeapType>(&self, value: Value) -> Option<&T> {
+        const {
+            assert!(
+                T::TYPE.0 < BUILT_IN_COUNT_U16 && type_matches_kind(T::TYPE, T::KIND),
+                "exact lookup requires a built-in type id matching its kind"
+            );
+        }
         let object = value.as_heap_pointer()?.cast::<Header>();
         // SAFETY: The object is live by rule 2.
         if unsafe { (*object).type_id } != T::TYPE {
             return None;
         }
-        // SAFETY: By rule 6, `T::TYPE` guarantees `T::KIND` and therefore data of type
-        // `T`. By rule 4 it stays alive while the result borrows the heap.
+        // SAFETY: The const assertion guarantees `T::TYPE` is a built-in type id for
+        // `T::KIND`, so by rule 6 the object's data has type `T`. By rule 4 it stays
+        // alive while the result borrows the heap.
         Some(unsafe { &(*object.cast::<Object<T>>()).data })
     }
 
@@ -944,6 +954,12 @@ impl Heap {
     /// memory.
     #[inline]
     pub fn get_exact_mut<T: HeapType>(&mut self, value: Value) -> Option<&mut T> {
+        const {
+            assert!(
+                T::TYPE.0 < BUILT_IN_COUNT_U16 && type_matches_kind(T::TYPE, T::KIND),
+                "exact lookup requires a built-in type id matching its kind"
+            );
+        }
         let object = value.as_heap_pointer()?.cast::<Header>();
         // SAFETY: The object is live by rule 2.
         if unsafe { (*object).type_id } != T::TYPE {

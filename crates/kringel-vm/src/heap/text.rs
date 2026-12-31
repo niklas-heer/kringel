@@ -63,13 +63,23 @@ impl Str {
     }
 
     /// The number of characters, which is `len()` in Python.
+    ///
+    /// This value is a hint (callers of [`Heap::alloc_str_with_chars`] or
+    /// [`Heap::alloc_str_with`] may pass an inaccurate count) and is never a reason for
+    /// `unsafe` code: index with `as_bytes().get(..)` or `str::get(..)`, check that a
+    /// single byte is below `0x80` before `str::from_utf8_unchecked`, and bound loops by
+    /// the byte length.
     #[inline]
     pub const fn char_len(&self) -> usize {
         to_usize(self.lengths.chars)
     }
 
-    /// Whether every character is one byte, so that a position in characters is also
-    /// one in bytes.
+    /// Whether the stored character count equals the byte length.
+    ///
+    /// When the character count is accurate, every character is one byte. Like
+    /// [`Str::char_len`], this is a hint and never a reason for `unsafe` code: index with
+    /// `as_bytes().get(..)` or `str::get(..)`, check that a single byte is below `0x80`
+    /// before `str::from_utf8_unchecked`, and bound loops by the byte length.
     #[inline]
     pub const fn is_ascii(&self) -> bool {
         self.lengths.bytes == self.lengths.chars
@@ -163,7 +173,8 @@ unsafe fn text_bytes(object: *mut Header) -> usize {
     to_usize(unsafe { (*object.cast::<Prefix>()).lengths.bytes })
 }
 
-/// Returns the layout that `Heap::alloc_text` used for this object.
+/// Returns the layout that `Heap::alloc_text` or `Heap::alloc_str_buffer` used for this
+/// object.
 ///
 /// # Safety
 ///
@@ -219,7 +230,7 @@ unsafe fn as_str_ref<'a>(object: *mut Header) -> &'a Str {
     )]
     let text = ptr::slice_from_raw_parts(start, bytes) as *const Str;
     // SAFETY: `Str` has the same fields at the same places as the rest of a `Prefix`
-    // with the text after it, and `alloc_text` initialized them.
+    // with the text after it, and `alloc_text` or `finish_plain_str` initialized them.
     unsafe { &*text }
 }
 

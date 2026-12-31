@@ -1,4 +1,4 @@
-//! Every type of object on the heap, except for strings.
+//! Every type of object on the heap, except for strings and tuples.
 //!
 //! A field that can be missing holds [`Value::UNSET`], because an `Option<Value>`
 //! would need twice the memory.
@@ -9,7 +9,7 @@ use num_bigint::BigInt;
 
 use super::{HasKind, TypeId, memory_error};
 use crate::builtins::BuiltInFunction;
-use crate::error::Raised;
+use crate::error::{ErrorKind, Raised};
 use crate::interpreter::CodeId;
 use crate::table::{Search, Table};
 use crate::types::shape::{ShapeId, Symbol};
@@ -675,16 +675,23 @@ impl Attributes {
 
     /// Adds an attribute at the next position and returns how many owned bytes were added.
     ///
+    /// Only for shape-backed attributes. Calling this after attributes have moved to a
+    /// table returns an error and changes nothing; use [`Attributes::set`] or
+    /// [`Heap::push_cached_slot`](super::Heap::push_cached_slot) instead.
+    ///
     /// Returns 0 on the inline fast path. The caller updates the shape and passes any
     /// non-zero growth to [`Heap::grew`](super::Heap::grew).
     ///
     /// # Errors
     ///
-    /// Raises `MemoryError` and changes nothing if there is not enough memory.
+    /// Raises `MemoryError` and changes nothing if there is not enough memory, or
+    /// `RuntimeError` if the attributes are backed by a table.
     #[inline]
     pub fn push(&mut self, value: Value) -> Result<usize, Raised> {
         let index = self.len();
-        if let Some(slot) = self.inline.get_mut(index) {
+        if self.overflow.is_none()
+            && let Some(slot) = self.inline.get_mut(index)
+        {
             *slot = value;
             // `index < INLINE`, so `self.len + 1` fits in `u32`.
             self.len = self.len.wrapping_add(1);
@@ -698,16 +705,30 @@ impl Attributes {
     #[cold]
     #[inline(never)]
     fn push_overflow(&mut self, value: Value) -> Result<usize, Raised> {
+        let index = self.len();
         let before = self.owned_bytes();
-        let overflow = self
-            .overflow
-            .get_or_insert_with(|| Box::new(Overflow::Slots { slots: Vec::new() }));
-        let Overflow::Slots { slots } = overflow.as_mut() else {
-            // With a table, `len` is 0 and the inline positions are free.
-            return Ok(0);
-        };
-        slots.try_reserve(1).map_err(out_of_memory)?;
-        slots.push(value);
+        match self.overflow.as_deref_mut() {
+            Some(Overflow::Slots { slots }) => {
+                if let Some(slot) = self.inline.get_mut(index) {
+                    *slot = value;
+                    return Ok(0);
+                }
+                reserve_one_slot(slots)?;
+                slots.push(value);
+            }
+            Some(Overflow::Table { .. }) => {
+                return Err(Raised::new(
+                    ErrorKind::RuntimeError,
+                    "cannot push slot into table-backed attributes",
+                ));
+            }
+            None => {
+                let mut slots = Vec::new();
+                reserve_one_slot(&mut slots)?;
+                slots.push(value);
+                self.overflow = Some(Box::new(Overflow::Slots { slots }));
+            }
+        }
         Ok(self.owned_bytes().saturating_sub(before))
     }
 
@@ -732,19 +753,30 @@ impl Attributes {
         usize::try_from(self.len).unwrap_or(usize::MAX)
     }
 
-    /// Moves all attributes to a table and returns how many owned bytes were added.
+    /// Moves all attributes to a table (optionally inserting one new entry atomically)
+    /// and returns how many owned bytes were added.
     pub(crate) fn move_to_table(
         &mut self,
         names: impl ExactSizeIterator<Item = Symbol>,
+        extra: Option<(Symbol, Value)>,
     ) -> Result<usize, Raised> {
+        #[cfg(test)]
+        if take_fail_attribute_growth() {
+            return Err(memory_error());
+        }
         let before = self.owned_bytes();
         let mut table = Table::new();
-        table.try_reserve(names.len()).map_err(out_of_memory)?;
+        let total = names.len().saturating_add(usize::from(extra.is_some()));
+        table.try_reserve(total).map_err(out_of_memory)?;
         for (index, name) in names.enumerate() {
             let (hash, key) = table_key(name);
             table
                 .insert_new(hash, key, self.slot(index))
                 .map_err(out_of_memory)?;
+        }
+        if let Some((name, value)) = extra {
+            let (hash, key) = table_key(name);
+            table.insert_new(hash, key, value).map_err(out_of_memory)?;
         }
         *self = Self::new();
         self.overflow = Some(Box::new(Overflow::Table {
@@ -796,6 +828,10 @@ impl Attributes {
             table.set(index, value);
             return Ok(0);
         }
+        #[cfg(test)]
+        if take_fail_attribute_growth() {
+            return Err(memory_error());
+        }
         let before = table.owned_bytes();
         let (hash, key) = table_key(name);
         table.insert_new(hash, key, value).map_err(out_of_memory)?;
@@ -827,4 +863,29 @@ fn table_key(name: Symbol) -> (i64, Value) {
 
 fn out_of_memory(_: TryReserveError) -> Raised {
     memory_error()
+}
+
+fn reserve_one_slot(slots: &mut Vec<Value>) -> Result<(), Raised> {
+    #[cfg(test)]
+    if take_fail_attribute_growth() {
+        return Err(memory_error());
+    }
+    slots.try_reserve(1).map_err(out_of_memory)
+}
+
+#[cfg(test)]
+thread_local! {
+    static FAIL_NEXT_ATTRIBUTE_GROWTH: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Causes the next overflow or table growth in [`Attributes`] on this thread to fail with
+/// `MemoryError`.
+#[cfg(test)]
+pub(super) fn fail_next_attribute_growth() {
+    FAIL_NEXT_ATTRIBUTE_GROWTH.with(|flag| flag.set(true));
+}
+
+#[cfg(test)]
+fn take_fail_attribute_growth() -> bool {
+    FAIL_NEXT_ATTRIBUTE_GROWTH.with(|flag| flag.replace(false))
 }
