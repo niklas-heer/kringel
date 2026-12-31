@@ -767,3 +767,22 @@ dict.get([], 1)
 # ---
 # raises: TypeError
 dict.keys()
+# ---
+# raises: TypeError
+class D(dict):
+    pass
+
+
+D.fromkeys(a=1)
+# ---
+# raises: TypeError
+{}.__reversed__(1)
+# ---
+# raises: TypeError
+{}.keys().__reversed__(a=1)
+# ---
+# raises: TypeError
+{}.__contains__(1, 2)
+# ---
+# raises: TypeError
+{}.__getitem__()

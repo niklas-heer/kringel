@@ -346,7 +346,8 @@ fn all_objects() -> Vec<(Kind, Create)> {
         |new| IteratorState::Set {
             set: new(),
             index: 0,
-            size: 0
+            size: 0,
+            remaining: 0
         },
         |new| IteratorState::Sequence {
             object: new(),

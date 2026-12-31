@@ -409,7 +409,7 @@ traced_enum! {
         Dict { dict: Value, index: u32, size: u32, remaining: u32, part: DictPart },
         /// `index` belongs to [`Table::previous_index`].
         DictReversed { dict: Value, index: u32, size: u32, remaining: u32, part: DictPart },
-        Set { set: Value, index: u32, size: u32 },
+        Set { set: Value, index: u32, size: u32, remaining: u32 },
         /// Calls `__getitem__` with 0, 1 and so on.
         Sequence { object: Value, index: i64 },
         /// `reversed()` of a sequence. The iterator ends below 0.

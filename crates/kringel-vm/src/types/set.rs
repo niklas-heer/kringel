@@ -623,10 +623,12 @@ pub fn in_place(vm: &mut Vm, op: Operator, set: Value, other: Value) -> Result<M
 
 pub fn iter(vm: &mut Vm, set: Value) -> Result<Value, Raised> {
     let size = to_u32(len(vm, set)?)?;
-    let index = 0;
-    Ok(vm
-        .heap
-        .alloc_iterator(IteratorState::Set { set, index, size }))
+    Ok(vm.heap.alloc_iterator(IteratorState::Set {
+        set,
+        index: 0,
+        size,
+        remaining: size,
+    }))
 }
 
 /// The hash of a `frozenset`. It is that of `CPython`, which does not depend on the order.
@@ -717,22 +719,37 @@ pub fn find_item(vm: &mut Vm, set: Value, item: Value) -> Result<Option<usize>, 
 }
 
 /// The next item of an iterator over a set, or `None` at the end.
+///
+/// It ends after as many items as the set had at the start. So a loop that removes an item
+/// and adds it again ends too, although the item is then a new last entry.
 pub fn step(vm: &mut Vm, iterator: Value) -> Result<Option<Value>, Raised> {
-    let &IteratorState::Set { set, index, size } = iterators::state(vm, iterator)? else {
+    let &IteratorState::Set {
+        set,
+        index,
+        size,
+        remaining,
+    } = iterators::state(vm, iterator)?
+    else {
         return Ok(None);
     };
+    let state = |index, size, remaining| IteratorState::Set {
+        set,
+        index,
+        size,
+        remaining,
+    };
     if len(vm, set)? != to_usize(size) {
-        let size = SIZE_CHANGED;
-        iterators::set_state(vm, iterator, IteratorState::Set { set, index, size })?;
+        iterators::set_state(vm, iterator, state(index, SIZE_CHANGED, remaining))?;
         return Err(Raised::new(
             ErrorKind::RuntimeError,
             "Set changed size during iteration",
         ));
     }
-    let Some(entry) = next_entry::<Set>(vm, set, to_usize(index))? else {
+    let entry = next_entry::<Set>(vm, set, to_usize(index))?;
+    let (Some(entry), Some(remaining)) = (entry, remaining.checked_sub(1)) else {
         return iterators::end(vm, iterator);
     };
-    let index = to_u32(entry.next)?;
-    iterators::set_state(vm, iterator, IteratorState::Set { set, index, size })?;
+    let state = state(to_u32(entry.next)?, size, remaining);
+    iterators::set_state(vm, iterator, state)?;
     Ok(Some(entry.key))
 }

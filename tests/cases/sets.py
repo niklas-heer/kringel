@@ -467,3 +467,13 @@ set.add([], 1)
 # ---
 # raises: TypeError
 {1}.pop(1)
+# ---
+# A loop that removes an item and adds it again ends.
+s = {1}
+for x in s:
+    print(x)
+    s.remove(x)
+    s.add(x)
+# ---
+# raises: TypeError
+{1}.__contains__()

@@ -537,17 +537,30 @@ impl NativeCall {
         let name = self.name(vm);
         match self.kind {
             NativeKind::Method(id) | NativeKind::ClassMethod(id) if name == self.function.name => {
+                // A class method has the name of the class that it is called on.
+                let class = (matches!(self.kind, NativeKind::ClassMethod(_)) && self.count > 0)
+                    .then(|| vm.heap.get::<Type>(vm.interpreter.register(self.start)))
+                    .flatten();
+                let id = class.map_or(id, |class| class.id);
                 format!("{}.{name}", vm.type_object(id).name)
             }
             _ => name.to_owned(),
         }
     }
 
-    /// Whether this is a method such as `__add__`, but not a constructor.
+    /// Whether this is a method such as `__add__`, but not a constructor. `CPython` defines
+    /// a few special methods like ordinary ones, and their messages differ.
     fn is_operator(&self) -> bool {
-        matches!(self.kind, NativeKind::Method(_))
-            && is_special(self.function.name)
-            && self.function.name != "__init__"
+        let NativeKind::Method(id) = self.kind else {
+            return false;
+        };
+        let is_ordinary = match self.function.name {
+            "__init__" | "__reversed__" => true,
+            "__contains__" => matches!(id, TypeId::DICT | TypeId::SET | TypeId::FROZEN_SET),
+            "__getitem__" => matches!(id, TypeId::DICT | TypeId::LIST),
+            _ => false,
+        };
+        is_special(self.function.name) && !is_ordinary
     }
 
     fn check_counts(&self, vm: &Vm) -> Result<(), Raised> {
