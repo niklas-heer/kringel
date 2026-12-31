@@ -6,6 +6,8 @@
 //! that decides which of two errors is reported.
 
 mod collect;
+#[cfg(test)]
+mod tests;
 
 use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -162,7 +164,7 @@ pub struct Scope<'ast> {
     /// its cell.
     pub closure: Vec<u16>,
     pub preparations: Vec<Preparation>,
-    /// What `del` and the end of `except E as x` unset, and where.
+    /// What `del` and the end of `except E as x` unset, and where. Sorted by position.
     pub deletions: Vec<(TextSize, Cow<'ast, str>)>,
 
     position: TextSize,

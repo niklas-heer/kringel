@@ -38,7 +38,12 @@ pub fn collect<'ast>(
     if let Some(error) = collector.error {
         return Err(error);
     }
-    Ok(collector.scopes)
+    let mut scopes = collector.scopes;
+    for scope in scopes.iter_mut() {
+        // `else` comes before `except` in the walk.
+        scope.deletions.sort_by_key(|&(position, _)| position);
+    }
+    Ok(scopes)
 }
 
 /// Walks through a file and notes what each scope does with its names.
@@ -50,8 +55,8 @@ struct Collector<'ast> {
     current: ScopeId,
     /// If this is somewhere in the iterable of a comprehension.
     is_in_iterable: bool,
-    /// The comprehension whose target this is in, and the flags for its variables.
-    iteration_target: Option<(ScopeId, u16)>,
+    /// The comprehension whose target this is in.
+    iteration_target: Option<ScopeId>,
     /// The first error.
     error: Option<CompileError>,
 }
@@ -116,19 +121,15 @@ impl<'ast> Collector<'ast> {
             return;
         };
         let old = symbol.flags;
-        let target = self.iteration_target.filter(|&(target, _)| target == id);
-        if let Some((_, iteration)) = target {
-            flags |= iteration;
-            if old & BOUND != 0 {
-                // An earlier `for` of the comprehension has already set it.
-                flags &= !LATE;
-            }
+        let is_target = self.iteration_target == Some(id);
+        if is_target {
+            flags |= ITERATION;
         }
         symbol.flags |= flags;
         if flags & (GLOBAL | NONLOCAL) != 0 && id == self.current {
             symbol.declaration.get_or_insert(position);
         }
-        let is_rebound = target.is_some() && symbol.flags & (GLOBAL | NONLOCAL) != 0;
+        let is_rebound = is_target && symbol.flags & (GLOBAL | NONLOCAL) != 0;
         if flags & BOUND != 0 && old & BOUND == 0 {
             scope.bound.push(mangled);
         }
@@ -268,21 +269,21 @@ impl<'ast> Collector<'ast> {
         generators: &'ast [Comprehension],
         elements: [Option<&'ast Expr>; 2],
     ) {
-        let Some((first, others)) = generators.split_first() else {
-            return;
-        };
         // This one belongs to the scope outside.
-        self.iterable(&first.iter);
+        if let Some(first) = generators.first() {
+            self.iterable(&first.iter);
+        }
         self.enter(kind, name, node, |inner| {
             if kind == ScopeKind::Generator {
                 inner.add(FIRST_ITERATOR, node.start(), PARAMETER);
             }
-            let is_late = !assigns_only_names(&first.target);
-            inner.iteration_target(&first.target, is_late);
-            first.ifs.iter().for_each(|test| inner.visit_expr(test));
-            for generator in others {
-                inner.iteration_target(&generator.target, true);
-                inner.iterable(&generator.iter);
+            for (index, generator) in generators.iter().enumerate() {
+                let earlier = inner.scopes.get(inner.current).bound.len();
+                inner.iteration_target(&generator.target);
+                if index > 0 {
+                    inner.iterable(&generator.iter);
+                }
+                inner.mark_late(earlier);
                 generator.ifs.iter().for_each(|test| inner.visit_expr(test));
             }
             for element in elements.into_iter().flatten() {
@@ -297,11 +298,31 @@ impl<'ast> Collector<'ast> {
         self.is_in_iterable = outside;
     }
 
-    fn iteration_target(&mut self, target: &'ast Expr, is_late: bool) {
-        let flags = if is_late { ITERATION | LATE } else { ITERATION };
-        let outside = self.iteration_target.replace((self.current, flags));
+    fn iteration_target(&mut self, target: &'ast Expr) {
+        let outside = self.iteration_target.replace(self.current);
         self.visit_expr(target);
         self.iteration_target = outside;
+    }
+
+    /// Marks the variables that the last `for` of a comprehension has bound, if the
+    /// code so far could read them. Without the mark, that would be an old value.
+    ///
+    /// The code so far is everything that runs before the variables have a value, and
+    /// the target itself. The first `earlier` names were bound before.
+    fn mark_late(&mut self, earlier: usize) {
+        let id = self.current;
+        // A comprehension in this one can read them too. Its names are in its own
+        // scope, so this does not look which ones it reads.
+        let has_inner_scope = self.scopes.others.len() > id.index();
+        let scope = self.scopes.get_mut(id);
+        for name in scope.bound.iter().skip(earlier) {
+            if let Some(&index) = scope.indexes.get(name)
+                && let Some(symbol) = scope.symbols.get_mut(index)
+                && (has_inner_scope || symbol.flags & READ != 0)
+            {
+                symbol.flags |= LATE;
+            }
+        }
     }
 
     /// Visits `x := value`.
@@ -381,14 +402,6 @@ impl<'ast> Collector<'ast> {
         if let Some(value) = &assign.value {
             self.visit_expr(value);
         }
-    }
-}
-
-/// Returns true if nothing in the target of a `for` can read a variable.
-fn assigns_only_names(target: &Expr) -> bool {
-    match target {
-        Expr::Tuple(tuple) => tuple.elts.iter().all(Expr::is_name_expr),
-        _ => target.is_name_expr(),
     }
 }
 
