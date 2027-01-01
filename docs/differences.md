@@ -49,6 +49,7 @@ Kringel follows CPython 3.12. If it does not support something yet, it stops wit
 | `type(iter("a"))` | `str_ascii_iterator` | `str_iterator` | There is one iterator for all strings. |
 | `x.__dir__()` of a built-in type | another order | | `dir(x)` sorts the names, so it is the same. |
 | A class that nobody uses any more | goes away | stays until the engine ends | A class is small, and instructions remember where its attributes are. |
+| Traceback, if `next(x)` passes on a `StopIteration` from `__next__` or from the function of a `map` | has a line for that function | ends at `next(x)` | Inside the engine, the end of an iterator is not an error. This changes when programs can catch errors. |
 
 ## Limits
 
