@@ -573,9 +573,14 @@ impl Vm {
                 )));
             }
         }
-        names.sort();
-        names.dedup();
-        added.slots = names.iter().map(|name| self.intern(name)).collect();
+        // A copy of the standard sort for this place alone would take more than 4 KB.
+        let mut sorted: Vec<String> = Vec::with_capacity(names.len());
+        for name in names {
+            if let Err(position) = sorted.binary_search(&name) {
+                sorted.insert(position, name);
+            }
+        }
+        added.slots = sorted.iter().map(|name| self.intern(name)).collect();
         // Another base can have what this one does not.
         for &other in bases.iter().filter(|&&other| other != base) {
             let parts = self.type_object(other).instances;

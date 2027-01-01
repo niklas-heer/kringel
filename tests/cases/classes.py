@@ -768,3 +768,14 @@ class A:
         return object.__getattribute__(self, name)
 a = A()
 a.p
+# ---
+# The names in `__slots__` in any order, more than once, and with a name of the class.
+class A: __slots__ = ("z", "b", "__own", "a", "b", "é", "z", "B", "_", "a1", "a10", "a2")
+print([name for name in A.__dict__ if name[:2] != "__"])
+class B(A): __slots__ = [name + str(i) for i in (3, 1, 2) for name in "ba"]
+print([name for name in B.__dict__ if name[:2] != "__"])
+b = B()
+b.b3 = 1; b.a1 = 2; b.b = 3; b.é = 4
+print(b.b3, b.a1, b.b, b.é, b.__slots__)
+class C: __slots__ = ()
+print("__dict__" in C.__dict__)
