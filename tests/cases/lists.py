@@ -1246,6 +1246,29 @@ class A:
     def __len__(self): return 1 // 0
 sorted(A())
 # ---
+# An iterator over `__getitem__` asks its object, until it ends.
+class A:
+    def __getitem__(self, key): print("item", key); return "ab"[key]
+    def __len__(self): print("len"); return 2
+class B:
+    def __iter__(self): return iter(A())
+x = []
+x[:] = A()
+x[::-1] = A()
+x.extend(iter(A()))
+x += reversed(A())
+print(x, list(iter(A())), tuple(iter(A())), sorted(iter(A())), list(B()))
+print("-".join(A()), sorted({*A()}), list(map(str, A())), list(zip(A(), iter(A()))))
+i = iter(A())
+print(next(i), list(i), list(i))
+# ---
+# raises: ZeroDivisionError
+class A:
+    def __getitem__(self, key): print("item", key); return "ab"[key]
+    def __len__(self): return 1 // 0
+print([x for x in A()])
+list(iter(A()))
+# ---
 # `__len__` changes the list that grows.
 class A:
     def __iter__(self): x.append("iter"); return iter(x[:])

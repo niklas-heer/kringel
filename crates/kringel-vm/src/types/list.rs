@@ -4,7 +4,7 @@ use std::mem;
 use std::ops::{ControlFlow, Range};
 
 use crate::error::{ErrorKind, Raised};
-use crate::heap::{IteratorState, List, Str, TypeId};
+use crate::heap::{IteratorObject, IteratorState, List, Str, TypeId};
 use crate::native::{Args, NativeSpec, Parameters};
 use crate::types::int::IntRef;
 use crate::types::slice::Sequence;
@@ -233,7 +233,7 @@ fn fill(vm: &mut Vm, list: Value, iterable: Value) -> Result<Value, Raised> {
         append(vm, list, item)?;
         Ok(ControlFlow::Continue(list))
     };
-    if is_built_in(vm.type_of(iterable)) {
+    if is_built_in(vm.type_of(iterable)) && object_behind(vm, iterable).is_none() {
         return vm.fold(iterable, list, step);
     }
     let iterator = vm.iter(iterable)?;
@@ -257,11 +257,23 @@ fn add_items(vm: &mut Vm, iterator: Value, list: Value) -> Result<Value, Raised>
     Ok(list)
 }
 
+/// The object that an iterator asks for its items by number, if there is one.
+fn object_behind(vm: &Vm, iterator: Value) -> Option<Value> {
+    match vm.heap.get::<IteratorObject>(iterator)?.state {
+        IteratorState::Sequence { object, .. } | IteratorState::SequenceReversed { object, .. } => {
+            Some(object)
+        }
+        _ => None,
+    }
+}
+
 /// Calls `__len__` of an instance of a Python class, as `CPython` does before it reads all
-/// items. The result only matters if it is an error. `size` is the memory for one item.
+/// items. An iterator over `__getitem__` asks its object. The result only matters if it is an
+/// error. `size` is the memory for one item.
 ///
 /// **A collection can happen inside.** The value must be a root.
 pub fn ask_for_length(vm: &mut Vm, iterable: Value, size: usize) -> Result<(), Raised> {
+    let iterable = object_behind(vm, iterable).unwrap_or(iterable);
     if is_built_in(vm.type_of(iterable)) || !vm.has_special(iterable, Special::Len) {
         return Ok(());
     }

@@ -36,7 +36,7 @@ Kringel follows CPython 3.12. If it does not support something yet, it stops wit
 | A loop removes an item of a `set` and adds it again | usually goes on | can raise `RuntimeError: Set changed during iteration` | The items have moved, and the loop could miss one. |
 | A loop over a `dict` replaces keys with `popitem` or `del` | sometimes goes on | raises `RuntimeError: dictionary keys changed during iteration` | as above |
 | `x[key] = y` and `del x[key]`, if `x` has no such operation | calls `__index__` of the key first, and raises `IndexError` if the number is larger than 2^63 | raises the `TypeError` at once | The program ends with an error in both. |
-| `__length_hint__` | `list(x)` and others call it | nobody calls it | It only helps to reserve memory. |
+| `__length_hint__` of a Python class | `list(x)` and others call it | nobody calls it | It only helps to reserve memory. |
 | `f(**x)`, if `x[key]` raises a `KeyError` | `TypeError` about several values for the keyword | the `KeyError` | The message in CPython is wrong. |
 | Two empty tuples | one object | can be two objects | You only see it with `is` and `id`. |
 
