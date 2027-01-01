@@ -145,7 +145,7 @@ assert hash((f,)) == hash(target)
 d = {(f,): "short"}
 print((1, 2) in d)
 # ---
-# Exact dict lookup with non-simple key (other_item Found::Unknown -> get_item_slow).
+# Exact dict lookup and inserts with non-simple keys (float, object, mixed tuple, None, bool).
 class K:
     def __init__(self, v):
         self.v = v
@@ -154,8 +154,18 @@ class K:
     def __eq__(self, other):
         return isinstance(other, K) and self.v == other.v
 
-d = {K(1): "one", 1.5: "half", None: "none", True: "true"}
-print(d[K(1)], d[1.5], d[None], d[True], d[1])
+d = {K(1): "one", 1.5: "half", None: "none", True: "true", (1, "a", None): "mix"}
+print(d[K(1)], d[1.5], d[None], d[True], d[1], d[(1, "a", None)])
+ks = [K(i) for i in range(12)]
+s_f = {i + 0.5 for i in range(12)}
+s_m = set()
+d_o = {k: k.v for k in ks}
+d_sd_m = {}
+for i in range(12):
+    s_f.add(i + 0.5)
+    s_m.add((i, "abc", None))
+    d_sd_m.setdefault((i, "abc", None), i)
+print(len(s_f), len(s_m), len(d_o), d_o[K(7)], d_sd_m[(7, "abc", None)])
 # ---
 # Fast insert in dict/set displays, comprehensions, set.add, and dict.setdefault.
 d = {i: i * 2 for i in range(25)}
@@ -285,45 +295,60 @@ set().add(set())
 # raises: TypeError
 {}.setdefault([], 1)
 # ---
-# str.replace around and above the streaming threshold (4096 matches).
-for n in (4095, 4096, 4097, 5000):
+# str.replace around and above the stored-offset cutoff (65,536 matches).
+for n in (65535, 65536, 65537, 70000):
     s = "a" * n
     r1 = s.replace("a", "b")
     r2 = s.replace("a", "bb")
     r3 = s.replace("a", "")
     print(n, len(r1), r1[:3], r1[-3:], len(r2), r2[:4], len(r3))
-    for lim in (0, 1, 4095, 4096, 4097, 4500, -1):
+    for lim in (0, 1, 65535, 65536, 65537, 68000, -1):
         rl = s.replace("a", "xy", lim)
         print(n, lim, len(rl), rl.count("xy"), rl.count("a"))
 # ---
 # str.replace streaming with multi-byte, overlapping, Two-Way fallback, and UTF-8.
-# Overlapping non-overlapping semantics ("aa" in "a" * 9000 -> 4500 matches).
-s_ov = "a" * 9001
+# Overlapping non-overlapping semantics ("aa" in "a" * 140001 -> 70000 matches).
+s_ov = "a" * 140001
 r_ov = s_ov.replace("aa", "b")
-r_ov_lim = s_ov.replace("aa", "b", 4097)
+r_ov_lim = s_ov.replace("aa", "b", 65537)
 print(len(r_ov), r_ov[-2:], len(r_ov_lim), r_ov_lim.count("b"), r_ov_lim.count("a"))
 
+# 3-byte non-overlapping (cat -> dog same length, cat -> horse growing) above 65,536 matches.
+s_cat = "cat " * 70000
+r_dog = s_cat.replace("cat", "dog")
+r_horse = s_cat.replace("cat", "horse")
+r_horse_lim = s_cat.replace("cat", "horse", 65537)
+print(len(r_dog), r_dog[:8], r_dog[-8:], len(r_horse), r_horse[:12], r_horse[-12:])
+print(len(r_horse_lim), r_horse_lim.count("horse"), r_horse_lim.count("cat"))
+
 # Multi-byte ASCII with gaps and with >=16 false positives (triggers Two-Way fallback).
-s_fp = ("a" * 30) + ("xab" * 4200) + "z"
+s_fp = ("a" * 30) + ("xab" * 66000) + "z"
 r_fp = s_fp.replace("ab", "XYZ")
-r_fp_lim = s_fp.replace("ab", "XYZ", 4100)
+r_fp_lim = s_fp.replace("ab", "XYZ", 65540)
 print(len(r_fp), r_fp[:34], r_fp[-6:], len(r_fp_lim), r_fp_lim.count("XYZ"), r_fp_lim.count("ab"))
 
 # Same byte length (2 -> 2) but DIFFERENT character length (1 <-> 2), and same byte+char UTF-8.
-s_u = "é" * 4200
+s_u = "é" * 66000
 r_u_same = s_u.replace("é", "ü")
+r_u_shrink = s_u.replace("é", "e")
 r_u_to_ascii = s_u.replace("é", "ab")
-r_u_to_ascii_lim = s_u.replace("é", "ab", 4097)
-print(len(r_u_same), r_u_same[0], r_u_same[4199], r_u_same.isascii())
+r_u_to_ascii_lim = s_u.replace("é", "ab", 65537)
+print(len(r_u_same), r_u_same[0], r_u_same[65999], r_u_same.isascii())
+print(len(r_u_shrink), r_u_shrink[:4], r_u_shrink.isascii())
 print(len(r_u_to_ascii), r_u_to_ascii[:4], r_u_to_ascii.isascii())
 print(len(r_u_to_ascii_lim), r_u_to_ascii_lim.count("ab"), r_u_to_ascii_lim.count("é"))
 
-s_a = "ab" * 4200
+# Non-ASCII lead byte with >=16 partial hits triggers Two-Way fallback on UTF-8 boundary.
+s_u_fp = ("à" * 30) + ("é" * 66000)
+r_u_fp = s_u_fp.replace("é", "e")
+print(len(r_u_fp), r_u_fp[:32], r_u_fp[-4:])
+
+s_a = "ab" * 66000
 r_a_to_u = s_a.replace("ab", "é")
-print(len(r_a_to_u), r_a_to_u[0], r_a_to_u[4199], r_a_to_u.isascii())
+print(len(r_a_to_u), r_a_to_u[0], r_a_to_u[65999], r_a_to_u.isascii())
 
 # ASCII lead byte followed by non-ASCII byte, with false positives.
-s_mix = ("a" * 25) + ("aé" * 4200)
+s_mix = ("a" * 25) + ("aé" * 66000)
 r_mix = s_mix.replace("aé", "!")
 print(len(r_mix), r_mix[:28], r_mix[-3:], r_mix.isascii())
 # ---
@@ -331,7 +356,7 @@ print(len(r_mix), r_mix[:28], r_mix[-3:], r_mix.isascii())
 class SubStr(str):
     pass
 
-sub = SubStr("a" * 4200)
+sub = SubStr("a" * 66000)
 r_sub = sub.replace("a", "b")
 r_sub_none = sub.replace("z", "b")
 r_sub_same = sub.replace("a", "a")
