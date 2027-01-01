@@ -1363,6 +1363,19 @@ fn check_single_op(op: Op, N: i32) {
                 false,
             );
         }
+        Op::GetLen | Op::MatchMapping | Op::MatchSequence | Op::MatchKeys | Op::MatchClass => {
+            assert_constant_stack(
+                &label,
+                vec![
+                    abc(Op::BuildDict, R1, R1, 0),
+                    wide(Op::LoadGlobal, R2, G_OBJECT),
+                    abc(Op::BuildTuple, R3, R3, 0),
+                ],
+                vec![abc(op, R0, R1, if op == Op::MatchKeys { R3 } else { 0 })],
+                N,
+                false,
+            );
+        }
         Op::GetIter => {
             assert_constant_stack(
                 &label,
@@ -1831,15 +1844,7 @@ fn check_single_op(op: Op, N: i32) {
             assert_program_constant_stack(&label, &program, false);
         }
         // These opcodes have no handler yet. Ensure they never reach dispatch.
-        Op::Delegate
-        | Op::Send
-        | Op::GetLen
-        | Op::MatchSequence
-        | Op::MatchMapping
-        | Op::MatchKeys
-        | Op::MatchClass
-        | Op::Import
-        | Op::ImportFrom => {
+        Op::Delegate | Op::Send | Op::Import | Op::ImportFrom => {
             let code = module(3, vec![abc(op, 0, 0, 0), abc(Op::Return, 0, 0, 0)]);
             let program = Program {
                 file_name: String::new(),

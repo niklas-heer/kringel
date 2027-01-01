@@ -591,8 +591,12 @@ macro_rules! dispatch_ops {
             | Op::LoadNamespace
             | Op::StoreNamespace
             | Op::DeleteNamespace
+            | Op::GetLen
+            | Op::MatchSequence
+            | Op::MatchMapping
+            | Op::MatchKeys
+            | Op::MatchClass
             | Op::RaiseAssertion => $emit!(op_other),
-            // Rejected by the verifier until each handler is implemented.
             Op::Raise
             | Op::PushNoExc
             | Op::Reraise
@@ -602,11 +606,6 @@ macro_rules! dispatch_ops {
             | Op::ExcInfo
             | Op::Delegate
             | Op::Send
-            | Op::GetLen
-            | Op::MatchSequence
-            | Op::MatchMapping
-            | Op::MatchKeys
-            | Op::MatchClass
             | Op::Import
             | Op::ImportFrom => $emit!(op_other),
         }
@@ -1716,6 +1715,7 @@ outlined_handlers! {
             | Op::DictUpdate | Op::KeywordsUpdate | Op::ListToTuple | Op::FormatValue
             | Op::SetDefaults | Op::SetKeywordDefaults | Op::SetAnnotations | Op::SetClosure
             | Op::MakeClass | Op::LoadNamespace | Op::StoreNamespace | Op::DeleteNamespace
+            | Op::GetLen | Op::MatchSequence | Op::MatchMapping | Op::MatchKeys | Op::MatchClass
             | Op::RaiseAssertion => {
                 check!(vm.execute_other(ins));
                 st.reload_registers(vm);
@@ -1730,10 +1730,9 @@ outlined_handlers! {
             | Op::Is | Op::IsNot | Op::Jump | Op::JumpIfSet | Op::Call | Op::CallMethod
             | Op::Return | Op::ForIter | Op::GetItem | Op::SetItem | Op::GetAttr | Op::SetAttr
             | Op::LoadMethod | Op::BuildList | Op::BuildTuple | Op::BuildSlice
-            | Op::KeywordNames
+            | Op::KeywordNames | Op::Yield
             // The verifier also rejects operations whose handlers are not ready.
-            | Op::Yield | Op::Delegate | Op::Send | Op::GetLen
-            | Op::MatchSequence | Op::MatchMapping | Op::MatchKeys | Op::MatchClass
+            | Op::Delegate | Op::Send
             | Op::Import | Op::ImportFrom => Err(unknown_instruction()),
         };
         st.finish_result(vm, result, ins.a)

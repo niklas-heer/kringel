@@ -169,7 +169,12 @@ fn check_instruction(
         | Op::SetDefaults
         | Op::SetKeywordDefaults
         | Op::SetAnnotations => uses(&[a, b]),
+        Op::GetLen | Op::MatchSequence | Op::MatchMapping => {
+            uses(&[a, b]);
+            is_right = c == 0;
+        }
         Op::CheckExc
+        | Op::MatchKeys
         | Op::Add
         | Op::Sub
         | Op::Mul
@@ -251,7 +256,7 @@ fn check_instruction(
             }
             is_right = c <= 7;
         }
-        Op::BuildSlice => uses(&[a, b, b + 1, b + 2]),
+        Op::BuildSlice | Op::MatchClass => uses(&[a, b, b + 1, b + 2]),
         Op::GetAttr | Op::SetAttr => {
             uses(&[a, b]);
             is_right = c < int(function.sites.len()) && used_sites.insert(c);
@@ -320,15 +325,9 @@ fn check_instruction(
             uses(&[a + 2, b]);
             is_right = c == 0;
         }
-        Op::Delegate
-        | Op::Send
-        | Op::GetLen
-        | Op::MatchSequence
-        | Op::MatchMapping
-        | Op::MatchKeys
-        | Op::MatchClass
-        | Op::Import
-        | Op::ImportFrom => return Err("unsupported instruction".into()),
+        Op::Delegate | Op::Send | Op::Import | Op::ImportFrom => {
+            return Err("unsupported instruction".into());
+        }
         Op::RaiseAssertion => {
             if b == 1 {
                 uses(&[a]);

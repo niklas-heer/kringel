@@ -81,15 +81,7 @@ impl Program {
             if let Some(ins) = function.instructions.iter().find(|ins| {
                 matches!(
                     ins.op,
-                    Op::Delegate
-                        | Op::Send
-                        | Op::GetLen
-                        | Op::MatchSequence
-                        | Op::MatchMapping
-                        | Op::MatchKeys
-                        | Op::MatchClass
-                        | Op::Import
-                        | Op::ImportFrom
+                    Op::Delegate | Op::Send | Op::Import | Op::ImportFrom
                 ) || (ins.op == Op::BindSpecial && ins.c > 1)
             }) {
                 return Err(LoadError::Invalid(format!("{:?} is not supported", ins.op)));

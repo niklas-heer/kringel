@@ -409,7 +409,7 @@ fn known_instance(vm: &Vm, value: Value, class: Value) -> Option<bool> {
 ///
 /// Search unions and nested tuples from left to right. An invalid entry after a match
 /// never gets checked.
-fn belongs_to(vm: &mut Vm, value: Value, class: Value, check: Special) -> Result<bool, Raised> {
+pub fn belongs_to(vm: &mut Vm, value: Value, class: Value, check: Special) -> Result<bool, Raised> {
     let is_instance = check == Special::InstanceCheck;
     if is_instance && let Some(answer) = known_instance(vm, value, class) {
         return Ok(answer);

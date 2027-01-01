@@ -708,6 +708,18 @@ impl TypeFlags {
     /// A non-dunder attribute on this type or a base may be a data descriptor.
     pub const HAS_DATA_DESCRIPTOR_ATTR: Self = Self(1 << 11);
 
+    pub const MATCH_SEQUENCE: Self = Self(1 << 12);
+    pub const MATCH_MAPPING: Self = Self(1 << 13);
+
+    // Inherit eligibility from the built-in layout, independent of method overrides.
+    const fn for_patterns(layout: TypeId) -> Self {
+        match layout {
+            TypeId::LIST | TypeId::TUPLE | TypeId::RANGE => Self::MATCH_SEQUENCE,
+            TypeId::DICT | TypeId::MAPPING_PROXY => Self::MATCH_MAPPING,
+            _ => Self::EMPTY,
+        }
+    }
+
     #[inline]
     pub const fn contains(self, other: Self) -> bool {
         (self.0 & other.0) == other.0
@@ -1311,7 +1323,7 @@ impl TypeTable {
         let has_data_descriptor_attr =
             is_built_in(id) || self.get(id).flags.has_data_descriptor_attr();
 
-        TypeFlags::EMPTY
+        TypeFlags::for_patterns(layout)
             .with(TypeFlags::HAS_DEFAULT_NEW, has_default_new)
             .with(TypeFlags::HAS_DEFAULT_INIT, has_default_init)
             .with(TypeFlags::HAS_CUSTOM_GETATTRIBUTE, has_custom_getattribute)
@@ -1870,7 +1882,7 @@ fn built_in_flags(spec: &TypeSpec, overridden: u128, has_special: u128) -> TypeF
             | TypeId::METHOD_WRAPPER
             | TypeId::STATIC_METHOD
     ) || (has_special & special_bit(Special::Call)) != 0;
-    TypeFlags::EMPTY
+    TypeFlags::for_patterns(id)
         .with(TypeFlags::HAS_DEFAULT_NEW, has_default_new)
         .with(TypeFlags::HAS_DEFAULT_INIT, has_default_init)
         .with(TypeFlags::HAS_CUSTOM_GETATTRIBUTE, annotations::is_hint(id))

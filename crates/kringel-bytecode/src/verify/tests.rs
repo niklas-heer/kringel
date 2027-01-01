@@ -351,7 +351,13 @@ fn the_production_gate_also_covers_well_formed_unreachable_instructions() {
         check_program(&p).unwrap();
         assert!(crate::load(&p.to_bytes()).is_err());
     }
-    for &op in &Op::ALL[usize::from(Op::Yield.to_byte())..] {
+    for op in [
+        Op::Yield,
+        Op::Delegate,
+        Op::Send,
+        Op::Import,
+        Op::ImportFrom,
+    ] {
         let mut p = program(vec![RETURN, Instruction::abc(op, 0, 0, 0), RETURN]);
         match op {
             Op::Yield | Op::Delegate => p.functions[1].kind = FunctionKind::Generator,

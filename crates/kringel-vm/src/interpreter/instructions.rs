@@ -113,6 +113,18 @@ impl Vm {
                 let object = self.set_value(a)?;
                 return self.delete_attr_in_registers(object, name);
             }
+            Op::GetLen => {
+                let length = self.len_in_registers(self.set_value(b)?)?;
+                self.int(length)
+            }
+            Op::MatchSequence | Op::MatchMapping => self.matches_kind(op, self.set_value(b)?),
+            Op::MatchKeys => self.match_keys(self.set_value(b)?, self.set_value(instruction.c)?)?,
+            Op::MatchClass => {
+                let &[subject, class, names] = self.set_values(b, 3)? else {
+                    return Err(Raised::unset());
+                };
+                self.match_class(subject, class, names, usize::from(instruction.c))?
+            }
             Op::UnpackRest => return self.unpack_rest(instruction),
             Op::SetAdd | Op::DictSet => return self.add_item(instruction),
             Op::ListExtend | Op::SetUpdate | Op::DictUpdate | Op::KeywordsUpdate => {

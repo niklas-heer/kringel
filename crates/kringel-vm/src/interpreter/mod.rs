@@ -38,6 +38,7 @@ mod instructions;
 mod items;
 mod load;
 mod numbers;
+mod patterns;
 mod resume;
 pub use resume::{ResumeInput, ResumeResult};
 mod run;

@@ -182,6 +182,11 @@ fn object_instructions() -> Vec<Instruction> {
         Instruction::abc(Op::UnpackRest, 9, 9, 0x0101),
         Instruction::wide(Op::Jump, 0, -5),
         Instruction::abc(Op::BuildSlice, 8, 9, 0),
+        Instruction::abc(Op::GetLen, 8, 9, 0),
+        Instruction::abc(Op::MatchSequence, 8, 9, 0),
+        Instruction::abc(Op::MatchMapping, 8, 9, 0),
+        Instruction::abc(Op::MatchKeys, 8, 9, 10),
+        Instruction::abc(Op::MatchClass, 8, 9, 1),
         Instruction::abc(Op::FormatValue, 8, 9, 0b110),
         Instruction::abc(Op::GetAttr, 8, 1, 0),
         Instruction::abc(Op::SetAttr, 8, 1, 1),
@@ -389,18 +394,7 @@ fn valid_program_uses_every_supported_instruction() {
         .map(|instruction| instruction.op)
         .collect();
     for op in Op::ALL {
-        let pending = matches!(
-            op,
-            Op::Delegate
-                | Op::Send
-                | Op::GetLen
-                | Op::MatchSequence
-                | Op::MatchMapping
-                | Op::MatchKeys
-                | Op::MatchClass
-                | Op::Import
-                | Op::ImportFrom
-        );
+        let pending = matches!(op, Op::Delegate | Op::Send | Op::Import | Op::ImportFrom);
         assert!(used.contains(op) || pending, "{op:?} is missing");
     }
 }

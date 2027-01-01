@@ -394,6 +394,48 @@ fn too_many_arguments() {
 
 /// Valid programs never do this, but the load checks do not exclude it.
 #[test]
+fn patterns_check_operands_before_overwriting_them() {
+    for (instruction, names, message) in [
+        (
+            abc(Op::MatchClass, 1, 0, 0),
+            wide(Op::LoadInt, 2, 1),
+            "class pattern keywords must be a tuple",
+        ),
+        (
+            abc(Op::MatchClass, 0, 0, 1),
+            abc(Op::BuildTuple, 2, 0, 1),
+            "class pattern keywords must be strings",
+        ),
+        (
+            abc(Op::MatchClass, 2, 0, 0),
+            wide(Op::LoadInt, 0, 1),
+            "a value of type 'unset' cannot be used",
+        ),
+        (
+            abc(Op::MatchKeys, 2, 0, 2),
+            wide(Op::LoadInt, 2, 3),
+            "mapping pattern keys must be a tuple",
+        ),
+    ] {
+        let main = module(
+            3,
+            vec![
+                wide(Op::LoadInt, 0, 1),
+                wide(Op::LoadGlobal, 1, 0),
+                names,
+                instruction,
+                abc(Op::Return, 0, 0, 0),
+            ],
+        );
+        assert_raises(
+            &program(&["int"], vec![], vec![main]),
+            ErrorKind::TypeError,
+            message,
+        );
+    }
+}
+
+#[test]
 fn unset_registers_raise_errors() {
     let unset = "a value of type 'unset' cannot be used";
     let take_one = || function_with(&["a"]);
@@ -414,6 +456,10 @@ fn unset_registers_raise_errors() {
             ],
             "expected an exception",
         ),
+        (body(Op::GetLen, 0, 1, 0), unset),
+        (body(Op::MatchSequence, 0, 1, 0), unset),
+        (body(Op::MatchMapping, 0, 1, 0), unset),
+        (body(Op::MatchKeys, 0, 0, 1), unset),
         (body(Op::Not, 0, 1, 0), unset),
         (
             vec![wide(Op::JumpIfTrue, 0, 0), abc(Op::Return, 0, 0, 0)],
