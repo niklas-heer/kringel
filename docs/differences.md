@@ -24,6 +24,7 @@ Kringel follows CPython 3.12. If it does not support something yet, it stops wit
 | A key with a negative hash | can call `__eq__` up to 13 times for one other key | calls it once | The tables search in another order. |
 | Copying a `dict` that once had more keys, with `{**d}` or `dict(d)` | can call `__eq__` of the keys again | never does | The keys are known to be different. |
 | `__eq__` as a descriptor whose `__get__` raises an `AttributeError` | ignores the error and compares by identity | raises the error | An error should not get lost. |
+| Sorting, if `__lt__` returns `NotImplemented` | calls `__lt__` twice before it asks the other side | calls it once | The second call gives the same answer. |
 | Sorting lists of 64 or more items | | sometimes asks for other comparisons | The result is the same if the comparisons make sense. With `nan`, it can have another order. |
 
 ## Collections
