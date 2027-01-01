@@ -239,10 +239,12 @@ class Generator:
         lines += [f"ACTIONS = [{', '.join(f'change{index}' for index in range(len(changes)))}]", f"PLAN = {plan}"]
         # If a line below fails, the plain values stay.
         lines.append("L, M, D, E, S, R = [1, 2, 3], [3, 4], {1: 2, 'a': 3}, {1: 5}, {1, 2}, {2, 3}")
+        # CPython compares the keys again when it copies a dictionary that had room for more.
+        sizes = [1, 2, 3, 6, 9] if self.only_memory else [1, 2, 3, 5]
         lines += [self.fill(line) for line in [
             "W, U, O, I, J, T = b'abc', 'text', H(K), iter([H(K), K]), iter([K, H(K), 'a']), (H(K), K, H(K))",
             f"L = [{', '.join('V' for _ in range(self.pick([1, 2, 3, 4, 5, 9])))}]".replace("V", self.pick(["V", "H(K)", "H(K)", "K"])), "M = [H(K), K, H(K)]",
-            f"D = {{{', '.join('B: V' for _ in range(self.pick([1, 2, 3, 6, 9])))}}}", "E = {B: V, B: V}", "S = {B, B, K}", "R = {B, 'a'}",
+            f"D = {{{', '.join('B: V' for _ in range(self.pick(sizes)))}}}", "E = {B: V, B: V}", "S = {B, B, K}", "R = {B, 'a'}",
         ]]
         groups = self.random.sample([name for name in STATEMENTS if name not in ("walk", "sets")], 2)
         if self.random.random() < (0.8 if self.only_memory else 0.2):
