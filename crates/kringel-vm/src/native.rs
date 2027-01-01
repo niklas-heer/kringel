@@ -826,7 +826,7 @@ impl Vm {
     }
 }
 
-const fn plural(count: usize) -> &'static str {
+pub const fn plural(count: usize) -> &'static str {
     if count == 1 { "" } else { "s" }
 }
 

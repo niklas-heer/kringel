@@ -154,11 +154,7 @@ pub fn text_argument<'vm>(
     if let Some(text) = vm.heap.str(value) {
         return Ok(Some(text.as_str()));
     }
-    let name = if value == Value::NONE {
-        "None"
-    } else {
-        vm.type_name(value)
-    };
+    let name = vm.name_of_argument(value);
     let parameter = parameter.map_or_else(String::new, |parameter| format!(" '{parameter}'"));
     Err(Raised::type_error(format!(
         "{function}() argument{parameter} must be str, not {name}"

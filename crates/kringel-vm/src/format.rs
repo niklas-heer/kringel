@@ -10,6 +10,7 @@ use std::str::Chars;
 use num_bigint::{BigInt, Sign as IntSign};
 
 use crate::error::{ErrorKind, Raised};
+use crate::int::big_int_to_float;
 use crate::types::str::characters::decimal_digit;
 
 /// One object has at most 4 GiB, so that text lengths fit into 32 bits.
@@ -315,7 +316,7 @@ pub fn format_int(value: &BigInt, spec: &FormatSpec, type_name: &str) -> Result<
         'X' => (16, "0X"),
         'c' | 'd' | 'n' => (10, ""),
         'e' | 'E' | 'f' | 'F' | 'g' | 'G' | '%' => {
-            return write_float(int_to_float(value)?, spec, kind);
+            return write_float(big_int_to_float(value)?, spec, kind);
         }
         _ => return Err(unknown_kind(kind, type_name)),
     };
@@ -396,25 +397,15 @@ fn decimal_digits(value: &BigInt) -> Result<String, Raised> {
             return Ok(digits);
         }
     }
-    Err(value_error(format!(
-        "Exceeds the limit ({MAX_INT_DIGITS} digits) for integer string conversion; \
-         use sys.set_int_max_str_digits() to increase the limit"
-    )))
+    Err(too_many_digits(""))
 }
 
-/// Converts to the nearest float.
-fn int_to_float(value: &BigInt) -> Result<f64, Raised> {
-    // Larger numbers would only take time. Reading the digits rounds correctly.
-    (value.bits() <= 1024)
-        .then(|| value.to_string().parse::<f64>().ok())
-        .flatten()
-        .filter(|float| float.is_finite())
-        .ok_or_else(|| {
-            Raised::new(
-                ErrorKind::OverflowError,
-                "int too large to convert to float",
-            )
-        })
+/// The error for a number that is too long as text. `details` come before the advice.
+pub fn too_many_digits(details: &str) -> Raised {
+    value_error(format!(
+        "Exceeds the limit ({MAX_INT_DIGITS} digits) for integer string conversion{details}; \
+         use sys.set_int_max_str_digits() to increase the limit"
+    ))
 }
 
 /// A number whose digits are known, but not its sign, separators and padding.

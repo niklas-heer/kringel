@@ -128,7 +128,7 @@ fn long_operations_can_be_stopped() {
     }
 }
 
-/// A view gives its dictionary to `mappingproxy`, which Task 15 completes.
+/// A view gives its dictionary to `mappingproxy`.
 #[test]
 fn a_view_knows_its_dictionary() {
     let (mut vm, _) = new_vm(false);

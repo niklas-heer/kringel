@@ -17,13 +17,13 @@
 //! happen inside** of many of them. The same is true for the functions here whose name starts
 //! with `built_in_`. All other types have a table of special methods.
 
-use std::fmt::Write;
-
-use num_bigint::{BigInt, Sign};
+use num_bigint::BigInt;
 
 use crate::error::{ErrorKind, Raised};
 use crate::heap::{Float, IteratorState, Type, TypeId};
+use crate::int::big_int_to_float;
 use crate::types::int::IntRef;
+use crate::types::str::TextBuilder;
 use crate::types::{
     Comparison, Operator, Special, UnaryOperator, bool, bytes, class, dict, float, function, int,
     is_built_in, iterators, list, none, proxy, range, set, slice, str, super_type, tuple,
@@ -743,18 +743,19 @@ impl Vm {
         let Some(text) = self.heap.str(repr).filter(|text| !text.is_ascii()) else {
             return Ok(repr);
         };
-        let mut result = String::with_capacity(text.as_str().len().saturating_mul(2));
+        let mut result = TextBuilder::new();
+        let mut escape = String::new();
         for character in text.as_str().chars() {
-            let number = u32::from(character);
-            // Writing to a string cannot fail.
-            let _ = match number {
-                0..0x80 => result.write_char(character),
-                0x80..0x100 => write!(result, "\\x{number:02x}"),
-                0x100..0x1_0000 => write!(result, "\\u{number:04x}"),
-                _ => write!(result, "\\U{number:08x}"),
-            };
+            self.check_stop()?;
+            if character.is_ascii() {
+                result.push_char(self, character)?;
+            } else {
+                escape.clear();
+                str::write_number(&mut escape, character);
+                result.push(self, &escape)?;
+            }
         }
-        self.heap.alloc_str(&result)
+        result.finish(self)
     }
 
     fn format_in_steps(&mut self, value: Value, spec: Value) -> Result<Value, Raised> {
@@ -776,7 +777,7 @@ impl Vm {
     #[cold]
     #[inline(never)]
     fn bad_format_arg(&self, spec: Value) -> Raised {
-        let name = self.type_name(spec);
+        let name = self.name_of_argument(spec);
         Raised::type_error(format!("format() argument 2 must be str, not {name}"))
     }
 
@@ -1507,15 +1508,11 @@ impl Vm {
 
     /// Returns the nearest `float` of any integer.
     pub fn int_to_float(&self, value: Value) -> Result<f64, Raised> {
-        let number = match self.as_int(value) {
-            Some(IntRef::Small(number)) => Some(small_int_to_float(number)),
+        match self.as_int(value) {
+            Some(IntRef::Small(number)) => Ok(small_int_to_float(number)),
             Some(IntRef::Big(number)) => big_int_to_float(number),
-            None => return Err(Raised::type_error("this is no integer")),
-        };
-        number.ok_or_else(|| {
-            let message = "int too large to convert to float";
-            Raised::new(ErrorKind::OverflowError, message)
-        })
+            None => Err(Raised::type_error("this is no integer")),
+        }
     }
 
     fn index_in_registers(&mut self, value: Value) -> Result<Value, Raised> {
@@ -1621,36 +1618,6 @@ impl Vm {
 )]
 const fn small_int_to_float(number: i64) -> f64 {
     number as f64
-}
-
-/// Returns `None` if the number is too large.
-#[allow(
-    clippy::arithmetic_side_effects,
-    clippy::as_conversions,
-    clippy::cast_precision_loss,
-    reason = "this rounds as Python does, and `shift` is smaller than the number of bits"
-)]
-fn big_int_to_float(number: &BigInt) -> Option<f64> {
-    let magnitude = number.magnitude();
-    // The first 64 bits decide the result. The last of them also stands for all others, so
-    // a number just above the middle is not rounded to an even one.
-    let shift = magnitude.bits().saturating_sub(64);
-    let has_more = magnitude
-        .trailing_zeros()
-        .is_some_and(|zeros| zeros < shift);
-    let first = u64::try_from(magnitude >> shift).ok()? | u64::from(has_more);
-    // The bits of 2^shift. `powi` is no choice, because Rust does not promise its last bit.
-    let exponent = shift.saturating_add(1023);
-    if exponent >= 2047 {
-        return None;
-    }
-    let float = first as f64 * f64::from_bits(exponent << 52);
-    let float = if number.sign() == Sign::Minus {
-        -float
-    } else {
-        float
-    };
-    float.is_finite().then_some(float)
 }
 
 /// Cuts off the part after the point. The number must be finite.

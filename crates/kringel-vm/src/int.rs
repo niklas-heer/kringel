@@ -17,7 +17,7 @@ use std::cmp::Ordering;
 use num_bigint::{BigInt, BigUint, Sign};
 
 use crate::error::{ErrorKind, Raised};
-use crate::format::{FormatSpec, MAX_INT_DIGITS, format_int};
+use crate::format::{FormatSpec, MAX_INT_DIGITS, format_int, too_many_digits};
 use crate::heap::Heap;
 use crate::types::BinaryOp;
 use crate::types::float;
@@ -452,6 +452,39 @@ const fn exact_float(number: i64) -> f64 {
     number as f64
 }
 
+/// Returns the nearest `float`, or an even one in the middle.
+#[allow(
+    clippy::as_conversions,
+    clippy::cast_precision_loss,
+    reason = "this rounds as Python does, and `shift` is smaller than the number of bits"
+)]
+pub fn big_int_to_float(number: &BigInt) -> Result<f64, Raised> {
+    let too_large = || {
+        let message = "int too large to convert to float";
+        Raised::new(ErrorKind::OverflowError, message)
+    };
+    let magnitude = number.magnitude();
+    // The first 64 bits decide the result. The last of them also stands for all others, so
+    // a number just above the middle is not rounded to an even one.
+    let shift = magnitude.bits().saturating_sub(64);
+    let has_more = magnitude
+        .trailing_zeros()
+        .is_some_and(|zeros| zeros < shift);
+    let first = u64::try_from(magnitude >> shift).map_err(|_| too_large())? | u64::from(has_more);
+    // The bits of 2^shift. `powi` is no choice, because Rust does not promise its last bit.
+    let exponent = shift.saturating_add(1023);
+    if exponent >= 2047 {
+        return Err(too_large());
+    }
+    let float = first as f64 * f64::from_bits(exponent << 52);
+    let float = if number.sign() == Sign::Minus {
+        -float
+    } else {
+        float
+    };
+    float.is_finite().then_some(float).ok_or_else(too_large)
+}
+
 fn shift_left(left: IntRef<'_>, right: IntRef<'_>) -> Result<Number, Raised> {
     if left.is_zero() {
         return Ok(Number::Small(0));
@@ -716,10 +749,7 @@ pub fn read_int(vm: &Vm, text: &str, base: u32) -> Result<Option<Value>, Raised>
         return Ok(None);
     }
     if count > MAX_INT_DIGITS && !radix.is_power_of_two() {
-        return Err(Raised::value_error(format!(
-            "Exceeds the limit ({MAX_INT_DIGITS} digits) for integer string conversion: \
-             value has {count} digits; use sys.set_int_max_str_digits() to increase the limit"
-        )));
+        return Err(too_many_digits(&format!(": value has {count} digits")));
     }
     let is_negative = text.starts_with('-');
     let number = if let Some(number) = small {

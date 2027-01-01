@@ -36,8 +36,8 @@ fn missing() -> Raised {
 
 #[cold]
 #[inline(never)]
-fn bad_format_spec(vm: &Vm, spec: Value) -> Raised {
-    let name = vm.type_name(spec);
+pub fn bad_format_spec(vm: &Vm, spec: Value) -> Raised {
+    let name = vm.name_of_argument(spec);
     Raised::type_error(format!("__format__() argument must be str, not {name}"))
 }
 

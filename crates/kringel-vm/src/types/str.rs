@@ -381,11 +381,7 @@ fn too_large(name: &str) -> Raised {
 /// The error for an argument that is no string.
 #[cold]
 fn bad_argument(vm: &Vm, function: &str, argument: &str, value: Value) -> Raised {
-    let given = if value == Value::NONE {
-        "None"
-    } else {
-        vm.type_name(value)
-    };
+    let given = vm.name_of_argument(value);
     Raised::type_error(format!("{function}() {argument} must be str, not {given}"))
 }
 
@@ -753,7 +749,7 @@ fn write_escape(target: &mut String, character: char, quote: char) -> bool {
 }
 
 /// Writes a character as `\x`, `\u` or `\U` with its number.
-fn write_number(target: &mut String, character: char) {
+pub fn write_number(target: &mut String, character: char) {
     let number = u32::from(character);
     // Writing to a string cannot fail.
     let _ = match number {

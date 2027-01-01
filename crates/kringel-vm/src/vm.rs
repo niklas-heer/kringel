@@ -769,6 +769,16 @@ impl Vm {
         &self.type_object(self.type_of(value)).name
     }
 
+    /// The name of the type in an error about an argument of a built-in function. Most of these
+    /// errors in `CPython` say `None` and not `NoneType`.
+    pub fn name_of_argument(&self, value: Value) -> &str {
+        if value == Value::NONE {
+            "None"
+        } else {
+            self.type_name(value)
+        }
+    }
+
     #[inline]
     pub fn is_instance(&self, value: Value, of: TypeId) -> bool {
         self.is_subclass(self.type_of(value), of)

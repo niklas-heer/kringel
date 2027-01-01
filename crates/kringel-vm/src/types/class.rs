@@ -10,6 +10,7 @@ use crate::error::Raised;
 use crate::heap::{Instance, NativeFunction, NativeKind, StaticMethod, Type, TypeId};
 use crate::native::{Args, Keywords, NativeSpec, Parameters};
 use crate::protocol::identity_hash;
+use crate::types::methods::bad_format_spec;
 use crate::types::{
     PropertySpec, Special, TypeSpec, attribute, build, built_in_spec, descriptor, dict,
     is_built_in, list, methods, proxy,
@@ -602,14 +603,7 @@ pub fn address(value: Value) -> usize {
 /// `format` of an object without a rule of its own.
 pub fn default_format(vm: &mut Vm, value: Value, spec: Value) -> Result<Value, Raised> {
     let Some(text) = vm.heap.str(spec) else {
-        let given = if spec == Value::NONE {
-            "None"
-        } else {
-            vm.type_name(spec)
-        };
-        return Err(Raised::type_error(format!(
-            "__format__() argument must be str, not {given}"
-        )));
+        return Err(bad_format_spec(vm, spec));
     };
     if text.as_str().is_empty() {
         return vm.str(value);

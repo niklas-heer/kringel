@@ -4,7 +4,8 @@
 //! parser. With the `compiler` feature, `compile` turns Python source into a
 //! program.
 //!
-//! This is a prototype. It runs only a small part of Python 3.12.
+//! This is a prototype. It runs functions, classes and the built-in types of Python 3.12, but
+//! not exceptions, generators, `async`, `match` and imports yet.
 
 pub use kringel_bytecode::{LoadError, VerifiedProgram, load};
 #[cfg(feature = "compiler")]

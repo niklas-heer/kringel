@@ -704,3 +704,22 @@ class Bad:
 
 
 print("a {} b".format(Bad()))
+# ---
+# The errors about an argument name `None` and not its type.
+# raises: TypeError
+format(1, None)
+# ---
+# raises: TypeError
+(1).__format__(None)
+# ---
+# raises: TypeError
+"a".__format__(None)
+# ---
+# raises: TypeError
+object().__format__(None)
+# ---
+# raises: TypeError
+object().__format__(1)
+# ---
+# `ascii` of nested and of long text.
+print(ascii(["é", "\x00", "\U0001f600'", b"\xff", {"ü": ("ß",)}]), len(ascii("é" * 50000)), ascii("a" * 60000 + "ö")[-6:])

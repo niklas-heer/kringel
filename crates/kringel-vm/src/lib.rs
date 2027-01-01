@@ -123,8 +123,8 @@ impl EngineBuilder {
 pub struct StopHandle(Arc<Interrupt>);
 
 impl StopHandle {
-    /// Makes [`Engine::run`] return [`RunError::Stopped`] soon. A single long
-    /// operation, such as a huge power, finishes first.
+    /// Makes [`Engine::run`] return [`RunError::Stopped`] soon. A few long operations
+    /// finish first, such as sorting a list of plain numbers or strings.
     ///
     /// If no program is running, this stops the next one. So a request that comes
     /// just after [`Engine::run`] has returned can stop the next run.

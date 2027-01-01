@@ -8,7 +8,7 @@
 use super::{Code, Interpreter};
 use crate::error::Raised;
 use crate::heap::{Dict, Function, TypeId};
-use crate::native::Keywords;
+use crate::native::{Keywords, plural};
 use crate::table::Table;
 use crate::value::Value;
 use crate::vm::Vm;
@@ -392,10 +392,6 @@ impl Vm {
         }
         Ok(wrong)
     }
-}
-
-const fn plural(count: usize) -> &'static str {
-    if count == 1 { "" } else { "s" }
 }
 
 /// Writes a list like `'a'`, `'a' and 'b'` or `'a', 'b', and 'c'`.

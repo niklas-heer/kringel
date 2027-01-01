@@ -11,7 +11,7 @@ use crate::native::{Args, NativeSpec, Parameters};
 use crate::types::class::address;
 use crate::types::descriptor::{CALL, GET_METHOD, known_instance};
 use crate::types::shape::Symbol;
-use crate::types::{Comparison, PropertySpec, TypeSpec, dict, methods};
+use crate::types::{Comparison, PropertySpec, TypeSpec, dict, methods, proxy};
 use crate::value::{MaybeBool, Value};
 use crate::vm::Vm;
 
@@ -110,10 +110,7 @@ pub static TYPE: TypeSpec = TypeSpec {
             Some(|vm, args| {
                 let attributes = args.required(vm, 1);
                 if vm.heap.get::<Dict>(attributes).is_none() {
-                    let name = vm.type_name(attributes);
-                    return Err(Raised::type_error(format!(
-                        "__dict__ must be set to a dictionary, not a '{name}'"
-                    )));
+                    return Err(proxy::no_dictionary(vm, attributes));
                 }
                 set_details(vm, args, |details| details.attributes = attributes)
             }),

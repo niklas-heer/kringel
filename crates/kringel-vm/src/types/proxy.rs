@@ -218,10 +218,15 @@ pub fn view(vm: &mut Vm, args: Args) -> Result<Value, Raised> {
 pub fn replace(vm: &mut Vm, args: Args) -> Result<Value, Raised> {
     let given = args.required(vm, 1);
     if vm.layout_of(given) != TypeId::DICT && !is_of_instance(vm, given) {
-        let given = vm.type_name(given);
-        return Err(Raised::type_error(format!(
-            "__dict__ must be set to a dictionary, not a '{given}'"
-        )));
+        return Err(no_dictionary(vm, given));
     }
     Err(Raised::not_supported("changing '__dict__'"))
+}
+
+/// The error for a value that cannot be the `__dict__` of an object.
+pub fn no_dictionary(vm: &Vm, given: Value) -> Raised {
+    let given = vm.type_name(given);
+    Raised::type_error(format!(
+        "__dict__ must be set to a dictionary, not a '{given}'"
+    ))
 }
