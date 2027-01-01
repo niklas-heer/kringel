@@ -67,7 +67,7 @@ use kringel_bytecode::{Instruction, Op, VerifiedProgram, is_missing_built_in};
 use super::arguments::Given;
 use super::instructions::unknown_instruction;
 use super::items::check_set;
-use super::{CacheKind, Code, Frame, FrameKind, Site, numbers};
+use super::{Code, Frame, FrameKind, Site, numbers};
 use crate::builtins::BUILT_INS;
 use crate::error::{ErrorKind, Raised, RunError, TraceEntry};
 use crate::heap::{
@@ -991,25 +991,12 @@ outlined_handlers! {
     fn op_get_attr_other(vm, st) {
         let ins = st.ins();
         let (object, site) = (st.get(ins.b), st.site(ins.c));
-        let getter = if site.epoch.get() == vm.class_epoch() {
-            let kind = site.kind.get();
-            if kind == CacheKind::Property {
-                if vm.heap.shape(object) == site.shape.get() {
-                    site.value.get()
-                } else {
-                    Value::UNSET
-                }
-            } else {
-                let value = vm.cached_other_attribute(object, site, kind);
-                if value != Value::UNSET {
-                    return st.set_next(vm, ins.a, value);
-                }
-                Value::UNSET
-            }
-        } else {
-            Value::UNSET
-        };
+        let getter = vm.cached_property(object, site);
         let getter = if getter == Value::UNSET {
+            let value = vm.cached_other_attribute(object, site);
+            if value != Value::UNSET {
+                return st.set_next(vm, ins.a, value);
+            }
             match vm.load_attribute(object, site) {
                 Ok(Value::UNSET) => site.value.get(),
                 result => return st.finish_result(vm, result, ins.a),

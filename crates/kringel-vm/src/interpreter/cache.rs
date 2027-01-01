@@ -167,16 +167,13 @@ impl Vm {
     }
 
     /// Fast lookup for non-inline `GetAttr` entries (`TypeClassValue`, `ClassValue`, `Place`).
-    /// The caller has already verified `site.epoch.get() == self.class_epoch()`.
     #[inline]
-    pub(super) fn cached_other_attribute(
-        &self,
-        object: Value,
-        site: &Site,
-        kind: CacheKind,
-    ) -> Value {
+    pub(super) fn cached_other_attribute(&self, object: Value, site: &Site) -> Value {
+        if site.epoch.get() != self.class_epoch() {
+            return Value::UNSET;
+        }
         let slot = usize::from(site.slot.get());
-        match kind {
+        match site.kind.get() {
             CacheKind::TypeClassValue if site.value.get() == object => self
                 .class_value(site.class.get(), slot, site.name)
                 .unwrap_or(Value::UNSET),
