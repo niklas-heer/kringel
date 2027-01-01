@@ -373,3 +373,76 @@ fn a_long_step_of_an_iterator_does_not_collect_garbage() {
         }
     }
 }
+
+#[test]
+fn custom_class_flag_tracks_overrides_and_instance_dict() {
+    let (mut vm, _) = new_vm(false);
+    let target_id = class(&mut vm, "Target", TypeId::OBJECT, &[]);
+    let target = vm.type_value(target_id);
+    let base_id = class(&mut vm, "Base", TypeId::OBJECT, &[]);
+    let sub_id = class(&mut vm, "Sub", base_id, &[]);
+    let inst = instance(&vm, sub_id);
+
+    assert!(!vm.type_object(base_id).flags.has_custom_class());
+    assert!(!vm.type_object(sub_id).flags.has_custom_class());
+    assert_eq!(
+        call(&mut vm, "isinstance", &[inst, target]),
+        Ok(Value::FALSE)
+    );
+
+    // Even if `"__class__"` is stored directly in an instance's own attributes, `object.__class__`
+    // is a data descriptor so `isinstance` ignores it and stays false.
+    let class_sym = crate::types::Special::Class.symbol();
+    vm.heap
+        .set_attr(inst, &mut vm.shapes, class_sym, target)
+        .unwrap();
+    assert_eq!(
+        call(&mut vm, "isinstance", &[inst, target]),
+        Ok(Value::FALSE)
+    );
+
+    // Replacing `__class__` on a base updates subclasses and lets the instance attribute win.
+    vm.set_class_attribute(base_id, class_sym, int(0)).unwrap();
+    assert!(vm.type_object(base_id).flags.has_custom_class());
+    assert!(vm.type_object(sub_id).flags.has_custom_class());
+    assert_eq!(
+        call(&mut vm, "isinstance", &[inst, target]),
+        Ok(Value::TRUE)
+    );
+
+    // Removing `__class__` from the base restores the fast path for both base and subclass.
+    vm.remove_class_attribute(base_id, class_sym).unwrap();
+    assert!(!vm.type_object(base_id).flags.has_custom_class());
+    assert!(!vm.type_object(sub_id).flags.has_custom_class());
+    assert_eq!(
+        call(&mut vm, "isinstance", &[inst, target]),
+        Ok(Value::FALSE)
+    );
+
+    // Adding and removing `__getattribute__` on the base also toggles `HAS_CUSTOM_CLASS`.
+    let getattr_sym = crate::types::Special::GetAttribute.symbol();
+    let hook = method(
+        &vm,
+        native!("__getattribute__", ANY, |vm, _| {
+            let target = vm.intern("Target");
+            Ok(vm.interpreter.global(target))
+        }),
+    );
+    set_global(&mut vm, "Target", target);
+    vm.set_class_attribute(base_id, getattr_sym, hook).unwrap();
+    assert!(vm.type_object(base_id).flags.has_custom_class());
+    assert!(vm.type_object(sub_id).flags.has_custom_class());
+    assert_eq!(
+        call(&mut vm, "isinstance", &[inst, target]),
+        Ok(Value::TRUE)
+    );
+
+    vm.remove_class_attribute(base_id, getattr_sym).unwrap();
+    assert!(!vm.type_object(base_id).flags.has_custom_class());
+    assert!(!vm.type_object(sub_id).flags.has_custom_class());
+    assert_eq!(
+        call(&mut vm, "isinstance", &[inst, target]),
+        Ok(Value::FALSE)
+    );
+    assert_at_rest(&vm);
+}

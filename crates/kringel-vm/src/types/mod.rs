@@ -82,6 +82,7 @@ specials! {
     New = "__new__",
     Init = "__init__",
     Call = "__call__",
+    Class = "__class__",
     Repr = "__repr__",
     Str = "__str__",
     Bytes = "__bytes__",
@@ -207,7 +208,7 @@ impl Special {
 }
 
 /// Every [`Special`] sorted by ASCII name for binary search in [`Special::find`].
-/// Storing only the 1-byte discriminants keeps this table to 87 bytes with no pointers.
+/// Storing only the 1-byte discriminants keeps this table compact with no pointers.
 const SORTED_SPECIALS: [Special; Special::COUNT] = [
     Special::Abs,
     Special::Add,
@@ -215,6 +216,7 @@ const SORTED_SPECIALS: [Special; Special::COUNT] = [
     Special::Bool,
     Special::Bytes,
     Special::Call,
+    Special::Class,
     Special::ClassGetItem,
     Special::Contains,
     Special::DelAttr,
@@ -691,6 +693,8 @@ impl TypeFlags {
     pub const HAS_CALL: Self = Self(1 << 8);
     /// `__hash__` is not `None`.
     pub const HASHABLE: Self = Self(1 << 9);
+    /// `__class__` or `__getattribute__` differs from the default.
+    pub const HAS_CUSTOM_CLASS: Self = Self(1 << 10);
 
     #[inline]
     pub const fn contains(self, other: Self) -> bool {
@@ -769,6 +773,11 @@ impl TypeFlags {
     #[inline]
     pub const fn has_get_descriptor(self) -> bool {
         self.contains(Self::HAS_GET_DESCRIPTOR)
+    }
+
+    #[inline]
+    pub const fn has_custom_class(self) -> bool {
+        self.contains(Self::HAS_CUSTOM_CLASS)
     }
 }
 
@@ -1309,6 +1318,10 @@ impl TypeTable {
                 | TypeId::STATIC_METHOD
         ) || self.special(id, Special::Call) != Value::UNSET;
         let hashable = self.special(id, Special::Hash) != Value::NONE;
+        let has_custom_class = has_custom_getattribute
+            || (!is_built_in(id)
+                && self.special(id, Special::Class)
+                    != self.special(TypeId::OBJECT, Special::Class));
 
         TypeFlags::EMPTY
             .with(TypeFlags::HAS_DEFAULT_NEW, has_default_new)
@@ -1321,6 +1334,7 @@ impl TypeTable {
             .with(TypeFlags::HAS_GET_DESCRIPTOR, has_get_descriptor)
             .with(TypeFlags::HAS_CALL, has_call)
             .with(TypeFlags::HASHABLE, hashable)
+            .with(TypeFlags::HAS_CUSTOM_CLASS, has_custom_class)
     }
 
     /// Every value that belongs to a type. They are roots, because types live as long as

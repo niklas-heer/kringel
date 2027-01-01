@@ -572,6 +572,147 @@ print(isinstance(Everything(), D), isinstance(Everything(), Everything))
 print(isinstance(Claims(), (int, (str, C), 5)), isinstance(Claims(), object))
 print(isinstance(Silent(), C), isinstance(Wrong(), C), isinstance(Wrong(), int))
 # ---
+# Inherited, plain, descriptor and dynamic `__class__` / `__getattribute__` overrides.
+class Target:
+    pass
+
+
+class SubTarget(Target):
+    pass
+
+
+class BaseProp:
+    @property
+    def __class__(self):
+        return SubTarget
+
+
+class SubProp(BaseProp):
+    pass
+
+
+class BackToNormal(BaseProp):
+    __class__ = object.__class__
+
+
+class PlainClass:
+    __class__ = Target
+
+
+class NonDataDesc:
+    def __get__(self, obj, owner=None):
+        return Target
+
+
+class DataDesc:
+    def __get__(self, obj, owner=None):
+        return SubTarget
+
+    def __set__(self, obj, value):
+        pass
+
+
+class WithNonData:
+    __class__ = NonDataDesc()
+
+
+class WithData:
+    __class__ = DataDesc()
+
+
+print(isinstance(SubProp(), Target), isinstance(SubProp(), SubTarget), isinstance(SubProp(), BaseProp))
+print(isinstance(BackToNormal(), Target), isinstance(BackToNormal(), BaseProp))
+print(isinstance(PlainClass(), Target), isinstance(PlainClass(), SubTarget), isinstance(PlainClass(), PlainClass))
+print(isinstance(WithNonData(), Target), isinstance(WithData(), Target), isinstance(WithData(), SubTarget))
+print(issubclass(SubProp, Target), issubclass(PlainClass, Target), issubclass(WithData, Target))
+# ---
+# Instance dictionary with `"__class__"` when the class replaces `object.__class__` with a non-data attribute.
+class Target:
+    pass
+
+
+class PlainClass:
+    __class__ = Target
+
+
+class NonDataDesc:
+    def __get__(self, obj, owner=None):
+        return Target
+
+
+class WithNonData:
+    __class__ = NonDataDesc()
+
+
+p = PlainClass()
+p.__class__ = str
+print(isinstance(p, str), isinstance(p, Target), isinstance(p, PlainClass))
+del p.__class__
+print(isinstance(p, str), isinstance(p, Target))
+
+w = WithNonData()
+w.__class__ = int
+print(isinstance(w, int), isinstance(w, Target), isinstance(w, (str, int)))
+del w.__class__
+print(isinstance(w, int), isinstance(w, Target))
+# ---
+# `__getattribute__` added later and removed again, on a class and on a base.
+class Target:
+    pass
+
+
+class Base:
+    pass
+
+
+class Child(Base):
+    pass
+
+
+b = Base()
+ch = Child()
+print(isinstance(b, Target), isinstance(ch, Target), isinstance(ch, (int, Target)))
+Base.__getattribute__ = lambda self, name: Target if name == "__class__" else object.__getattribute__(self, name)
+print(isinstance(b, Target), isinstance(ch, Target), isinstance(ch, (int, Target)))
+Child.__getattribute__ = lambda self, name: str if name == "__class__" else object.__getattribute__(self, name)
+print(isinstance(b, Target), isinstance(ch, Target), isinstance(ch, str))
+del Child.__getattribute__
+print(isinstance(ch, Target), isinstance(ch, str))
+del Base.__getattribute__
+print(isinstance(b, Target), isinstance(ch, Target), isinstance(ch, (int, Target)))
+# ---
+# Metaclass with custom `__class__`, metaclass with `__instancecheck__`, and shared built-in type objects.
+class Target:
+    pass
+
+
+class ClaimingMeta(type):
+    @property
+    def __class__(self):
+        return Target
+
+
+class Claimed(metaclass=ClaimingMeta):
+    pass
+
+
+class CheckMeta(type):
+    def __instancecheck__(cls, value):
+        return isinstance(value, str)
+
+
+class Checked(metaclass=CheckMeta):
+    pass
+
+
+class CheckedSub(Checked):
+    pass
+
+
+print(isinstance(Claimed, Target), isinstance(Claimed(), Target))
+print(isinstance("ok", Checked), isinstance(1, Checked), isinstance(Checked(), Checked), isinstance(CheckedSub(), Checked))
+print(type.__instancecheck__(type(len), [].append))
+# ---
 # Every object with a tuple in `__bases__` can stand for a class.
 class Kind:
     def __init__(self, *bases):

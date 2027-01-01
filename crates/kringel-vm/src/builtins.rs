@@ -385,11 +385,12 @@ fn known_instance(vm: &Vm, value: Value, class: Value) -> Option<bool> {
     if vm.type_of(class) != TypeId::TYPE {
         return is_same().then_some(true);
     }
-    if vm.is_subclass(own, id) || is_same() {
+    let own_type = vm.type_object(own);
+    if own_type.mro.contains(&id) || is_same() {
         return Some(true);
     }
     // An object of a class can say that it has another class.
-    is_built_in(own).then_some(false)
+    (!own_type.flags.has_custom_class()).then_some(false)
 }
 
 /// `isinstance` and `issubclass`, which ask the metaclass for a special method.
@@ -436,10 +437,10 @@ pub fn has_class(vm: &mut Vm, value: Value, class: Value) -> Result<bool, Raised
     let own = vm.type_of(value);
     let id = vm.heap.get::<Type>(class).map(|class| class.id);
     if let Some(id) = id {
-        if vm.is_subclass(own, id) {
+        if vm.is_subclass(own, id) || vm.type_value(own) == class {
             return Ok(true);
         }
-        if is_built_in(own) {
+        if !vm.type_object(own).flags.has_custom_class() {
             return Ok(false);
         }
     } else if bases(vm, class)?.is_none() {
@@ -447,8 +448,7 @@ pub fn has_class(vm: &mut Vm, value: Value, class: Value) -> Result<bool, Raised
         return Err(Raised::type_error(message));
     }
     // An object can say that it has another class.
-    let name = vm.intern("__class__");
-    let Some(claimed) = vm.find_attr(value, name)? else {
+    let Some(claimed) = vm.find_attr(value, Special::Class.symbol())? else {
         return Ok(false);
     };
     let Some(id) = id else {
@@ -996,8 +996,8 @@ fn attribute_names(vm: &mut Vm, object: Value, is_class: bool) -> Result<Value, 
                 vm.without_collection(|vm| dict::merge(vm, names, own))?;
             }
         }
-        let name = vm.intern("__class__");
-        vm.find_attr(object, name)?.unwrap_or(Value::NONE)
+        vm.find_attr(object, Special::Class.symbol())?
+            .unwrap_or(Value::NONE)
     };
     let Some(id) = vm.heap.get::<Type>(class).map(|class| class.id) else {
         return Ok(names);
