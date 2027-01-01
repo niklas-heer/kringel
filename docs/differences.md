@@ -1,0 +1,57 @@
+# Differences from CPython
+
+Kringel follows CPython 3.12. If it does not support something yet, it stops with the message "... is not supported yet". This page lists the other cases: programs that run in both engines and behave differently. We know these differences and accept them.
+
+[Random programs](../scripts/compare_random.py) search for more of them. If you find one that is not on this page, it is a bug.
+
+## Numbers and text
+
+| What | CPython | Kringel | Reason |
+|---|---|---|---|
+| Integers with more than 2^30 bits | as long as the memory is enough | `MemoryError` | A short program must not take all memory. |
+| `1 << 2**70` | `OverflowError` | `MemoryError` | The same check finds both mistakes. |
+| `nan` from two calculations | two objects, so `x in {y}` is false and the hashes differ | one value, so `x in {y}` is true | A float is stored without an object. |
+| `"%s %s" % (x, y)` | turns `x` into text before it reads `y` | reads `x` and `y` first | You only see it if the `__str__` of `x` changes the variable `y`. |
+| `chr(0xD800)`, half of a surrogate pair | a string with one character | "not supported" | Kringel stores strings as UTF-8, which has no such characters. |
+| `upper`, `isalpha` and similar methods | tables of Unicode 15.0 | newer tables | They come with the Rust compiler. Only letters that are newer than Unicode 15.0 differ. |
+
+## Comparing and hashing
+
+| What | CPython | Kringel | Reason |
+|---|---|---|---|
+| `[a] < [b]`, if `a < b` returns something other than a boolean | returns that object | returns `True` or `False` | Only few programs need the object, and the code is smaller. This also applies to tuples. |
+| Hash of a string | changes with every start | always the same | Programs start faster and give the same result each time. Do not use it against attackers who can choose the keys. |
+| A key with a negative hash | can call `__eq__` up to 13 times for one other key | calls it once | The tables search in another order. |
+| `__eq__` as a descriptor whose `__get__` raises an `AttributeError` | ignores the error and compares by identity | raises the error | An error should not get lost. |
+| Sorting lists of 64 or more items | | sometimes asks for other comparisons | The result is the same if the comparisons make sense. With `nan`, it can have another order. |
+
+## Collections
+
+| What | CPython | Kringel | Reason |
+|---|---|---|---|
+| Order of a `set`, also in its text and in `pop` | by hash | by the time of adding | Python promises no order. Kringel uses the same table for both types. |
+| A loop removes an item of a `set` and adds it again | usually goes on | can raise `RuntimeError: Set changed during iteration` | The items have moved, and the loop could miss one. |
+| A loop over a `dict` replaces keys with `popitem` or `del` | sometimes goes on | raises `RuntimeError: dictionary keys changed during iteration` | as above |
+| `__length_hint__` | `list(x)` and others call it | nobody calls it | It only helps to reserve memory. |
+| `f(**x)`, if `x[key]` raises a `KeyError` | `TypeError` about several values for the keyword | the `KeyError` | The message in CPython is wrong. |
+| Two empty tuples | one object | can be two objects | You only see it with `is` and `id`. |
+
+## Objects and classes
+
+| What | CPython | Kringel | Reason |
+|---|---|---|---|
+| `x.__dict__` and `vars(x)` of an object | a `dict` that changes the object | a `mappingproxy` that shows it | Objects have no dictionary inside. Use `setattr` to change one. |
+| `type(list.__len__)` | `wrapper_descriptor` | `method_descriptor` | There is only one kind of method in Rust. |
+| `type(iter("a"))` | `str_ascii_iterator` | `str_iterator` | There is one iterator for all strings. |
+| `x.__dir__()` of a built-in type | another order | | `dir(x)` sorts the names, so it is the same. |
+| A class that nobody uses any more | goes away | stays until the engine ends | A class is small, and instructions remember where its attributes are. |
+
+## Limits
+
+| What | CPython | Kringel | Reason |
+|---|---|---|---|
+| `repr`, `==` or `hash` of a list with thousands of others inside each other | works up to 10,000 levels or more | `RecursionError`, in a release build after about 3,600 levels | Kringel must not run out of stack inside another program. |
+| Nested calls through built-in functions, such as `__repr__` inside `repr` | counts them in its own way | can reach the limit earlier or later | The limit for plain calls of functions is 1,000 in both. |
+| One object of more than 4 GiB | possible | `MemoryError` | Lengths fit into 32 bits, and a typing mistake cannot freeze the computer. |
+| `repr` or `hash` of a long collection whose items create garbage | frees it at once | frees it at the end | The garbage collector cannot run in the middle. |
+| `KeyError` for a key whose `__repr__` fails | raises the `KeyError` | raises the error of `__repr__` | Kringel writes the message at once. This can change when programs can catch exceptions. |
