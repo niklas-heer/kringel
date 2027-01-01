@@ -73,6 +73,17 @@ impl Engine {
     /// global names keep their values. Each call loads the program again and keeps
     /// it until the engine is dropped, so the memory use grows with every call.
     ///
+    /// # Stack size
+    ///
+    /// **The thread needs a stack of at least 2 MB**, most of it still free. Threads that Rust
+    /// starts have that much by default, but not all others: the main thread on Windows has
+    /// 1 MB, and threads that other code starts on macOS often have 512 KB.
+    ///
+    /// Nested calls inside built-in functions, such as `repr` of a list in a list, can use 1 MB.
+    /// Then the program gets a `RecursionError`. If the stack is too small for that, such a
+    /// program ends the whole process. To be sure, run the engine in a thread from
+    /// [`std::thread::Builder::stack_size`].
+    ///
     /// # Errors
     ///
     /// Returns [`RunError::Python`] if the program raises an exception, and

@@ -52,8 +52,9 @@ use crate::types::shape::{Shapes, Symbol};
 use crate::types::{Special, TypeObject, TypeTable};
 use crate::value::{MaybeValue, Value};
 
-/// How much of the Rust stack nested calls can use, in bytes. A thread has at least 2 MB
-/// by default, so the last call has room left.
+/// How much of the Rust stack nested calls can use, in bytes. The last call needs some room
+/// after that, and so does the host before the first one. [`crate::Engine::run`] therefore asks
+/// for a stack of 2 MB. Threads that Rust starts have that much, but others can have less.
 #[cfg(not(miri))]
 const STACK_BUDGET: usize = 1 << 20;
 
