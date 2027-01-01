@@ -59,13 +59,12 @@ OPEN = [
     r"del x\.__annotations__",
     r"x\.__(itemsize|basicsize|flags|dictoffset|weakrefoffset)__ = ",  # no error
     r"^x = \[\]\.append\n.*__(eq|ne)__",  # is `NotImplemented` if the other one is a function
-    r"\.mro\(.*nope|^x = type\n.*\.mro\(",  # the message names the class
+    r"\.mro\(.*nope|^x = type\n.*\.mro\(|type\(.*\)\.mro\(",  # the message names the class
     r"x\.__isabstractmethod__( =|$)",  # two texts for an attribute that cannot be changed
     r"x\.__doc__ = ",
     r"class B\((A, )?f\)",
     r"type\((True|False)\)\.__invert__",  # the message names the class that has the method
     r"x = type\n.*__instancecheck__",
-    r"(\bint|\bA) \|=? |\|=? (int|A)\b|x = (int|A)\nx \|=",  # `int | None`
 ]
 SKIPPED = re.compile("|".join(ACCEPTED + OPEN), re.MULTILINE)
 RECEIVERS = {
