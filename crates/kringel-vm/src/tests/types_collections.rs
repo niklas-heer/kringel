@@ -251,7 +251,8 @@ fn a_comparison_can_change_the_dictionary() {
     assert_eq!(vm.contains(members, int(1)), Ok(false));
 }
 
-/// A table that every comparison changes keeps the search busy until somebody stops it.
+/// A table whose compared entry changes on every comparison keeps the search busy until
+/// somebody stops it.
 #[test]
 fn a_search_without_an_end_can_be_stopped() {
     let (mut vm, _) = new_vm(false);
@@ -266,12 +267,8 @@ fn a_search_without_an_end_can_be_stopped() {
             vm.interrupt().request_stop();
         }
         let table = &mut vm.object_mut::<Dict>(owner)?.table;
-        let last = table.last_index().unwrap();
-        if last > 0 {
-            table.remove(last);
-        } else {
-            table.insert_new(2, int(2), int(2)).unwrap();
-        }
+        table.clear();
+        table.insert_new(1, itself, int(5)).unwrap();
         Ok(Value::TRUE)
     });
     let stored = key(&mut vm, change);
@@ -281,6 +278,64 @@ fn a_search_without_an_end_can_be_stopped() {
     give_owner(&mut vm, stored, table);
     let result = dict::get(&mut vm, table, int(1));
     assert_eq!(result, Err(Raised::Stopped));
+}
+
+/// Changing an unrelated key inside `__eq__` without rebuilding does not restart the lookup,
+/// matching `CPython` 3.12 for both dicts and sets.
+#[test]
+fn a_lookup_keeps_going_when_eq_changes_an_unrelated_key() {
+    let (mut vm, _) = new_vm(true);
+
+    // Adding an unrelated key on each `__eq__` ends after one comparison instead of looping.
+    let add_unrelated = native!("__eq__", ANY, |vm, args| {
+        let owner = owner(vm, args);
+        let table = &mut vm.object_mut::<Dict>(owner)?.table;
+        let next = i64::try_from(table.len()).unwrap().saturating_add(10);
+        table.insert_new(next, int(next), int(1)).unwrap();
+        Ok(Value::FALSE)
+    });
+    let stored = key(&mut vm, add_unrelated);
+    let table = dict_of(&mut vm, &[(stored, int(5))]);
+    give_owner(&mut vm, stored, table);
+    assert_eq!(dict::get(&mut vm, table, int(1)), Ok(None));
+    assert_eq!(vm.len(table), Ok(2));
+
+    // Removing an unrelated key while returning True keeps that match.
+    let remove_unrelated = native!("__eq__", ANY, |vm, args| {
+        let owner = owner(vm, args);
+        let count = vm.intern("count");
+        let itself = args.rest(vm, 0).unwrap();
+        let number = vm.get_attr(itself, count)?;
+        let number = vm.binary(crate::types::Operator::Add, number, int(1))?;
+        vm.set_attr(itself, count, number)?;
+        let table = &mut vm.object_mut::<Dict>(owner)?.table;
+        if let Some(last) = table.last_index().filter(|&index| index > 0) {
+            table.remove(last);
+        }
+        Ok(Value::bool(number == int(1)))
+    });
+    let stored = key(&mut vm, remove_unrelated);
+    let count = vm.intern("count");
+    vm.set_attr(stored, count, int(0)).unwrap();
+    let table = dict_of(&mut vm, &[(stored, int(5)), (int(7), int(70))]);
+    give_owner(&mut vm, stored, table);
+    assert_eq!(dict::get(&mut vm, table, int(1)), Ok(Some(int(5))));
+    assert_eq!(vm.len(table), Ok(1));
+
+    // The same rule applies to sets.
+    let add_to_set = native!("__eq__", ANY, |vm, args| {
+        let owner = owner(vm, args);
+        let table = &mut vm.object_mut::<Set>(owner)?.table;
+        let next = i64::try_from(table.len()).unwrap().saturating_add(10);
+        table.insert_new(next, int(next), ()).unwrap();
+        Ok(Value::FALSE)
+    });
+    let stored = key(&mut vm, add_to_set);
+    let members = set::new(&vm);
+    set::add(&mut vm, members, stored).unwrap();
+    give_owner(&mut vm, stored, members);
+    assert_eq!(vm.contains(members, int(1)), Ok(false));
+    assert_eq!(vm.len(members), Ok(2));
 }
 
 #[test]

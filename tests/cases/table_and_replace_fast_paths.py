@@ -363,3 +363,95 @@ r_sub_same = sub.replace("a", "a")
 print(type(r_sub) is str, len(r_sub), type(r_sub_none) is str, type(r_sub_same) is str)
 r_empty = ("x" * 4200).replace("", "-", 4097)
 print(len(r_empty), r_empty[:6], r_empty[-6:])
+# ---
+# Lookup does not restart when __eq__ removes or adds an unrelated key (dict and set).
+n = [0]
+class RemoveOther:
+    def __hash__(self):
+        return 1
+    def __eq__(self, other):
+        n[0] += 1
+        if 7 in d:
+            del d[7]
+        return n[0] == 1
+
+d = {RemoveOther(): "e", 7: "seven"}
+print(d.get(1), len(d), n[0])
+
+class AddOther:
+    def __hash__(self):
+        return 1
+    def __eq__(self, other):
+        d2[len(d2) + 10] = 1
+        return False
+
+d2 = {AddOther(): "e"}
+print(d2.get(1), len(d2))
+
+class AddOtherSet:
+    def __hash__(self):
+        return 1
+    def __eq__(self, other):
+        s2.add(len(s2) + 10)
+        return False
+
+s2 = {AddOtherSet()}
+print(1 in s2, len(s2))
+# ---
+# Lookup restarts when __eq__ removes the compared key or clears the table (dict and set).
+class DropSelf:
+    def __init__(self, target, clear_all):
+        self.target = target
+        self.clear_all = clear_all
+    def __hash__(self):
+        return 1
+    def __eq__(self, other):
+        if self.clear_all:
+            self.target.clear()
+        elif isinstance(self.target, dict):
+            self.target.pop(self, None)
+        else:
+            self.target.discard(self)
+        return True
+
+for clear_all in (False, True):
+    d_in = {}
+    d_in[DropSelf(d_in, clear_all)] = 1
+    d_get = {}
+    d_get[DropSelf(d_get, clear_all)] = 1
+    d_pop = {}
+    d_pop[DropSelf(d_pop, clear_all)] = 1
+    d_set = {}
+    d_set[DropSelf(d_set, clear_all)] = 1
+    d_set[1] = 99
+    s_in = set()
+    s_in.add(DropSelf(s_in, clear_all))
+    s_add = set()
+    s_add.add(DropSelf(s_add, clear_all))
+    s_add.add(1)
+    print(clear_all, 1 in d_in, d_get.get(1, "miss"), d_pop.pop(1, "miss"), d_set, 1 in s_in, len(s_add))
+# ---
+# raises: RuntimeError
+# Merging a one-entry dict that __eq__ clears raises RuntimeError ({..., **d}).
+class ClearOnEq:
+    def __hash__(self):
+        return 1
+    def __eq__(self, other):
+        d.clear()
+        return False
+
+d = {ClearOnEq(): 1}
+print(len({1: 0, **d}))
+# ---
+# raises: RuntimeError
+# dict.update on a one-entry dict that __eq__ clears raises RuntimeError.
+class ClearOnEq:
+    def __hash__(self):
+        return 1
+    def __eq__(self, other):
+        d.clear()
+        return False
+
+d = {ClearOnEq(): 1}
+target = {1: 0}
+target.update(d)

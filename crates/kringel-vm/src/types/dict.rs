@@ -468,12 +468,16 @@ fn search<T: Hashed>(
             }
             continue;
         }
-        let version = table.version();
+        let layout = table.layout();
         let is_equal = vm.equal(candidate, key)?;
         if is_equal && trusts_equal {
             return Ok(Some(index));
         }
-        if vm.object::<T>(owner)?.table().version() != version {
+        let table = vm.object::<T>(owner)?.table();
+        let is_there = table
+            .entry(index)
+            .is_some_and(|(_, key, _)| key == candidate);
+        if table.layout() != layout || !is_there {
             vm.check_stop()?;
             search = Search::new();
         } else if is_equal {
