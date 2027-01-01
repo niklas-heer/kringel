@@ -214,7 +214,8 @@ impl Vm {
         self.without_collection(|vm| vm.call_special_in_registers(value, method, arguments))
     }
 
-    /// Like [`Vm::call_special`], but allows collections. All values must be roots.
+    /// Like [`Vm::call_special`], but a collection can happen inside. This function keeps the
+    /// arguments alive as long as it needs them.
     pub fn call_special_in_registers(
         &mut self,
         value: Value,
@@ -257,7 +258,9 @@ impl Vm {
         if self.takes_object(entry) {
             return self.call_special_method(entry, value, arguments);
         }
-        let bound = self.bind(entry, value, owner)?;
+        // `__get__` can run any code, and the caller may have the arguments only in a Rust
+        // variable.
+        let bound = self.with_roots(arguments, |vm| vm.bind(entry, value, owner))?;
         self.call_values(bound, None, arguments, Keywords::None)
     }
 

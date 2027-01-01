@@ -373,13 +373,15 @@ impl Vm {
 
     /// Searches for an item, for a container without `__contains__`.
     ///
-    /// A collection can happen between two items if the caller allows collections. Both
-    /// values must then be roots.
+    /// **A collection can happen inside.** This function keeps both values alive as long as it
+    /// needs them.
     pub fn contains_by_iteration(&mut self, container: Value, item: Value) -> Result<bool, Raised> {
-        let iterator = self
-            .iter_in_registers(container)
-            .map_err(|raised| self.not_iterable_for_in(container, raised))?;
-        self.with_registers(2, &[iterator, item], |vm, _| {
+        self.with_registers(3, &[container, item], |vm, position| {
+            let iterator = vm
+                .iter_in_registers(container)
+                .map_err(|raised| vm.not_iterable_for_in(container, raised))?;
+            let place = position.saturating_add(2);
+            vm.interpreter.set_register(place, iterator);
             loop {
                 vm.check_stop()?;
                 vm.maybe_collect();

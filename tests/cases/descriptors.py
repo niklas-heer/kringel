@@ -901,3 +901,114 @@ f, g = dict.__dict__["fromkeys"], int.__dict__["from_bytes"]
 print(f.__get__ == f.__get__, f.__get__ != f.__get__, f.__get__ == g.__get__, f.__get__ is f.__get__)
 print(f.__get__ in {f.__get__: 1}, g.__get__ in {f.__get__: 1}, hash(f.__get__) == hash(f.__get__))
 print(f.__get__(None, dict) == dict.fromkeys, [].append == [].append)
+# ---
+# Python finds these special methods through a `__get__` that creates garbage. The number for
+# the call is only in the engine then: it is too large for a value without an object.
+def junk(): return ["x" * 500 for _ in range(300)]
+class Found:
+    def __init__(self, function): self.function = function
+    def __get__(self, owner, kind):
+        junk()
+        return self.function
+class Sequence:
+    def __len__(self): return 1 << 50
+    __getitem__ = Found(lambda i: i + 1)
+iterator = reversed(Sequence())
+print(next(iterator), next(iterator), next(iterator))
+for value in reversed(Sequence()):
+    print(value)
+    break
+# ---
+# The same for every other operation that gives a number to a special method.
+N = 1 << 62
+def junk(): return ["x" * 500 for _ in range(50)]
+class Found:
+    def __init__(self, name): self.name = name
+    def __get__(self, owner, kind):
+        junk()
+        return Call(self.name)
+class Call:
+    def __init__(self, name): self.name = name
+    def __call__(self, *values):
+        junk()
+        print(self.name, *values)
+        return N + len(self.name)
+class A:
+    __getitem__, __setitem__, __delitem__ = Found("get"), Found("set"), Found("delete")
+    __contains__, __call__, __round__ = Found("contains"), Found("call"), Found("round")
+    __add__, __radd__, __iadd__ = Found("add"), Found("radd"), Found("iadd")
+    __divmod__, __rdivmod__ = Found("divmod"), Found("rdivmod")
+    __pow__, __rpow__, __ipow__ = Found("pow"), Found("rpow"), Found("ipow")
+    __eq__, __lt__, __gt__, __hash__ = Found("eq"), Found("lt"), Found("gt"), Found("hash")
+    __index__, __len__, __neg__ = Found("index"), Found("len"), Found("neg")
+a = A()
+print(a[N + 1], a[N + 1, N + 2])
+a[N + 3] = N + 4
+a[N + 5] += N + 6
+del a[N + 7]
+print(N + 8 in a, N + 9 not in a, a(N + 10, N + 11), round(a, N + 12))
+print(a + (N + 13), (N + 14) + a, divmod(a, N + 15), divmod(N + 16, a))
+print(a ** (N + 17), pow(a, N + 18, N + 19), pow(N + 20, a))
+b = a
+b += N + 21
+c = a
+c **= N + 22
+print(b, c, a == N + 23, N + 24 == a, a < N + 25, N + 26 < a)
+print([N + 27, N + 28].index(a), (N + 29, 1) < (a, 1), (N + 30, 1) == (a, 1))
+print({N + 31: N + 32, a: N + 33}[a], hash((a, N + 34)) == hash((a, N + 34)))
+print(len(a), -a, range(N * 2)[a], sorted([N + 35, N + 36], key=a), max(N + 37, N + 38, key=a))
+print(list(map(a, [N + 39, N + 40])), list(filter(a, [N + 41])), sum([a, N + 42], N + 43))
+# ---
+# A collection while `__get__` runs also asks for the new value of an attribute, the spec of a
+# format and the key of a missing entry.
+N = 1 << 62
+def junk(): return ["x" * 500 for _ in range(50)]
+class Found:
+    def __init__(self, function): self.function = function
+    def __get__(self, owner, kind):
+        junk()
+        return self.function
+def show(*values):
+    junk()
+    print([value for value in values if type(value) in (int, str)])
+    return N + 1
+class Data: __set__, __get__ = Found(show), lambda self, owner, kind: N + 2
+class A:
+    data = Data()
+    __format__ = Found(lambda spec: spec * 2)
+    __setattr__ = Found(lambda name, value: show(name, value))
+class B:
+    data = Data()
+    __getattr__ = Found(show)
+    __class_getitem__ = Found(lambda key: show(key))
+class D(dict): __missing__ = Found(show)
+a, b = A(), B()
+a.value = N + 3
+b.data = N + 4
+print(a.data, b.data, b.other, B[N + 5], D()[N + 6], f"{a:{N + 7}}", format(a, str(N + 8)))
+# ---
+# `in` needs the item again after `__iter__`.
+N = 1 << 62
+def junk(): return ["x" * 500 for _ in range(50)]
+class Found:
+    def __get__(self, owner, kind):
+        junk()
+        return lambda: (iter([N + 1, N + 2]), junk())[0]
+class A: __iter__ = Found()
+print(N + 2 in A(), N + 3 in A(), N + 1 not in A())
+# ---
+# raises: TypeError
+# Comparisons and operators need both values again after the first of two methods.
+N = 1 << 62
+def junk(): return ["x" * 500 for _ in range(50)]
+class Found:
+    def __init__(self, result): self.result = result
+    def __get__(self, owner, kind):
+        junk()
+        return lambda *values: (print(values[0] - N), junk(), self.result)[2]
+class A: __eq__ = __lt__ = __gt__ = __add__ = __iadd__ = __rsub__ = Found(NotImplemented)
+class B(A): __eq__ = __gt__ = __radd__ = Found("B")
+a = A()
+print(a == N + 1, N + 2 == a, a != N + 3)
+print([N + 4] == [a], (N + 5, 1) == (a, 1), slice(N + 6, a) == slice(a, N + 7))
+a += N + 8
