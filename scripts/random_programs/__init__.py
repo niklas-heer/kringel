@@ -12,3 +12,7 @@ class Program:
     kind: str
     source: str
     only_memory: bool = False
+    # Collect garbage at every possible place.
+    always: bool = False
+    # CPython reached the time limit while this was created.
+    is_slow: bool = False

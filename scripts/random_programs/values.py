@@ -166,7 +166,7 @@ class Generator:
             lambda: f"{self.pick(['max', 'min'])}({m('int', d)}, {m(self.pick(['int', 'float']), d)})",
             lambda: f"sum([{m('int', d)}, {m('int', d)}])",
             lambda: f"sum([x for x in {self.without_names('list', d)} if type(x) is int], {m('int', d)})",
-            lambda: f"{m('str', d)}.{self.pick(['find', 'count', 'rfind', 'index'])}({m('str', d)})",
+            lambda: f"{m('str', d)}.{self.pick(['find', 'count', 'rfind', 'index', 'rindex'])}({m('str', d)})",
             lambda: f"{m(self.pick(['list', 'tuple']), d)}.{self.pick(['count', 'count', 'index'])}({self.any(d)})",
             lambda: f"round({m('float', d)})", lambda: f"round({m('int', d)}, -{self.small(d)})",
             lambda: f"divmod({m('int', d)}, {m('int', d)})[{self.pick('01')}]",
@@ -209,7 +209,7 @@ class Generator:
             lambda: f"format({m(self.pick(['int', 'float', 'str']), d)}, {self.pick(SPECS)!r})",
             lambda: f"'{{}}-{{0}}'.format({self.any(d)})" if self.chance(0.1) else f"'{{}}<{{!r}}>{{:>4}}'.format({m('int', d)}, {m('str', d)}, {m('int', d)})",
             lambda: f"chr(({m('int', d)}) % 900)", lambda: f"{self.pick(['hex', 'oct', 'bin'])}({m('int', d)})",
-            lambda: f"{m('bytes', d)}.hex()", lambda: f"{m('bytes', d)}.decode('latin-1')",
+            lambda: f"{m('str', d)}.expandtabs({self.small(d)})", lambda: f"{m('bytes', d)}.hex()", lambda: f"{m('bytes', d)}.decode('latin-1')",
             lambda: f"{m('str', d)}.{self.pick(['partition', 'rpartition'])}({m('str', d)})[{self.pick('012')}]",
             lambda: self.call("str", d),
         ])()
@@ -230,7 +230,7 @@ class Generator:
         m = self.make
         return self.pick([
             lambda: f"({m('bytes', d)} + {m('bytes', d)})", lambda: f"{m('str', d)}.encode()",
-            lambda: f"bytes([({m('int', d)}) % 256, 1])", lambda: f"{m('bytes', d)}[{self.slice(d)}]",
+            lambda: f"bytes.fromhex({self.pick(['61 62', 'ff00', '', 'e9 0'])!r})", lambda: f"bytes([({m('int', d)}) % 256, 1])", lambda: f"{m('bytes', d)}[{self.slice(d)}]",
             lambda: f"({m('int', d)}).to_bytes({self.random.randint(1, 12)}, {self.pick(['big', 'little'])!r}, signed=True)",
             lambda: f"{m('bytes', d)}.replace({m('bytes', d)}, {m('bytes', d)})",
         ])()
@@ -249,7 +249,8 @@ class Generator:
             lambda: f"({m('str', d)} in {m('str', d)})", lambda: f"{self.pick(['all', 'any', 'bool'])}({m('list', d)})",
             lambda: f"isinstance({self.any(d)}, {self.pick(['int', 'str', '(int, list)', 'Box', 'float'])})",
             lambda: f"({self.any(d)} is {self.pick(['None', 'not None'])})",
-            lambda: f"{m('str', d)}.{self.pick(['isdigit', 'isalpha', 'isspace', 'isupper', 'isidentifier'])}()",
+            lambda: f"{m('str', d)}.{self.pick(['isdigit', 'isalpha', 'isalnum', 'isascii', 'isdecimal', 'isidentifier', 'islower', 'isnumeric', 'isprintable', 'isspace', 'istitle', 'isupper'])}()",
+            lambda: f"({m('float', d)}).is_integer()",
             lambda: f"{m('str', d)}.{self.pick(['startswith', 'endswith'])}({m('str', d)})",
             lambda: f"{m('set', d)}.{self.pick(['isdisjoint', 'issubset', 'issuperset'])}({m(self.pick(['set', 'tuple']), d)})",
         ])()
@@ -318,7 +319,8 @@ class Generator:
             lambda: f"[{self.comprehension(d, lambda: self.loop_item(d))}]",
             lambda: f"list({self.iterable(d)})", lambda: f"sorted({self.iterable(d)}, key={self.pick(['lambda x: str(show(x))', 'lambda x: repr(show(x))[::-1]'])}, reverse={self.pick(['True', 'False'])})",
             lambda: f"({m('list', d)} + {m('list', d)})", lambda: f"{m('list', d)} * ({self.small(d)})", lambda: f"{m('list', d)}[{self.slice(d)}]",
-            lambda: f"{m('str', d)}.split({self.pick(['', m('str', d)])})", lambda: f"{m('list', d)}.copy()",
+            lambda: f"{m('str', d)}.split({self.pick(['', m('str', d)])})", lambda: f"{m('str', d)}.{self.pick(['split', 'rsplit'])}({self.pick(['None', m('str', d)])}, {self.small(d)} - 1)",
+            lambda: f"{m('str', d)}.splitlines({self.pick(['', 'True'])})", lambda: f"{m('list', d)}.copy()",
             lambda: f"sorted([{m('int', d)}, {m('float', d)}, {m('int', d)}])", lambda: self.call("list", d),
         ])()
 

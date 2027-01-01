@@ -7,7 +7,8 @@ standard output gets a line with the lengths of the output and of the error, and
 texts. crates/kringel-cli/examples/run_many.rs does the same with Kringel.
 
 With `--repair`, the output is the program without most of the statements that fail. There is
-no `try` yet, so a random program would end soon, and the rest would check nothing.
+no `try` yet, so a random program would end soon, and the rest would check nothing. The error is
+`TimeLimit` if the program needs too long. Then it can be another one on a slower machine.
 """
 import ast
 import faulthandler
@@ -67,6 +68,8 @@ def repair(source, seconds):
         if zlib.crc32(source.encode()) % 100 < KEPT_ERRORS:
             break
         error = run(source, seconds)[1]
+        if error == "TimeLimit":
+            return source, error
         found = re.search(r'File "random_program.py", line (\d+), in <module>', error)
         if not found:
             break

@@ -12,6 +12,7 @@ run = [
   "cargo clippy --locked --workspace --all-targets -- -D warnings",
   "cargo test --locked --workspace",
   "python3.12 -m unittest discover -s evidence",
+  "python3.12 -m unittest discover -s scripts",
 ]
 
 [tasks.miri]
@@ -34,7 +35,7 @@ cargo +nightly-2026-09-06 test --locked --target "$host" -p kringel-vm --lib -p 
 cargo +nightly-2026-09-06 build --locked --target "$host" -p kringel-cli --example run_many
 # Always the same programs, so that this only fails after a change of Kringel.
 python3.12 scripts/compare_random.py --runner "${CARGO_TARGET_DIR:-target}/$host/debug/examples/run_many" \\
-  --runner-is-slow --always --seconds 60 --seed 1 --programs 200
+  --runner-is-slow --always --seconds 60 --seed 1 --programs 500
 # The engine takes small objects from slabs. The run above does without them, because they hide
 # uses of freed objects. This one tests the slabs.
 RUSTFLAGS="-Zsanitizer=address --cfg kringel_force_slabs" \\

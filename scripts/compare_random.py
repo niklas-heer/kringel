@@ -6,18 +6,25 @@ Usage: python3.12 scripts/compare_random.py [--seed NUMBER] [--programs NUMBER]
            [--only NUMBER] [--shrink-seconds NUMBER]
 
 Output, exception, message and traceback lines must be equal. The same seed always creates
-the same programs. `--show 12` prints program 12 of a seed and does not run anything.
+the same programs, except on a machine that is so slow that CPython needs more than 2 seconds
+for one of them. Then the script says so. `--show 12` prints program 12 of a seed and does not run anything.
 `--only 12 --shrink-seconds 60` runs only this one and takes more time to make it shorter.
 
-`--always` collects garbage at every possible place. With a runner that has AddressSanitizer,
-this finds uses of freed memory.
+Every second process collects garbage at every possible place, and with `--always` all do. With a
+runner that has AddressSanitizer, this finds uses of freed memory.
+
+Half of the programs are of the kind `errors`. Each one is tiny and ends with one mistake.
 
 These programs do not count as different:
 
 - Kringel ends with "is not supported yet", and its output until then is right.
 - The program takes too long in both engines or only in CPython.
 - A program that is only for memory gives another result. There, CPython has no clear rule.
-- Both end with a RecursionError. They count the calls inside built-in code differently.
+- Both end with a RecursionError. They count the calls inside built-in code differently, so only
+  the output that both have must be equal.
+
+Nothing compares these: source lines and `^^^^` marks in tracebacks, suggestions, the text of
+a SyntaxError, warnings, and what random_programs/errors.py leaves out on purpose.
 
 For each group of similar differences, the script prints the shortest program that it can
 make. The exit status is 1 if a program differs, or if fewer than 80% of all programs give a
@@ -27,6 +34,7 @@ import argparse
 import collections
 import concurrent.futures
 import dataclasses
+import itertools
 import os
 import random
 import re
@@ -34,9 +42,12 @@ import subprocess
 import sys
 import threading
 import time
+import warnings
 from pathlib import Path
 
-from random_programs import Program, attributes, callbacks, calls, class_changes, statements, values
+from random_programs import (
+    Program, attributes, callbacks, calls, class_changes, errors, sets, statements, subclasses, values,
+)
 from random_programs.shrink import shrink
 
 RUNNER = Path(os.environ.get("CARGO_TARGET_DIR", "target"), "release/examples/run_many")
@@ -49,7 +60,12 @@ KINDS = {
     "attributes": attributes.create,
     "class_changes": class_changes.create,
     "calls": calls.create,
+    "sets": sets.create,
+    "subclasses": subclasses.create,
+    "errors": errors.create,
 }
+# Each of these programs checks one error and is tiny, so there are more of them.
+SHARES = {"errors": 8}
 MIN_USEFUL = 0.8
 PROGRAMS_PER_PROCESS = 25
 # Neither macOS nor the engines limit the memory of a process. No program needs this much. A
@@ -60,6 +76,8 @@ MAX_KILOBYTES_WITH_SANITIZER = 1_500_000
 # the true size is a multiple of that if the objects are small.
 ASAN_OPTIONS = "quarantine_size_mb=64:detect_leaks=0:detect_stack_use_after_return=0"
 MAX_GROUPS = 12
+# A collection at every place takes longer the more objects a program has.
+ALWAYS_IS_SLOWER = 4
 
 
 @dataclasses.dataclass
@@ -184,7 +202,8 @@ def compare(expected, actual, only_memory):
     if actual.error.endswith(" is not supported yet"):
         return "unsupported" if expected.output.startswith(actual.output) else "different"
     if expected.last_line.startswith("RecursionError") and actual.last_line.startswith("RecursionError"):
-        return "deep in both"
+        length = min(len(expected.output), len(actual.output))
+        return "deep in both" if expected.output[:length] == actual.output[:length] else "different"
     return "different"
 
 
@@ -195,18 +214,18 @@ WRONG = ["different", "crash", "slow"]
 class Comparison:
     def __init__(self, options, seconds):
         self.cpython = Engine(*PYTHON, seconds)
-        always = ["--always"] if options.always else []
-        self.kringel = Engine(Path(options.runner).resolve(), *always, seconds)
+        runner = Path(options.runner).resolve()
+        self.kringel = {False: Engine(runner, seconds), True: Engine(runner, "--always", ALWAYS_IS_SLOWER * seconds)}
 
-    def answers(self, sources, only_memory):
+    def answers(self, sources, only_memory, always):
         """The results of CPython, of Kringel, and how they compare."""
-        expected, actual = self.cpython.run(sources), self.kringel.run(sources)
+        expected, actual = self.cpython.run(sources), self.kringel[always].run(sources)
         kinds = map(compare, expected, actual, only_memory)
         return list(zip(expected, actual, kinds))
 
     def shorten(self, program, group, seconds):
         def is_still_wrong(sources):
-            answers = self.answers(sources, [program.only_memory] * len(sources))
+            answers = self.answers(sources, [program.only_memory] * len(sources), program.always)
             return [group_of(*answer) == group for answer in answers]
 
         try:
@@ -228,23 +247,37 @@ def group_of(expected, actual, kind):
     return kind, *(re.sub(r"\d+|'.*?'", "_", result.last_line)[:80] for result in (expected, actual))
 
 
+def in_turns(kinds):
+    """The kinds in the order in which the programs use them. The many errors are spread."""
+    others = [kind for kind in kinds for _ in range(SHARES.get(kind, 1)) if kind != "errors"]
+    errors = ["errors"] * SHARES["errors"] * ("errors" in kinds)
+    return [kind for pair in itertools.zip_longest(others, errors) for kind in pair if kind]
+
+
 def create(seed, numbers, kinds):
-    programs = []
+    programs, turns = [], in_turns(kinds)
     for number in numbers:
-        kind = kinds[number % len(kinds)]
-        made = KINDS[kind](random.Random(f"{seed}-{number}"))
+        cycle, place = divmod(number, len(turns))
+        kind, source = turns[place], random.Random(f"{seed}-{number}")
+        if kind == "errors":
+            # These go through all methods and functions, so each one needs its own number.
+            made = errors.create(source, cycle * SHARES[kind] + turns[:place].count(kind))
+        else:
+            made = KINDS[kind](source)
         programs.append(Program(kind, made) if isinstance(made, str) else Program(kind, *made))
-    repaired = Engine(*PYTHON, "--repair", 2).run([program.source for program in programs])
-    for program, result in zip(programs, repaired):
+    # An error at the end is what the kind `errors` is for.
+    repairable = [program for program in programs if program.kind != "errors"]
+    repaired = Engine(*PYTHON, "--repair", 2).run([program.source for program in repairable])
+    for program, result in zip(repairable, repaired):
         # Nothing comes back if CPython crashes. The comparison counts that.
-        program.source = result.output or program.source
+        program.source, program.is_slow = result.output or program.source, result.error == "TimeLimit"
     return programs
 
 
 def parse_arguments():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--seed", type=int, default=1)
-    parser.add_argument("--programs", type=int, default=2000)
+    parser.add_argument("--programs", type=int, default=5000)
     parser.add_argument("--kinds", default=",".join(KINDS), help="some of: %(default)s")
     parser.add_argument("--always", action="store_true", help="collect garbage at every place")
     parser.add_argument("--seconds", type=int, default=5, help="limit for each program")
@@ -269,6 +302,7 @@ def main():
     if options.show is not None:
         print(create(options.seed, [options.show], options.kinds)[0].source, end="")
         return 0
+    warnings.simplefilter("ignore")
     start = time.monotonic()
     comparison = Comparison(options, options.seconds)
     # Without some statements, a program often does not end.
@@ -287,7 +321,10 @@ def main():
                 return []
             numbers = range(first, min(first + PROGRAMS_PER_PROCESS, end))
             part = create(options.seed, numbers, options.kinds)
-            answers = comparison.answers([p.source for p in part], [p.only_memory for p in part])
+            always = options.always or first // PROGRAMS_PER_PROCESS % 2 == 1
+            for program in part:
+                program.always = always
+            answers = comparison.answers([p.source for p in part], [p.only_memory for p in part], always)
             return zip(part, answers)
 
         parts = pool.map(compare_part, starts)
@@ -296,6 +333,8 @@ def main():
             expected, actual, kind = answer
             counts[program.kind][kind] += 1
             errors[expected.last_line.split(":")[0] or "no error"] += 1
+            if program.is_slow:
+                print(f"program {number} ({program.kind}): can be another one on a slower machine")
             if kind in RARE:
                 print(f"program {number} ({program.kind}): {kind}")
             if kind == "unsupported":
@@ -311,7 +350,7 @@ def main():
             [options.shrink_seconds * options.jobs / max(len(order), 1)] * len(order),
         )
         for (group, found), (number, program), source in zip(order, smallest, shortened):
-            expected, actual, _ = comparison.answers([source], [program.only_memory])[0]
+            expected, actual, _ = comparison.answers([source], [program.only_memory], program.always)[0]
             print(f"{'=' * 20} {len(found)} times {group[0]}, seed {options.seed}, program {number} ({program.kind})")
             print(f"{source}--- CPython:\n{str(expected)[-1500:]}\n--- Kringel:\n{str(actual)[-1500:]}", flush=True)
 
