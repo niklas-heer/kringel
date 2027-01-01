@@ -1237,7 +1237,6 @@ class A:
 x = [1]
 x.extend(A())
 print(x)
-<<<<<<< tests/cases/lists.py
 # ---
 # The class gets its `__len__` in `__iter__`.
 def add_to(x):
@@ -1248,5 +1247,3 @@ def add_to(x):
     x += A()
     return x
 print(add_to([]), add_to([3]))
-=======
->>>>>>> /private/tmp/kringel-task-17/new.tmp
