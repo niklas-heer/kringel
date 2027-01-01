@@ -1218,3 +1218,16 @@ other = dict.fromkeys(keys)
 d = {K(0): 1, K(9): 2}
 change = lambda: other.popitem()
 d |= other
+# ---
+# A pair is read without its `__len__`, and so is everything that gives pairs.
+class Pair:
+    def __iter__(self): print("iter"); return iter("ab")
+    def __len__(self): print("len"); return 2
+class Pairs:
+    def __iter__(self): print("pairs"); return iter([Pair(), ["c", 1], "de"])
+    def __len__(self): print("len of pairs"); return 3
+print(dict(Pairs()))
+d = {}
+d.update(Pairs())
+d |= [Pair()]
+print(d)

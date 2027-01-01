@@ -13,7 +13,7 @@ use crate::table::{Search, Table};
 use crate::types::iterators::{SIZE_CHANGED, to_u32, to_usize};
 use crate::types::str::{TextBuilder, repr_with};
 use crate::types::{
-    Comparison, Operator, PropertySpec, Special, TypeSpec, iterators, methods, set, tuple,
+    Comparison, Operator, PropertySpec, Special, TypeSpec, iterators, list, methods, set, tuple,
 };
 use crate::value::{MaybeBool, MaybeValue, Value};
 use crate::vm::Vm;
@@ -775,7 +775,14 @@ pub fn update(vm: &mut Vm, dict: Value, other: Value) -> Result<(), Raised> {
 
 /// Adds the key and the value of a pair, which can be any iterable.
 fn add_pair(vm: &mut Vm, dict: Value, pair: Value, number: usize) -> Result<(), Raised> {
-    let items = vm.without_collection(|vm| tuple::from_iterable(vm, pair, TypeId::TUPLE));
+    let items = vm.without_collection(|vm| {
+        if list::exact_items(vm, pair).is_some() {
+            return tuple::from_iterable(vm, pair, TypeId::TUPLE);
+        }
+        // Like in `CPython`, nothing asks the pair for its length.
+        let iterator = vm.iter(pair)?;
+        tuple::from_iterable(vm, iterator, TypeId::TUPLE)
+    });
     let items = items.map_err(|raised| {
         if !raised.is(ErrorKind::TypeError) {
             return raised;
