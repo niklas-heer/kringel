@@ -445,6 +445,56 @@ fn strip_with_a_long_set_is_fast() {
     }
 }
 
+/// `str.replace` above its stored-offset cutoff still checks stop requests in every phase.
+#[test]
+#[cfg_attr(miri, ignore = "uses a thread")]
+fn replace_with_many_matches_can_be_stopped() {
+    let (mut vm, _) = new_vm(false);
+    let many_ascii = text(&vm, &"a ".repeat(70_000));
+    let many_cats = text(&vm, &"cat ".repeat(70_000));
+    let many_wide = text(&vm, &"é ".repeat(70_000));
+    let [a, b, bb, cat, dog, horse, e_acute, e] =
+        ["a", "b", "bb", "cat", "dog", "horse", "é", "e"].map(|part| text(&vm, part));
+    for (index, args) in [
+        [many_ascii, a, b],
+        [many_ascii, a, bb],
+        [many_cats, cat, dog],
+        [many_cats, cat, horse],
+        [many_wide, e_acute, e],
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let result = call_and_stop(&mut vm, &crate::types::str::TYPE, "replace", &args);
+        assert_eq!(result, Err(Raised::Stopped), "case {index}");
+    }
+
+    // Request a stop from another thread while streaming a large replacement.
+    let huge = text(&vm, &"cat ".repeat(1_000_000));
+    let interrupt = std::sync::Arc::clone(vm.interrupt());
+    let thread = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        interrupt.request_stop();
+    });
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let stopped = vm
+        .with_roots(&[huge, cat, horse], |vm| {
+            while std::time::Instant::now() < deadline {
+                match call(vm, huge, "replace", &[cat, horse]) {
+                    Err(Raised::Stopped) => return Ok(true),
+                    Ok(_) => {}
+                    Err(other) => return Err(other),
+                }
+            }
+            Ok(false)
+        })
+        .unwrap();
+    thread.join().unwrap();
+    assert!(stopped);
+    assert!(vm.take_stop_request());
+    assert_at_rest(&vm);
+}
+
 fn bytes(vm: &Vm, data: &[u8]) -> Value {
     vm.heap.alloc(Bytes { data: data.into() })
 }
