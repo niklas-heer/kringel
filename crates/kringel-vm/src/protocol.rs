@@ -83,6 +83,7 @@ without_collection! {
     /// `left op right`
     binary(op: Operator, left: Value, right: Value) -> Value = binary_in_registers;
     /// The new value of `left` after `left op= right`.
+    #[cfg(test)]
     in_place(op: Operator, left: Value, right: Value) -> Value = in_place_in_registers;
     /// `left op right`. The result can be any value.
     compare(op: Comparison, left: Value, right: Value) -> Value = compare_in_registers;

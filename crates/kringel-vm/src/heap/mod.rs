@@ -35,11 +35,6 @@
     clippy::arithmetic_side_effects,
     reason = "the heap counts objects that exist in memory, so the counts cannot overflow"
 )]
-#![allow(
-    dead_code,
-    unused_imports,
-    reason = "the built-in types and classes that use most of this come later"
-)]
 
 mod cached;
 mod objects;
@@ -92,7 +87,6 @@ macro_rules! built_in_types {
             $($id,)+
         }
 
-        #[allow(clippy::as_conversions, reason = "this is how an enum becomes a number")]
         impl TypeId {
             $($(#[$doc])* pub const $id: Self = Self(Number::$id as u16);)+
 
@@ -1309,6 +1303,7 @@ impl Heap {
         immediate_non_int_type_of(value)
     }
 
+    #[cfg(test)]
     pub const fn live_objects(&self) -> usize {
         self.live_objects.get()
     }
@@ -1320,10 +1315,6 @@ impl Heap {
 }
 
 /// Collecting.
-#[allow(
-    clippy::needless_pass_by_ref_mut,
-    reason = "nobody else may have a reference to an object, as rule 4 needs"
-)]
 impl Heap {
     /// Frees every object that `roots` do not reach, and clears the request for
     /// a collection.
@@ -1510,7 +1501,6 @@ fn immediate_type_of(value: Value) -> TypeId {
 #[inline]
 #[allow(
     clippy::as_conversions,
-    clippy::cast_possible_truncation,
     reason = "constant type ids are below 256 and packed one per byte"
 )]
 fn immediate_non_int_type_of(value: Value) -> TypeId {

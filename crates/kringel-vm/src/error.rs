@@ -8,10 +8,6 @@ use crate::vm::Vm;
 
 /// The built-in exception types of Python that Kringel knows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[allow(
-    clippy::enum_variant_names,
-    reason = "these are the names of the Python classes"
-)]
 pub enum ErrorKind {
     ArithmeticError,
     AssertionError,
@@ -258,8 +254,6 @@ impl Raised {
     //
     // `RunError` has a public conversion from this type. With `pub`, the compiler would
     // take the whole `Vm` for a part of the public interface, and not find unused code.
-    #[allow(clippy::redundant_pub_crate, reason = "see above")]
-    #[cfg_attr(not(test), allow(dead_code, reason = "dictionaries will use this"))]
     #[cold]
     #[inline(never)]
     pub(crate) fn key_error(vm: &mut Vm, key: Value) -> Self {

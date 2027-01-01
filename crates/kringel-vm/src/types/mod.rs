@@ -302,7 +302,6 @@ const SORTED_SPECIALS: [Special; Special::COUNT] = [
 
 #[allow(
     clippy::indexing_slicing,
-    clippy::arithmetic_side_effects,
     reason = "compile-time verification of SORTED_SPECIALS"
 )]
 const _: () = {

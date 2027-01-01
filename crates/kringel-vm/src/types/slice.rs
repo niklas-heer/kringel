@@ -183,7 +183,6 @@ pub fn indices(vm: &mut Vm, slice: Value, length: usize) -> Result<Indices, Rais
 }
 
 /// Reads the parts of a slice. The errors are those of `CPython`.
-#[allow(clippy::similar_names, reason = "these are the names in Python")]
 pub fn bounds(vm: &mut Vm, slice: Value) -> Result<Bounds, Raised> {
     let &Slice { start, stop, step } = vm.object(slice)?;
     let step = bound(vm, Some(step), 1)?;

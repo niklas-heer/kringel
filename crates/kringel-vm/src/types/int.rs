@@ -496,10 +496,6 @@ fn format_large(vm: &Vm, value: Value, spec: &FormatSpec) -> Result<Option<Value
 
 /// The number modulo 2^61 - 1, like in `CPython`. Equal numbers of all types must have
 /// the same hash.
-#[allow(
-    clippy::arithmetic_side_effects,
-    reason = "a remainder does not overflow, and the modulus is not 0"
-)]
 pub fn hash(vm: &Vm, value: Value) -> i64 {
     const MODULUS: i64 = (1 << 61) - 1;
     let hash = match vm.as_int(value) {

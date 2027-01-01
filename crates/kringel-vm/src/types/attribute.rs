@@ -78,6 +78,7 @@ impl Vm {
     }
 
     /// `del object.name`
+    #[cfg(test)]
     pub fn delete_attr(&mut self, object: Value, name: Symbol) -> Result<(), Raised> {
         self.without_collection(|vm| vm.delete_attr_in_registers(object, name))
     }

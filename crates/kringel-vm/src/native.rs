@@ -283,7 +283,6 @@ impl Args {
 
     #[allow(
         clippy::as_conversions,
-        clippy::cast_possible_truncation,
         reason = "masked to 32 bits, and usize is at least 32 bits (asserted above)"
     )]
     #[inline]
@@ -291,21 +290,13 @@ impl Args {
         (self.meta & 0xFFFF_FFFF) as usize
     }
 
-    #[allow(
-        clippy::as_conversions,
-        clippy::cast_possible_truncation,
-        reason = "masked to 8 bits"
-    )]
+    #[allow(clippy::as_conversions, reason = "masked to 8 bits")]
     #[inline]
     const fn named(self) -> usize {
         ((self.meta >> 32) & 0xFF) as usize
     }
 
-    #[allow(
-        clippy::as_conversions,
-        clippy::cast_possible_truncation,
-        reason = "masked to 8 bits"
-    )]
+    #[allow(clippy::as_conversions, reason = "masked to 8 bits")]
     #[inline]
     const fn keyword_only(self) -> usize {
         ((self.meta >> 40) & 0xFF) as usize

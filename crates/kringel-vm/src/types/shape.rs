@@ -11,11 +11,6 @@
 //! Programs can use an object like a dictionary, with ever new names. They would fill
 //! the memory with shapes, so such an object gets a table of its own instead.
 
-#![cfg_attr(
-    not(test),
-    allow(dead_code, reason = "instances of classes come later")
-)]
-
 use crate::error::Raised;
 use crate::heap::{Attributes, TypeId};
 use crate::value::Value;

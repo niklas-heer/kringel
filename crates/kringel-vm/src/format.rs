@@ -3,11 +3,6 @@
 //! This is the core of `format`, f-strings, `%` and `repr` of floats. It works
 //! on plain Rust values and does not know the engine.
 
-#![allow(
-    dead_code,
-    reason = "the types that use this module come in later tasks"
-)]
-
 use std::fmt::Write;
 use std::iter;
 use std::str::Chars;

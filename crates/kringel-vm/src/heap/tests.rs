@@ -1905,7 +1905,6 @@ mod model {
 
         #[allow(
             clippy::as_conversions,
-            clippy::cast_possible_truncation,
             reason = "random u64 reduced modulo a small positive usize bound"
         )]
         const fn below(&mut self, end: usize) -> usize {

@@ -6,31 +6,11 @@ mod format;
 mod heap;
 mod int;
 mod interpreter;
-#[cfg_attr(
-    not(test),
-    allow(dead_code, reason = "later instructions and types use the rest")
-)]
 mod native;
-#[cfg_attr(
-    not(test),
-    allow(dead_code, reason = "later instructions and types use the rest")
-)]
 mod protocol;
 mod table;
-#[cfg_attr(
-    not(test),
-    allow(dead_code, reason = "later instructions and types use the rest")
-)]
 mod types;
-#[allow(
-    unfulfilled_lint_expectations,
-    reason = "value.rs expects some constants to be unused, and that is no longer true"
-)]
 mod value;
-#[cfg_attr(
-    not(test),
-    allow(dead_code, reason = "later instructions and types use the rest")
-)]
 mod vm;
 
 #[cfg(test)]

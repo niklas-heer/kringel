@@ -261,13 +261,13 @@ impl StrWriter<'_> {
     }
 
     /// The number of bytes written so far.
-    #[inline]
+    #[cfg(test)]
     pub const fn written(&self) -> usize {
         self.written
     }
 
     /// The number of bytes still available in the buffer.
-    #[inline]
+    #[cfg(test)]
     pub const fn remaining(&self) -> usize {
         self.buffer.len().saturating_sub(self.written)
     }

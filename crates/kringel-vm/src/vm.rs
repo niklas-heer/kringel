@@ -191,6 +191,7 @@ impl Vm {
     }
 
     /// Like [`Vm::call`]. `keywords` is a dictionary whose keys are strings.
+    #[cfg(test)]
     pub fn call_keywords(
         &mut self,
         callee: Value,
