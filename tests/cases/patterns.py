@@ -303,3 +303,47 @@ try:
 except KeyError as e: print(e)
 match C():
     case C(x=x): print(x)
+# ---
+# Keep the first descriptor result alive while a later lookup reenters Python.
+def descend(n):
+    if n:
+        return descend(n - 1)
+    return [2]
+class Pair:
+    __match_args__ = ("first", "second")
+    @property
+    def first(self):
+        return [1]
+    @property
+    def second(self):
+        return descend(40)
+match Pair():
+    case Pair([x], [y]):
+        print(x, y)
+# ---
+# Each get creates a new value. The subject retains neither result.
+class Table(dict):
+    def get(self, key, missing):
+        print("get", key)
+        return [key]
+match Table(a=1, b=2):
+    case {"a": [x], "b": [y], **rest}:
+        print(x, y, rest)
+# ---
+# Exception attributes can be matched after a callback.
+def parse(value):
+    raise ValueError(value)
+try:
+    list(map(parse, ["test"]))
+except Exception as error:
+    match error:
+        case ValueError(args=[first]) if isinstance(first, str | bytes):
+            print(first)
+# ---
+# A sequence pattern must leave an iterator untouched.
+it = iter([1, 2])
+match it:
+    case [a, b]:
+        print("unexpected")
+    case _:
+        print(next(it))

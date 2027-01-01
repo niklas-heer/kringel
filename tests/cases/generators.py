@@ -386,3 +386,61 @@ class Derived(Base):
         yield super().label()
 
 print(list(Derived().generate()))
+# ---
+# Loop control crosses two exits in the reverse order of entry.
+events = []
+class Manager:
+    def __init__(self, label):
+        self.label = label
+    def __enter__(self):
+        events.append(("enter", self.label))
+        return self
+    def __exit__(self, kind, value, tb):
+        events.append(("exit", self.label, kind is None))
+
+for number in range(4):
+    with Manager(number), Manager("inner"):
+        if number == 0:
+            continue
+        if number == 1:
+            break
+print(events)
+# ---
+# Closing a suspended generator runs the manager inside its active handler.
+class Manager:
+    def __init__(self, fail):
+        self.fail = fail
+    def __enter__(self):
+        return 12
+    def __exit__(self, kind, value, tb):
+        print(kind is GeneratorExit, value.__traceback__ is tb)
+        if self.fail:
+            raise RuntimeError("exit")
+def work(fail):
+    try:
+        raise KeyError(3)
+    except KeyError:
+        with Manager(fail) as number:
+            yield number
+
+for fail in (False, True):
+    job = work(fail)
+    print(next(job))
+    try:
+        print(job.close())
+    except RuntimeError as error:
+        print(error.args, type(error.__context__).__name__)
+    print(next(job, "closed"))
+# ---
+# A generator inside a mapping pattern keeps the subject alive across a guard.
+def parse(data):
+    match data:
+        case {"name": name, "items": [first, *rest]} if (yield name):
+            yield first
+            yield rest
+        case _:
+            yield "other"
+
+for choice in (True, False):
+    g = parse({"name": "day", "items": [3, 5, 7]})
+    print(next(g), g.send(choice), list(g))

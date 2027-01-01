@@ -258,3 +258,80 @@ def run():
     return "after"
 
 print(run())
+# ---
+# A previous exception stays active in a normal exit, even with no body instructions.
+class Manager:
+    def __enter__(self):
+        pass
+    def __exit__(self, kind, value, tb):
+        try:
+            raise
+        except BaseException as current:
+            print(kind, value, tb, type(current).__name__)
+        return True
+
+with Manager():
+    pass
+try:
+    raise LookupError("original")
+except LookupError:
+    with Manager():
+        pass
+# ---
+# A failing assignment to a property runs the exit before the body starts.
+class Target:
+    @property
+    def answer(self):
+        return 0
+    @answer.setter
+    def answer(self, value):
+        raise KeyError(value)
+class Manager:
+    def __enter__(self):
+        return 23
+    def __exit__(self, kind, error, tb):
+        print(kind is KeyError, error.args, error.__traceback__ is tb)
+        return True
+
+target = Target()
+with Manager() as target.answer:
+    print("unexpected")
+print(target.answer)
+# ---
+# Suppressing a failure inside finally must preserve the pending return.
+class Manager:
+    def __enter__(self):
+        pass
+    def __exit__(self, kind, error, tb):
+        return kind is KeyError
+def finish():
+    try:
+        return 41
+    finally:
+        with Manager():
+            raise KeyError("temporary")
+print(finish())
+# ---
+# Returning a capture runs the exit. A failing guard goes through the same manager.
+events = []
+class Manager:
+    def __init__(self, value):
+        self.value = value
+    def __enter__(self):
+        return self.value
+    def __exit__(self, kind, value, tb):
+        events.append(kind.__name__ if kind else "normal")
+        return kind is ZeroDivisionError
+
+def read(data):
+    with Manager(data) as subject:
+        match subject:
+            case {"values": [first, *rest]} if 10 // first:
+                return first, rest
+            case _:
+                return "miss"
+    return "suppressed"
+
+for data in ({"values": [2, 4]}, {"values": [0]}, {}):
+    print(read(data))
+print(events)
