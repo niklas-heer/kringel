@@ -22,6 +22,7 @@ pub mod bytes;
 pub mod class;
 pub mod descriptor;
 pub mod dict;
+pub mod exception;
 pub mod float;
 pub mod function;
 pub mod int;
@@ -46,7 +47,7 @@ use std::borrow::Cow;
 use std::cell::Cell;
 use std::sync::OnceLock;
 
-use crate::error::Raised;
+use crate::error::{ErrorKind, Raised};
 use crate::heap::{Member, MemberDescriptor, NativeFunction, NativeKind, Type, TypeId};
 use crate::native::{NativeCode, NativeSpec, Parameters};
 use crate::table::{Search, Table};
@@ -841,10 +842,11 @@ impl InstanceParts {
 
     const fn of_built_in(id: TypeId) -> Self {
         Self {
-            has_dict: matches!(
-                id,
-                TypeId::TYPE | TypeId::FUNCTION | TypeId::CLASS_METHOD | TypeId::STATIC_METHOD
-            ),
+            has_dict: ErrorKind::from_type(id).is_some()
+                || matches!(
+                    id,
+                    TypeId::TYPE | TypeId::FUNCTION | TypeId::CLASS_METHOD | TypeId::STATIC_METHOD
+                ),
             has_weakref: matches!(
                 id,
                 TypeId::TYPE | TypeId::FUNCTION | TypeId::SET | TypeId::FROZEN_SET
@@ -919,8 +921,8 @@ impl TypeObject {
 struct BuiltInMeta {
     bases: [TypeId; 1],
     bases_len: u8,
-    mro: [TypeId; 3],
-    mro_len: u8,
+    mro: Vec<TypeId>,
+    subclasses: Vec<TypeId>,
     has_special: u128,
     flags: TypeFlags,
 }
@@ -929,8 +931,8 @@ impl BuiltInMeta {
     const EMPTY: Self = Self {
         bases: [TypeId::UNSET; 1],
         bases_len: 0,
-        mro: [TypeId::UNSET; 3],
-        mro_len: 0,
+        mro: Vec::new(),
+        subclasses: Vec::new(),
         has_special: 0,
         flags: TypeFlags::EMPTY,
     };
@@ -940,18 +942,10 @@ impl BuiltInMeta {
             .get(..usize::from(self.bases_len))
             .unwrap_or_default()
     }
-
-    fn mro(&self) -> &[TypeId] {
-        self.mro
-            .get(..usize::from(self.mro_len))
-            .unwrap_or_default()
-    }
 }
 
 struct BuiltInTable {
     meta: [BuiltInMeta; TypeId::BUILT_IN_COUNT],
-    object_subclasses: Vec<TypeId>,
-    int_subclasses: Vec<TypeId>,
 }
 
 fn built_in_table() -> &'static BuiltInTable {
@@ -992,70 +986,40 @@ fn compute_built_in_table() -> BuiltInTable {
             *slot = own;
         }
     }
-    let object_own = own_specials
-        .get(index_of(TypeId::OBJECT))
-        .copied()
-        .unwrap_or(0);
-    let object_specials = object_own & !special_bit(Special::New);
-    let int_own = own_specials
-        .get(index_of(TypeId::INT))
-        .copied()
-        .unwrap_or(0);
-    let int_specials = (int_own | object_specials) & !special_bit(Special::New);
-
-    let mut object_subclasses = Vec::with_capacity(TypeId::BUILT_IN_COUNT);
-    let mut int_subclasses = Vec::with_capacity(1);
     let mut meta = [BuiltInMeta::EMPTY; TypeId::BUILT_IN_COUNT];
-
     for spec in BUILT_IN_TYPES {
-        match spec.base {
-            Some(TypeId::OBJECT) => object_subclasses.push(spec.id),
-            Some(TypeId::INT) => int_subclasses.push(spec.id),
-            _ => {}
+        if let Some(base) = spec.base
+            && let Some(parent) = meta.get_mut(index_of(base))
+        {
+            parent.subclasses.push(spec.id);
         }
-        let own = own_specials.get(index_of(spec.id)).copied().unwrap_or(0);
-        let (inherited, base_own) = match spec.base {
-            None => (0, 0),
-            Some(TypeId::OBJECT) => (object_specials, 0),
-            Some(TypeId::INT) => (int_specials, int_own),
-            Some(base) => {
-                let base_own = own_specials.get(index_of(base)).copied().unwrap_or(0);
-                (
-                    (base_own | object_specials) & !special_bit(Special::New),
-                    base_own,
-                )
+        let Some(entry) = meta.get_mut(index_of(spec.id)) else {
+            continue;
+        };
+        if let Some(base) = spec.base {
+            entry.bases = [base];
+            entry.bases_len = 1;
+        }
+        let mut overridden = 0;
+        let mut current = Some(*spec);
+        while let Some(ancestor) = current {
+            entry.mro.push(ancestor.id);
+            let mut methods = own_specials
+                .get(index_of(ancestor.id))
+                .copied()
+                .unwrap_or(0);
+            if ancestor.id != spec.id {
+                methods &= !special_bit(Special::New);
             }
-        };
-        let has_special = own | inherited;
-        let overridden = if spec.id == TypeId::OBJECT {
-            0
-        } else {
-            own | base_own
-        };
-        let flags = built_in_flags(spec, overridden, has_special);
-        let (bases, bases_len) = spec.base.map_or(([TypeId::UNSET], 0), |base| ([base], 1));
-        let (mro, mro_len) = match spec.base {
-            None => ([spec.id, TypeId::UNSET, TypeId::UNSET], 1),
-            Some(TypeId::OBJECT) => ([spec.id, TypeId::OBJECT, TypeId::UNSET], 2),
-            Some(base) => ([spec.id, base, TypeId::OBJECT], 3),
-        };
-        if let Some(entry) = meta.get_mut(index_of(spec.id)) {
-            *entry = BuiltInMeta {
-                bases,
-                bases_len,
-                mro,
-                mro_len,
-                has_special,
-                flags,
-            };
+            if ancestor.id != TypeId::OBJECT {
+                overridden |= methods;
+            }
+            entry.has_special |= methods;
+            current = ancestor.base.and_then(built_in_spec);
         }
+        entry.flags = built_in_flags(spec, overridden, entry.has_special);
     }
-
-    BuiltInTable {
-        meta,
-        object_subclasses,
-        int_subclasses,
-    }
+    BuiltInTable { meta }
 }
 
 /// The types of one engine. A [`TypeId`] is an index into this table.
@@ -1075,18 +1039,13 @@ impl TypeTable {
         let table = built_in_table();
         let mut types = Vec::with_capacity(TypeId::BUILT_IN_COUNT);
         for (spec, meta) in BUILT_IN_TYPES.iter().zip(table.meta.iter()) {
-            let subclasses = match spec.id {
-                TypeId::OBJECT => table.object_subclasses.clone(),
-                TypeId::INT => table.int_subclasses.clone(),
-                _ => Vec::new(),
-            };
             types.push(TypeObject {
                 name: Cow::Borrowed(spec.name),
                 qualified_name: None,
                 bases: Cow::Borrowed(meta.bases()),
                 base: spec.base.unwrap_or(TypeId::UNSET),
-                mro: Cow::Borrowed(meta.mro()),
-                subclasses,
+                mro: Cow::Borrowed(&meta.mro),
+                subclasses: meta.subclasses.clone(),
                 attributes: NameTable::new(),
                 layout: spec.id,
                 root_shape: None,
@@ -1392,6 +1351,12 @@ impl Vm {
     /// Registers the named built-in types in Python. Their attribute tables and the
     /// remaining built-in `type` objects are created lazily on first use.
     pub fn set_up_types(&mut self) -> Result<(), Raised> {
+        for &kind in ErrorKind::ALL {
+            let id = kind.type_id();
+            if let Some(class) = self.types.get_mut(id) {
+                class.root_shape = Some(self.shapes.add_root());
+            }
+        }
         for &id in NAMED_TYPES {
             let value = self.type_value(id);
             let name = TypeId::BUILT_IN_NAMES
@@ -1479,19 +1444,13 @@ impl Vm {
     #[cold]
     #[inline(never)]
     pub fn ensure_mro_filled(&mut self, id: TypeId) -> Result<(), Raised> {
-        let mut pending = [TypeId::UNSET; 3];
-        let mut count = 0_usize;
-        for &class in self.types.get(id).mro.as_ref() {
-            if is_built_in(class)
+        for index in (0..self.types.get(id).mro.len()).rev() {
+            if let Some(&class) = self.types.get(id).mro.get(index)
+                && is_built_in(class)
                 && !self.types.get(class).filled
-                && let Some(slot) = pending.get_mut(count)
             {
-                *slot = class;
-                count = count.saturating_add(1);
+                self.fill_built_in(class)?;
             }
-        }
-        for &class in pending.get(..count).unwrap_or_default().iter().rev() {
-            self.fill_built_in(class)?;
         }
         Ok(())
     }
@@ -1947,7 +1906,16 @@ const fn index_of(id: TypeId) -> usize {
 }
 
 /// In the order of their ids.
-static BUILT_IN_TYPES: &[&TypeSpec] = &[
+macro_rules! built_in_types {
+    ([$($spec:expr,)+] $($name:ident = $id:ident : $parent:ident,)+) => {
+        static BUILT_IN_TYPES: &[&TypeSpec] = &[
+            $($spec,)+
+            $(&exception::spec(TypeId::$id, TypeId::$parent),)+
+        ];
+    };
+}
+
+crate::error::exceptions!(built_in_types! {
     &none::UNSET,
     &none::TYPE,
     &bool::TYPE,
@@ -2004,7 +1972,8 @@ static BUILT_IN_TYPES: &[&TypeSpec] = &[
     &function::GETSET_DESCRIPTOR,
     &function::BUILT_IN_METHOD,
     &function::METHOD_WRAPPER,
-];
+    &exception::TRACEBACK,
+});
 
 const _: () = assert!(BUILT_IN_TYPES.len() == TypeId::BUILT_IN_COUNT);
 

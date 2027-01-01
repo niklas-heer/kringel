@@ -137,6 +137,8 @@ fn objects_have_their_planned_size() {
         (Kind::Super, 32),
         (Kind::MappingProxy, 24),
         (Kind::Member, 40),
+        (Kind::Exception, 152),
+        (Kind::Traceback, 32),
     ];
     for (kind, size) in sizes {
         assert_eq!(fixed_size(kind), size, "{kind:?}");

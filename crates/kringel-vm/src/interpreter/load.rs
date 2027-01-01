@@ -106,8 +106,17 @@ impl Vm {
     pub(super) fn load(&mut self, program: &VerifiedProgram) -> Result<usize, Raised> {
         let program = program.program();
         let mut globals = Vec::with_capacity(program.globals.len());
-        for name in &program.globals {
-            let name = self.intern(name);
+        for text in &program.globals {
+            let name = self.intern(text);
+            // Most programs never name an exception. Allocate its class object
+            // only when linking the first reference, including a shadowed name.
+            if text.as_bytes().first().is_some_and(u8::is_ascii_uppercase)
+                && self.interpreter.built_ins.position(name).is_none()
+                && let Some(kind) = ErrorKind::ALL.iter().find(|kind| kind.class_name() == text)
+            {
+                self.interpreter
+                    .set_built_in(name, self.type_value(kind.type_id()))?;
+            }
             globals.push(self.interpreter.global_slot(name)?);
         }
         let names: Vec<Symbol> = program.names.iter().map(|name| self.intern(name)).collect();

@@ -1,0 +1,462 @@
+//! Python exception instances. Native errors use the same storage, without
+//! calling a Python constructor while another error is in flight.
+
+use super::{PropertySpec, TypeSpec, list, proxy, str, tuple};
+use crate::error::Raised;
+use crate::heap::{Bytes, ExceptionObject, Traceback, TypeId};
+use crate::native::{Args, NativeSpec, Parameters};
+use crate::value::Value;
+use crate::vm::Vm;
+
+macro_rules! field {
+    ($name:literal, $field:ident) => {
+        PropertySpec::new(
+            $name,
+            |vm, args| Ok(vm.object::<ExceptionObject>(args.receiver(vm))?.$field),
+            Some(|vm, args| {
+                vm.object_mut::<ExceptionObject>(args.receiver(vm))?.$field = args.required(vm, 1);
+                Ok(Value::NONE)
+            }),
+        )
+    };
+}
+
+const BASE: &[PropertySpec] = &[
+    PropertySpec::new("__dict__", proxy::view, Some(proxy::replace)),
+    PropertySpec::new(
+        "args",
+        |vm, args| Ok(vm.object::<ExceptionObject>(args.receiver(vm))?.args),
+        Some(|vm, args| {
+            let items = tuple::from_iterable(vm, args.required(vm, 1), TypeId::TUPLE)?;
+            vm.object_mut::<ExceptionObject>(args.receiver(vm))?.args = items;
+            Ok(Value::NONE)
+        }),
+    ),
+    PropertySpec::new(
+        "__cause__",
+        |vm, args| Ok(vm.object::<ExceptionObject>(args.receiver(vm))?.cause),
+        Some(|vm, args| set_link(vm, args, true)),
+    ),
+    PropertySpec::new(
+        "__context__",
+        |vm, args| Ok(vm.object::<ExceptionObject>(args.receiver(vm))?.context),
+        Some(|vm, args| set_link(vm, args, false)),
+    ),
+    PropertySpec::new(
+        "__traceback__",
+        |vm, args| Ok(vm.object::<ExceptionObject>(args.receiver(vm))?.traceback),
+        Some(set_traceback),
+    ),
+    PropertySpec::new(
+        "__suppress_context__",
+        |vm, args| {
+            Ok(Value::bool(
+                vm.object::<ExceptionObject>(args.receiver(vm))?
+                    .suppress_context,
+            ))
+        },
+        Some(|vm, args| {
+            let value = args.required(vm, 1);
+            if vm.type_of(value) != TypeId::BOOL {
+                return Err(Raised::type_error("attribute value type must be bool"));
+            }
+            vm.object_mut::<ExceptionObject>(args.receiver(vm))?
+                .suppress_context = value == Value::TRUE;
+            Ok(Value::NONE)
+        }),
+    ),
+];
+
+const UNICODE: &[PropertySpec] = &[
+    field!("encoding", encoding),
+    field!("object", obj),
+    field!("reason", reason),
+    field!("start", start),
+    field!("end", end),
+];
+const OS: &[PropertySpec] = &[
+    field!("errno", errno),
+    field!("strerror", strerror),
+    field!("filename", filename),
+    field!("filename2", filename2),
+];
+const IMPORT: &[PropertySpec] = &[
+    field!("name", name),
+    field!("path", path),
+    field!("msg", value),
+];
+const ATTR: &[PropertySpec] = &[field!("name", name), field!("obj", obj)];
+const NAME: &[PropertySpec] = &[field!("name", name)];
+const STOP: &[PropertySpec] = &[field!("value", value)];
+const EXIT: &[PropertySpec] = &[field!("code", value)];
+
+const INIT: Parameters = Parameters::SELF.rest();
+const BASE_METHODS: &[&NativeSpec] = &[
+    &NativeSpec::new("__init__", INIT, init),
+    &NativeSpec::new("__repr__", Parameters::SELF, |vm, args| {
+        repr(vm, args.receiver(vm))
+    }),
+    &NativeSpec::new("__str__", Parameters::SELF, |vm, args| {
+        display(vm, args.receiver(vm))
+    }),
+    &NativeSpec::new(
+        "with_traceback",
+        Parameters::positional(&["self", "tb"]),
+        |vm, args| {
+            set_traceback(vm, args)?;
+            Ok(args.receiver(vm))
+        },
+    ),
+    &NativeSpec::new(
+        "add_note",
+        Parameters::positional(&["self", "note"]),
+        add_note,
+    ),
+];
+const NAME_INIT: &[&NativeSpec] = &[&NativeSpec::new(
+    "__init__",
+    INIT.keyword_only(&["name"]),
+    init,
+)];
+const ATTR_INIT: &[&NativeSpec] = &[&NativeSpec::new(
+    "__init__",
+    INIT.keyword_only(&["name", "obj"]),
+    init,
+)];
+const IMPORT_INIT: &[&NativeSpec] = &[&NativeSpec::new(
+    "__init__",
+    INIT.keyword_only(&["name", "path"]),
+    init,
+)];
+
+pub const fn spec(id: TypeId, base: TypeId) -> TypeSpec {
+    TypeSpec {
+        base: Some(base),
+        can_be_base: true,
+        new: Some(NativeSpec::new(
+            "__new__",
+            Parameters::positional(&["cls"]).rest().extra_keywords(),
+            new,
+        )),
+        methods: match id {
+            TypeId::BASE_EXCEPTION => BASE_METHODS,
+            TypeId::NAME_ERROR => NAME_INIT,
+            TypeId::ATTRIBUTE_ERROR => ATTR_INIT,
+            TypeId::IMPORT_ERROR => IMPORT_INIT,
+            _ => &[],
+        },
+        properties: match id {
+            TypeId::BASE_EXCEPTION => BASE,
+            TypeId::NAME_ERROR => NAME,
+            TypeId::ATTRIBUTE_ERROR => ATTR,
+            TypeId::STOP_ITERATION => STOP,
+            TypeId::SYSTEM_EXIT => EXIT,
+            TypeId::IMPORT_ERROR => IMPORT,
+            TypeId::UNICODE_DECODE_ERROR | TypeId::UNICODE_ENCODE_ERROR => UNICODE,
+            TypeId::OS_ERROR => OS,
+            _ => &[],
+        },
+        missing: match id {
+            TypeId::BASE_EXCEPTION => "__setstate__",
+            TypeId::OS_ERROR => "characters_written",
+            TypeId::IMPORT_ERROR => "name_from",
+            _ => "",
+        },
+        ..TypeSpec::built_in(id)
+    }
+}
+
+fn set_link(vm: &mut Vm, args: Args, cause: bool) -> Result<Value, Raised> {
+    let value = args.required(vm, 1);
+    if value != Value::NONE && vm.heap.get::<ExceptionObject>(value).is_none() {
+        let link = if cause { "cause" } else { "context" };
+        return Err(Raised::type_error(format!(
+            "exception {link} must be None or derive from BaseException"
+        )));
+    }
+    let exc = vm.object_mut::<ExceptionObject>(args.receiver(vm))?;
+    if cause {
+        exc.cause = value;
+        exc.suppress_context = true;
+    } else {
+        exc.context = value;
+    }
+    Ok(Value::NONE)
+}
+
+fn set_traceback(vm: &mut Vm, args: Args) -> Result<Value, Raised> {
+    let value = args.required(vm, 1);
+    if value != Value::NONE && vm.heap.get::<Traceback>(value).is_none() {
+        return Err(Raised::type_error(
+            "__traceback__ must be a traceback or None",
+        ));
+    }
+    vm.object_mut::<ExceptionObject>(args.receiver(vm))?
+        .traceback = value;
+    Ok(Value::NONE)
+}
+
+fn add_note(vm: &mut Vm, args: Args) -> Result<Value, Raised> {
+    let note = args.required(vm, 1);
+    if vm.heap.str(note).is_none() {
+        return Err(Raised::type_error(format!(
+            "note must be a str, not '{}'",
+            vm.type_name(note)
+        )));
+    }
+    let object = args.receiver(vm);
+    let name = vm.intern("__notes__");
+    if let Some(notes) = vm.find_attr(object, name)? {
+        if vm.layout_of(notes) != TypeId::LIST {
+            return Err(Raised::type_error(
+                "Cannot add note: __notes__ is not a list",
+            ));
+        }
+        list::append(vm, notes, note)?;
+    } else {
+        let notes = list::new(vm, vec![note]);
+        vm.set_attr(object, name, notes)?;
+    }
+    Ok(Value::NONE)
+}
+
+impl ExceptionObject {
+    pub const fn new(args: Value) -> Self {
+        Self {
+            args,
+            cause: Value::NONE,
+            context: Value::NONE,
+            traceback: Value::NONE,
+            suppress_context: false,
+            value: Value::NONE,
+            name: Value::NONE,
+            obj: Value::NONE,
+            path: Value::NONE,
+            encoding: Value::NONE,
+            start: Value::from_i32(0),
+            end: Value::from_i32(0),
+            reason: Value::NONE,
+            errno: Value::NONE,
+            strerror: Value::NONE,
+            filename: Value::NONE,
+            filename2: Value::NONE,
+        }
+    }
+}
+
+fn arguments(vm: &Vm, args: Args) -> Result<Value, Raised> {
+    let values: Vec<_> = (0..args.rest_len())
+        .filter_map(|i| args.rest(vm, i))
+        .collect();
+    vm.heap.alloc_tuple(&values)
+}
+
+fn new(vm: &mut Vm, args: Args) -> Result<Value, Raised> {
+    let class = args.class(vm, TypeId::BASE_EXCEPTION)?;
+    Ok(vm.alloc_as(ExceptionObject::new(arguments(vm, args)?), class))
+}
+
+fn init(vm: &mut Vm, args: Args) -> Result<Value, Raised> {
+    let object = args.receiver(vm);
+    let id = vm.type_of(object);
+    let items = arguments(vm, args)?;
+    let first = args.rest(vm, 0).unwrap_or(Value::NONE);
+    let count = args.rest_len();
+    let exc = vm.object_mut::<ExceptionObject>(object)?;
+    exc.args = items;
+    if vm.is_subclass(id, TypeId::STOP_ITERATION) {
+        vm.object_mut::<ExceptionObject>(object)?.value = first;
+    } else if vm.is_subclass(id, TypeId::SYSTEM_EXIT) {
+        vm.object_mut::<ExceptionObject>(object)?.value = if count > 1 { items } else { first };
+    } else if vm.is_subclass(id, TypeId::UNICODE_DECODE_ERROR)
+        || vm.is_subclass(id, TypeId::UNICODE_ENCODE_ERROR)
+    {
+        init_unicode(vm, object, items)?;
+    } else if vm.is_subclass(id, TypeId::OS_ERROR) && (2..=5).contains(&count) {
+        let filename = args.rest(vm, 2).unwrap_or(Value::NONE);
+        let second = args.rest(vm, 1).unwrap_or(Value::NONE);
+        let filename2 = args.rest(vm, 4).unwrap_or(Value::NONE);
+        let pair = if filename == Value::NONE {
+            items
+        } else {
+            vm.heap.alloc_tuple(&[first, second])?
+        };
+        let exc = vm.object_mut::<ExceptionObject>(object)?;
+        exc.args = pair;
+        exc.errno = first;
+        exc.strerror = second;
+        exc.filename = filename;
+        exc.filename2 = filename2;
+    } else {
+        let name = args.get(vm, 1).unwrap_or(Value::NONE);
+        let extra = args.get(vm, 2).unwrap_or(Value::NONE);
+        let import = vm.is_subclass(id, TypeId::IMPORT_ERROR);
+        let exc = vm.object_mut::<ExceptionObject>(object)?;
+        exc.name = name;
+        if import {
+            exc.path = extra;
+            if count == 1 {
+                exc.value = first;
+            }
+        } else {
+            exc.obj = extra;
+        }
+    }
+    Ok(Value::NONE)
+}
+
+fn init_unicode(vm: &mut Vm, object: Value, items: Value) -> Result<(), Raised> {
+    let args = tuple::items(vm, items);
+    let &[encoding, input, start, end, reason] = args else {
+        return Err(Raised::type_error(format!(
+            "function takes exactly 5 arguments ({} given)",
+            args.len()
+        )));
+    };
+    let decode = vm.is_subclass(vm.type_of(object), TypeId::UNICODE_DECODE_ERROR);
+    for (index, value) in [(1, encoding), (2, input), (5, reason)] {
+        let given = vm.type_name(value);
+        if index == 2 && decode {
+            if vm.heap.get::<Bytes>(value).is_none() {
+                return Err(Raised::type_error(format!(
+                    "a bytes-like object is required, not '{given}'"
+                )));
+            }
+        } else if vm.heap.str(value).is_none() {
+            return Err(Raised::type_error(format!(
+                "argument {index} must be str, not {given}"
+            )));
+        }
+    }
+    let start = vm.index_or(start, crate::error::ErrorKind::OverflowError)?;
+    let end = vm.index_or(end, crate::error::ErrorKind::OverflowError)?;
+    let (start, end) = (vm.int(start), vm.int(end));
+    let exc = vm.object_mut::<ExceptionObject>(object)?;
+    exc.encoding = encoding;
+    exc.obj = input;
+    exc.start = start;
+    exc.end = end;
+    exc.reason = reason;
+    Ok(())
+}
+
+pub fn repr(vm: &mut Vm, object: Value) -> Result<Value, Raised> {
+    let args = vm.object::<ExceptionObject>(object)?.args;
+    let items = tuple::items(vm, args);
+    let text = if let &[single] = items {
+        let value = vm.repr(single)?;
+        format!("({})", str::read(vm, value)?.as_str())
+    } else {
+        let value = vm.repr(args)?;
+        str::read(vm, value)?.as_str().to_owned()
+    };
+    vm.heap
+        .alloc_str(&format!("{}{text}", vm.type_name(object)))
+}
+
+pub fn display(vm: &mut Vm, object: Value) -> Result<Value, Raised> {
+    let id = vm.type_of(object);
+    let exc = vm.object::<ExceptionObject>(object)?;
+    if vm.is_subclass(id, TypeId::UNICODE_DECODE_ERROR)
+        || vm.is_subclass(id, TypeId::UNICODE_ENCODE_ERROR)
+    {
+        return unicode_message(vm, object);
+    }
+    if vm.is_subclass(id, TypeId::OS_ERROR)
+        && (exc.errno != Value::NONE || exc.strerror != Value::NONE)
+    {
+        return os_message(vm, object);
+    }
+    if vm.is_subclass(id, TypeId::IMPORT_ERROR) && vm.heap.str(exc.value).is_some() {
+        return Ok(exc.value);
+    }
+    let args = exc.args;
+    match tuple::items(vm, args) {
+        [] => vm.heap.alloc_str(""),
+        &[key] if vm.is_subclass(id, TypeId::KEY_ERROR) => vm.repr(key),
+        &[value] => vm.str(value),
+        _ => vm.str(args),
+    }
+}
+
+fn os_message(vm: &mut Vm, object: Value) -> Result<Value, Raised> {
+    let exc = vm.object::<ExceptionObject>(object)?;
+    let (errno, description, file, other) = (exc.errno, exc.strerror, exc.filename, exc.filename2);
+    let errno = vm.str(errno)?;
+    let description = vm.str(description)?;
+    let mut result = format!(
+        "[Errno {}] {}",
+        str::read(vm, errno)?.as_str(),
+        str::read(vm, description)?.as_str()
+    );
+    for (prefix, name) in [(": ", file), (" -> ", other)] {
+        if name != Value::NONE {
+            let text = vm.repr(name)?;
+            result.push_str(prefix);
+            result.push_str(str::read(vm, text)?.as_str());
+        }
+    }
+    vm.heap.alloc_str(&result)
+}
+
+fn unicode_message(vm: &mut Vm, object: Value) -> Result<Value, Raised> {
+    let exc = vm.object::<ExceptionObject>(object)?;
+    if exc.obj == Value::NONE {
+        return vm.heap.alloc_str("");
+    }
+    let start = exc.start.as_small_int().unwrap_or(0);
+    let end = exc.end.as_small_int().unwrap_or(0);
+    let decode = vm.is_subclass(vm.type_of(object), TypeId::UNICODE_DECODE_ERROR);
+    let (action, unit) = if decode {
+        ("decode", "byte")
+    } else {
+        ("encode", "character")
+    };
+    let index = usize::try_from(start).ok();
+    let single = if end != start.saturating_add(1) {
+        None
+    } else if decode {
+        vm.heap
+            .get::<Bytes>(exc.obj)
+            .and_then(|b| b.data.get(index?))
+            .map(|byte| format!("{byte:#04x}"))
+    } else {
+        vm.heap
+            .str(exc.obj)
+            .and_then(|s| s.as_str().chars().nth(index?))
+            .map(|ch| {
+                let mut text = String::new();
+                str::write_number(&mut text, ch);
+                format!("'{text}'")
+            })
+    };
+    let what = single.map_or_else(
+        || format!("{unit}s in position {start}-{}", end.saturating_sub(1)),
+        |text| format!("{unit} {text} in position {start}"),
+    );
+    let (encoding, reason) = (exc.encoding, exc.reason);
+    let encoding = vm.str(encoding)?;
+    let reason = vm.str(reason)?;
+    vm.heap.alloc_str(&format!(
+        "'{}' codec can't {action} {what}: {}",
+        str::read(vm, encoding)?.as_str(),
+        str::read(vm, reason)?.as_str()
+    ))
+}
+
+pub static TRACEBACK: TypeSpec = TypeSpec {
+    properties: &[
+        PropertySpec::member("tb_lineno", |vm, args| {
+            let tb = vm.object::<Traceback>(args.receiver(vm))?;
+            Ok(vm.int(vm.interpreter.trace_line(tb)))
+        }),
+        PropertySpec::member("tb_lasti", |vm, args| {
+            Ok(vm.int(vm.object::<Traceback>(args.receiver(vm))?.instruction))
+        }),
+        PropertySpec::member("tb_next", |vm, args| {
+            Ok(vm.object::<Traceback>(args.receiver(vm))?.next)
+        }),
+    ],
+    missing: "tb_frame",
+    ..TypeSpec::built_in(TypeId::TRACEBACK)
+};

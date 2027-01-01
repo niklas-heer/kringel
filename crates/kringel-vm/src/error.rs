@@ -6,121 +6,82 @@ use std::fmt;
 use crate::value::Value;
 use crate::vm::Vm;
 
-/// The built-in exception types of Python that Kringel knows.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ErrorKind {
-    ArithmeticError,
-    AssertionError,
-    AttributeError,
-    BaseException,
-    BrokenPipeError,
-    BufferError,
-    EOFError,
-    Exception,
-    FloatingPointError,
-    GeneratorExit,
-    ImportError,
-    IndexError,
-    KeyError,
-    KeyboardInterrupt,
-    LookupError,
-    MemoryError,
-    ModuleNotFoundError,
-    NameError,
-    NotImplementedError,
-    OSError,
-    OverflowError,
-    RecursionError,
-    RuntimeError,
-    StopAsyncIteration,
-    StopIteration,
-    SystemExit,
-    TypeError,
-    UnboundLocalError,
-    UnicodeDecodeError,
-    UnicodeEncodeError,
-    UnicodeError,
-    ValueError,
-    ZeroDivisionError,
-}
+use crate::heap::TypeId;
 
-impl ErrorKind {
-    /// The name of the Python class.
-    #[must_use]
-    pub const fn class_name(self) -> &'static str {
-        match self {
-            Self::ArithmeticError => "ArithmeticError",
-            Self::AssertionError => "AssertionError",
-            Self::AttributeError => "AttributeError",
-            Self::BaseException => "BaseException",
-            Self::BrokenPipeError => "BrokenPipeError",
-            Self::BufferError => "BufferError",
-            Self::EOFError => "EOFError",
-            Self::Exception => "Exception",
-            Self::FloatingPointError => "FloatingPointError",
-            Self::GeneratorExit => "GeneratorExit",
-            Self::ImportError => "ImportError",
-            Self::IndexError => "IndexError",
-            Self::KeyError => "KeyError",
-            Self::KeyboardInterrupt => "KeyboardInterrupt",
-            Self::LookupError => "LookupError",
-            Self::MemoryError => "MemoryError",
-            Self::ModuleNotFoundError => "ModuleNotFoundError",
-            Self::NameError => "NameError",
-            Self::NotImplementedError => "NotImplementedError",
-            Self::OSError => "OSError",
-            Self::OverflowError => "OverflowError",
-            Self::RecursionError => "RecursionError",
-            Self::RuntimeError => "RuntimeError",
-            Self::StopAsyncIteration => "StopAsyncIteration",
-            Self::StopIteration => "StopIteration",
-            Self::SystemExit => "SystemExit",
-            Self::TypeError => "TypeError",
-            Self::UnboundLocalError => "UnboundLocalError",
-            Self::UnicodeDecodeError => "UnicodeDecodeError",
-            Self::UnicodeEncodeError => "UnicodeEncodeError",
-            Self::UnicodeError => "UnicodeError",
-            Self::ValueError => "ValueError",
-            Self::ZeroDivisionError => "ZeroDivisionError",
+/// Keep the public kind, type ID, name and Python base together. The heap and
+/// the type table expand the same list in the same order.
+macro_rules! exceptions {
+    ($callback:ident! { $($args:tt)* }) => {
+        $callback! {
+            [$($args)*]
+            ArithmeticError = ARITHMETIC_ERROR : EXCEPTION,
+            AssertionError = ASSERTION_ERROR : EXCEPTION,
+            AttributeError = ATTRIBUTE_ERROR : EXCEPTION,
+            BaseException = BASE_EXCEPTION : OBJECT,
+            BrokenPipeError = BROKEN_PIPE_ERROR : CONNECTION_ERROR,
+            BufferError = BUFFER_ERROR : EXCEPTION,
+            EOFError = EOF_ERROR : EXCEPTION,
+            Exception = EXCEPTION : BASE_EXCEPTION,
+            FloatingPointError = FLOATING_POINT_ERROR : ARITHMETIC_ERROR,
+            GeneratorExit = GENERATOR_EXIT : BASE_EXCEPTION,
+            ImportError = IMPORT_ERROR : EXCEPTION,
+            IndexError = INDEX_ERROR : LOOKUP_ERROR,
+            KeyError = KEY_ERROR : LOOKUP_ERROR,
+            KeyboardInterrupt = KEYBOARD_INTERRUPT : BASE_EXCEPTION,
+            LookupError = LOOKUP_ERROR : EXCEPTION,
+            MemoryError = MEMORY_ERROR : EXCEPTION,
+            ModuleNotFoundError = MODULE_NOT_FOUND_ERROR : IMPORT_ERROR,
+            NameError = NAME_ERROR : EXCEPTION,
+            NotImplementedError = NOT_IMPLEMENTED_ERROR : RUNTIME_ERROR,
+            OSError = OS_ERROR : EXCEPTION,
+            OverflowError = OVERFLOW_ERROR : ARITHMETIC_ERROR,
+            RecursionError = RECURSION_ERROR : RUNTIME_ERROR,
+            RuntimeError = RUNTIME_ERROR : EXCEPTION,
+            StopAsyncIteration = STOP_ASYNC_ITERATION : EXCEPTION,
+            StopIteration = STOP_ITERATION : EXCEPTION,
+            SystemExit = SYSTEM_EXIT : BASE_EXCEPTION,
+            TypeError = TYPE_ERROR : EXCEPTION,
+            UnboundLocalError = UNBOUND_LOCAL_ERROR : NAME_ERROR,
+            UnicodeDecodeError = UNICODE_DECODE_ERROR : UNICODE_ERROR,
+            UnicodeEncodeError = UNICODE_ENCODE_ERROR : UNICODE_ERROR,
+            UnicodeError = UNICODE_ERROR : VALUE_ERROR,
+            ValueError = VALUE_ERROR : EXCEPTION,
+            ZeroDivisionError = ZERO_DIVISION_ERROR : ARITHMETIC_ERROR,
+            ConnectionError = CONNECTION_ERROR : OS_ERROR,
         }
-    }
-
-    /// The class that this one inherits from. `object` is not an exception.
-    const fn base(self) -> Option<Self> {
-        Some(match self {
-            Self::BaseException => return None,
-            Self::Exception | Self::GeneratorExit | Self::KeyboardInterrupt | Self::SystemExit => {
-                Self::BaseException
-            }
-            Self::FloatingPointError | Self::OverflowError | Self::ZeroDivisionError => {
-                Self::ArithmeticError
-            }
-            Self::IndexError | Self::KeyError => Self::LookupError,
-            Self::ModuleNotFoundError => Self::ImportError,
-            Self::UnboundLocalError => Self::NameError,
-            // In Python, `ConnectionError` is between these two.
-            Self::BrokenPipeError => Self::OSError,
-            Self::NotImplementedError | Self::RecursionError => Self::RuntimeError,
-            Self::UnicodeError => Self::ValueError,
-            Self::UnicodeDecodeError | Self::UnicodeEncodeError => Self::UnicodeError,
-            Self::ArithmeticError
-            | Self::AssertionError
-            | Self::AttributeError
-            | Self::BufferError
-            | Self::EOFError
-            | Self::ImportError
-            | Self::LookupError
-            | Self::MemoryError
-            | Self::NameError
-            | Self::OSError
-            | Self::RuntimeError
-            | Self::StopAsyncIteration
-            | Self::StopIteration
-            | Self::TypeError
-            | Self::ValueError => Self::Exception,
-        })
-    }
+    };
 }
+pub(crate) use exceptions;
+
+macro_rules! error_kinds {
+    ([] $($name:ident = $id:ident : $parent:ident,)+) => {
+        /// Built-in exception types known to Kringel.
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        pub enum ErrorKind { $($name,)+ }
+
+        impl ErrorKind {
+            pub(crate) const ALL: &[Self] = &[$(Self::$name,)+];
+
+            #[must_use]
+            pub const fn class_name(self) -> &'static str {
+                match self { $(Self::$name => stringify!($name),)+ }
+            }
+
+            pub(crate) const fn type_id(self) -> TypeId {
+                match self { $(Self::$name => TypeId::$id,)+ }
+            }
+
+            pub(crate) const fn from_type(id: TypeId) -> Option<Self> {
+                match id { $(TypeId::$id => Some(Self::$name),)+ _ => None }
+            }
+
+            const fn base(self) -> Option<Self> {
+                Self::from_type(match self { $(Self::$name => TypeId::$parent,)+ })
+            }
+        }
+    };
+}
+exceptions!(error_kinds! {});
 
 /// Why a program did not run to its end.
 #[derive(Debug, Clone, PartialEq, Eq)]

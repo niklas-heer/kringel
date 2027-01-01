@@ -54,10 +54,10 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use num_bigint::BigInt;
 
 pub use objects::{
-    Attributes, BoundMethod, Bytes, CellObject, ClassMethod, Dict, DictPart, DictView, Float,
-    Function, FunctionDetails, HeapType, Instance, IteratorObject, IteratorState, List,
-    MappingProxy, Member, MemberDescriptor, NativeFunction, NativeKind, Property, Range, Set,
-    Slice, StaticMethod, Super, Trace, Type,
+    Attributes, BoundMethod, Bytes, CellObject, ClassMethod, Dict, DictPart, DictView,
+    ExceptionObject, Float, Function, FunctionDetails, HeapType, Instance, IteratorObject,
+    IteratorState, List, MappingProxy, Member, MemberDescriptor, NativeFunction, NativeKind,
+    Property, Range, Set, Slice, StaticMethod, Super, Trace, Traceback, Type,
 };
 pub use text::format_small_int;
 pub use text::{Str, StrWriter};
@@ -80,18 +80,19 @@ pub struct TypeId(pub u16);
 
 /// Numbers the built-in types from one list, so that each number has one name.
 macro_rules! built_in_types {
-    ($($(#[$doc:meta])* $id:ident = $name:literal,)+) => {
+    ([$($(#[$doc:meta])* $id:ident = $name:literal,)+] $($exc:ident = $eid:ident : $base:ident,)+) => {
         #[allow(clippy::upper_case_acronyms, non_camel_case_types, reason = "this only counts")]
         #[repr(u16)]
         enum Number {
-            $($id,)+
+            $($id,)+ $($eid,)+
         }
 
         impl TypeId {
             $($(#[$doc])* pub const $id: Self = Self(Number::$id as u16);)+
+            $(pub const $eid: Self = Self(Number::$eid as u16);)+
 
             /// The Python names of the built-in types, in the order of their ids.
-            pub const BUILT_IN_NAMES: &[&str] = &[$($name,)+];
+            pub const BUILT_IN_NAMES: &[&str] = &[$($name,)+ $(stringify!($exc),)+];
 
             pub const BUILT_IN_COUNT: usize = Self::BUILT_IN_NAMES.len();
 
@@ -107,7 +108,7 @@ macro_rules! built_in_types {
     };
 }
 
-built_in_types! {
+crate::error::exceptions!(built_in_types! {
     /// The type of [`Value::UNSET`], which is not a Python value.
     UNSET = "unset",
     NONE = "NoneType",
@@ -170,7 +171,8 @@ built_in_types! {
     /// the same class for both.
     BUILT_IN_METHOD = "builtin_function_or_method",
     METHOD_WRAPPER = "method-wrapper",
-}
+    TRACEBACK = "traceback",
+});
 
 /// Requests to the interpreter, which another thread can make too.
 ///
@@ -251,6 +253,8 @@ macro_rules! with_all_kinds {
             Super: Super,
             MappingProxy: MappingProxy,
             Member: MemberDescriptor,
+            Exception: ExceptionObject,
+            Traceback: Traceback,
             // Tests use it to watch and disturb the collector.
             #[cfg(test)]
             Probe: tests::Probe,
@@ -358,6 +362,8 @@ const fn type_matches_kind(type_id: TypeId, kind: Kind) -> bool {
         }
         TypeId::TYPE => Some(Kind::Type),
         TypeId::OBJECT => Some(Kind::Instance),
+        TypeId::TRACEBACK => Some(Kind::Traceback),
+        id if ErrorKind::from_type(id).is_some() => Some(Kind::Exception),
         TypeId::PROPERTY => Some(Kind::Property),
         TypeId::CLASS_METHOD => Some(Kind::ClassMethod),
         TypeId::STATIC_METHOD => Some(Kind::StaticMethod),

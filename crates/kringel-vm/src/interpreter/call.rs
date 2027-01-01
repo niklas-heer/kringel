@@ -55,6 +55,10 @@ impl Code {
     pub(super) fn line_before(&self, next: *const Instruction) -> u32 {
         let bytes = next.addr() - self.instructions.as_ptr().addr();
         let index = (bytes / size_of::<Instruction>()).saturating_sub(1);
+        self.line_at(index)
+    }
+
+    fn line_at(&self, index: usize) -> u32 {
         let entries = self.lines.partition_point(|entry| {
             usize::try_from(entry.start).is_ok_and(|start| start <= index)
         });
@@ -66,6 +70,12 @@ impl Code {
 }
 
 impl Interpreter {
+    pub fn trace_line(&self, tb: &crate::heap::Traceback) -> u32 {
+        self.code(tb.code).map_or(0, |code| {
+            code.line_at(usize::try_from(tb.instruction).unwrap_or(usize::MAX))
+        })
+    }
+
     /// Whether no function and no built-in code uses registers.
     #[cfg(test)]
     pub const fn is_at_rest(&self) -> bool {

@@ -293,6 +293,36 @@ macro_rules! heap_type {
     };
 }
 
+heap_type! {
+    pub struct ExceptionObject: BASE_EXCEPTION {
+        pub args: Value,
+        pub cause: Value,
+        pub context: Value,
+        pub traceback: Value,
+        pub suppress_context: bool,
+        pub value: Value,
+        pub name: Value,
+        pub obj: Value,
+        pub path: Value,
+        pub encoding: Value,
+        pub start: Value,
+        pub end: Value,
+        pub reason: Value,
+        pub errno: Value,
+        pub strerror: Value,
+        pub filename: Value,
+        pub filename2: Value,
+    }
+}
+
+heap_type! {
+    pub struct Traceback: TRACEBACK {
+        pub code: CodeId,
+        pub instruction: u32,
+        pub next: Value,
+    }
+}
+
 impl HeapType for BigInt {
     const TYPE: TypeId = TypeId::INT;
 }

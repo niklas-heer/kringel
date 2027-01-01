@@ -696,6 +696,9 @@ impl Vm {
                 TypeId::MAPPING_PROXY => proxy::repr_proxy(vm, value),
                 _ => super_type::repr(vm, value),
             }),
+            id if ErrorKind::from_type(id).is_some() => self.with_stack_in(REPR_RECURSION, |vm| {
+                crate::types::exception::repr(vm, value)
+            }),
             _ => class::default_repr(self, value),
         }
     }
@@ -705,6 +708,9 @@ impl Vm {
         let id = self.type_of(value);
         if id == TypeId::STR {
             return Ok(value);
+        }
+        if ErrorKind::from_type(id).is_some() {
+            return self.with_stack(|vm| crate::types::exception::display(vm, value));
         }
         if id == TypeId::MAPPING_PROXY {
             return self.with_stack_in(REPR_RECURSION, |vm| proxy::str_proxy(vm, value));
