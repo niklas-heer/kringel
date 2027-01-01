@@ -13,17 +13,24 @@
 //! These functions forbid collections while they run. So built-in code can hold any values
 //! while it calls them:
 //!
-//! - [`Vm::call`] and [`Vm::call_special`],
+//! - [`Vm::call`], [`Vm::call_special`] and (in tests) `Vm::call_keywords`,
 //! - the functions of `protocol.rs` with short names, such as [`Vm::len`] and [`Vm::equal`],
-//! - [`Vm::get_attr`], [`Vm::find_attr`], [`Vm::set_attr`] and [`Vm::delete_attr`].
+//! - [`Vm::get_attr`], [`Vm::find_attr`], [`Vm::set_attr`], [`Vm::delete_attr`],
+//!   [`Vm::get_attr_value`], [`Vm::find_attr_value`], [`Vm::set_attr_value`],
+//!   [`Vm::delete_attr_value`] and [`Vm::get_attr_str`].
 //!
 //! Every other function that runs code of a program, or that goes through many items, can
 //! collect. Among them are [`Vm::fold`], `Vm::list_from`, `Vm::bind`, the functions in
 //! `interpreter/call.rs`, and all whose name ends in `_in_registers` or starts with
 //! `built_in_`. Each says so in its documentation, and also whether its caller must keep the
-//! arguments alive. Most of them begin with [`Vm::can_collect`] or
-//! [`Vm::can_collect_but_keeps`], which find a wrong caller in tests. After such a function,
-//! use only the following values:
+//! arguments alive. The collecting entry points begin with [`Vm::can_collect`] or
+//! [`Vm::can_collect_but_keeps`], which collect on entry in debug tests with `collect_always`
+//! and panic if a value in `needed` has no root. Because [`Vm::can_collect_but_keeps`] roots
+//! its own arguments during that entry check, it does not catch a bug inside the function that
+//! forgets to root them across a later collection. The check also runs only at function entry,
+//! is skipped inside [`Vm::without_collection`], and only panics for `needed`, so an unrooted
+//! caller local held across the call is swept instead of panicking and is caught by
+//! `AddressSanitizer`. After a collecting function, use only the following values:
 //!
 //! - the arguments, read again with [`Args::get`](crate::native::Args::get),
 //! - the values given to [`Vm::with_roots`], inside its body,
@@ -288,6 +295,13 @@ impl Vm {
         entry: Value,
         arguments: &[Value],
     ) -> Result<Value, Raised> {
+        #[cfg(debug_assertions)]
+        if self.options.collect_always {
+            let mut kept = Vec::with_capacity(arguments.len().saturating_add(2));
+            kept.extend([entry, value]);
+            kept.extend_from_slice(arguments);
+            self.can_collect_but_keeps(&kept);
+        }
         if self.takes_object(entry) {
             return self.call_special_method(entry, value, arguments);
         }
@@ -325,6 +339,7 @@ impl Vm {
     /// })
     /// ```
     pub fn fold(&mut self, iterable: Value, state: Value, step: Step) -> Result<Value, Raised> {
+        self.can_collect_but_keeps(&[iterable, state]);
         let iterator = self.iter(iterable)?;
         self.with_registers(3, &[iterator, state], |vm, position| {
             let state = position.saturating_add(1);

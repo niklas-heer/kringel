@@ -101,12 +101,14 @@ pub fn iter(vm: &Vm, tuple: Value) -> Result<Value, Raised> {
     Ok(vm.heap.alloc_iterator(state))
 }
 
+/// **A collection can happen inside.** Both operands must be roots.
 pub fn compare(
     vm: &mut Vm,
     op: Comparison,
     left: Value,
     right: Value,
 ) -> Result<MaybeBool, Raised> {
+    vm.can_collect(&[left, right]);
     if !(vm.tuple(left).is_some() && vm.tuple(right).is_some()) {
         return Ok(MaybeBool::NONE);
     }
@@ -229,7 +231,9 @@ pub fn write_repr(vm: &mut Vm, text: &mut TextBuilder, tuple: Value) -> Result<(
     result
 }
 
+/// **A collection can happen inside.** Both values must be roots.
 pub fn contains(vm: &mut Vm, tuple: Value, item: Value) -> Result<bool, Raised> {
+    vm.can_collect(&[tuple, item]);
     list::contains_item(vm, tuple, item, items)
 }
 

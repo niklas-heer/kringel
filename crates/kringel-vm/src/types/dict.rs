@@ -957,7 +957,10 @@ fn is_equal(vm: &mut Vm, left: Value, right: Value) -> Result<bool, Raised> {
 }
 
 /// `|` for two dictionaries.
+///
+/// **A collection can happen inside.** Both operands must be roots.
 pub fn binary(vm: &mut Vm, op: Operator, left: Value, right: Value) -> Result<MaybeValue, Raised> {
+    vm.can_collect(&[left, right]);
     let is_dict = |value| vm.heap.get::<Dict>(value).is_some();
     if op != Operator::Or || !is_dict(left) || !is_dict(right) {
         return Ok(MaybeValue::NONE);
@@ -968,12 +971,15 @@ pub fn binary(vm: &mut Vm, op: Operator, left: Value, right: Value) -> Result<Ma
 }
 
 /// Changes the dictionary itself, for `|=`. Unlike `|`, this also accepts pairs.
+///
+/// **A collection can happen inside.** Both operands must be roots.
 pub fn in_place(
     vm: &mut Vm,
     op: Operator,
     dict: Value,
     other: Value,
 ) -> Result<MaybeValue, Raised> {
+    vm.can_collect(&[dict, other]);
     if op != Operator::Or {
         return Ok(MaybeValue::NONE);
     }
@@ -988,12 +994,15 @@ fn is_set_view(vm: &Vm, value: Value) -> bool {
 
 /// The operators of sets, for the views that are like sets. The other operand can be any
 /// iterable, and the result is always a `set`.
+///
+/// **A collection can happen inside.** Both operands must be roots.
 pub fn binary_views(
     vm: &mut Vm,
     op: Operator,
     left: Value,
     right: Value,
 ) -> Result<MaybeValue, Raised> {
+    vm.can_collect(&[left, right]);
     let change = match op {
         Operator::And => return intersect_views(vm, left, right).map(MaybeValue::some),
         Operator::Or => set::update,
@@ -1052,7 +1061,10 @@ fn intersect_views(vm: &mut Vm, left: Value, right: Value) -> Result<Value, Rais
 
 /// `left ^ right` for two views of items. A pair that both have needs no hash, so its value
 /// can be a list.
+///
+/// **A collection can happen inside.** Both operands must be roots.
 fn different_items(vm: &mut Vm, left: Value, right: Value) -> Result<Value, Raised> {
+    vm.can_collect(&[left, right]);
     let (left, right) = (
         vm.object::<DictView>(left)?.dict,
         vm.object::<DictView>(right)?.dict,
@@ -1100,12 +1112,15 @@ fn view_is_disjoint(vm: &mut Vm, view: Value, other: Value) -> Result<bool, Rais
 }
 
 /// Compares a view with a set or with another view, like two sets.
+///
+/// **A collection can happen inside.** Both operands must be roots.
 pub fn compare_views(
     vm: &mut Vm,
     op: Comparison,
     view: Value,
     other: Value,
 ) -> Result<MaybeBool, Raised> {
+    vm.can_collect(&[view, other]);
     if vm.heap.get::<Set>(other).is_none() && !is_set_view(vm, other) {
         return Ok(MaybeBool::NONE);
     }
@@ -1200,7 +1215,10 @@ pub fn contains(vm: &mut Vm, dict: Value, key: Value) -> Result<bool, Raised> {
     Ok(find_key(vm, dict, key)?.is_some())
 }
 
+/// **A collection can happen inside**, in `__missing__`. This function keeps both values
+/// alive as long as it needs them.
 pub fn get_item(vm: &mut Vm, dict: Value, key: Value) -> Result<Value, Raised> {
+    vm.can_collect_but_keeps(&[dict, key]);
     if let Some(value) = get(vm, dict, key)? {
         return Ok(value);
     }
@@ -1246,7 +1264,9 @@ pub fn view_contains(vm: &mut Vm, view: Value, item: Value) -> Result<bool, Rais
     vm.equal(found, value)
 }
 
+/// **A collection can happen inside.** The view must be a root.
 pub fn repr_view(vm: &mut Vm, view: Value) -> Result<Value, Raised> {
+    vm.can_collect(&[view]);
     repr_with(vm, view, write_view_repr)
 }
 

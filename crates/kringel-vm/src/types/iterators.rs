@@ -104,6 +104,9 @@ pub const fn can_nest(id: TypeId) -> bool {
 ///
 /// Each type has its rules for one step in its own file.
 pub fn next(vm: &mut Vm, iterator: Value) -> Result<Option<Value>, Raised> {
+    if cfg!(debug_assertions) && can_nest(vm.type_of(iterator)) {
+        vm.can_collect(&[iterator]);
+    }
     match *state(vm, iterator)? {
         IteratorState::Done {} => Ok(None),
         IteratorState::List { .. } | IteratorState::ListReversed { .. } => list::step(vm, iterator),

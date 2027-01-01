@@ -1006,6 +1006,7 @@ handlers! {
                 && count >= usize::from(parameters.required)
                 && (count <= named || parameters.rest);
             let result = if fits {
+                vm.can_collect(&[]);
                 // SAFETY: An active frame is running.
                 let base = unsafe { vm.interpreter.frames.last().unwrap_unchecked().base };
                 (function.code)(vm, Args::direct(base + first, count, named))

@@ -309,6 +309,7 @@ impl Vm {
 
     /// **A collection can happen inside.** The iterator must be a root.
     pub fn built_in_next(&mut self, id: TypeId, iterator: Value) -> Result<MaybeValue, Raised> {
+        self.can_collect(&[iterator]);
         let item = if iterators::can_nest(id) {
             match self.with_stack(|vm| iterators::next(vm, iterator)) {
                 Ok(item) => item,
@@ -368,6 +369,7 @@ impl Vm {
         container: Value,
         item: Value,
     ) -> Result<MaybeBool, Raised> {
+        self.can_collect(&[container, item]);
         let result = match id {
             TypeId::STR => str::contains(self, container, item),
             TypeId::BYTES => bytes::contains(self, container, item),
@@ -388,6 +390,7 @@ impl Vm {
     /// **A collection can happen inside.** This function keeps both values alive as long as it
     /// needs them.
     pub fn contains_by_iteration(&mut self, container: Value, item: Value) -> Result<bool, Raised> {
+        self.can_collect_but_keeps(&[container, item]);
         self.with_registers(3, &[container, item], |vm, position| {
             let iterator = vm
                 .iter_in_registers(container)
@@ -481,6 +484,7 @@ impl Vm {
         left: Value,
         right: Value,
     ) -> Result<MaybeBool, Raised> {
+        self.can_collect(&[left, right]);
         match id {
             TypeId::BOOL | TypeId::INT => int::compare(self, op, left, right),
             TypeId::FLOAT => float::compare(self, op, left, right),
@@ -649,6 +653,7 @@ impl Vm {
 
     /// **A collection can happen inside.** The value must be a root.
     pub fn built_in_repr(&mut self, id: TypeId, value: Value) -> Result<Value, Raised> {
+        self.can_collect(&[value]);
         match id {
             TypeId::UNSET => Err(Raised::unset()),
             TypeId::NONE | TypeId::ELLIPSIS | TypeId::NOT_IMPLEMENTED => none::repr(self, value),
@@ -855,6 +860,7 @@ impl Vm {
         object: Value,
         key: Value,
     ) -> Result<MaybeValue, Raised> {
+        self.can_collect_but_keeps(&[object, key]);
         let item = match id {
             TypeId::STR => str::get_item(self, object, key),
             TypeId::BYTES => bytes::get_item(self, object, key),
@@ -896,6 +902,7 @@ impl Vm {
         key: Value,
         value: Value,
     ) -> Result<Truth, Raised> {
+        self.can_collect(&[object, key, value]);
         match id {
             TypeId::LIST => list::set_item(self, object, key, value).map(|()| Truth::TRUE),
             TypeId::DICT => dict::set_item(self, object, key, value).map(|()| Truth::TRUE),
@@ -1201,6 +1208,7 @@ impl Vm {
         left: Value,
         right: Value,
     ) -> Result<MaybeValue, Raised> {
+        self.can_collect(&[left, right]);
         match id {
             TypeId::BOOL => bool::binary(self, op, left, right),
             TypeId::INT => int::binary_operator(self, op, left, right),
@@ -1226,6 +1234,7 @@ impl Vm {
         left: Value,
         right: Value,
     ) -> Result<MaybeValue, Raised> {
+        self.can_collect(&[left, right]);
         match id {
             TypeId::LIST => list::in_place(self, op, left, right),
             TypeId::DICT => dict::in_place(self, op, left, right),

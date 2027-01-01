@@ -24,7 +24,9 @@ static WEAKREF: PropertySpec = PropertySpec::new("__weakref__", |_vm, _args| Ok(
 /// The class statement.
 impl Vm {
     /// Runs a class statement: `body` fills a namespace, and the metaclass makes the class
-    /// from it. `keywords` is a new dictionary or unset. All values must be in registers.
+    /// from it. `keywords` is a new dictionary or unset.
+    ///
+    /// **A collection can happen inside.** All values must be roots.
     pub fn build_class(
         &mut self,
         body: Value,
@@ -32,6 +34,7 @@ impl Vm {
         bases: Value,
         keywords: Value,
     ) -> Result<Value, Raised> {
+        self.can_collect(&[body, name, bases, keywords]);
         let original = bases;
         let bases = self.resolve_bases(bases)?;
         // One register is for the metaclass, one for the namespace, and one for the cell.
@@ -274,8 +277,9 @@ struct Additions {
 
 /// Creating the class.
 impl Vm {
-    /// Creates a class from a namespace, which stays as it is. All values must be in
-    /// registers.
+    /// Creates a class from a namespace, which stays as it is.
+    ///
+    /// **A collection can happen inside.** All values and `keywords` must be roots.
     fn new_class(
         &mut self,
         metaclass: TypeId,
@@ -284,6 +288,8 @@ impl Vm {
         namespace: Value,
         keywords: Keywords,
     ) -> Result<Value, Raised> {
+        self.can_collect(&[name, bases, namespace]);
+        self.can_collect_in_call(Value::UNSET, keywords);
         if let Some(&base) = self
             .tuple(bases)
             .unwrap_or_default()
@@ -622,7 +628,10 @@ fn mangled(class: &str, name: &str) -> String {
 /// What happens after a class is there.
 impl Vm {
     /// Calls `__set_name__` of the attributes.
+    ///
+    /// **A collection can happen inside.**
     fn name_attributes(&mut self, class: TypeId) -> Result<(), Raised> {
+        self.can_collect(&[]);
         let attributes = self.type_object(class).attributes.iter();
         let named: Vec<(Symbol, Value)> = attributes
             .filter(|&(_, value)| self.has_special(value, Special::SetName))
@@ -647,7 +656,10 @@ impl Vm {
     }
 
     /// Calls `super(class, class).__init_subclass__(**keywords)`.
+    ///
+    /// **A collection can happen inside.** `keywords` must be a root.
     fn tell_bases(&mut self, class: TypeId, keywords: Keywords) -> Result<(), Raised> {
+        self.can_collect_in_call(Value::UNSET, keywords);
         let name = Special::InitSubclass.symbol();
         let order = self.type_object(class).mro.iter().skip(1);
         let found = order

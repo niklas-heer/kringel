@@ -434,6 +434,7 @@ fn intersection_with_each(vm: &mut Vm, args: Args) -> Result<Value, Raised> {
 
 /// `set.difference(other)`. The rules are those of [`intersection`].
 fn difference(vm: &mut Vm, set: Value, other: Value) -> Result<Value, Raised> {
+    vm.can_collect(&[set, other]);
     let is_dict = vm.type_of(other) == TypeId::DICT;
     let other_size = if is_dict {
         Some(dict::len(vm, other)?)
@@ -466,6 +467,7 @@ fn difference(vm: &mut Vm, set: Value, other: Value) -> Result<Value, Raised> {
 
 /// `set.symmetric_difference(other)`. The rules are those of [`intersection`].
 fn symmetric_difference(vm: &mut Vm, set: Value, other: Value) -> Result<Value, Raised> {
+    vm.can_collect(&[set, other]);
     // `CPython` starts with the other items too.
     let result = new_like(vm, set, Table::new());
     vm.with_roots(&[result], |vm| {
@@ -593,7 +595,10 @@ fn is_subset(vm: &mut Vm, set: Value, other: Value) -> Result<bool, Raised> {
 }
 
 /// Unlike the methods with the same meaning, the operators need two sets.
+///
+/// **A collection can happen inside.** Both operands must be roots.
 pub fn binary(vm: &mut Vm, op: Operator, left: Value, right: Value) -> Result<MaybeValue, Raised> {
+    vm.can_collect(&[left, right]);
     if !is_set(vm, left) || !is_set(vm, right) {
         return Ok(MaybeValue::NONE);
     }
@@ -614,7 +619,10 @@ pub fn binary(vm: &mut Vm, op: Operator, left: Value, right: Value) -> Result<Ma
 }
 
 /// Changes the set itself, for `|=` and the others.
+///
+/// **A collection can happen inside.** Both operands must be roots.
 pub fn in_place(vm: &mut Vm, op: Operator, set: Value, other: Value) -> Result<MaybeValue, Raised> {
+    vm.can_collect(&[set, other]);
     if !is_set(vm, other) {
         return Ok(MaybeValue::NONE);
     }
@@ -675,7 +683,9 @@ const fn shuffle_bits(hash: u64) -> u64 {
     ((hash ^ 0x055B_4DB3) ^ (hash << 16)).wrapping_mul(3_644_798_167)
 }
 
+/// **A collection can happen inside.** The value must be a root.
 pub fn repr(vm: &mut Vm, value: Value) -> Result<Value, Raised> {
+    vm.can_collect(&[value]);
     repr_with(vm, value, write_repr)
 }
 

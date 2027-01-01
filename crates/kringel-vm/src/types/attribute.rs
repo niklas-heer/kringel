@@ -194,6 +194,7 @@ impl Vm {
     ///
     /// **A collection can happen inside**, for example in a property. The object must be a root.
     pub fn read_attr(&mut self, object: Value, name: Symbol) -> Result<MaybeValue, Raised> {
+        self.can_collect(&[object]);
         let owner = self.type_of(object);
         if owner == TypeId::SUPER
             && let Some(found) = self.find_inherited(object, name)?
@@ -580,7 +581,11 @@ impl Vm {
 
     /// Changes an attribute as the type of the object does it, without asking a `__setattr__`
     /// of the program.
+    ///
+    /// **A collection can happen inside**, for example in a property. This function keeps the
+    /// values alive as long as it needs them.
     fn write_attr(&mut self, object: Value, name: Symbol, value: Value) -> Result<(), Raised> {
+        self.can_collect_but_keeps(&[object, value]);
         let class = self.heap.get::<Type>(object).map(|class| class.id);
         if let Some(class) = class {
             self.check_mutable(class, name)?;
@@ -622,7 +627,11 @@ impl Vm {
     }
 
     /// Like [`Vm::write_attr`], for deleting.
+    ///
+    /// **A collection can happen inside**, for example in a property. This function keeps the
+    /// object alive as long as it needs it.
     fn erase_attr(&mut self, object: Value, name: Symbol) -> Result<(), Raised> {
+        self.can_collect_but_keeps(&[object]);
         let class = self.heap.get::<Type>(object).map(|class| class.id);
         if let Some(class) = class {
             self.check_mutable(class, name)?;
@@ -659,12 +668,16 @@ impl Vm {
     }
 
     /// Lets a data descriptor change the attribute, or delete it without a value.
+    ///
+    /// **A collection can happen inside.** This function keeps its arguments alive as long as it
+    /// needs them.
     fn write_descriptor(
         &mut self,
         attribute: Value,
         object: Value,
         value: Option<Value>,
     ) -> Result<(), Raised> {
+        self.can_collect_but_keeps(&[attribute, object, value.unwrap_or(Value::UNSET)]);
         match self.type_of(attribute) {
             TypeId::PROPERTY => return self.write_property(attribute, object, value),
             TypeId::MEMBER_DESCRIPTOR | TypeId::GETSET_DESCRIPTOR => {

@@ -338,7 +338,7 @@ impl Vm {
         count: usize,
         keywords: Keywords,
     ) -> Result<Value, Raised> {
-        self.can_collect(&[]);
+        self.can_collect_in_call(Value::UNSET, keywords);
         let (object, needs_init) = self.create(id, position, count, keywords)?;
         if !needs_init {
             return Ok(object);
@@ -358,6 +358,7 @@ impl Vm {
         count: usize,
         keywords: Keywords,
     ) -> Result<(Value, bool), Raised> {
+        self.can_collect_in_call(Value::UNSET, keywords);
         let class = self.type_object(id);
         let has_default_init = class.flags.has_default_init();
         if class.flags.has_default_new() {
@@ -423,8 +424,10 @@ impl Vm {
     /// Returns the function to create an object, from the entry `__new__` of a class. It is
     /// called with the class as its first argument.
     ///
-    /// **A collection can happen inside**, in `__get__`.
+    /// **A collection can happen inside**, in `__get__`. This function keeps `new` alive as long
+    /// as it needs it.
     pub fn constructor(&mut self, id: TypeId, new: Value) -> Result<Value, Raised> {
+        self.can_collect_but_keeps(&[new]);
         if self.type_of(new) == TypeId::STATIC_METHOD {
             // This is the usual way, because every function in a class becomes one.
             return Ok(self.object::<StaticMethod>(new)?.function);
@@ -435,6 +438,7 @@ impl Vm {
     /// Calls `__init__` with the `count` arguments after the register at `position`.
     ///
     /// **A collection can happen inside.** This function keeps the object alive during the call.
+    /// `keywords` must be a root.
     pub fn initialize(
         &mut self,
         object: Value,
@@ -442,6 +446,7 @@ impl Vm {
         count: usize,
         keywords: Keywords,
     ) -> Result<Value, Raised> {
+        self.can_collect_in_call(object, keywords);
         // `__init__` can assign another value to `self`.
         self.with_registers(2, &[object], |vm, own| {
             let init = vm.special_value_of(vm.type_of(object), Special::Init)?;

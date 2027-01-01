@@ -451,7 +451,12 @@ impl Vm {
         }
     }
 
+    /// Reads a slot or computed member descriptor.
+    ///
+    /// **A collection can happen inside** computed getters. This function keeps its arguments
+    /// alive as long as it needs them.
     pub fn read_member(&mut self, descriptor: Value, object: Value) -> Result<Value, Raised> {
+        self.can_collect_but_keeps(&[descriptor, object]);
         let &MemberDescriptor { class, member } = self.object(descriptor)?;
         self.check_member_object(class, self.member_name(member), object)?;
         match member {
@@ -467,12 +472,16 @@ impl Vm {
     }
 
     /// Changes the attribute, or deletes it without a value.
+    ///
+    /// **A collection can happen inside** computed setters. This function keeps its arguments
+    /// alive as long as it needs them.
     pub fn write_member(
         &mut self,
         descriptor: Value,
         object: Value,
         value: Option<Value>,
     ) -> Result<(), Raised> {
+        self.can_collect_but_keeps(&[descriptor, object, value.unwrap_or(Value::UNSET)]);
         let &MemberDescriptor { class, member } = self.object(descriptor)?;
         self.check_member_object(class, self.member_name(member), object)?;
         match (member, value) {

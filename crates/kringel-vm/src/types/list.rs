@@ -415,6 +415,9 @@ impl Vm {
         key: Option<Value>,
         reverse: bool,
     ) -> Result<Vec<Value>, Raised> {
+        if cfg!(debug_assertions) {
+            self.can_collect_with(key.as_slice(), &items);
+        }
         if key.is_none() && sort_items(self, &mut items, reverse) {
             return Ok(items);
         }
@@ -1014,12 +1017,14 @@ pub fn iter(vm: &Vm, list: Value) -> Result<Value, Raised> {
     Ok(vm.heap.alloc_iterator(state))
 }
 
+/// **A collection can happen inside.** Both operands must be roots.
 pub fn compare(
     vm: &mut Vm,
     op: Comparison,
     left: Value,
     right: Value,
 ) -> Result<MaybeBool, Raised> {
+    vm.can_collect(&[left, right]);
     if !(vm.heap.get::<List>(left).is_some() && vm.heap.get::<List>(right).is_some()) {
         return Ok(MaybeBool::NONE);
     }
@@ -1071,6 +1076,7 @@ pub fn in_place(
     list: Value,
     other: Value,
 ) -> Result<MaybeValue, Raised> {
+    vm.can_collect(&[list, other]);
     match op {
         Operator::Add => extend(vm, list, other)?,
         Operator::Mul => {
@@ -1125,7 +1131,9 @@ pub fn write_repr(vm: &mut Vm, text: &mut TextBuilder, list: Value) -> Result<()
     result
 }
 
+/// **A collection can happen inside.** Both values must be roots.
 pub fn contains(vm: &mut Vm, list: Value, item: Value) -> Result<bool, Raised> {
+    vm.can_collect(&[list, item]);
     contains_item(vm, list, item, items)
 }
 
@@ -1154,7 +1162,9 @@ pub fn get_item(vm: &mut Vm, list: Value, key: Value) -> Result<Value, Raised> {
     Ok(item.unwrap_or(Value::NONE))
 }
 
+/// **A collection can happen inside.** All values must be roots.
 pub fn set_item(vm: &mut Vm, list: Value, key: Value, item: Value) -> Result<(), Raised> {
+    vm.can_collect(&[list, key, item]);
     if slice::is_slice(vm, key) {
         return set_slice(vm, list, key, item);
     }

@@ -279,7 +279,9 @@ fn is_exact(vm: &Vm, item: Value) -> bool {
     matches!(vm.type_of(item), TypeId::INT | TypeId::BOOL)
 }
 
+/// **A collection can happen inside.** Both values must be roots.
 pub fn contains(vm: &mut Vm, range: Value, item: Value) -> Result<bool, Raised> {
+    vm.can_collect(&[range, item]);
     if !is_exact(vm, item) {
         return vm.contains_by_iteration(range, item);
     }
@@ -342,13 +344,16 @@ fn index_of(vm: &mut Vm, args: Args) -> Result<Value, Raised> {
 }
 
 /// Compares each number with an object, and calls `found` with the positions of the equal
-/// ones until it returns `false`. A collection can happen inside.
+/// ones until it returns `false`.
+///
+/// **A collection can happen inside.** Both values must be roots.
 fn search(
     vm: &mut Vm,
     range: Value,
     item: Value,
     mut found: impl FnMut(i64) -> bool,
 ) -> Result<(), Raised> {
+    vm.can_collect(&[range, item]);
     let iterator = iter(vm, range)?;
     vm.with_roots(&[iterator, item], |vm| {
         let mut index = 0_i64;

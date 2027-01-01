@@ -373,12 +373,14 @@ pub fn repetitions(
     Ok(count)
 }
 
+/// **A collection can happen inside.** Both operands must be roots.
 pub fn compare(
     vm: &mut Vm,
     op: Comparison,
     left: Value,
     right: Value,
 ) -> Result<MaybeBool, Raised> {
+    vm.can_collect(&[left, right]);
     if !(is_slice(vm, left) && is_slice(vm, right)) {
         return Ok(MaybeBool::NONE);
     }
