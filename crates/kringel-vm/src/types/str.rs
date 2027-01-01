@@ -619,6 +619,22 @@ pub fn compare(
     Ok(MaybeBool::some(op.accepts(order)))
 }
 
+/// Adds two texts, each given as a value and as its content.
+#[inline]
+pub fn concat(
+    vm: &Vm,
+    (left, first): (Value, &Str),
+    (right, second): (Value, &Str),
+) -> Result<Value, Raised> {
+    if first.as_str().is_empty() {
+        unchanged(vm, right)
+    } else if second.as_str().is_empty() {
+        unchanged(vm, left)
+    } else {
+        vm.heap.alloc_str_concat(first, second)
+    }
+}
+
 /// Returns [`MaybeValue::NONE`] where `CPython` does not support the operands either.
 pub fn binary(vm: &mut Vm, op: Operator, left: Value, right: Value) -> Result<MaybeValue, Raised> {
     match op {
@@ -626,14 +642,7 @@ pub fn binary(vm: &mut Vm, op: Operator, left: Value, right: Value) -> Result<Ma
             let (Some(first), Some(second)) = (vm.heap.str(left), vm.heap.str(right)) else {
                 return Ok(MaybeValue::NONE);
             };
-            let sum = if first.as_str().is_empty() {
-                unchanged(vm, right)
-            } else if second.as_str().is_empty() {
-                unchanged(vm, left)
-            } else {
-                vm.heap.alloc_str_concat(first, second)
-            };
-            sum.map(MaybeValue::some)
+            concat(vm, (left, first), (right, second)).map(MaybeValue::some)
         }
         Operator::Mul => {
             let (text, number) = if vm.heap.str(left).is_some() {

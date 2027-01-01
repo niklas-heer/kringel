@@ -850,11 +850,7 @@ impl Vm {
                 if let Some(first) = self.heap.str_exact(left)
                     && let Some(second) = self.heap.str_exact(right)
                 {
-                    return match (first.as_str(), second.as_str()) {
-                        ("", _) => Ok(right),
-                        (_, "") => Ok(left),
-                        _ => self.heap.alloc_str_concat(first, second),
-                    };
+                    return str::concat(self, (left, first), (right, second));
                 }
                 Operator::Add
             }
