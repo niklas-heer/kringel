@@ -265,7 +265,19 @@ impl StrWriter<'_> {
         let Some(target) = self.buffer.get_mut(self.written..end) else {
             return false;
         };
-        target.write_copy_of_slice(bytes);
+        if bytes.len() <= 32 {
+            // SAFETY: `target` has exact length `bytes.len() <= 32` inside a newly
+            // allocated unlinked buffer, so it cannot overlap `bytes`.
+            unsafe {
+                copy_short(
+                    bytes.as_ptr(),
+                    target.as_mut_ptr().cast::<u8>(),
+                    bytes.len(),
+                );
+            }
+        } else {
+            target.write_copy_of_slice(bytes);
+        }
         self.written = end;
         true
     }

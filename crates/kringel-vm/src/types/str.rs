@@ -5,7 +5,7 @@ pub mod characters;
 pub mod encoding;
 mod padding;
 mod percent;
-mod search;
+pub mod search;
 mod template;
 
 use std::fmt::Write;

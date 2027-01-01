@@ -180,6 +180,7 @@ fn a_text_that_is_too_large_raises_an_error_first() {
     let tabs = text(&vm, &"\t".repeat(5000));
     let long = text(&vm, &"b".repeat(1 << 20));
     let tab = text(&vm, "\t");
+    let empty = text(&vm, "");
     let huge = int(1_000_000_000_000);
     let items = list(&vm, vec![letter; 5000]);
     let format = text(&vm, "%1000000000000d");
@@ -197,6 +198,7 @@ fn a_text_that_is_too_large_raises_an_error_first() {
         call(&mut vm, letter, "zfill", &[huge]),
         call(&mut vm, tabs, "expandtabs", &[int(1 << 20)]),
         call(&mut vm, tabs, "replace", &[tab, long]),
+        call(&mut vm, tabs, "replace", &[empty, long]),
         call(&mut vm, long, "join", &[items]),
         vm.binary(Operator::Mod, format, int(1)),
         vm.binary(Operator::Mod, percent, pair),
@@ -218,9 +220,15 @@ fn an_unchanged_text_is_not_copied() {
     let all = slice::new(&vm, Value::NONE, Value::NONE, Value::NONE);
     let items = list(&vm, vec![word]);
     let x = text(&vm, "x");
+    let ab = text(&vm, "Ab");
+    let longer = text(&vm, "longer than word");
     let results = [
         call(&mut vm, word, "strip", &[]),
         call(&mut vm, word, "replace", &[x, word]),
+        call(&mut vm, word, "replace", &[ab, x, int(0)]),
+        call(&mut vm, word, "replace", &[ab, ab]),
+        call(&mut vm, word, "replace", &[empty, empty]),
+        call(&mut vm, word, "replace", &[longer, x]),
         call(&mut vm, word, "ljust", &[int(2)]),
         call(&mut vm, word, "zfill", &[int(2)]),
         call(&mut vm, word, "expandtabs", &[]),

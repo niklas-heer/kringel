@@ -308,6 +308,19 @@ for text in ("", "aaaa", "abcabc", "éaéa", "中"):
         for new in ("", "b", "é", "long 中"):
             print([text.replace(old, new), text.replace(old, new, 1), text.replace(old, new, 0), text.replace(old, new, 3)])
 print("aaa".replace("a", "b", -5), "aaa".replace("a", "b", True))
+# Many matches (>32 spills offsets), overlapping, emoji UTF-8, and subclass unchanged.
+many = "ab" * 60
+print(many.replace("a", "X"), many.replace("ab", "Z"), many.replace("ab", "Z", 40), many.replace("ab", "Z", -3))
+print("aaaaa".replace("aa", "X"), "aaaa".replace("aa", "aaa", 1), "aaaa".replace("aa", "aaa", 0))
+emoji = "\U0001f600a\U0001f600\U0001f600中"
+print(emoji.replace("\U0001f600", "é"), emoji.replace("", "|"), emoji.replace("", "|", 2), emoji.replace("", "|", 0))
+# Repetitive prefixes trigger the Two-Way fallback after partial matches, for both ASCII and UTF-8.
+print(("a" * 30 + "b" + "a" * 30 + "b").replace("aaab", "X"))
+print(("é" * 25 + "中" + "é" * 25 + "中").replace("éé中", "Y"))
+class Word(str):
+    pass
+sw = Word("hello")
+print(type(sw.replace("z", "y")), type(sw.replace("l", "x", 0)), type(sw.replace("l", "l")), type(sw.replace("", "")), type(sw.replace("l", "x")))
 # ---
 # Wrong arguments of `replace`.
 # raises: TypeError

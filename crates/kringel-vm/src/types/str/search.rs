@@ -612,27 +612,287 @@ fn join_items(vm: &Vm, separator: Value, items: Value) -> Result<Value, Raised> 
     })
 }
 
+/// Byte offsets of matches found in a single pass. Most calls have few matches and stay on
+/// the stack; larger counts spill into a heap vector checked against the memory limit.
+pub struct MatchOffsets {
+    inline: [u32; 16],
+    len: usize,
+    heap: Vec<u32>,
+}
+
+impl MatchOffsets {
+    pub const fn new() -> Self {
+        Self {
+            inline: [0; 16],
+            len: 0,
+            heap: Vec::new(),
+        }
+    }
+
+    #[inline]
+    pub const fn len(&self) -> usize {
+        if self.heap.is_empty() {
+            self.len
+        } else {
+            self.heap.len()
+        }
+    }
+
+    #[inline]
+    pub const fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    #[inline]
+    pub fn as_slice(&self) -> &[u32] {
+        if self.heap.is_empty() {
+            self.inline.get(..self.len).unwrap_or_default()
+        } else {
+            self.heap.as_slice()
+        }
+    }
+
+    #[inline]
+    pub fn push(&mut self, vm: &Vm, offset: usize) -> Result<(), Raised> {
+        let Ok(offset) = u32::try_from(offset) else {
+            return Err(Raised::memory_error());
+        };
+        if self.heap.is_empty() {
+            if let Some(slot) = self.inline.get_mut(self.len) {
+                *slot = offset;
+                self.len = self.len.saturating_add(1);
+                return Ok(());
+            }
+            return self.spill(vm, offset);
+        }
+        if self.heap.len() == self.heap.capacity() {
+            grow_offsets(vm, &mut self.heap)?;
+        }
+        self.heap.push(offset);
+        Ok(())
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn spill(&mut self, vm: &Vm, offset: u32) -> Result<(), Raised> {
+        let existing = self.inline.get(..self.len).unwrap_or_default();
+        let capacity = existing.len().saturating_mul(2).max(64);
+        vm.reserve(capacity.saturating_mul(size_of::<u32>()))?;
+        self.heap
+            .try_reserve(capacity)
+            .map_err(|_| Raised::memory_error())?;
+        self.heap.extend_from_slice(existing);
+        self.heap.push(offset);
+        Ok(())
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn grow_offsets(vm: &Vm, items: &mut Vec<u32>) -> Result<(), Raised> {
+    let needed = items.len().saturating_add(1);
+    vm.reserve(needed.saturating_mul(size_of::<u32>()))?;
+    items.try_reserve(1).map_err(|_| Raised::memory_error())
+}
+
+/// Finds the first occurrence of `needle` in `haystack`, scanning 8 bytes per step.
+#[inline]
+pub fn find_byte(haystack: &[u8], needle: u8) -> Option<usize> {
+    const LO: u64 = 0x0101_0101_0101_0101;
+    const HI: u64 = 0x8080_8080_8080_8080;
+    let splat = u64::from(needle).wrapping_mul(LO);
+    let (chunks, tail) = haystack.as_chunks::<8>();
+    for (index, &chunk) in chunks.iter().enumerate() {
+        let word = u64::from_le_bytes(chunk) ^ splat;
+        let zero = word.wrapping_sub(LO) & !word & HI;
+        if zero != 0 {
+            let offset = usize::try_from(zero.trailing_zeros() / 8).unwrap_or(0);
+            return Some(index.saturating_mul(8).saturating_add(offset));
+        }
+    }
+    let base = chunks.len().saturating_mul(8);
+    tail.iter()
+        .position(|&byte| byte == needle)
+        .map(|offset| base.saturating_add(offset))
+}
+
+/// Finds up to `limit` non-overlapping occurrences of non-empty `old_text` in a single pass.
+fn collect_matches(
+    vm: &Vm,
+    text: &str,
+    old_text: &str,
+    limit: usize,
+) -> Result<MatchOffsets, Raised> {
+    let mut offsets = MatchOffsets::new();
+    let haystack = text.as_bytes();
+    let needle = old_text.as_bytes();
+    let Some(&first) = needle.first() else {
+        return Ok(offsets);
+    };
+    let mut pos = 0_usize;
+    let mut until_check: u32 = 256;
+    if first >= 0x80 {
+        // Non-ASCII UTF-8 lead bytes (such as 0xC3) collide across many characters; use Two-Way.
+        for (offset, _) in text.match_indices(old_text).take(limit) {
+            offsets.push(vm, offset)?;
+            until_check = until_check.saturating_sub(1);
+            if until_check == 0 {
+                vm.check_stop()?;
+                until_check = 256;
+            }
+        }
+        return Ok(offsets);
+    }
+    if needle.len() == 1 {
+        while offsets.len() < limit {
+            let rest = haystack.get(pos..).unwrap_or_default();
+            let Some(skipped) = find_byte(rest, first) else {
+                break;
+            };
+            let at = pos.saturating_add(skipped);
+            offsets.push(vm, at)?;
+            pos = at.saturating_add(1);
+            until_check = until_check.saturating_sub(1);
+            if until_check == 0 {
+                vm.check_stop()?;
+                until_check = 256;
+            }
+        }
+        return Ok(offsets);
+    }
+    let mut false_positives: u32 = 0;
+    while offsets.len() < limit {
+        let rest = haystack.get(pos..).unwrap_or_default();
+        if rest.len() < needle.len() {
+            break;
+        }
+        let Some(skipped) = find_byte(rest, first) else {
+            break;
+        };
+        let at = pos.saturating_add(skipped);
+        let tail = haystack.get(at..).unwrap_or_default();
+        if tail.len() < needle.len() {
+            break;
+        }
+        if tail.starts_with(needle) {
+            offsets.push(vm, at)?;
+            pos = at.saturating_add(needle.len());
+            until_check = until_check.saturating_sub(1);
+            if until_check == 0 {
+                vm.check_stop()?;
+                until_check = 256;
+            }
+        } else {
+            pos = at.saturating_add(1);
+            false_positives = false_positives.saturating_add(1);
+            // Fall back to linear Two-Way search on repetitive inputs with many partial hits.
+            if false_positives >= 16 {
+                if let Some(rest_str) = text.get(pos..) {
+                    let remaining = limit.saturating_sub(offsets.len());
+                    for (offset, _) in rest_str.match_indices(old_text).take(remaining) {
+                        offsets.push(vm, pos.saturating_add(offset))?;
+                        until_check = until_check.saturating_sub(1);
+                        if until_check == 0 {
+                            vm.check_stop()?;
+                            until_check = 256;
+                        }
+                    }
+                }
+                break;
+            }
+        }
+    }
+    Ok(offsets)
+}
+
+/// `str.replace("", new, count)` when `limit > 0` and `new` is non-empty.
+fn replace_empty(
+    vm: &Vm,
+    whole: &crate::heap::Str,
+    new: &crate::heap::Str,
+    limit: usize,
+) -> Result<Value, Raised> {
+    let (text, new_text) = (whole.as_str(), new.as_str());
+    let mut count = 1_usize;
+    let mut until_check: u32 = 256;
+    for _ in text.chars().take(limit.saturating_sub(1)) {
+        count = count.saturating_add(1);
+        until_check = until_check.saturating_sub(1);
+        if until_check == 0 {
+            vm.check_stop()?;
+            until_check = 256;
+        }
+    }
+    let bytes = text
+        .len()
+        .saturating_add(new_text.len().saturating_mul(count));
+    let chars = whole
+        .char_len()
+        .saturating_add(new.char_len().saturating_mul(count));
+    build(vm, bytes, chars, &mut |target| {
+        let mut rest = text;
+        let mut until_check: u32 = 256;
+        for _ in 0..count {
+            until_check = until_check.saturating_sub(1);
+            if until_check == 0 {
+                vm.check_stop()?;
+                until_check = 256;
+            }
+            write(target, new_text)?;
+            // After the last character, this adds nothing more.
+            let length = rest.chars().next().map_or(0, char::len_utf8);
+            let (character, others) = rest.split_at_checked(length).unwrap_or(("", rest));
+            write(target, character)?;
+            rest = others;
+        }
+        write(target, rest)
+    })
+}
+
 pub fn replace(vm: &mut Vm, args: Args) -> Result<Value, Raised> {
-    let (value, old, new) = (
+    let (value, old_val, new_val) = (
         args.receiver(vm),
         args.required(vm, 1),
         args.required(vm, 2),
     );
-    for (argument, position) in [(old, "argument 1"), (new, "argument 2")] {
-        if vm.heap.str(argument).is_none() {
-            return Err(bad_argument(vm, "replace", position, argument));
+    let (whole, old, new, limit) = if let Some(limit_val) = args.positional(vm, 3) {
+        for (argument, position) in [(old_val, "argument 1"), (new_val, "argument 2")] {
+            if vm.heap.str(argument).is_none() {
+                return Err(bad_argument(vm, "replace", position, argument));
+            }
         }
-    }
-    let limit = match args.get(vm, 3) {
-        None => usize::MAX,
-        Some(limit) => usize::try_from(index_argument(vm, limit)?).unwrap_or(usize::MAX),
+        let limit = usize::try_from(index_argument(vm, limit_val)?).unwrap_or(usize::MAX);
+        (
+            read(vm, value)?,
+            read(vm, old_val)?,
+            read(vm, new_val)?,
+            limit,
+        )
+    } else {
+        let Some(old) = vm.heap.str(old_val) else {
+            return Err(bad_argument(vm, "replace", "argument 1", old_val));
+        };
+        let Some(new) = vm.heap.str(new_val) else {
+            return Err(bad_argument(vm, "replace", "argument 2", new_val));
+        };
+        (read(vm, value)?, old, new, usize::MAX)
     };
-    let (whole, old, new) = (read(vm, value)?, read(vm, old)?, read(vm, new)?);
+    vm.check_stop()?;
     let (text, old_text, new_text) = (whole.as_str(), old.as_str(), new.as_str());
-    let count = count_matches(vm, text, old_text)?.min(limit);
-    if count == 0 {
+    if limit == 0 || old_text == new_text {
         return unchanged(vm, value);
     }
+    if old_text.is_empty() {
+        return replace_empty(vm, whole, new, limit);
+    }
+    if old_text.len() > text.len() {
+        return unchanged(vm, value);
+    }
+    let offsets = collect_matches(vm, text, old_text, limit)?;
+    if offsets.is_empty() {
+        return unchanged(vm, value);
+    }
+    let count = offsets.len();
     let new_length = |whole: usize, old: usize, new: usize| {
         whole
             .saturating_sub(old.saturating_mul(count))
@@ -641,22 +901,19 @@ pub fn replace(vm: &mut Vm, args: Args) -> Result<Value, Raised> {
     let bytes = new_length(text.len(), old_text.len(), new_text.len());
     let chars = new_length(whole.char_len(), old.char_len(), new.char_len());
     build(vm, bytes, chars, &mut |target| {
-        let mut rest = text;
-        for _ in 0..count {
-            vm.check_stop()?;
-            if old_text.is_empty() {
-                write(target, new_text)?;
-                // After the last character, this adds nothing more.
-                let length = rest.chars().next().map_or(0, char::len_utf8);
-                let (character, others) = rest.split_at_checked(length).unwrap_or(("", rest));
-                write(target, character)?;
-                rest = others;
-            } else if let Some((before, after)) = cut(rest, old_text, first_match(rest, old_text)) {
-                write(target, before)?;
-                write(target, new_text)?;
-                rest = after;
+        let mut cursor = 0_usize;
+        let mut until_check: u32 = 256;
+        for &offset in offsets.as_slice() {
+            let offset = usize::try_from(offset).unwrap_or(0);
+            until_check = until_check.saturating_sub(1);
+            if until_check == 0 {
+                vm.check_stop()?;
+                until_check = 256;
             }
+            write(target, text.get(cursor..offset).unwrap_or_default())?;
+            write(target, new_text)?;
+            cursor = offset.saturating_add(old_text.len());
         }
-        write(target, rest)
+        write(target, text.get(cursor..).unwrap_or_default())
     })
 }

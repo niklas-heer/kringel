@@ -9,6 +9,7 @@ use crate::protocol::avoid_minus_one;
 use crate::types::int::IntRef;
 use crate::types::slice::Sequence;
 use crate::types::str::characters::is_space_byte;
+use crate::types::str::search::{MatchOffsets, find_byte};
 use crate::types::str::{TextBuilder, choose_quote, encoding, repr_with};
 use crate::types::{Comparison, Operator, Special, TypeSpec, iterators, list, methods, slice};
 use crate::value::{MaybeBool, MaybeValue, Value};
@@ -129,6 +130,14 @@ fn copy(vm: &Vm, part: &[u8]) -> Result<Value, Raised> {
     let mut data = with_capacity(vm, part.len())?;
     data.extend_from_slice(part);
     Ok(new(vm, data))
+}
+
+/// Returns `value` itself when it is an exact `bytes`, or a plain `bytes` copy for a subclass.
+fn unchanged(vm: &Vm, value: Value) -> Result<Value, Raised> {
+    if vm.type_of(value) == TypeId::BYTES {
+        return Ok(value);
+    }
+    copy(vm, data_of(vm, value)?)
 }
 
 /// The data of `bytes` or of a subclass, or the error of most methods.
@@ -514,44 +523,140 @@ fn join(vm: &mut Vm, args: Args) -> Result<Value, Raised> {
     Ok(new(vm, data))
 }
 
-/// `bytes.replace(old, new, count=-1)`
-fn replace(vm: &mut Vm, args: Args) -> Result<Value, Raised> {
-    data_of(vm, args.required(vm, 1))?;
-    data_of(vm, args.required(vm, 2))?;
-    let limit = limit_argument(vm, args.get(vm, 3))?;
-    let data = data_of(vm, args.receiver(vm))?;
-    let old = data_of(vm, args.required(vm, 1))?;
-    let replacement = data_of(vm, args.required(vm, 2))?;
-    // An empty text is before each byte and at the end.
-    let step = usize::from(old.is_empty());
-
-    // The first round finds the size, and the second one writes.
-    let mut result = Vec::new();
-    for writes in [false, true] {
-        let (mut start, mut search, mut size) = (0_usize, 0_usize, data.len());
-        for _ in 0..limit {
-            if search > data.len() {
-                break;
-            }
-            let Some(position) = position_of(vm, data, old, search..data.len())? else {
+/// Finds up to `limit` non-overlapping occurrences of non-empty `old` in a single pass.
+fn collect_byte_matches(
+    vm: &Vm,
+    data: &[u8],
+    old: &[u8],
+    limit: usize,
+) -> Result<MatchOffsets, Raised> {
+    let mut offsets = MatchOffsets::new();
+    let Some(&first) = old.first() else {
+        return Ok(offsets);
+    };
+    let mut pos = 0_usize;
+    let mut until_check: u32 = 256;
+    if old.len() == 1 {
+        while offsets.len() < limit {
+            let rest = data.get(pos..).unwrap_or_default();
+            let Some(skipped) = find_byte(rest, first) else {
                 break;
             };
-            size = size
-                .saturating_sub(old.len())
-                .saturating_add(replacement.len());
-            if writes {
-                result.extend_from_slice(data.get(start..position).unwrap_or_default());
-                result.extend_from_slice(replacement);
+            let at = pos.saturating_add(skipped);
+            offsets.push(vm, at)?;
+            pos = at.saturating_add(1);
+            until_check = until_check.saturating_sub(1);
+            if until_check == 0 {
+                vm.check_stop()?;
+                until_check = 256;
             }
-            start = position.saturating_add(old.len());
-            search = start.saturating_add(step);
         }
-        if writes {
-            result.extend_from_slice(data.get(start..).unwrap_or_default());
+        return Ok(offsets);
+    }
+    while offsets.len() < limit {
+        let rest = data.get(pos..).unwrap_or_default();
+        if rest.len() < old.len() {
+            break;
+        }
+        let Some(skipped) = find_byte(rest, first) else {
+            break;
+        };
+        let at = pos.saturating_add(skipped);
+        let tail = data.get(at..).unwrap_or_default();
+        if tail.len() < old.len() {
+            break;
+        }
+        if tail.starts_with(old) {
+            offsets.push(vm, at)?;
+            pos = at.saturating_add(old.len());
         } else {
-            result = with_capacity(vm, size)?;
+            pos = at.saturating_add(1);
+        }
+        until_check = until_check.saturating_sub(1);
+        if until_check == 0 {
+            vm.check_stop()?;
+            until_check = 256;
         }
     }
+    Ok(offsets)
+}
+
+/// `bytes.replace(old, new, count=-1)`
+fn replace(vm: &mut Vm, args: Args) -> Result<Value, Raised> {
+    let receiver = args.receiver(vm);
+    let old_val = args.required(vm, 1);
+    let new_val = args.required(vm, 2);
+    let (data, old, replacement, limit) = if let Some(limit_val) = args.positional(vm, 3) {
+        data_of(vm, old_val)?;
+        data_of(vm, new_val)?;
+        let limit = limit_argument(vm, Some(limit_val))?;
+        (
+            data_of(vm, receiver)?,
+            data_of(vm, old_val)?,
+            data_of(vm, new_val)?,
+            limit,
+        )
+    } else {
+        let old = data_of(vm, old_val)?;
+        let replacement = data_of(vm, new_val)?;
+        (data_of(vm, receiver)?, old, replacement, usize::MAX)
+    };
+    vm.check_stop()?;
+    if limit == 0 {
+        return unchanged(vm, receiver);
+    }
+    if old.is_empty() {
+        if replacement.is_empty() {
+            return unchanged(vm, receiver);
+        }
+        // An empty slice matches before each byte and once at the end.
+        let count = data.len().saturating_add(1).min(limit);
+        let size = data
+            .len()
+            .saturating_add(replacement.len().saturating_mul(count));
+        let mut result = with_capacity(vm, size)?;
+        let mut until_check: u32 = 256;
+        for index in 0..count {
+            until_check = until_check.saturating_sub(1);
+            if until_check == 0 {
+                vm.check_stop()?;
+                until_check = 256;
+            }
+            result.extend_from_slice(replacement);
+            if let Some(&byte) = data.get(index) {
+                result.push(byte);
+            }
+        }
+        result.extend_from_slice(data.get(count..).unwrap_or_default());
+        return Ok(new(vm, result));
+    }
+    if old.len() > data.len() {
+        return unchanged(vm, receiver);
+    }
+    let offsets = collect_byte_matches(vm, data, old, limit)?;
+    if offsets.is_empty() {
+        return unchanged(vm, receiver);
+    }
+    let count = offsets.len();
+    let size = data
+        .len()
+        .saturating_sub(old.len().saturating_mul(count))
+        .saturating_add(replacement.len().saturating_mul(count));
+    let mut result = with_capacity(vm, size)?;
+    let mut cursor = 0_usize;
+    let mut until_check: u32 = 256;
+    for &offset in offsets.as_slice() {
+        let offset = usize::try_from(offset).unwrap_or(0);
+        until_check = until_check.saturating_sub(1);
+        if until_check == 0 {
+            vm.check_stop()?;
+            until_check = 256;
+        }
+        result.extend_from_slice(data.get(cursor..offset).unwrap_or_default());
+        result.extend_from_slice(replacement);
+        cursor = offset.saturating_add(old.len());
+    }
+    result.extend_from_slice(data.get(cursor..).unwrap_or_default());
     Ok(new(vm, result))
 }
 

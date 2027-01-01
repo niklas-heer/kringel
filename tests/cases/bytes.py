@@ -58,6 +58,12 @@ print(type(B(b"").join([B(b"a")])))
 print(b"aXbX".replace(b"X", b"--"), b"aXbX".replace(b"X", b"", 1), b"aaa".replace(b"aa", b"b"), b"ab".replace(b"x", b"y"))
 print(b"ab".replace(b"", b"-"), b"ab".replace(b"", b"-", 2), b"ab".replace(b"", b"-", 0), b"".replace(b"", b"x"), b"".replace(b"a", b"x"))
 print(b"ab".replace(b"a", b"b", -7), b"ab".replace(b"a", b"b", True))
+bmany = b"ab" * 60
+print(bmany.replace(b"a", b"X"), bmany.replace(b"ab", b"Z"), bmany.replace(b"ab", b"Z", 40), bmany.replace(b"ab", b"Z", -3))
+print(b"aaaaa".replace(b"aa", b"X"), b"aaaa".replace(b"aa", b"aaa", 1), b"\x00\xff\x80\xff".replace(b"\xff", b"\x01\x02"))
+class B(bytes): pass
+bw = B(b"hello")
+print(type(bw.replace(b"z", b"y")), type(bw.replace(b"l", b"x", 0)), type(bw.replace(b"", b"")), type(bw.replace(b"l", b"x")))
 # ---
 # startswith and endswith.
 data = b"hello"

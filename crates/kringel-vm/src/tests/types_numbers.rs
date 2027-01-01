@@ -111,8 +111,47 @@ fn numbers_that_are_too_large_raise_at_once() {
     let to_bytes = vm.type_value(TypeId::BYTES);
     let error = vm.call(to_bytes, &[trillion]).unwrap_err();
     assert_eq!(error.kind, ErrorKind::MemoryError);
+    // `bytes.replace` must check the memory limit before allocating the result.
+    let many_a = bytes(&vm, &b"a".repeat(5_000));
+    let one_a = bytes(&vm, b"a");
+    let empty_b = bytes(&vm, b"");
+    let one_mb = bytes(&vm, &b"b".repeat(1 << 20));
+    let replace_sym = vm.intern("replace");
+    let replace = vm.get_attr(many_a, replace_sym).unwrap();
+    for needle in [one_a, empty_b] {
+        let error = vm.call(replace, &[needle, one_mb]).unwrap_err();
+        assert_eq!(error.kind, ErrorKind::MemoryError);
+    }
     // Miri needs longer for everything.
     assert!(cfg!(miri) || start.elapsed() < Duration::from_secs(1));
+}
+
+#[test]
+fn unchanged_bytes_replace_is_not_copied() {
+    let (mut vm, _) = new_vm(false);
+    let sample = bytes(&vm, b"hello world");
+    let missing = bytes(&vm, b"z");
+    let h = bytes(&vm, b"h");
+    let x = bytes(&vm, b"x");
+    let empty = bytes(&vm, b"");
+    let longer = bytes(&vm, b"longer than sample bytes");
+    let replace_sym = vm.intern("replace");
+    let replace = vm.get_attr(sample, replace_sym).unwrap();
+    for arguments in [
+        vec![missing, x],
+        vec![h, x, int(0)],
+        vec![empty, empty],
+        vec![longer, x],
+    ] {
+        assert_eq!(vm.call(replace, &arguments), Ok(sample));
+    }
+    let sub = class(&mut vm, "OwnBytes", TypeId::BYTES, &[]);
+    let sub_cls = vm.type_value(sub);
+    let sub_val = vm.call(sub_cls, &[sample]).unwrap();
+    let sub_replace = vm.get_attr(sub_val, replace_sym).unwrap();
+    let plain = vm.call(sub_replace, &[missing, x]).unwrap();
+    assert_eq!(vm.heap.type_of(plain), TypeId::BYTES);
+    assert_at_rest(&vm);
 }
 
 /// The largest result of a power of two that is allowed does not take long.
@@ -296,7 +335,10 @@ fn a_stop_request_ends_long_calculations() {
     let [long, short, medium, other] =
         [700, 350, 80, 40].map(|count| big(&vm, &random.digits(count)));
     let data = bytes(&vm, &b"ab".repeat(50));
+    let long_bytes = bytes(&vm, &b"ab".repeat(300));
     let part = bytes(&vm, b"b");
+    let pair = bytes(&vm, b"ab");
+    let empty_bytes = bytes(&vm, b"");
     let binary = [
         Operator::Add,
         Operator::Sub,
@@ -330,6 +372,8 @@ fn a_stop_request_ends_long_calculations() {
         ("find", data, vec![part]),
         ("split", data, vec![part]),
         ("replace", data, vec![part, data]),
+        ("replace", long_bytes, vec![pair, part]),
+        ("replace", long_bytes, vec![empty_bytes, part]),
     ];
     for is_stopped in [false, true] {
         for (left, right) in [(long, short), (medium, other)] {
