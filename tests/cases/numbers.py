@@ -474,3 +474,30 @@ float(A())
 # raises: ValueError
 class I(int): pass
 f'{I(5):s}'
+# ---
+# The parts of a number. An instance of a subclass has exact ones.
+class I(int): pass
+class F(float): pass
+for x in (5, -2**70, True, I(3)):
+    print(x.real, x.imag, x.numerator, x.denominator, type(x.real), type(x.numerator))
+for x in (1.5, -0.0, float("inf"), F(2)): print(x.real, x.imag, type(x.real))
+print(int.real.__get__(True), float.imag.__name__, int.real, float.real)
+class G(float): real = 3
+x = G(1)
+x.real = 4
+print(x.real, x.imag, G.real)
+# ---
+# raises: AttributeError
+class F(float): pass
+setattr(F(1.5), "real", 1)
+# ---
+# raises: AttributeError
+class I(int): pass
+I(5).denominator = 2
+# ---
+# raises: AttributeError
+class F(float): pass
+del F(1.5).imag
+# ---
+# raises: AttributeError
+print((1.5).numerator)

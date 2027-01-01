@@ -12,7 +12,7 @@ use crate::native::{Args, NativeSpec, Parameters};
 use crate::protocol::{avoid_minus_one, identity_hash};
 use crate::types::int::{IntRef, number_text};
 use crate::types::str::{TextBuilder, format_without_spec};
-use crate::types::{Comparison, Operator, Special, TypeSpec, UnaryOperator, methods};
+use crate::types::{Comparison, Operator, PropertySpec, Special, TypeSpec, UnaryOperator, methods};
 use crate::value::{MaybeBool, MaybeValue, Value};
 use crate::vm::Vm;
 
@@ -81,9 +81,17 @@ pub static TYPE: TypeSpec = TypeSpec {
             })
         },
     )),
+    properties: &[
+        PropertySpec::new(
+            "real",
+            |vm, args| Ok(Value::float(receiver(vm, args))),
+            None,
+        ),
+        PropertySpec::new("imag", |_, _| Ok(Value::float(0.0)), None),
+    ],
     can_be_base: true,
     missing: "__ceil__ __floor__ __getformat__ __getnewargs__ __trunc__ as_integer_ratio \
-              conjugate fromhex hex imag real",
+              conjugate fromhex hex",
     ..TypeSpec::built_in(TypeId::FLOAT)
 };
 

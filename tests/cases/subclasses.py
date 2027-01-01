@@ -314,7 +314,6 @@ class D(dict): pass
 d = D.fromkeys("ab", 1)
 print(d, type(d))
 # ---
-# waits for: the attribute 'real' of 'int'
 # Exact types stay exact.
 class I(int): pass
 class S(str): pass

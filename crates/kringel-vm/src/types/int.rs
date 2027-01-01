@@ -16,7 +16,7 @@ use crate::protocol::avoid_minus_one;
 use crate::types::bytes::{self, text_argument};
 use crate::types::str::characters::{decimal_digit, is_number_space};
 use crate::types::str::{TextBuilder, format_without_spec};
-use crate::types::{Comparison, Operator, Special, TypeSpec, UnaryOperator, methods};
+use crate::types::{Comparison, Operator, PropertySpec, Special, TypeSpec, UnaryOperator, methods};
 use crate::value::{MaybeBool, MaybeValue, Value};
 use crate::vm::Vm;
 
@@ -116,15 +116,25 @@ pub static TYPE: TypeSpec = TypeSpec {
             .positional_only(2),
         create,
     )),
+    properties: &[
+        PropertySpec::new("real", exact, None),
+        PropertySpec::new("imag", |vm, _| Ok(vm.int(0)), None),
+        PropertySpec::new("numerator", exact, None),
+        PropertySpec::new("denominator", |vm, _| Ok(vm.int(1)), None),
+    ],
     can_be_base: true,
-    missing: "__ceil__ __floor__ __getnewargs__ __trunc__ as_integer_ratio bit_count conjugate \
-              denominator imag numerator real",
+    missing: "__ceil__ __floor__ __getnewargs__ __trunc__ as_integer_ratio bit_count conjugate",
     ..TypeSpec::built_in(TypeId::INT)
 };
 
 const OTHER: Parameters = Parameters::positional(&["self", "other"]);
 
 const POWER: Parameters = Parameters::positional(&["self", "other", "modulus"]).optional(1);
+
+/// The same number as an exact `int`.
+fn exact(vm: &mut Vm, args: Args) -> Result<Value, Raised> {
+    (methods::INT.code)(vm, args)
+}
 
 /// Any integer, also a `bool` or an instance of a subclass.
 #[derive(Debug, Clone, Copy)]
