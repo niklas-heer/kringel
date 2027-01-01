@@ -16,6 +16,7 @@ use crate::error::{ErrorKind, Raised};
 use crate::heap::{
     BoundMethod, CellObject, Dict, Function, List, NativeFunction, Set, Slice, Type, TypeId,
 };
+use crate::table::Table;
 use crate::types::shape::Symbol;
 use crate::types::{Special, dict, function, is_built_in, list, set, tuple};
 use crate::value::Value;
@@ -162,7 +163,13 @@ impl Vm {
             }
             Op::BuildTuple => self.heap.alloc_tuple(self.set_values(b, count)?),
             Op::BuildSet => {
-                let set = set::new(self);
+                let mut table = Table::new();
+                if count > 8 {
+                    table
+                        .try_reserve(count)
+                        .map_err(|_| Raised::memory_error())?;
+                }
+                let set = self.heap.alloc(Set { table });
                 self.without_collection(|vm| {
                     for index in 0..c {
                         let item = vm.set_value(b + index)?;
@@ -172,7 +179,13 @@ impl Vm {
                 })
             }
             Op::BuildDict => {
-                let dict = dict::new(self);
+                let mut table = Table::new();
+                if count > 8 {
+                    table
+                        .try_reserve(count)
+                        .map_err(|_| Raised::memory_error())?;
+                }
+                let dict = self.heap.alloc(Dict { table });
                 self.without_collection(|vm| {
                     for index in 0..c {
                         let key = vm.set_value(b + 2 * index)?;
@@ -222,11 +235,11 @@ impl Vm {
         let item = self.set_value(b)?;
         if op == Op::SetAdd {
             self.expect::<Set>(collection, "set")?;
-            return self.without_collection(|vm| set::add(vm, collection, item));
+            return set::add(self, collection, item);
         }
         let value = self.set_value(c)?;
         self.expect::<Dict>(collection, "dictionary")?;
-        self.without_collection(|vm| vm.insert(collection, item, value))
+        self.insert(collection, item, value)
     }
 
     fn expect<T: crate::heap::HeapType>(&self, value: Value, name: &str) -> Result<(), Raised> {

@@ -586,3 +586,31 @@ def f(**kw):
 
 print(f(**{"a": 1}, **{"b": 2}), f(a=1, **{"b": 2}))
 f(**{"a": 1}, **{"a": 2})
+# ---
+# Dict/set literals above 8 entries (pre-reserved) and comprehensions with allocating keys.
+class Key:
+    def __init__(self, value):
+        self.value = value
+
+    def __hash__(self):
+        junk = [str(i) for i in range(10)]
+        return self.value + len(junk) - 10
+
+    def __eq__(self, other):
+        junk = [str(i) for i in range(10)]
+        return isinstance(other, Key) and self.value == other.value and len(junk) == 10
+
+
+big_dict = {
+    "a": 1, "b": 2, "c": 3, "d": 4, "e": 5, "f": 6,
+    "g": 7, "h": 8, "i": 9, "j": 10, "k": 11, "l": 12,
+    "a": 100,
+}
+big_set = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 1}
+key_dict = {
+    Key(0): 0, Key(1): 1, Key(2): 2, Key(3): 3, Key(4): 4,
+    Key(5): 5, Key(6): 6, Key(7): 7, Key(8): 8, Key(9): 9,
+}
+comp_d = {Key(i % 5): i for i in range(12)}
+comp_s = {Key(i % 5) for i in range(12)}
+print(len(big_dict), big_dict["a"], len(big_set), len(key_dict), len(comp_d), len(comp_s))
