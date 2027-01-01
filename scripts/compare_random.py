@@ -33,7 +33,7 @@ Each mismatch gets a line of JSON in a new file under the Cargo target directory
 It includes the seed, program number, kinds, collection mode and the shortest source
 that still reproduced the difference within the time budget. The script prints one
 example from each of the largest groups. It exits with status 1 if a program differs,
-or if fewer than 80% of all programs give a result that says something.
+if the time limit prevents a full run, or if fewer than 80% of the programs give a useful result.
 """
 import argparse
 import collections
@@ -405,11 +405,11 @@ def main():
             for program in part:
                 program.always = always
             answers = comparison.answers(part, always)
-            return zip(part, answers)
+            return zip(numbers, part, answers, strict=True)
 
         parts = pool.map(compare_part, starts)
-        results = [pair for part in parts for pair in part]
-        for number, (program, answer) in enumerate(results, starts[0]):
+        results = [item for part in parts for item in part]
+        for number, program, answer in results:
             expected, actual, kind = answer
             counts[program.kind][kind] += 1
             errors[expected.last_line.split(":")[0] or "no error"] += 1
@@ -421,7 +421,6 @@ def main():
                 missing[actual.last_line.removeprefix("NotImplementedError: ")] += 1
             if kind in WRONG:
                 groups.setdefault(group_of(*answer, program.kind), []).append((number, program, answer))
-        options.programs = len(results)
         print(f"{time.monotonic() - start:.0f} seconds for {len(results)} programs", flush=True)
         report(groups, options, pool, comparison, quick)
 
@@ -434,8 +433,11 @@ def main():
         print("not supported: " + ", ".join(f"{number} {name}" for name, number in missing.most_common(20)))
     wrong = sum(total[name] for name in WRONG)
     mode = "with a collection at every place, " if options.always else ""
-    print(f"seed {options.seed}: {options.programs} programs, {mode}{wrong} wrong in {len(groups)} groups, "
+    print(f"seed {options.seed}: {len(results)} programs, {mode}{wrong} wrong in {len(groups)} groups, "
           f"{time.monotonic() - start:.0f} seconds")
+    if len(results) != options.programs:
+        print(f"time limit reached, ran {len(results)} of {options.programs} programs")
+        return 1
     if any(counts.get("control_flow", {}).get(name) for name in RARE):
         print("CPython could not run every control flow program")
         return 1

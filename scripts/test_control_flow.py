@@ -36,6 +36,15 @@ class ControlFlow(unittest.TestCase):
             with self.subTest(actual=actual):
                 self.assertEqual(compare(expected, actual, False, control_flow=True), "different")
 
+    def test_expired_deadline_cannot_pass_an_empty_comparison(self):
+        for selection, requested in [(["--programs", "12"], 12), (["--only", "173"], 1)]:
+            with self.subTest(selection=selection):
+                result = subprocess.run([
+                    sys.executable, SCRIPT, "--kinds", "control_flow", "--stop-after", "0", *selection,
+                ], capture_output=True, text=True, timeout=10)
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertIn(f"ran 0 of {requested} programs", result.stdout)
+
     def test_control_flow_is_opt_in(self):
         self.assertIn("control_flow", compare_random.KINDS)
         self.assertNotIn("control_flow", compare_random.DEFAULT_KINDS)
