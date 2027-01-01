@@ -225,6 +225,10 @@ class Generator:
         changes = [change for kind in kinds for change in self.random.sample(CHANGES[kind], min(6, len(CHANGES[kind])))]
         lines = [START]
         lines += self.hook_class("H", "", self.random.randint(1, 7))
+        if not self.only_memory and not any("def __hash__" in line for line in lines):
+            # The first hash of the keys is their address. So it would be luck if CPython still
+            # finds them after the class gets its own `__hash__`.
+            changes = [change for change in changes if "__hash__" not in change] or ["pass"]
         lines += self.hook_class("G", "(H)", self.random.randrange(3))
         for name, base in [("LH", "(list)"), ("DH", "(dict)"), ("SH", "(str)"), ("IH", "(int)"), ("TH", "(tuple)")]:
             lines += self.hook_class(name, base, self.pick([0, 0, 1, 2]))
