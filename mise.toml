@@ -27,10 +27,10 @@ trap 'rm -f "$no_tc_log"' EXIT
 no_tc_pid=$!
 
 status=0
+# `set -e` has no effect in front of `||`, so `&&` joins these two.
 (
-  set -e
-  cargo test --locked --release -p kringel-vm --test engine --test tail_calls
-  cargo test --locked --release -p kringel-cli --test cases
+  cargo test --locked --release -p kringel-vm --test engine --test tail_calls &&
+    cargo test --locked --release -p kringel-cli --test cases
 ) || status=$?
 wait "$no_tc_pid" || status=$?
 cat "$no_tc_log"
