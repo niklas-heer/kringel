@@ -50,7 +50,7 @@ use crate::heap::{
     NativeKind, Type, TypeId,
 };
 use crate::int::small;
-use crate::native::{Args, Keywords, NativeSpec};
+use crate::native::{Args, Keywords};
 use crate::types::{Comparison, Operator, Special, UnaryOperator, dict, is_built_in, list, str};
 use crate::value::{Truth, Value};
 use crate::vm::Vm;
@@ -445,25 +445,77 @@ static HANDLERS: [Handler; HANDLER_COUNT] = {
     table
 };
 
-/// Pointer to built-in `len`, located at compile time so reordering [`BUILT_INS`] stays safe.
+/// Position of built-in `len` in [`BUILT_INS`], located at compile time so reordering
+/// [`BUILT_INS`] stays safe while the runtime comparison reads the single `static` slice.
 #[allow(
     clippy::indexing_slicing,
     reason = "compile-time scan over BUILT_INS with explicit bounds checks"
 )]
-const LEN_SPEC: *const NativeSpec = {
+const LEN_INDEX: usize = {
     let mut index = 0;
-    let mut found: *const NativeSpec = ptr::null();
+    let mut found = usize::MAX;
     while index < BUILT_INS.len() {
         let name = BUILT_INS[index].name.as_bytes();
         if name.len() == 3 && name[0] == b'l' && name[1] == b'e' && name[2] == b'n' {
-            found = &raw const BUILT_INS[index];
+            found = index;
             break;
         }
         index += 1;
     }
-    assert!(!found.is_null(), "built-in len must exist");
+    assert!(found != usize::MAX, "built-in len must exist");
     found
 };
+
+#[cfg(test)]
+pub(super) mod fast_path_hits {
+    use std::cell::Cell;
+
+    #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+    pub(in crate::interpreter) struct Counts {
+        pub len: usize,
+        pub list_append: usize,
+        pub dict_get: usize,
+    }
+
+    thread_local! {
+        static COUNTS: Cell<Counts> = const {
+            Cell::new(Counts {
+                len: 0,
+                list_append: 0,
+                dict_get: 0,
+            })
+        };
+    }
+
+    pub(in crate::interpreter) fn reset() {
+        COUNTS.set(Counts::default());
+    }
+
+    pub(in crate::interpreter) fn snapshot() -> Counts {
+        COUNTS.get()
+    }
+
+    pub(super) fn record_len() {
+        COUNTS.update(|mut c| {
+            c.len += 1;
+            c
+        });
+    }
+
+    pub(super) fn record_list_append() {
+        COUNTS.update(|mut c| {
+            c.list_append += 1;
+            c
+        });
+    }
+
+    pub(super) fn record_dict_get() {
+        COUNTS.update(|mut c| {
+            c.dict_get += 1;
+            c
+        });
+    }
+}
 
 /// Defines bytecode handlers sharing the six-register signature and binds [`State`].
 macro_rules! handlers {
@@ -750,13 +802,19 @@ handlers! {
     }
     /// Frame-free fast path for `len(x)` on exact built-in containers.
     #[inline(never)]
+    #[allow(
+        clippy::indexing_slicing,
+        reason = "LEN_INDEX is verified in bounds of BUILT_INS at compile time"
+    )]
     fn op_call_fast(vm, st) {
         let ins = st.ins();
         if ins.c == 1
             && let Some(native) = vm.heap.get::<NativeFunction>(st.get(ins.b))
-            && ptr::eq(native.function, LEN_SPEC)
+            && ptr::eq(native.function, &raw const BUILT_INS[LEN_INDEX])
             && let Some(length) = fast_len(vm, st.at(usize::from(ins.b) + 1))
         {
+            #[cfg(test)]
+            fast_path_hits::record_len();
             return st.set_next(vm, ins.a, length);
         }
         st.tail(vm, op_call_other)
@@ -780,6 +838,8 @@ handlers! {
             if count == 2 && ptr::eq(function, &raw const list::APPEND)
                 && vm.push_to_list(st.at(first), st.at(first + 1))
             {
+                #[cfg(test)]
+                fast_path_hits::record_list_append();
                 return st.set_next(vm, ins.a, Value::NONE);
             }
             if count <= 3 && ptr::eq(function, &raw const dict::GET) {
@@ -796,7 +856,11 @@ handlers! {
         let default = if count == 3 { st.at(first + 2) } else { Value::NONE };
         if default != Value::UNSET {
             let v = vm.get_from_dict(st.at(first), st.at(first + 1), default);
-            if v != Value::UNSET { return st.set_next(vm, ins.a, v); }
+            if v != Value::UNSET {
+                #[cfg(test)]
+                fast_path_hits::record_dict_get();
+                return st.set_next(vm, ins.a, v);
+            }
         }
         st.tail(vm, op_call_other)
     }

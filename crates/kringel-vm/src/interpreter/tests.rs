@@ -384,3 +384,101 @@ fn site_is_thirty_two_bytes_and_direct_native_checks_receiver() {
     assert_eq!(error.kind, ErrorKind::TypeError);
     assert!(error.message.contains("needs an argument"), "{error:?}");
 }
+
+/// Fails if any pointer-matched fast call path (`len`, `list.append`, `dict.get`) stops
+/// matching its `NativeSpec` address (for example, from a `const` copy across codegen units).
+#[test]
+fn fast_call_paths_are_taken() {
+    use super::run::fast_path_hits::{self, Counts};
+
+    const G_PRINT: i32 = 0;
+    const G_LEN: i32 = 1;
+    const C_AB: i32 = 0;
+    const C_FLOAT: i32 = 1;
+    const S_APPEND_1: u16 = 0;
+    const S_APPEND_2: u16 = 1;
+    const S_GET_1: u16 = 2;
+    const S_GET_2: u16 = 3;
+    const S_GET_3: u16 = 4;
+
+    let main = vec![
+        // r0 = 1, r1 = 2, r2 = [1, 2], r3 = "ab", r4 = (1, 2), r5 = {1: 2}, r6 = {1, 2}
+        wide(Op::LoadInt, 0, 1),
+        wide(Op::LoadInt, 1, 2),
+        abc(Op::BuildList, 2, 0, 2),
+        wide(Op::LoadConst, 3, C_AB),
+        abc(Op::BuildTuple, 4, 0, 2),
+        abc(Op::BuildDict, 5, 0, 1),
+        abc(Op::BuildSet, 6, 0, 2),
+        // Four fast `len(...)` calls and one slow `len(set)` fallback.
+        wide(Op::LoadGlobal, 7, G_LEN),
+        abc(Op::Move, 8, 2, 0),
+        abc(Op::Call, 11, 7, 1),
+        abc(Op::Move, 8, 3, 0),
+        abc(Op::Call, 12, 7, 1),
+        abc(Op::Move, 8, 4, 0),
+        abc(Op::Call, 13, 7, 1),
+        abc(Op::Move, 8, 5, 0),
+        abc(Op::Call, 14, 7, 1),
+        abc(Op::Move, 8, 6, 0),
+        abc(Op::Call, 15, 7, 1),
+        // `r2.append(3)` grows capacity via fallback; `r2.append(4)` hits the fast path.
+        wide(Op::LoadInt, 9, 3),
+        abc(Op::LoadMethod, 7, 2, S_APPEND_1),
+        abc(Op::CallMethod, 16, 7, 1),
+        wide(Op::LoadInt, 9, 4),
+        abc(Op::LoadMethod, 7, 2, S_APPEND_2),
+        abc(Op::CallMethod, 16, 7, 1),
+        // `r5.get(1)` (2-arg fast hit), `r5.get(9, 42)` (3-arg fast miss), `r5.get(1.5)` (slow).
+        wide(Op::LoadInt, 9, 1),
+        abc(Op::LoadMethod, 7, 5, S_GET_1),
+        abc(Op::CallMethod, 16, 7, 1),
+        wide(Op::LoadInt, 9, 9),
+        wide(Op::LoadInt, 10, 42),
+        abc(Op::LoadMethod, 7, 5, S_GET_2),
+        abc(Op::CallMethod, 17, 7, 2),
+        wide(Op::LoadConst, 9, C_FLOAT),
+        abc(Op::LoadMethod, 7, 5, S_GET_3),
+        abc(Op::CallMethod, 18, 7, 1),
+        // Print all results to verify values as well as hit counters.
+        wide(Op::LoadGlobal, 7, G_PRINT),
+        abc(Op::Move, 8, 11, 0),
+        abc(Op::Move, 9, 12, 0),
+        abc(Op::Move, 10, 13, 0),
+        abc(Op::Move, 11, 14, 0),
+        abc(Op::Move, 12, 15, 0),
+        abc(Op::Move, 13, 16, 0),
+        abc(Op::Move, 14, 17, 0),
+        abc(Op::Move, 15, 18, 0),
+        abc(Op::Move, 16, 2, 0),
+        abc(Op::Call, 0, 7, 9),
+        abc(Op::Return, 0, 0, 0),
+    ];
+    let program = kringel_bytecode::Program {
+        file_name: "fast_paths.py".to_owned(),
+        globals: vec!["print".to_owned(), "len".to_owned()],
+        names: vec!["append".to_owned(), "get".to_owned()],
+        constants: vec![
+            Constant::Str("ab".to_owned()),
+            Constant::Float(1.5_f64.to_bits()),
+        ],
+        functions: vec![kringel_bytecode::Function {
+            sites: vec![0, 0, 1, 1, 1],
+            ..module(19, main)
+        }],
+    };
+    let program = kringel_bytecode::load(&program.to_bytes()).unwrap();
+
+    let (mut vm, output) = new_vm(false);
+    fast_path_hits::reset();
+    assert_eq!(vm.run(&program), Ok(()));
+    assert_eq!(output.take(), "2 2 2 1 2 2 42 None [1, 2, 3, 4]\n");
+    assert_eq!(
+        fast_path_hits::snapshot(),
+        Counts {
+            len: 4,
+            list_append: 1,
+            dict_get: 2,
+        }
+    );
+}
