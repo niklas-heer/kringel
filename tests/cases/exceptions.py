@@ -69,6 +69,16 @@ print(hasattr(e, "characters_written"))
 e.characters_written = 12
 print(e.characters_written)
 # ---
+e = OSError(100, "bad", "one")
+print(e, getattr(e, "winerror", "missing"))
+if hasattr(e, "winerror"):
+    e.winerror = 7
+    print(e, e.winerror)
+    del e.winerror
+    print(e, e.winerror)
+e = OSError(100, "bad", "one", None)
+print(e, getattr(e, "winerror", "missing"))
+# ---
 e = ValueError('x')
 e.add_note('one')
 e.add_note('two')

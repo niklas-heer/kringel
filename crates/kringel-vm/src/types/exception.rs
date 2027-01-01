@@ -92,6 +92,18 @@ const UNICODE: &[PropertySpec] = &[
 ];
 const OS: &[PropertySpec] = &[
     field!("errno", errno),
+    #[cfg(windows)]
+    PropertySpec::new(
+        "winerror",
+        |vm, args| Ok(vm.object::<ExceptionObject>(args.receiver(vm))?.value),
+        Some(|vm, args| {
+            let value = args.required(vm, 1);
+            let exc = vm.object_mut::<ExceptionObject>(args.receiver(vm))?;
+            exc.value = value;
+            exc.has_winerror = true;
+            Ok(Value::NONE)
+        }),
+    ),
     field!("strerror", strerror),
     field!("filename", filename),
     field!("filename2", filename2),
@@ -198,8 +210,6 @@ pub const fn spec(id: TypeId, base: TypeId) -> TypeSpec {
         },
         missing: match id {
             TypeId::BASE_EXCEPTION => "__setstate__",
-            #[cfg(windows)]
-            TypeId::OS_ERROR => "winerror",
             _ => "",
         },
         ..TypeSpec::built_in(id)
@@ -252,6 +262,13 @@ pub fn deletion(vm: &mut Vm, object: Value, name: &str) -> Result<Option<Value>,
         }
         "characters_written" => {
             vm.object_mut::<ExceptionObject>(object)?.characters_written = Value::UNSET;
+            Ok(None)
+        }
+        #[cfg(windows)]
+        "winerror" => {
+            let exc = vm.object_mut::<ExceptionObject>(object)?;
+            exc.value = Value::NONE;
+            exc.has_winerror = false;
             Ok(None)
         }
         _ => Ok(Some(Value::NONE)),
@@ -320,6 +337,7 @@ impl ExceptionObject {
             context: Value::NONE,
             traceback: Value::NONE,
             suppress_context: false,
+            has_winerror: false,
             value: Value::NONE,
             name: Value::NONE,
             obj: Value::NONE,
@@ -379,6 +397,8 @@ fn init(vm: &mut Vm, args: Args) -> Result<Value, Raised> {
         let filename = args.rest(vm, 2).unwrap_or(Value::NONE);
         let second = args.rest(vm, 1).unwrap_or(Value::NONE);
         let filename2 = args.rest(vm, 4).unwrap_or(Value::NONE);
+        #[cfg(windows)]
+        let winerror = args.rest(vm, 3);
         let pair = if filename == Value::NONE {
             items
         } else {
@@ -390,6 +410,11 @@ fn init(vm: &mut Vm, args: Args) -> Result<Value, Raised> {
         exc.strerror = second;
         exc.filename = filename;
         exc.filename2 = filename2;
+        #[cfg(windows)]
+        {
+            exc.has_winerror = winerror.is_some();
+            exc.value = winerror.unwrap_or(Value::NONE);
+        }
     } else {
         let name = args.get(vm, 1).unwrap_or(Value::NONE);
         let extra = args.get(vm, 2).unwrap_or(Value::NONE);
@@ -468,7 +493,7 @@ pub fn display(vm: &mut Vm, object: Value) -> Result<Value, Raised> {
         return unicode_message(vm, object);
     }
     if vm.is_subclass(id, TypeId::OS_ERROR)
-        && (exc.errno != Value::NONE || exc.strerror != Value::NONE)
+        && (exc.has_winerror || exc.errno != Value::NONE || exc.strerror != Value::NONE)
     {
         return os_message(vm, object);
     }
@@ -486,12 +511,17 @@ pub fn display(vm: &mut Vm, object: Value) -> Result<Value, Raised> {
 
 fn os_message(vm: &mut Vm, object: Value) -> Result<Value, Raised> {
     let exc = vm.object::<ExceptionObject>(object)?;
-    let (errno, description, file, other) = (exc.errno, exc.strerror, exc.filename, exc.filename2);
-    let errno = vm.str(errno)?;
+    let (label, number) = if exc.has_winerror {
+        ("WinError", exc.value)
+    } else {
+        ("Errno", exc.errno)
+    };
+    let (description, file, other) = (exc.strerror, exc.filename, exc.filename2);
+    let number = vm.str(number)?;
     let description = vm.str(description)?;
     let mut result = format!(
-        "[Errno {}] {}",
-        str::read(vm, errno)?.as_str(),
+        "[{label} {}] {}",
+        str::read(vm, number)?.as_str(),
         str::read(vm, description)?.as_str()
     );
     for (prefix, name) in [(": ", file), (" -> ", other)] {

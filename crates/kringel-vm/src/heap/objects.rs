@@ -300,6 +300,9 @@ heap_type! {
         pub context: Value,
         pub traceback: Value,
         pub suppress_context: bool,
+        /// On Windows, an explicit fourth argument of `None` still selects `WinError`.
+        pub has_winerror: bool,
+        /// `StopIteration.value`, `SystemExit.code`, `ImportError.msg` or `OSError.winerror`.
         pub value: Value,
         pub name: Value,
         pub obj: Value,
