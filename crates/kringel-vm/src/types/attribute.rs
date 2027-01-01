@@ -509,6 +509,10 @@ impl Vm {
                 let (kind, class) = (CacheKind::Place, TypeId::UNSET);
                 return Ok(Some(FoundMethod::value(function, kind, class, slot)));
             }
+            // For `object.prop(x)`, `find_method` now runs the getter in a main loop of its own.
+            // The result and the errors are the same as with the frame that `GetAttr` pushes,
+            // and the getter counts for the recursion limit too. It only takes longer, and
+            // programs seldom call what a property returns.
             return Ok(None);
         }
         if let Some(function) = self.own_attribute(object, name) {
