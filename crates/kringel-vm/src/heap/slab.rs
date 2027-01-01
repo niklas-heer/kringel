@@ -10,6 +10,21 @@
 //! Builds for Miri (`cfg(miri)`) and `AddressSanitizer` (`--cfg kringel_plain_allocation`)
 //! bypass slabs so those checkers detect uses of freed objects. Pass
 //! `--cfg kringel_force_slabs` to test the slabs themselves under Miri or ASAN.
+//!
+//! # Retained Memory
+//!
+//! - When a size class has zero live objects after a sweep, all of its slabs are freed
+//!   immediately.
+//! - While a class's `slab_bytes` is at or below `Heap::threshold` (`max(1 MiB, 2 * live)`),
+//!   empty slabs stay in the pool for reuse, so each of the three classes can keep up to
+//!   `threshold` bytes (up to 3 MiB across the three classes while a few objects survive,
+//!   or 0 once all objects in a class die).
+//! - Once `slab_bytes > Heap::threshold`, empty slabs are returned as soon as empty slabs
+//!   hold at least one quarter of `slab_bytes`. This bounds retained empty slab memory
+//!   above `threshold` to under 25% of `slab_bytes` while amortizing free-list filtering
+//!   against the memory freed.
+//! - One surviving object keeps its slab alive (at most 32 KiB), and free slots of one
+//!   size class cannot serve another class.
 
 use std::alloc::{self, Layout};
 use std::cell::{Cell, RefCell};
@@ -20,10 +35,6 @@ use crate::value::MIN_ALIGNMENT;
 
 /// Whether objects up to [`MAX_SLAB_SIZE`] bytes come from slabs instead of one global
 /// allocation per object.
-#[allow(
-    unexpected_cfgs,
-    reason = "declared in Cargo.toml check-cfg for asan and miri slab toggles"
-)]
 pub(super) const USE_SLABS: bool =
     cfg!(kringel_force_slabs) || !(cfg!(miri) || cfg!(kringel_plain_allocation));
 
@@ -115,6 +126,8 @@ struct SizeClass {
     next_slots: Cell<usize>,
     /// Owned slab allocations, kept sorted by `base.addr()` for binary search.
     slabs: RefCell<Vec<Slab>>,
+    #[cfg(test)]
+    free_nodes_visited: Cell<usize>,
 }
 
 impl SizeClass {
@@ -128,6 +141,8 @@ impl SizeClass {
             slab_bytes: Cell::new(0),
             next_slots: Cell::new(INITIAL_SLOTS),
             slabs: RefCell::new(Vec::new()),
+            #[cfg(test)]
+            free_nodes_visited: Cell::new(0),
         }
     }
 
@@ -232,8 +247,11 @@ impl SizeClass {
         self.next_slots.set(INITIAL_SLOTS);
     }
 
-    /// Frees slabs whose `live` count is 0 after [`Slabs::reclaim_empty`] counted all
-    /// surviving objects.
+    /// Frees slabs whose `live` count is 0 once empty slabs hold at least one quarter of
+    /// `self.slab_bytes`.
+    ///
+    /// Requiring >= 25% empty bytes keeps each free-list walk proportional to the slab
+    /// memory it actually returns, preventing quadratic work when survivors drain slowly.
     ///
     /// # Safety
     ///
@@ -241,7 +259,12 @@ impl SizeClass {
     /// references to any heap object may exist.
     unsafe fn reclaim_marked_slabs(&mut self) {
         let slabs = self.slabs.get_mut();
-        if !slabs.iter().any(|slab| slab.live == 0) {
+        let empty_bytes: usize = slabs
+            .iter()
+            .filter(|slab| slab.live == 0)
+            .map(|slab| slab.layout.size())
+            .sum();
+        if empty_bytes == 0 || empty_bytes.saturating_mul(4) < self.slab_bytes.get() {
             return;
         }
         let bump = self.bump.get();
@@ -257,6 +280,9 @@ impl SizeClass {
             if node.is_null() {
                 break;
             }
+            #[cfg(test)]
+            self.free_nodes_visited
+                .set(self.free_nodes_visited.get() + 1);
             if find_slab(slabs, node.addr()).is_some_and(|slab| slab.live == 0) {
                 // SAFETY: `node` is a valid `FreeNode` on `self.free`.
                 unsafe { *link = (*node).next };
@@ -413,5 +439,72 @@ impl Slabs {
     #[cfg(test)]
     pub(super) fn slab_bytes(&self) -> usize {
         self.classes.iter().map(|pool| pool.slab_bytes.get()).sum()
+    }
+
+    #[cfg(test)]
+    pub(super) fn free_nodes_visited(&self) -> usize {
+        self.classes
+            .iter()
+            .map(|pool| pool.free_nodes_visited.get())
+            .sum()
+    }
+
+    #[cfg(test)]
+    pub(super) fn live_slots(&self) -> Vec<usize> {
+        self.classes.iter().map(|pool| pool.live.get()).collect()
+    }
+
+    /// Checks that every slot in every slab has exactly one role: live, on the free list,
+    /// or still uncarved behind the bump cursor.
+    #[cfg(test)]
+    pub(super) fn check(&self, plain: *mut Header, tracked: *mut Header) {
+        use std::collections::HashSet;
+
+        for (class, pool) in self.classes.iter().enumerate() {
+            let slabs = pool.slabs.borrow();
+            let mut seen = HashSet::new();
+            let mut record = |addr: usize| {
+                let slab = find_slab(&slabs, addr).expect("a slot outside of all slabs");
+                assert_eq!(
+                    (addr - slab.base.addr()) % pool.slot_size,
+                    0,
+                    "not at the start of a slot"
+                );
+                assert!(seen.insert(addr), "a slot has two roles");
+            };
+            let mut node = pool.free.get();
+            while !node.is_null() {
+                record(node.addr());
+                // SAFETY: Every node on `pool.free` is a valid `FreeNode`.
+                node = unsafe { (*node).next };
+            }
+            let mut live = 0_usize;
+            for (mut object, is_plain) in [(plain, true), (tracked, false)] {
+                while !object.is_null() {
+                    // SAFETY: `object` is on a live heap list (rule 1).
+                    let (flags, next) = unsafe { ((*object).flags, (*object).next) };
+                    if is_plain {
+                        assert!(
+                            class_from_flags(flags).is_some() && flags & super::HAS_ATTRIBUTES == 0
+                        );
+                    }
+                    if class_from_flags(flags) == Some(class) {
+                        record(object.addr());
+                        live += 1;
+                    }
+                    object = next;
+                }
+            }
+            assert_eq!(live, pool.live.get(), "live slot count mismatch");
+            let (bump, end) = (pool.bump.get(), pool.bump_end.get());
+            let rest = (end.addr() - bump.addr()) / pool.slot_size;
+            for index in 0..rest {
+                record(bump.addr() + index * pool.slot_size);
+            }
+            let total_slots: usize = slabs.iter().map(|slab| slab.slots).sum();
+            assert_eq!(seen.len(), total_slots, "every slot must have a role");
+            let total_bytes: usize = slabs.iter().map(|slab| slab.layout.size()).sum();
+            assert_eq!(pool.slab_bytes.get(), total_bytes);
+        }
     }
 }

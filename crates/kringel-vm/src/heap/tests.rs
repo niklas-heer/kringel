@@ -1680,11 +1680,12 @@ fn output_panic_inside_without_collection_does_not_lose_collection_request() {
 
     // Allocate past `MIN_THRESHOLD` inside `without_collection`, let `maybe_collect`
     // defer the request to `collection_is_due`, then panic in host output.
-    let alloc_count = (MIN_THRESHOLD / 48) + 64;
+    let chunk = "a".repeat(4096);
+    let alloc_count = (MIN_THRESHOLD / 4096) + 16;
     let panicked = panic::catch_unwind(AssertUnwindSafe(|| {
         vm.without_collection(|vm| {
             for _ in 0..alloc_count {
-                vm.heap.alloc_str("abcdefghijkx").unwrap();
+                vm.heap.alloc_str(&chunk).unwrap();
             }
             vm.maybe_collect();
             let _ = vm.output().write(b"boom");
@@ -1694,14 +1695,14 @@ fn output_panic_inside_without_collection_does_not_lose_collection_request() {
 
     // A loop that allocates > 3 * MIN_THRESHOLD bytes of short-lived strings must still
     // trigger collections on the next `Vm::run` instead of growing without bound.
-    let iterations = i32::try_from((MIN_THRESHOLD * 3) / 48).unwrap();
+    let iterations = i32::try_from((MIN_THRESHOLD * 3) / 4096).unwrap();
     let program = Program {
         file_name: "alloc_loop.py".to_owned(),
         globals: vec![],
         names: vec![],
         constants: vec![
-            Constant::Str("abcdefghijk".to_owned()),
-            Constant::Str("x".to_owned()),
+            Constant::Str("a".repeat(4000)),
+            Constant::Str("b".repeat(100)),
         ],
         functions: vec![Function {
             name: "<module>".to_owned(),
@@ -1744,4 +1745,599 @@ fn output_panic_inside_without_collection_does_not_lose_collection_request() {
         vm.heap.bytes(),
         MIN_THRESHOLD
     );
+}
+
+/// Draining surviving objects one slab at a time must amortize free-list walks instead
+/// of rescanning the entire free list on every empty slab.
+#[test]
+fn slow_survivor_drain_bounds_free_list_walks() {
+    let (mut heap, _) = new_heap();
+    let count: usize = if cfg!(miri) { 2_500 } else { 60_000 };
+    let stride: usize = if cfg!(miri) { 40 } else { 300 };
+    let mut survivors = Vec::new();
+    for index in 0..count {
+        let value = heap.alloc_str_small_int(i64::try_from(index + 1_000_000).unwrap());
+        let value = value.unwrap();
+        if index % stride == 0 {
+            survivors.push(value);
+        }
+    }
+    collect(&mut heap, survivors.iter().copied());
+    let peak_slab_bytes = heap.slabs.slab_bytes();
+    let start_visited = heap.slabs.free_nodes_visited();
+
+    // Pop one survivor per collection with brief churn in between. Without the 25% empty
+    // threshold, each emptied slab rescans the whole free list (O(steps * count) visits).
+    let steps = if cfg!(miri) {
+        survivors.len()
+    } else {
+        survivors.len().min(120)
+    };
+    for step in 0..steps {
+        survivors.pop();
+        for n in 0..32_i64 {
+            let _ = heap.alloc_str_small_int(n + i64::try_from(step).unwrap());
+        }
+        collect(&mut heap, survivors.iter().copied());
+    }
+
+    if slab::USE_SLABS {
+        let visited = heap.slabs.free_nodes_visited() - start_visited;
+        // Each walk reclaims at least 25% of remaining slab bytes, so total visited nodes
+        // stay bounded by a small multiple of `count` (geometric sum <= ~4 * count).
+        let limit = count.saturating_mul(6);
+        assert!(
+            visited <= limit,
+            "free-list walks grew superlinearly: visited={visited}, limit={limit}, count={count}"
+        );
+        if peak_slab_bytes > MIN_THRESHOLD && !survivors.is_empty() {
+            assert!(visited > 0, "expected partial slab reclamation to run");
+            assert!(
+                heap.slabs.slab_bytes() < peak_slab_bytes,
+                "expected slabs to shrink as survivors drained: peak={peak_slab_bytes}, now={}",
+                heap.slabs.slab_bytes()
+            );
+        }
+        if survivors.is_empty() {
+            assert_eq!(heap.slabs.slab_bytes(), 0);
+        }
+    }
+    heap.slabs
+        .check(heap.plain_first.get(), heap.tracked_first.get());
+}
+
+/// Random heap operations checked against a reference model.
+///
+/// Outside Miri, set `KRINGEL_SEEDS=from..to` and `KRINGEL_STEPS=N` to run longer fuzzing.
+mod model {
+    use std::collections::{HashMap, HashSet};
+
+    use super::*;
+
+    #[derive(Clone)]
+    enum Want {
+        Float(f64),
+        Text(String, Vec<Value>),
+        Tuple(Vec<Value>, Vec<Value>),
+        List(Vec<Value>, Vec<Value>),
+        Bytes(usize),
+        Slice(Value),
+        View(Value),
+        Zip(Vec<Value>),
+        Big(BigInt),
+        Instance(Vec<Value>),
+        Probe(Value),
+        FloatClass(f64, Vec<Value>),
+    }
+
+    struct Rng(u64);
+
+    impl Rng {
+        const fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+
+        #[allow(
+            clippy::as_conversions,
+            clippy::cast_possible_truncation,
+            reason = "random u64 reduced modulo a small positive usize bound"
+        )]
+        const fn below(&mut self, end: usize) -> usize {
+            ((self.next() >> 11) as usize) % end
+        }
+    }
+
+    struct Model {
+        heap: Heap,
+        interrupt: Arc<Interrupt>,
+        want: HashMap<usize, (Value, Want)>,
+        order: Vec<Value>,
+        drops: Arc<AtomicUsize>,
+        probes: usize,
+        faulty: usize,
+    }
+
+    // SAFETY: Every `Value` in `Model` belongs to `self.heap` and moves with it.
+    unsafe impl Send for Model {}
+
+    fn children(want: &Want) -> Vec<Value> {
+        match want {
+            Want::Float(_) | Want::Bytes(_) | Want::Big(_) => vec![],
+            Want::Text(_, more) | Want::FloatClass(_, more) | Want::Instance(more) => more.clone(),
+            Want::Tuple(a, b) | Want::List(a, b) => a.iter().chain(b).copied().collect(),
+            Want::Slice(v) | Want::View(v) | Want::Probe(v) => vec![*v],
+            Want::Zip(v) => v.clone(),
+        }
+    }
+
+    impl Model {
+        fn new() -> Self {
+            let (heap, interrupt) = new_heap();
+            Self {
+                heap,
+                interrupt,
+                want: HashMap::new(),
+                order: vec![],
+                drops: Arc::default(),
+                probes: 0,
+                faulty: 0,
+            }
+        }
+
+        fn put(&mut self, value: Value, want: Want) {
+            assert!(
+                self.want.insert(value.raw_addr(), (value, want)).is_none(),
+                "two live objects at one place"
+            );
+            self.order.push(value);
+        }
+
+        fn any(&self, rng: &mut Rng) -> Value {
+            if self.order.is_empty() || rng.below(5) == 0 {
+                return Value::NONE;
+            }
+            self.order[rng.below(self.order.len())]
+        }
+
+        fn many(&self, rng: &mut Rng, max: usize) -> Vec<Value> {
+            (0..rng.below(max + 1)).map(|_| self.any(rng)).collect()
+        }
+
+        fn attributes(&mut self, rng: &mut Rng, value: Value) -> Vec<Value> {
+            let values = self.many(rng, 6);
+            let mut growth = 0;
+            let (shape, attributes) = self.heap.attributes_mut(value).unwrap();
+            for &v in &values {
+                growth += attributes.push(v).unwrap();
+            }
+            if !values.is_empty() {
+                *shape = ShapeId(400 + u32::try_from(values.len()).unwrap());
+            }
+            self.heap.grew(growth);
+            values
+        }
+
+        fn text(rng: &mut Rng) -> String {
+            let max = [1, 9, 17, 33, 34, 50, 90][rng.below(7)];
+            let len = rng.below(max);
+            let mut out = String::new();
+            while out.len() < len {
+                let choices = ['a', 'b', '7', 'é', '漢'];
+                let pick = if rng.below(4) == 0 {
+                    rng.below(5)
+                } else {
+                    rng.below(3)
+                };
+                out.push(choices[pick]);
+            }
+            out
+        }
+
+        #[allow(
+            clippy::too_many_lines,
+            reason = "one match over all heap allocation entry points"
+        )]
+        fn create(&mut self, rng: &mut Rng) {
+            let heap = &self.heap;
+            match rng.below(19) {
+                0 => {
+                    let f = f64::from(u32::try_from(rng.below(1000)).unwrap());
+                    let v = heap.alloc(Float { value: f });
+                    self.put(v, Want::Float(f));
+                }
+                1 | 2 => {
+                    let s = Self::text(rng);
+                    let v = heap.alloc_str(&s).unwrap();
+                    self.put(v, Want::Text(s, vec![]));
+                }
+                3 => {
+                    let (a, b) = (self.any(rng), self.any(rng));
+                    if let (Some(left), Some(right)) = (heap.str(a), heap.str(b)) {
+                        if left.as_str().len() + right.as_str().len() > 200 {
+                            return;
+                        }
+                        let s = format!("{}{}", left.as_str(), right.as_str());
+                        let v = heap.alloc_str_concat(left, right).unwrap();
+                        assert_eq!(heap.str(v).unwrap().char_len(), s.chars().count());
+                        self.put(v, Want::Text(s, vec![]));
+                    }
+                }
+                4 => {
+                    let shift = u32::try_from(rng.below(64)).unwrap();
+                    let n = rng.next().cast_signed() >> shift;
+                    let v = heap.alloc_str_small_int(n).unwrap();
+                    self.put(v, Want::Text(n.to_string(), vec![]));
+                }
+                5 => {
+                    // Writer that writes short, returns an error, or panics.
+                    let s = Self::text(rng);
+                    let what = rng.below(4);
+                    let before = heap.live_objects();
+                    let extra = if what == 1 { rng.below(40) } else { 0 };
+                    let result = panic::catch_unwind(AssertUnwindSafe(|| {
+                        heap.alloc_str_with(s.len() + extra, s.chars().count(), |writer| {
+                            let _ = heap.alloc_str("inner");
+                            assert!(writer.push_str(&s));
+                            if what == 2 {
+                                return Err(memory_error());
+                            }
+                            if what == 3 {
+                                panic::resume_unwind(Box::new(()));
+                            }
+                            Ok(())
+                        })
+                    }));
+                    let added = heap.live_objects() - before;
+                    match result {
+                        Ok(Ok(v)) => {
+                            assert_eq!(added, 2);
+                            self.put(v, Want::Text(s, vec![]));
+                        }
+                        _ => assert_eq!(added, 1),
+                    }
+                }
+                6 => {
+                    let parts = [Self::text(rng), Self::text(rng)];
+                    let v = heap.alloc_str_joined(&[&parts[0], &parts[1]]).unwrap();
+                    self.put(v, Want::Text(parts.concat(), vec![]));
+                }
+                7 => {
+                    let s = Self::text(rng);
+                    let v = heap.alloc_str_subclass(&s, CLASS.0, CLASS.1).unwrap();
+                    let attrs = self.attributes(rng, v);
+                    self.put(v, Want::Text(s, attrs));
+                }
+                8 | 9 => {
+                    let items = self.many(rng, 7);
+                    let v = self.heap.alloc_tuple(&items).unwrap();
+                    self.put(v, Want::Tuple(items, vec![]));
+                }
+                10 => {
+                    let items = self.many(rng, 7);
+                    let v = self
+                        .heap
+                        .alloc_tuple_subclass(&items, CLASS.0, CLASS.1)
+                        .unwrap();
+                    let attrs = self.attributes(rng, v);
+                    self.put(v, Want::Tuple(items, attrs));
+                }
+                11 => {
+                    let items = self.many(rng, 7);
+                    let v = list(&self.heap, items.clone());
+                    self.put(v, Want::List(items, vec![]));
+                }
+                12 => {
+                    let items = self.many(rng, 7);
+                    let v = self.heap.alloc_subclass(
+                        List {
+                            items: items.clone(),
+                            is_sorting: false,
+                        },
+                        CLASS.0,
+                        CLASS.1,
+                    );
+                    let attrs = self.attributes(rng, v);
+                    self.put(v, Want::List(items, attrs));
+                }
+                13 => {
+                    let len = rng.below(100);
+                    let v = heap.alloc(buffer(len));
+                    self.put(v, Want::Bytes(len));
+                }
+                14 => {
+                    let x = self.any(rng);
+                    let v = self.heap.alloc(Slice {
+                        start: x,
+                        stop: Value::NONE,
+                        step: Value::NONE,
+                    });
+                    self.put(v, Want::Slice(x));
+                }
+                15 => {
+                    let x = self.any(rng);
+                    let v = self.heap.alloc_with_type(
+                        DictView {
+                            dict: x,
+                            part: DictPart::Items,
+                        },
+                        TypeId::DICT_ITEMS,
+                    );
+                    self.put(v, Want::View(x));
+                }
+                16 => {
+                    let items = self.many(rng, 4);
+                    let v = self.heap.alloc_iterator(IteratorState::Zip {
+                        iterators: items.clone().into(),
+                        is_strict: false,
+                    });
+                    self.put(v, Want::Zip(items));
+                }
+                17 => match rng.below(3) {
+                    0 => {
+                        let shift = rng.below(300);
+                        let n = BigInt::from(rng.next()) << shift;
+                        let v = heap.alloc(n.clone());
+                        self.put(v, Want::Big(n));
+                    }
+                    1 => {
+                        let f = f64::from(u32::try_from(rng.below(99)).unwrap());
+                        let v = heap.alloc_subclass(Float { value: f }, CLASS.0, CLASS.1);
+                        let attrs = self.attributes(rng, v);
+                        self.put(v, Want::FloatClass(f, attrs));
+                    }
+                    _ => {
+                        let x = self.any(rng);
+                        let fault = if rng.below(12) == 0 {
+                            self.faulty += 1;
+                            Fault::Drop
+                        } else {
+                            Fault::None
+                        };
+                        let v = self.heap.alloc(Probe::with_fault(x, &self.drops, fault));
+                        self.probes += 1;
+                        self.put(v, Want::Probe(x));
+                    }
+                },
+                _ => {
+                    let v = heap.alloc_subclass(Instance {}, CLASS.0, CLASS.1);
+                    let attrs = self.attributes(rng, v);
+                    self.put(v, Want::Instance(attrs));
+                }
+            }
+        }
+
+        fn failing(&self, rng: &mut Rng) {
+            self.heap.fails_to_allocate.set(true);
+            let before = (
+                self.heap.live_objects(),
+                self.heap.bytes(),
+                self.heap.slabs.live_slots(),
+            );
+            let s = Self::text(rng);
+            assert!(self.heap.alloc_str(&s).is_err());
+            assert!(self.heap.alloc_str_joined(&[&s, "x"]).is_err());
+            assert!(self.heap.alloc_str_subclass(&s, CLASS.0, CLASS.1).is_err());
+            assert!(self.heap.alloc_tuple(&[Value::NONE; 3]).is_err());
+            assert_eq!(
+                (
+                    self.heap.live_objects(),
+                    self.heap.bytes(),
+                    self.heap.slabs.live_slots()
+                ),
+                before
+            );
+            self.heap.fails_to_allocate.set(false);
+        }
+
+        fn collect(&mut self, rng: &mut Rng) {
+            let keep = [0, 1, 1, 5, 30, 90, 100][rng.below(7)];
+            let block = 1 + rng.below(60);
+            let mut roots = vec![];
+            for part in self.order.chunks(block) {
+                if rng.below(100) < keep {
+                    roots.extend_from_slice(part);
+                }
+            }
+            let mut alive = HashSet::new();
+            let mut todo = roots.clone();
+            while let Some(v) = todo.pop() {
+                if let Some((_, want)) = self.want.get(&v.raw_addr())
+                    && v.as_heap_pointer().is_some()
+                    && alive.insert(v.raw_addr())
+                {
+                    todo.extend(children(want));
+                }
+            }
+            self.want.retain(|at, _| alive.contains(at));
+            self.order.retain(|v| alive.contains(&v.raw_addr()));
+            if rng.below(6) == 0 {
+                // Inject a panic while marking.
+                let probe = self.heap.alloc(Probe::with_fault(
+                    Value::NONE,
+                    &self.drops,
+                    Fault::FirstTrace(Cell::new(false)),
+                ));
+                self.probes += 1;
+                let all: Vec<Value> = roots.iter().copied().chain([probe]).collect();
+                assert!(
+                    panic::catch_unwind(AssertUnwindSafe(|| collect(
+                        &mut self.heap,
+                        all.into_iter()
+                    )))
+                    .is_err()
+                );
+            }
+            let mut times = 0_usize;
+            loop {
+                let result = panic::catch_unwind(AssertUnwindSafe(|| {
+                    collect(&mut self.heap, roots.iter().copied());
+                }));
+                self.heap
+                    .slabs
+                    .check(self.heap.plain_first.get(), self.heap.tracked_first.get());
+                self.contents();
+                times += 1;
+                assert!(times < 200);
+                if result.is_ok() {
+                    break;
+                }
+                if rng.below(3) == 0 {
+                    // Allocate between a panicking collection and its retry.
+                    for _ in 0..rng.below(9) {
+                        self.create(rng);
+                    }
+                    roots.clone_from(&self.order);
+                }
+            }
+            assert_eq!(self.heap.live_objects(), self.want.len());
+            assert_eq!(self.heap.bytes(), measured_bytes(&self.heap));
+            assert!(!self.interrupt.is_collection_requested());
+            let alive_probes = self
+                .want
+                .values()
+                .filter(|(_, want)| matches!(want, Want::Probe(_)))
+                .count();
+            assert_eq!(
+                self.drops.load(Ordering::Relaxed),
+                self.probes - alive_probes
+            );
+        }
+
+        fn contents(&self) {
+            let heap = &self.heap;
+            for &(value, ref want) in self.want.values() {
+                let check_attrs = |more: &[Value]| {
+                    if more.is_empty() {
+                        return;
+                    }
+                    let attrs = heap.attributes(value).unwrap();
+                    for (index, &expected) in more.iter().enumerate() {
+                        assert_eq!(attrs.slot(index), expected);
+                    }
+                };
+                match want {
+                    Want::Float(f) => {
+                        assert_eq!(
+                            heap.get::<Float>(value).unwrap().value.to_bits(),
+                            f.to_bits()
+                        );
+                    }
+                    Want::FloatClass(f, attrs) => {
+                        assert_eq!(
+                            heap.get::<Float>(value).unwrap().value.to_bits(),
+                            f.to_bits()
+                        );
+                        check_attrs(attrs);
+                    }
+                    Want::Text(s, attrs) => {
+                        assert_eq!(text(heap, value), s);
+                        check_attrs(attrs);
+                    }
+                    Want::Tuple(items, attrs) => {
+                        assert_eq!(heap.tuple(value).unwrap(), items.as_slice());
+                        check_attrs(attrs);
+                    }
+                    Want::List(items, attrs) => {
+                        assert_eq!(&heap.get::<List>(value).unwrap().items, items);
+                        check_attrs(attrs);
+                    }
+                    Want::Bytes(len) => {
+                        assert_eq!(heap.get::<Bytes>(value).unwrap().data.len(), *len);
+                    }
+                    Want::Slice(v) => assert_eq!(heap.get::<Slice>(value).unwrap().start, *v),
+                    Want::View(v) => assert_eq!(heap.get::<DictView>(value).unwrap().dict, *v),
+                    Want::Zip(items) => assert!(matches!(
+                        &heap.get::<IteratorObject>(value).unwrap().state,
+                        IteratorState::Zip { iterators, .. } if iterators.as_ref() == items.as_slice()
+                    )),
+                    Want::Big(n) => assert_eq!(heap.get::<BigInt>(value).unwrap(), n),
+                    Want::Instance(attrs) => check_attrs(attrs),
+                    Want::Probe(v) => assert_eq!(heap.get::<Probe>(value).unwrap().next, *v),
+                }
+            }
+        }
+    }
+
+    fn seed_range_and_steps() -> (std::ops::Range<u64>, usize) {
+        #[cfg(miri)]
+        {
+            (1..2, 8)
+        }
+        #[cfg(not(miri))]
+        {
+            let seeds = std::env::var("KRINGEL_SEEDS").unwrap_or_else(|_| "1..3".to_owned());
+            let (from, to) = seeds.split_once("..").unwrap();
+            let range = from.parse::<u64>().unwrap()..to.parse::<u64>().unwrap();
+            let steps =
+                std::env::var("KRINGEL_STEPS").map_or(16, |raw| raw.parse::<usize>().unwrap());
+            (range, steps)
+        }
+    }
+
+    #[test]
+    fn random_calls_match_a_model() {
+        let (seeds, steps) = seed_range_and_steps();
+        for seed in seeds {
+            let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
+            let mut model = Model::new();
+            for _ in 0..steps {
+                match rng.below(12) {
+                    0..=5 => {
+                        for _ in 0..rng.below(60) {
+                            model.create(&mut rng);
+                        }
+                    }
+                    6 | 7 => {
+                        // Trigger a peak so classes pass `MIN_THRESHOLD` and reclaim slabs.
+                        let count = if cfg!(miri) {
+                            120
+                        } else if model.heap.live_objects() > 15_000 {
+                            0
+                        } else {
+                            MIN_THRESHOLD / 40
+                        };
+                        for _ in 0..count {
+                            let s = "peak-peak-peak".get(..rng.below(15)).unwrap().to_owned();
+                            let v = model.heap.alloc_str(&s).unwrap();
+                            model.put(v, Want::Text(s, vec![]));
+                        }
+                    }
+                    8 => model.failing(&mut rng),
+                    9 => {
+                        // Move the heap across threads and collect there.
+                        model = thread::spawn(move || {
+                            let mut moved = model;
+                            let mut thread_rng = Rng(seed + 77);
+                            for _ in 0..20 {
+                                moved.create(&mut thread_rng);
+                            }
+                            moved.collect(&mut thread_rng);
+                            moved
+                        })
+                        .join()
+                        .unwrap();
+                    }
+                    _ => model.collect(&mut rng),
+                }
+                model
+                    .heap
+                    .slabs
+                    .check(model.heap.plain_first.get(), model.heap.tracked_first.get());
+            }
+            // Drain panicking `Probe`s before `Heap::drop` so `Heap::drop` never aborts
+            // mid-walk on an intentional test panic.
+            while model.faulty > 0
+                && panic::catch_unwind(AssertUnwindSafe(|| {
+                    collect(&mut model.heap, iter::empty());
+                }))
+                .is_err()
+            {}
+            let (drops, probes, heap) = (Arc::clone(&model.drops), model.probes, model.heap);
+            drop(heap);
+            assert_eq!(drops.load(Ordering::Relaxed), probes);
+        }
+    }
 }

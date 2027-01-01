@@ -13,6 +13,7 @@ publish = false
 # In kringel-vm, only `value.rs` and the files under `heap/` and `interpreter/` allow it.
 unsafe_code = "deny"
 unsafe_op_in_unsafe_fn = "deny"
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kringel_plain_allocation)', 'cfg(kringel_force_slabs)'] }
 
 [workspace.lints.clippy]
 # Keep review policy active in editors and ordinary Cargo commands as well as CI.

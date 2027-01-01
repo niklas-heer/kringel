@@ -9,10 +9,11 @@
 //!
 //! The safety comments in this file and in `text.rs` rely on these rules:
 //!
-//! 1. Every object in the list that starts at `Heap::first` was added by
-//!    `Heap::add_object` and is not freed yet. Objects leave the list before they are
-//!    freed.
-//! 2. A heap value points to an object in the list of the heap it is used with.
+//! 1. Every object in `Heap::plain_first` or `Heap::tracked_first` was added by
+//!    `Heap::add_object` and is not freed yet. Objects leave their list before they are
+//!    freed. Objects on `Heap::plain_first` live in slabs, have no attributes and need
+//!    no `Drop`.
+//! 2. A heap value points to an object in one of the lists of the heap it is used with.
 //!    The rule at [`Value`] and the contracts of [`Heap::collect`] and [`Trace`] keep
 //!    this true.
 //! 3. A pointer to an object may access the whole object, and starts at its header.
@@ -799,7 +800,8 @@ impl Heap {
         root_shape: ShapeId,
     ) -> Value {
         const {
-            // `attributes_of`, `alloc_raw`, and `free_object` rely on this.
+            // `attributes_of`, `alloc_raw`, `drop_object_payload`, and `free_tracked_object`
+            // rely on this.
             assert!(align_of::<ObjectWithAttributes<T>>() == MIN_ALIGNMENT);
             assert!(offset_of!(ObjectWithAttributes<T>, attributes) == size_of::<Object<T>>());
             assert!(
