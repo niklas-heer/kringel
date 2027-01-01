@@ -627,3 +627,59 @@ fn generator_stop_discards_queued_and_reachable_cleanup() {
         assert_eq!(output.take(), "2\n");
     }
 }
+
+#[test]
+fn generator_cleanup_retries_at_the_frame_limit() {
+    let output = Output::default();
+    let mut vm = Vm::new(Options {
+        output: Box::new(output.clone()),
+        recursion_limit: 2,
+        collect_always: false,
+    });
+    vm.run(&generator_cycle(&[
+        wide(Op::LoadGlobal, 3, 1),
+        abc(Op::Move, 4, 1, 0),
+        abc(Op::Call, 3, 3, 1),
+        abc(Op::Return, 1, 0, 0),
+    ]))
+    .unwrap();
+    let name = vm.intern("owner");
+    vm.interpreter.set_global(name, Value::NONE).unwrap();
+    vm.start(&fib(2)).unwrap();
+    vm.start(&fib(3)).unwrap();
+    vm.collect();
+    assert_eq!(vm.heap.pending_finalizers(), 1);
+    vm.drain_finalizers(false).unwrap();
+    assert_eq!(output.take(), "");
+    vm.collect();
+    vm.abandon_to(0);
+    vm.finish(Ok(Value::NONE)).unwrap();
+    vm.close().unwrap();
+    assert_eq!(output.take(), "7\n");
+}
+
+#[test]
+fn generator_cleanup_stop_in_native_code_does_not_reach_the_next_run() {
+    use crate::native::{NativeSpec, Parameters};
+    // Like a native fold, report Stopped without consuming the request.
+    static STOP: NativeSpec = NativeSpec::new("saved", Parameters::NONE, |vm, _| {
+        vm.interrupt().request_stop();
+        vm.check_stop()?;
+        Ok(Value::NONE)
+    });
+    let (mut vm, output) = new_vm(false);
+    vm.add_function(&STOP).unwrap();
+    vm.run(&generator_cycle(&[
+        wide(Op::LoadGlobal, 3, 2),
+        abc(Op::Call, 3, 3, 0),
+        abc(Op::Return, 1, 0, 0),
+    ]))
+    .unwrap();
+    let name = vm.intern("owner");
+    vm.interpreter.set_global(name, Value::NONE).unwrap();
+    vm.collect();
+    assert_eq!(vm.heap.pending_finalizers(), 1);
+    assert_eq!(vm.finish(Ok(Value::NONE)), Err(RunError::Stopped));
+    assert_eq!(vm.run(&fib(3)), Ok(()));
+    assert_eq!(output.take(), "2\n");
+}

@@ -1448,3 +1448,42 @@ except E:
         .unwrap();
     assert_eq!(context.message, "initial");
 }
+
+#[test]
+fn generator_cleanup_closes_delegators_before_children() {
+    let source = r"
+def child():
+    try:
+        yield 'open'
+    finally:
+        raise ValueError('child')
+
+def middle():
+    yield from child()
+
+def parent():
+    try:
+        yield from middle()
+    except ValueError as error:
+        print('caught', error)
+
+outer = parent()
+print(next(outer))
+inner = outer.gi_yieldfrom.gi_yieldfrom
+";
+    for finish in [
+        "outer.close()",
+        "",
+        "del inner, outer\nfor i in range(3):\n    list([i])",
+    ] {
+        let capture = Capture::default();
+        let mut engine = Engine::builder()
+            .output(capture.clone())
+            .collect_always(true)
+            .build();
+        let program = compile(&format!("{source}\n{finish}\n"), "delegation.py").unwrap();
+        engine.run(&program).unwrap();
+        engine.close().unwrap();
+        assert_eq!(&*capture.0.lock().unwrap(), b"open\ncaught child\n");
+    }
+}

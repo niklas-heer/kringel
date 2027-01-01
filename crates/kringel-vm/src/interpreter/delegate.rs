@@ -9,7 +9,7 @@ use super::items::check_set;
 use super::unwind::Transfer;
 use super::{FrameKind, LinkedInstruction, ResumeResult};
 use crate::error::{ErrorKind, Raised};
-use crate::heap::{CoroutineWrapper, ExceptionObject, Generator, GeneratorState, TypeId};
+use crate::heap::{ExceptionObject, Generator, GeneratorState, TypeId};
 use crate::native::Keywords;
 use crate::types::Special;
 use crate::types::generator::normalize_throw;
@@ -70,16 +70,6 @@ impl Vm {
         Ok(iterator)
     }
 
-    fn native_delegate(&self, value: Value) -> Option<Value> {
-        if self.heap.get::<Generator>(value).is_some() {
-            Some(value)
-        } else {
-            self.heap
-                .get::<CoroutineWrapper>(value)
-                .map(|wrapper| wrapper.owner)
-        }
-    }
-
     fn running_owner(&self) -> Result<Value, Raised> {
         self.interpreter
             .running
@@ -118,7 +108,7 @@ impl Vm {
             .ok_or_else(Raised::unset)?;
         g.delegate = delegate;
         g.delegate_pc = Some(pc);
-        if let Some(child) = self.native_delegate(delegate) {
+        if let Some(child) = self.heap.native_delegate(delegate) {
             match self.object::<Generator>(child)?.state {
                 GeneratorState::Closed if self.type_of(child) == TypeId::COROUTINE => {
                     return Err(Self::coroutine_reuse());
@@ -186,7 +176,7 @@ impl Vm {
                     Err(self.raise_object(exit))
                 }
                 ResumeResult::Yielded(_) => {
-                    let child = self.native_delegate(delegate).unwrap_or(delegate);
+                    let child = self.heap.native_delegate(delegate).unwrap_or(delegate);
                     Err(Raised::new(
                         ErrorKind::RuntimeError,
                         format!("{} ignored GeneratorExit", self.type_name(child)),
@@ -275,7 +265,7 @@ impl Vm {
                 .as_ptr()
                 .wrapping_add(index.saturating_add(1));
             frame.next = after;
-            let Some(child) = self.native_delegate(delegate) else {
+            let Some(child) = self.heap.native_delegate(delegate) else {
                 return self.forward_iterator(delegate, exc, args, send, after);
             };
             // The constructor may itself resume or close the child. Check

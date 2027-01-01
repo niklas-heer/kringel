@@ -46,6 +46,7 @@ mod tuple;
 
 use std::alloc::{self, Layout, handle_alloc_error};
 use std::cell::Cell;
+use std::collections::HashSet;
 use std::mem::{self, offset_of};
 use std::ptr;
 use std::sync::Arc;
@@ -1471,8 +1472,45 @@ impl Heap {
         self.finalizers.len()
     }
 
-    pub fn take_finalizer(&mut self) -> Option<Value> {
-        self.finalizers.pop()
+    pub fn native_delegate(&self, value: Value) -> Option<Value> {
+        if self.get::<Generator>(value).is_some() {
+            Some(value)
+        } else {
+            self.get::<CoroutineWrapper>(value)
+                .map(|wrapper| wrapper.owner)
+        }
+    }
+
+    /// The queue pops from the end. Let each outermost owner close its
+    /// entire chain first, so that its handlers see errors from the child.
+    /// Keep the children queued too. A close can fail before reaching them.
+    /// No traversal is needed, even for cycles or shared delegates.
+    pub fn order_finalizers(&mut self) {
+        if self.finalizers.len() < 2 {
+            return;
+        }
+        let children: HashSet<_> = self
+            .finalizers
+            .iter()
+            .filter_map(|&owner| {
+                let g = self.get::<Generator>(owner)?;
+                self.native_delegate(g.delegate).map(Value::raw_addr)
+            })
+            .collect();
+        if !children.is_empty() {
+            self.finalizers
+                .sort_by_key(|owner| !children.contains(&owner.raw_addr()));
+        }
+    }
+
+    /// Only take owners present at the start of this round. A collection
+    /// inside a close appends new owners that still need to be ordered.
+    pub fn take_finalizer(&mut self, index: usize) -> Option<Value> {
+        (index < self.finalizers.len()).then(|| self.finalizers.swap_remove(index))
+    }
+
+    pub fn retry_finalizer(&mut self, owner: Value) {
+        self.finalizers.push(owner);
     }
 
     pub fn abandon_generators(&mut self) {

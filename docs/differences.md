@@ -58,7 +58,9 @@ The random programs do not compare source lines and marks in tracebacks, suggest
 
 CPython often closes a suspended generator as soon as the last reference disappears. Kringel can wait until garbage collection or `Engine::close`. Call `g.close()` if the timing matters, for example to leave a `with` block before the next statement.
 
-At shutdown, Kringel closes suspended generators even if a global still holds them. If cleanup keeps creating more suspended generators, Kringel stops after 16 rounds and reports an error. A host stop request skips cleanup so that Python code in a `finally` block cannot prevent a stop.
+At shutdown, Kringel closes suspended generators even if a global still holds them. It closes the outer generator first so that a `yield from` can catch errors from the child. If the running program has reached its recursion limit, Kringel defers queued cleanup until a frame is available. If cleanup keeps creating more suspended generators, Kringel stops after 16 rounds and reports an error.
+
+A host stop request skips cleanup so that a Python `finally` block cannot prevent a stop. If a Python exception is already pending, the host receives its type, traceback and exception chain. Kringel reads stored text directly and uses `<exception formatting stopped>` when it cannot produce a message without calling Python.
 
 ## Error messages
 
