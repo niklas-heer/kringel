@@ -62,6 +62,47 @@ def first(items, count=4):
     return [next(iterator, None) for i in range(count)]
 class X:
     def __init__(self, n=0): self.n = n
+class S(str):
+    def __hash__(self):
+        junk()
+        return str.__hash__(self)
+    def __eq__(self, other):
+        junk()
+        return str.__eq__(self, other)
+class Named:
+    def __set_name__(self, owner, name):
+        junk()
+        self.owner_name = (owner.__name__, name)
+class Meta(type):
+    @classmethod
+    def __prepare__(mcls, name, bases, **kw):
+        junk()
+        return {"prepared": BIG + 7}
+class MetaBase(metaclass=Meta):
+    def __init_subclass__(cls, **kw):
+        junk()
+        cls.sub_kw = list(kw.items())
+def make_sub(v):
+    class Sub(MetaBase, tag=v):
+        item = Named()
+    return (Sub.prepared, Sub.item.owner_name, Sub.sub_kw)
+class MutKey:
+    def __init__(self, k, target, add_key):
+        self.k, self.target, self.add_key = k, target, add_key
+    def __hash__(self):
+        junk()
+        if isinstance(self.target, dict):
+            self.target[self.add_key] = self.k
+        else:
+            self.target.add(self.add_key)
+        return self.k
+    def __eq__(self, other):
+        junk()
+        if isinstance(self.target, dict):
+            self.target.pop("drop", None)
+        else:
+            self.target.discard("drop")
+        return isinstance(other, MutKey) and self.k == other.k
 '''
 
 # N is a new large number.
@@ -192,9 +233,14 @@ p(A(N), A(N, N, E))
 p(A(*[N, N]), F(N, E))
 p(A.extra(N), A.extra(N, N))
 p(A.missing, getattr(A, "other", N), hasattr(A, "other"))
+p(getattr(A, S("missing"), N), hasattr(A, S("other")), getattr(A, S("n"), N))
 A.stored = N; p(A.stored)
 setattr(A, "stored", N + 1); p(getattr(A, "stored"))
 del A.stored
+setattr(A, S("stored"), N); p(getattr(A, S("stored"))); delattr(A, S("stored"))
+p(make_sub(N))
+MD = {"drop": 0}; MK = MutKey(1, MD, N); MD[MK] = N; p(MD.get(MutKey(1, MD, N + 1)), len(MD), "drop" in MD)
+MS = {"drop"}; SK = MutKey(1, MS, N); MS.add(SK); p(MutKey(1, MS, N + 1) in MS, len(MS), "drop" in MS)
 p(K[N], K[N, N])
 p(K(N), K(N + 1).n)
 p(range(N, N + 9)[E], range(A, N + 9))
