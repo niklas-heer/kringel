@@ -345,6 +345,21 @@ impl Interpreter {
         end
     }
 
+    /// Where a frame can start that the running instruction pushes without arguments of its
+    /// own, such as the one of a property.
+    ///
+    /// Outer frames can end later, but what they have there is no longer needed: an ordinary
+    /// call puts its frame over the same registers. In contrast to [`Self::stack_end`], this
+    /// takes the same time at every depth.
+    fn end_of_running_frame(&self) -> usize {
+        let end = self.frames.last().map_or(0, Frame::end);
+        debug_assert!(
+            self.reserved_end <= end,
+            "native code called the running frame"
+        );
+        end
+    }
+
     /// Makes room for at least `size` registers. This moves the stack.
     #[cold]
     #[inline(never)]

@@ -226,7 +226,7 @@ class WithFallback:
     @property
     def p(self):
         if self.fail:
-            return self.no_such_attr
+            return object().nope
         return "ok"
     def __getattr__(self, name):
         return ("fallback", name)
@@ -240,12 +240,29 @@ class LateFallback:
     @property
     def p(self):
         if self.fail:
-            return self.no_such_attr
+            return object().nope
         return "ok"
 c, d = LateFallback(False), LateFallback(True)
 print(read_p(c), read_p(c))
 LateFallback.__getattr__ = lambda self, name: ("added_fallback", name)
 print(read_p(c), read_p(d), read_p(d))
+# ---
+# Recursion through properties, with plain and other getters, far from the limit and at it.
+class Chain:
+    def __init__(self, next): self.next = next
+    @property
+    def depth(self): return 0 if self.next is None else 1 + self.next.depth
+    def other(self, start=0): return start if self.next is None else 1 + self.next.other_depth
+    other_depth = property(other)
+chain = None
+for i in range(900): chain = Chain(chain)
+print(chain.depth, chain.other_depth, [chain.next.depth, chain.depth, chain.other_depth])
+# ---
+# raises: RecursionError
+class Endless:
+    @property
+    def again(self): return self.again
+Endless().again
 # ---
 # Subclass of `property`, custom `__getattribute__`/`__setattr__`, and native getter.
 class MyProp(property):

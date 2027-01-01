@@ -811,7 +811,7 @@ impl Vm {
         result: u16,
     ) -> Result<Value, Raised> {
         let count = 1 + usize::from(value.is_some());
-        let base = self.interpreter.stack_end();
+        let base = self.interpreter.end_of_running_frame();
         self.interpreter.make_room(base + count);
         self.interpreter.set_register(base, object);
         if let Some(value) = value {

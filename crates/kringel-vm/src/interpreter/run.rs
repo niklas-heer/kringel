@@ -419,7 +419,7 @@ impl State {
             if vm.interpreter.frames.len() >= vm.recursion_limit() {
                 return self.tail(vm, fail_recursion);
             }
-            let base = vm.interpreter.stack_end();
+            let base = vm.interpreter.end_of_running_frame();
             let end = base + usize::from(code_ref.registers);
             if end > vm.interpreter.stack.len() {
                 vm.interpreter.grow_stack(end);

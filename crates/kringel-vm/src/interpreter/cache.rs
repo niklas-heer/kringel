@@ -137,9 +137,9 @@ impl Site {
 struct Entry {
     kind: CacheKind,
     slot: usize,
-    /// Only for [`CacheKind::ClassValue`].
+    /// For [`Site::class`].
     class: TypeId,
-    /// Only for [`CacheKind::Method`].
+    /// For [`Site::value`].
     function: Value,
     /// Only for the kinds that add an attribute.
     target_shape: Option<ShapeId>,

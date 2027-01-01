@@ -29,6 +29,8 @@ const PROGRAMS: &[&str] = &[
     "class A:\n    while True: pass",
     "class A:\n    def __eq__(self, other):\n        while True: pass\n[A()] == [A()]",
     "class A:\n    def __getattr__(self, name):\n        while True: pass\nA().x",
+    "class A:\n    @property\n    def x(self):\n        while True: pass\nA().x",
+    "class A:\n    x = property(None, lambda self, value: [0 for i in range(10**30)])\nA().x = 1",
     // Finding the name of the called object for a message must not replace the request.
     "class A:\n    def __str__(self): return self.missing\nclass B:\n    def __iter__(self):\n        while True: pass\nA()(*B())",
     "class S(str):\n    def __eq__(self, other):\n        while True: pass\n    def __hash__(self): return 1\ndef f(a): pass\nf(**{S('a'): 1})",

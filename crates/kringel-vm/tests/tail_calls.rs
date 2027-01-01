@@ -231,7 +231,7 @@ const FN_PROP_GET_ERR: i32 = 29;
 const FN_PROP_SET_ERR: i32 = 30;
 const FN_PROP_GET_REC: i32 = 31;
 const FN_PROP_SET_REC: i32 = 32;
-const FN_CLASS_S4: i32 = 33;
+const FN_CLASS_WITH_PROPERTY: i32 = 33;
 
 // Registers reserved for the loop harness in `<module>`.
 const R_I: u16 = 0;
@@ -671,9 +671,9 @@ fn helper_functions() -> Vec<Function> {
         ],
     ));
 
-    // 33: Class body for S4 cache tests: cls_val, sm, cm, m, prop, prop_cl, prop_err, prop_rec.
+    // 33: Class body for the tests of cached attributes: cls_val, sm, cm, m, prop, prop_cl, prop_err, prop_rec.
     let f_class_s4 = function(
-        "S4",
+        "Cached",
         1,
         &["ns"],
         7,
@@ -2407,19 +2407,19 @@ fn hundred_thousand_iterations_on_small_stack() {
     handle.join().unwrap();
 }
 
-/// Exercises S4 exit paths: `TypeClassValue`, `@property` direct frame push (plain and closure
+/// Exercises the exit paths of cached attributes: `TypeClassValue`, `@property` direct frame push (plain and closure
 /// getters and setters, with and without `collect_always`), class/instance `LoadMethod` caches,
 /// and direct non-plain `Function` / `BoundMethod` calls in `op_call_other`.
 #[test]
 fn exit_paths_s4_class_property_and_calls() {
     const N: i32 = if cfg!(miri) { 2 } else { 150 };
 
-    let mut setup = make_class(R1, FN_CLASS_S4, R8);
+    let mut setup = make_class(R1, FN_CLASS_WITH_PROPERTY, R8);
     setup.extend(make_class(R2, FN_CLASS_PLAIN, R8));
     setup.extend([
-        // S4.cls_attr = Plain (constructor via TypeClassValue)
+        // Cached.cls_attr = Plain (constructor via TypeClassValue)
         abc(Op::SetAttr, R1, R2, S_CLS_ATTR),
-        // R3 = S4()
+        // R3 = Cached()
         abc(Op::Move, R8, R1, 0),
         abc(Op::Call, R3, R8, 0),
         // R3.fn_attr = plain (own inline callable via LoadMethod)
@@ -2441,7 +2441,7 @@ fn exit_paths_s4_class_property_and_calls() {
         wide(Op::LoadInt, R12, 7),
     ]);
     let body = vec![
-        // TypeClassValue (`S4.cls_val`) and ClassValue (`s4.cls_val`)
+        // TypeClassValue (`Cached.cls_val`) and ClassValue (`Cached().cls_val`)
         abc(Op::GetAttr, R0, R1, S_CLS_VAL),
         abc(Op::GetAttr, R0, R3, S_CLS_VAL),
         // Plain @property getter & setter (`FrameKind::Call` and `FrameKind::Discard`)
@@ -2482,14 +2482,14 @@ fn exit_paths_s4_class_property_and_calls() {
         abc(Op::Call, R0, R10, 1),
     ];
     assert_constant_stack(
-        "S4 class/property/call fast paths",
+        "class, property and call caches",
         setup.clone(),
         body.clone(),
         N,
         false,
     );
     assert_constant_stack(
-        "S4 class/property/call fast paths (collect_always)",
+        "class, property and call caches (collect_always)",
         setup,
         body,
         if cfg!(miri) { 2 } else { 20 },
@@ -2515,7 +2515,7 @@ fn property_direct_frame_tracebacks_recursion_and_stop() {
     }
 
     // 1. Getter error traceback includes `<module>` and `prop_get_err` at line 42.
-    let mut getter_err = make_class(R1, FN_CLASS_S4, R4);
+    let mut getter_err = make_class(R1, FN_CLASS_WITH_PROPERTY, R4);
     getter_err.extend([
         abc(Op::Call, R2, R1, 0),
         abc(Op::GetAttr, R0, R2, S_PROP_ERR),
@@ -2537,7 +2537,7 @@ fn property_direct_frame_tracebacks_recursion_and_stop() {
     }
 
     // 2. Setter error traceback includes `<module>` and `prop_set_err` at line 43.
-    let mut setter_err = make_class(R1, FN_CLASS_S4, R4);
+    let mut setter_err = make_class(R1, FN_CLASS_WITH_PROPERTY, R4);
     setter_err.extend([
         abc(Op::Call, R2, R1, 0),
         wide(Op::LoadInt, R3, 1),
@@ -2560,7 +2560,7 @@ fn property_direct_frame_tracebacks_recursion_and_stop() {
 
     // 3. Recursive property getter and setter hit RecursionError cleanly.
     let mut rec_engine = Engine::builder().recursion_limit(20).build();
-    let mut rec_get = make_class(R1, FN_CLASS_S4, R4);
+    let mut rec_get = make_class(R1, FN_CLASS_WITH_PROPERTY, R4);
     rec_get.extend([
         abc(Op::Call, R2, R1, 0),
         abc(Op::GetAttr, R0, R2, S_PROP_REC),
@@ -2570,7 +2570,7 @@ fn property_direct_frame_tracebacks_recursion_and_stop() {
         Err(RunError::Python(err)) => assert_eq!(err.kind, ErrorKind::RecursionError),
         other => panic!("expected RecursionError from recursive getter, got {other:?}"),
     }
-    let mut rec_set = make_class(R1, FN_CLASS_S4, R4);
+    let mut rec_set = make_class(R1, FN_CLASS_WITH_PROPERTY, R4);
     rec_set.extend([
         abc(Op::Call, R2, R1, 0),
         wide(Op::LoadInt, R3, 1),
@@ -2582,13 +2582,13 @@ fn property_direct_frame_tracebacks_recursion_and_stop() {
         other => panic!("expected RecursionError from recursive setter, got {other:?}"),
     }
 
-    // 4. Stop request triggered right before entering a cached `@property` getter stops cleanly.
+    // 4. A stop request between two reads of a cached property. stopping.rs stops a getter.
     let slot = Arc::new(Mutex::new(None));
     let mut stop_engine = Engine::builder()
         .output(StopOnWrite(Arc::clone(&slot)))
         .build();
     *slot.lock().unwrap() = Some(stop_engine.stop_handle());
-    let mut stop_code = make_class(R1, FN_CLASS_S4, R4);
+    let mut stop_code = make_class(R1, FN_CLASS_WITH_PROPERTY, R4);
     stop_code.extend([
         abc(Op::Call, R2, R1, 0),
         // Warm cache on first property read, then print (triggers stop), then second read.
