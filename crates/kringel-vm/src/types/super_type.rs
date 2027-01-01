@@ -70,10 +70,14 @@ fn new_super(vm: &mut Vm, args: Args) -> Result<Value, Raised> {
                     "super() argument 1 must be a type, not {given}"
                 )));
             };
-            let object = args.rest(vm, 1).filter(|&object| object != Value::NONE);
-            (id, object.unwrap_or(Value::UNSET))
+            (id, args.rest(vm, 1).unwrap_or(Value::UNSET))
         }
         None => surrounding_class(vm)?,
+    };
+    let object = if object == Value::NONE {
+        Value::UNSET
+    } else {
+        object
     };
     vm.new_super(id, object)
 }
@@ -176,8 +180,7 @@ impl Vm {
         if object == Value::UNSET || name == Special::Class.symbol() {
             return Ok(None);
         }
-        let owner_type = self.type_object(owner);
-        if !owner_type.filled || !self.type_object(owner_type.layout).filled {
+        if !self.type_object(owner).filled {
             self.ensure_mro_filled(owner)?;
         }
         let order = self.type_object(owner).mro.iter();

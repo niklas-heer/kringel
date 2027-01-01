@@ -614,3 +614,61 @@ key_dict = {
 comp_d = {Key(i % 5): i for i in range(12)}
 comp_s = {Key(i % 5) for i in range(12)}
 print(len(big_dict), big_dict["a"], len(big_set), len(key_dict), len(comp_d), len(comp_s))
+# ---
+# Zero-arg super() with None as first argument produces an unbound super object, as in CPython.
+class Base:
+    def label(self):
+        return "Base"
+
+
+class Sub(Base):
+    def plain(self):
+        return super()
+
+    def in_cell(self):
+        def inner():
+            return self
+        return super()
+
+    def reassigned(self):
+        self = None
+        return super()
+
+    def cell_reassigned(self):
+        def inner():
+            return self
+        self = None
+        return super()
+
+
+for s in [Sub.plain(None), Sub.in_cell(None), Sub().reassigned(), Sub().cell_reassigned()]:
+    print(repr(s), s.__thisclass__, s.__self__, s.__self_class__)
+
+
+class User(Sub):
+    up = Sub.plain(None)
+
+
+print(User().up.label())
+# ---
+# Zero-arg super() with None as first argument still checks the __class__ cell.
+# raises: RuntimeError
+class Bad:
+    def g(self):
+        nonlocal __class__
+        __class__ = 5
+        return super()
+
+
+Bad.g(None)
+# ---
+# Zero-arg super() with None as first argument still checks for an empty __class__ cell.
+# raises: RuntimeError
+class Empty:
+    def g(self):
+        nonlocal __class__
+        del __class__
+        return super()
+
+
+Empty.g(None)
