@@ -213,8 +213,15 @@ pub fn extend_display(vm: &mut Vm, list: Value, iterable: Value) -> Result<(), R
 fn fill(vm: &mut Vm, list: Value, iterable: Value) -> Result<Value, Raised> {
     let mut iterable = iterable;
     if iterable == list && vm.heap.get_exact::<List>(list).is_none() {
-        // Without a copy, a subclass that extends itself would never end.
-        iterable = vm.list_from(iterable)?;
+        // Without a copy, a subclass that extends itself would never end. Like `CPython`, this
+        // asks only the iterator for its length.
+        let iterator = vm.iter(iterable).map_err(|raised| {
+            if raised.is(ErrorKind::TypeError) {
+                return Raised::type_error("argument must be iterable");
+            }
+            raised
+        })?;
+        iterable = vm.with_roots(&[iterator], |vm| vm.list_from(iterator))?;
     }
     if let Some(count) = exact_items(vm, iterable).map(<[Value]>::len) {
         if count > 0 {

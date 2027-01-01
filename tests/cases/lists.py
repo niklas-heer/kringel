@@ -1286,3 +1286,40 @@ def add_to(x):
     x += A()
     return x
 print(add_to([]), add_to([3]))
+# ---
+# A subclass that extends itself is asked for an iterator, and not for its length.
+class L(list):
+    __len__ = lambda self: 1 // 0
+
+
+x = L("ab")
+x.extend(x)
+x += x
+print(list.__len__(x), list(iter(x)))
+
+
+class Loud(list):
+    def __iter__(self):
+        print("iter")
+        return iter("xyz")
+
+
+y = Loud([1])
+y.extend(y)
+y += y
+print(list.__len__(y), y)
+
+
+class Silent(list):
+    __iter__ = None
+
+
+print(Silent([1, 2]))
+# ---
+# raises: TypeError
+class Silent(list):
+    __iter__ = None
+
+
+z = Silent([1, 2])
+z.extend(z)
