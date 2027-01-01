@@ -11,6 +11,8 @@ run = [
   "cargo fmt --all --check",
   "cargo clippy --locked --workspace --all-targets -- -D warnings",
   "cargo test --locked --workspace",
+  "cargo test --locked --release -p kringel-vm --test engine --test tail_calls",
+  "cargo test --locked --release -p kringel-cli --test cases",
   "python3.12 -m unittest discover -s evidence",
   "python3.12 -m unittest discover -s scripts",
 ]

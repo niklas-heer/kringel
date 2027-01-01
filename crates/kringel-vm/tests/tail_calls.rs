@@ -1,0 +1,1853 @@
+//! Verifies that every bytecode operation and every handler exit path runs in constant Rust
+//! stack space, so a missing sibling tail call fails loudly in release builds.
+
+#![allow(
+    clippy::arithmetic_side_effects,
+    clippy::as_conversions,
+    clippy::cast_possible_truncation,
+    clippy::cast_possible_wrap,
+    clippy::cast_sign_loss,
+    clippy::panic,
+    clippy::similar_names,
+    clippy::too_many_lines,
+    clippy::unwrap_used,
+    reason = "integration test assembling synthetic bytecode tables with small constants"
+)]
+
+#[allow(
+    dead_code,
+    reason = "only a subset of shared test helpers is used here"
+)]
+mod programs;
+
+use std::hint::black_box;
+use std::io::{self, Write};
+use std::ptr;
+use std::sync::{Arc, Mutex};
+use std::thread;
+
+use kringel_bytecode::{Constant, Function, Instruction, Op, Program, VerifiedProgram};
+use kringel_vm::{Engine, ErrorKind, RunError};
+use programs::{abc, function, module, wide};
+
+const NONE: i32 = 0;
+const FALSE: i32 = 1;
+const TRUE: i32 = 2;
+
+/// Records the stack pointer inside `Write::write` on every `print(...)` call.
+///
+/// Both `print(1)` before a loop and `print(2)` after it run at the same Python call depth.
+/// If any handler executed between them failed to emit a sibling tail call, its stack frame
+/// stays on the Rust stack until `Vm::execute` returns, shifting the second stack pointer.
+#[derive(Clone, Default)]
+struct StackProbe(Arc<Mutex<Vec<usize>>>);
+
+impl StackProbe {
+    fn take(&self) -> Vec<usize> {
+        std::mem::take(&mut *self.0.lock().unwrap())
+    }
+}
+
+impl Write for StackProbe {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        let marker = 0_usize;
+        let sp = black_box(ptr::from_ref(&marker)).addr();
+        self.0.lock().unwrap().push(sp);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+// Shared table indexes used by every generated program in this test.
+const G_PRINT: i32 = 0;
+const G_VAR: i32 = 1;
+const G_LEN: i32 = 2;
+const G_STR: i32 = 3;
+const G_RANGE: i32 = 4;
+const G_OBJECT: i32 = 5;
+const G_PROPERTY: i32 = 6;
+const G_INT: i32 = 7;
+const G_SORTED: i32 = 8;
+
+const GLOBALS: &[&str] = &[
+    "print", "g", "len", "str", "range", "object", "property", "int", "sorted",
+];
+
+// `Program::names` indexes.
+const N_X: u32 = 0;
+const N_Y: u32 = 1;
+const N_M: u32 = 2;
+const N_INIT: u32 = 3;
+const N_MATMUL: u32 = 4;
+const N_IMATMUL: u32 = 5;
+const N_NEXT: u32 = 6;
+const N_ITER: u32 = 7;
+const N_GETITEM: u32 = 8;
+const N_SETITEM: u32 = 9;
+const N_GETATTR: u32 = 10;
+const N_SETATTR: u32 = 11;
+const N_CALL: u32 = 12;
+const N_NEW: u32 = 13;
+const N_CLS_VAL: u32 = 14;
+const N_PROP: u32 = 15;
+const N_APPEND: u32 = 16;
+const N_GET: u32 = 17;
+const N_UPPER: u32 = 18;
+const N_A: u32 = 19;
+const N_B: u32 = 20;
+const N_C: u32 = 21;
+const N_D: u32 = 22;
+const N_E: u32 = 23;
+const N_FN_ATTR: u32 = 24;
+const N_CLS_ATTR: u32 = 25;
+
+const NAMES: &[&str] = &[
+    "x",
+    "y",
+    "m",
+    "__init__",
+    "__matmul__",
+    "__imatmul__",
+    "__next__",
+    "__iter__",
+    "__getitem__",
+    "__setitem__",
+    "__getattr__",
+    "__setattr__",
+    "__call__",
+    "__new__",
+    "cls_val",
+    "prop",
+    "append",
+    "get",
+    "upper",
+    "a",
+    "b",
+    "c",
+    "d",
+    "e",
+    "fn_attr",
+    "cls_attr",
+];
+
+// `Function::sites` in the module maps site `i` directly to `NAMES[i]`.
+const S_X: u16 = N_X as u16;
+const S_Y: u16 = N_Y as u16;
+const S_M: u16 = N_M as u16;
+const S_CLS_VAL: u16 = N_CLS_VAL as u16;
+const S_PROP: u16 = N_PROP as u16;
+const S_APPEND: u16 = N_APPEND as u16;
+const S_GET: u16 = N_GET as u16;
+const S_UPPER: u16 = N_UPPER as u16;
+const S_A: u16 = N_A as u16;
+const S_B: u16 = N_B as u16;
+const S_C: u16 = N_C as u16;
+const S_D: u16 = N_D as u16;
+const S_E: u16 = N_E as u16;
+const S_FN_ATTR: u16 = N_FN_ATTR as u16;
+const S_CLS_ATTR: u16 = N_CLS_ATTR as u16;
+
+// `Program::constants` indexes.
+const C_HI: i32 = 0;
+const C_LO: i32 = 1;
+const C_F1: i32 = 2;
+const C_F2: i32 = 3;
+const C_BIG: i32 = 4;
+const C_EMPTY_TUPLE: i32 = 5;
+const C_CLASS_NAME: i32 = 6;
+const C_KW_B: i32 = 7;
+const C_KW_TUPLE_B: i32 = 8;
+const C_KW_REVERSE: i32 = 9;
+const C_KW_TUPLE_REVERSE: i32 = 10;
+const C_FMT_SPEC: i32 = 11;
+const C_KEY_B: i32 = 12;
+const C_TUPLE_ONE: i32 = 13;
+
+// `Program::functions` indexes (0 is `<module>`).
+const FN_PLAIN: i32 = 1;
+const FN_KW: i32 = 2;
+const FN_LARGE: i32 = 3;
+const FN_INIT: i32 = 4;
+const FN_INIT_DEFAULT: i32 = 5;
+const FN_METHOD: i32 = 6;
+const FN_RET_ONE: i32 = 7;
+const FN_RET_SELF: i32 = 8;
+const FN_GETITEM: i32 = 9;
+const FN_SETITEM: i32 = 10;
+const FN_GETATTR: i32 = 11;
+const FN_SETATTR: i32 = 12;
+const FN_NEW: i32 = 13;
+const FN_PROP_GET: i32 = 14;
+const FN_PROP_SET: i32 = 15;
+const FN_CLASS_RICH: i32 = 16;
+const FN_CLASS_PLAIN: i32 = 17;
+const FN_CLASS_DYNAMIC: i32 = 18;
+const FN_CLASS_CUSTOM_NEW: i32 = 19;
+const FN_CLASS_NONPLAIN_INIT: i32 = 20;
+const FN_CLOSURE: i32 = 21;
+const FN_CLASS_NS_LOOP: i32 = 22;
+const FN_RECURSE: i32 = 23;
+const FN_CLASS_EMPTY: i32 = 24;
+
+// Registers reserved for the loop harness in `<module>`.
+const R_I: u16 = 0;
+const R_LIMIT: u16 = 1;
+const R_ONE: u16 = 2;
+const R_COND: u16 = 3;
+const R_PRINT: u16 = 4;
+const R_PRINT_ARG: u16 = 5;
+// Case registers start at 6 (up to 31).
+const R0: u16 = 6;
+const R1: u16 = 7;
+const R2: u16 = 8;
+const R3: u16 = 9;
+const R4: u16 = 10;
+const R5: u16 = 11;
+const R6: u16 = 12;
+const R7: u16 = 13;
+const R8: u16 = 14;
+const R9: u16 = 15;
+const R10: u16 = 16;
+const R11: u16 = 17;
+const R12: u16 = 18;
+const R13: u16 = 19;
+const R14: u16 = 20;
+const R15: u16 = 21;
+const MODULE_REGS: u16 = 32;
+
+fn constants() -> Vec<Constant> {
+    vec![
+        Constant::Str("hi".to_owned()),
+        Constant::Str("lo".to_owned()),
+        Constant::Float(1.5_f64.to_bits()),
+        Constant::Float(2.5_f64.to_bits()),
+        Constant::Int("10000000000000000".to_owned()),
+        Constant::Tuple(vec![]),
+        Constant::Str("C".to_owned()),
+        Constant::Str("b".to_owned()),
+        Constant::Tuple(vec![C_KW_B as u32]),
+        Constant::Str("reverse".to_owned()),
+        Constant::Tuple(vec![C_KW_REVERSE as u32]),
+        Constant::Str("d".to_owned()),
+        Constant::Str("b".to_owned()),
+        Constant::Tuple(vec![C_HI as u32]),
+    ]
+}
+
+fn with_sites(mut f: Function) -> Function {
+    f.sites = (0..NAMES.len() as u32).collect();
+    f
+}
+
+fn helper_functions() -> Vec<Function> {
+    // 1: def plain(a): return a
+    let f_plain = function("plain", 1, &["a"], 1, vec![abc(Op::Return, 0, 0, 0)]);
+
+    // 2: def kw(a, b): return a + b
+    let f_kw = function(
+        "kw",
+        2,
+        &["a", "b"],
+        3,
+        vec![abc(Op::Add, 2, 0, 1), abc(Op::Return, 2, 0, 0)],
+    );
+
+    // 3: def large(a): (300 registers, forces `grow_stack`) return a
+    let f_large = function("large", 1, &["a"], 300, vec![abc(Op::Return, 0, 0, 0)]);
+
+    // 4: def __init__(self, v): self.x = v; return None
+    let f_init = with_sites(function(
+        "__init__",
+        2,
+        &["self", "v"],
+        3,
+        vec![
+            abc(Op::SetAttr, 0, 1, S_X),
+            wide(Op::LoadSpecial, 2, NONE),
+            abc(Op::Return, 2, 0, 0),
+        ],
+    ));
+
+    // 5: def __init__(self, v=1): return None (defaults set at class definition)
+    let f_init_default = function(
+        "__init__",
+        2,
+        &["self", "v"],
+        3,
+        vec![wide(Op::LoadSpecial, 2, NONE), abc(Op::Return, 2, 0, 0)],
+    );
+
+    // 6: def m(self, v): return v
+    let f_method = function("m", 2, &["self", "v"], 2, vec![abc(Op::Return, 1, 0, 0)]);
+
+    // 7: def ret_one(self, other): return 1
+    let f_ret_one = function(
+        "ret_one",
+        2,
+        &["self", "other"],
+        3,
+        vec![wide(Op::LoadInt, 2, 1), abc(Op::Return, 2, 0, 0)],
+    );
+
+    // 8: def ret_self(self): return self
+    let f_ret_self = function("ret_self", 1, &["self"], 1, vec![abc(Op::Return, 0, 0, 0)]);
+
+    // 9: def __getitem__(self, k): return k
+    let f_getitem = function(
+        "__getitem__",
+        2,
+        &["self", "k"],
+        2,
+        vec![abc(Op::Return, 1, 0, 0)],
+    );
+
+    // 10: def __setitem__(self, k, v): return None
+    let f_setitem = function(
+        "__setitem__",
+        3,
+        &["self", "k", "v"],
+        4,
+        vec![wide(Op::LoadSpecial, 3, NONE), abc(Op::Return, 3, 0, 0)],
+    );
+
+    // 11: def __getattr__(self, name): return 42
+    let f_getattr = function(
+        "__getattr__",
+        2,
+        &["self", "name"],
+        3,
+        vec![wide(Op::LoadInt, 2, 42), abc(Op::Return, 2, 0, 0)],
+    );
+
+    // 12: def __setattr__(self, name, value): return None
+    let f_setattr = function(
+        "__setattr__",
+        3,
+        &["self", "name", "value"],
+        4,
+        vec![wide(Op::LoadSpecial, 3, NONE), abc(Op::Return, 3, 0, 0)],
+    );
+
+    // 13: def __new__(cls): return object.__new__(cls)
+    let f_new = with_sites(function(
+        "__new__",
+        1,
+        &["cls"],
+        4,
+        vec![
+            wide(Op::LoadGlobal, 1, G_OBJECT),
+            abc(Op::GetAttr, 1, 1, N_NEW as u16),
+            abc(Op::Move, 2, 0, 0),
+            abc(Op::Call, 1, 1, 1),
+            abc(Op::Return, 1, 0, 0),
+        ],
+    ));
+
+    // 14: def prop_get(self): return 7
+    let f_prop_get = function(
+        "prop_get",
+        1,
+        &["self"],
+        2,
+        vec![wide(Op::LoadInt, 1, 7), abc(Op::Return, 1, 0, 0)],
+    );
+
+    // 15: def prop_set(self, v): return None
+    let f_prop_set = function(
+        "prop_set",
+        2,
+        &["self", "v"],
+        3,
+        vec![wide(Op::LoadSpecial, 2, NONE), abc(Op::Return, 2, 0, 0)],
+    );
+
+    // 16: Rich class body defining __init__, m, __matmul__, __imatmul__, __next__, __iter__,
+    //     __getitem__, __setitem__, __call__, cls_val, prop.
+    let f_class_rich = function(
+        "Rich",
+        1,
+        &["ns"],
+        6,
+        vec![
+            wide(Op::MakeFunction, 1, FN_INIT),
+            wide(Op::StoreNamespace, 1, N_INIT as i32),
+            wide(Op::MakeFunction, 1, FN_METHOD),
+            wide(Op::StoreNamespace, 1, N_M as i32),
+            wide(Op::MakeFunction, 1, FN_RET_ONE),
+            wide(Op::StoreNamespace, 1, N_MATMUL as i32),
+            wide(Op::StoreNamespace, 1, N_IMATMUL as i32),
+            wide(Op::MakeFunction, 1, FN_PROP_GET),
+            wide(Op::StoreNamespace, 1, N_NEXT as i32),
+            wide(Op::MakeFunction, 1, FN_RET_SELF),
+            wide(Op::StoreNamespace, 1, N_ITER as i32),
+            wide(Op::MakeFunction, 1, FN_GETITEM),
+            wide(Op::StoreNamespace, 1, N_GETITEM as i32),
+            wide(Op::MakeFunction, 1, FN_SETITEM),
+            wide(Op::StoreNamespace, 1, N_SETITEM as i32),
+            wide(Op::MakeFunction, 1, FN_METHOD),
+            wide(Op::StoreNamespace, 1, N_CALL as i32),
+            wide(Op::LoadInt, 1, 99),
+            wide(Op::StoreNamespace, 1, N_CLS_VAL as i32),
+            // prop = property(prop_get, prop_set)
+            wide(Op::LoadGlobal, 1, G_PROPERTY),
+            wide(Op::MakeFunction, 2, FN_PROP_GET),
+            wide(Op::MakeFunction, 3, FN_PROP_SET),
+            abc(Op::Call, 1, 1, 2),
+            wide(Op::StoreNamespace, 1, N_PROP as i32),
+            wide(Op::LoadSpecial, 1, NONE),
+            abc(Op::Return, 1, 0, 0),
+        ],
+    );
+
+    // 17: Plain class body with default object.__init__ and no methods.
+    let f_class_plain = function(
+        "Plain",
+        1,
+        &["ns"],
+        2,
+        vec![wide(Op::LoadSpecial, 1, NONE), abc(Op::Return, 1, 0, 0)],
+    );
+
+    // 18: Dynamic class with __getattr__ and __setattr__.
+    let f_class_dynamic = function(
+        "Dynamic",
+        1,
+        &["ns"],
+        2,
+        vec![
+            wide(Op::MakeFunction, 1, FN_GETATTR),
+            wide(Op::StoreNamespace, 1, N_GETATTR as i32),
+            wide(Op::MakeFunction, 1, FN_SETATTR),
+            wide(Op::StoreNamespace, 1, N_SETATTR as i32),
+            wide(Op::LoadSpecial, 1, NONE),
+            abc(Op::Return, 1, 0, 0),
+        ],
+    );
+
+    // 19: Class with custom __new__.
+    let f_class_custom_new = function(
+        "CustomNew",
+        1,
+        &["ns"],
+        2,
+        vec![
+            wide(Op::MakeFunction, 1, FN_NEW),
+            wide(Op::StoreNamespace, 1, N_NEW as i32),
+            wide(Op::LoadSpecial, 1, NONE),
+            abc(Op::Return, 1, 0, 0),
+        ],
+    );
+
+    // 20: Class with non-plain __init__(self, v=1).
+    let f_class_nonplain_init = function(
+        "NonPlainInit",
+        1,
+        &["ns"],
+        4,
+        vec![
+            wide(Op::MakeFunction, 1, FN_INIT_DEFAULT),
+            wide(Op::LoadInt, 2, 1),
+            abc(Op::BuildTuple, 2, 2, 1),
+            abc(Op::SetDefaults, 1, 2, 0),
+            wide(Op::StoreNamespace, 1, N_INIT as i32),
+            wide(Op::LoadSpecial, 1, NONE),
+            abc(Op::Return, 1, 0, 0),
+        ],
+    );
+
+    // 21: Closure function with 1 free variable in r[0].
+    let mut f_closure = function(
+        "closure",
+        0,
+        &[],
+        2,
+        vec![abc(Op::LoadCell, 1, 0, 0), abc(Op::Return, 1, 0, 0)],
+    );
+    f_closure.first_free = 0;
+    f_closure.free = vec!["c".to_owned()];
+
+    // 22: Class body that runs StoreNamespace, LoadNamespace, DeleteNamespace in a loop
+    //     between `print(1)` and `print(2)` to verify all namespace ops tail-call.
+    let f_class_ns_loop = function(
+        "NsLoop",
+        1,
+        &["ns"],
+        8,
+        vec![
+            // print(1)
+            wide(Op::LoadGlobal, 4, G_PRINT),
+            wide(Op::LoadInt, 5, 1),
+            abc(Op::Call, 4, 4, 1),
+            // i = 0; limit = 200; one = 1
+            wide(Op::LoadInt, 1, 0),
+            wide(Op::LoadInt, 2, if cfg!(miri) { 2 } else { 200 }),
+            wide(Op::LoadInt, 3, 1),
+            // loop (idx 6):
+            wide(Op::StoreNamespace, 1, N_X as i32),
+            wide(Op::LoadNamespace, 6, N_X as i32),
+            wide(Op::DeleteNamespace, 0, N_X as i32),
+            abc(Op::Add, 1, 1, 3),
+            abc(Op::Lt, 7, 1, 2),
+            wide(Op::JumpIfTrue, 7, -6),
+            // print(2)
+            wide(Op::LoadGlobal, 4, G_PRINT),
+            wide(Op::LoadInt, 5, 2),
+            abc(Op::Call, 4, 4, 1),
+            wide(Op::LoadSpecial, 6, NONE),
+            abc(Op::Return, 6, 0, 0),
+        ],
+    );
+
+    // 23: def recurse(n): return 0 if n == 0 else recurse(n - 1) (forces frames Vec growth)
+    let f_recurse = function(
+        "recurse",
+        1,
+        &["n"],
+        4,
+        vec![
+            wide(Op::LoadInt, 1, 0),
+            abc(Op::Eq, 2, 0, 1),
+            wide(Op::JumpIfFalse, 2, 1),
+            abc(Op::Return, 1, 0, 0),
+            wide(Op::LoadGlobal, 1, G_VAR),
+            wide(Op::LoadInt, 2, 1),
+            abc(Op::Sub, 2, 0, 2),
+            abc(Op::Call, 1, 1, 1),
+            abc(Op::Return, 1, 0, 0),
+        ],
+    );
+
+    // 24: Empty class body (fast `MakeClass` inside a loop).
+    let f_class_empty = function(
+        "Empty",
+        1,
+        &["ns"],
+        2,
+        vec![wide(Op::LoadSpecial, 1, NONE), abc(Op::Return, 1, 0, 0)],
+    );
+
+    vec![
+        f_plain,
+        f_kw,
+        f_large,
+        f_init,
+        f_init_default,
+        f_method,
+        f_ret_one,
+        f_ret_self,
+        f_getitem,
+        f_setitem,
+        f_getattr,
+        f_setattr,
+        f_new,
+        f_prop_get,
+        f_prop_set,
+        f_class_rich,
+        f_class_plain,
+        f_class_dynamic,
+        f_class_custom_new,
+        f_class_nonplain_init,
+        f_closure,
+        f_class_ns_loop,
+        f_recurse,
+        f_class_empty,
+    ]
+}
+
+fn build_program(mut module_instructions: Vec<Instruction>) -> VerifiedProgram {
+    // Bytecode verification forbids two attribute/method instructions from sharing one site
+    // index; rewrite each `c` operand (which holds a `NAMES` index) to its own fresh site.
+    let mut sites = Vec::new();
+    for ins in &mut module_instructions {
+        if matches!(ins.op, Op::GetAttr | Op::SetAttr | Op::LoadMethod) {
+            let site = sites.len() as u16;
+            sites.push(u32::from(ins.c));
+            ins.c = site;
+        }
+    }
+    let mut main = module(MODULE_REGS, module_instructions);
+    main.sites = sites;
+    main.locals = (0..MODULE_REGS).map(|i| format!("r{i}")).collect();
+    let mut functions = vec![main];
+    functions.extend(helper_functions());
+    let program = Program {
+        file_name: "tail_calls.py".to_owned(),
+        globals: GLOBALS.iter().map(|&s| s.to_owned()).collect(),
+        names: NAMES.iter().map(|&s| s.to_owned()).collect(),
+        constants: constants(),
+        functions,
+    };
+    kringel_bytecode::load(&program.to_bytes()).unwrap()
+}
+
+/// Emits instructions to build class `body_fn` and store it in `dst`, using `tmp..tmp+3`.
+fn make_class(dst: u16, body_fn: i32, tmp: u16) -> Vec<Instruction> {
+    vec![
+        wide(Op::MakeFunction, tmp, body_fn),
+        wide(Op::LoadConst, tmp + 1, C_CLASS_NAME),
+        wide(Op::LoadConst, tmp + 2, C_EMPTY_TUPLE),
+        abc(Op::MakeClass, dst, tmp, 0),
+    ]
+}
+
+const fn print_marker(marker: i32) -> [Instruction; 3] {
+    [
+        wide(Op::LoadGlobal, R_PRINT, G_PRINT),
+        wide(Op::LoadInt, R_PRINT_ARG, marker),
+        abc(Op::Call, R_PRINT, R_PRINT, 1),
+    ]
+}
+
+fn wrap_in_loop(
+    setup: Vec<Instruction>,
+    body: Vec<Instruction>,
+    iterations: i32,
+) -> VerifiedProgram {
+    let mut code = setup;
+    code.extend(print_marker(1));
+    code.push(wide(Op::LoadInt, R_I, 0));
+    code.push(wide(Op::LoadInt, R_LIMIT, iterations));
+    code.push(wide(Op::LoadInt, R_ONE, 1));
+    let loop_start = code.len();
+    code.extend(body);
+    code.push(abc(Op::Add, R_I, R_I, R_ONE));
+    code.push(abc(Op::Lt, R_COND, R_I, R_LIMIT));
+    let back = -((code.len() - loop_start + 1) as i32);
+    code.push(wide(Op::JumpIfTrue, R_COND, back));
+    code.extend(print_marker(2));
+    code.push(wide(Op::LoadSpecial, R0, NONE));
+    code.push(abc(Op::Return, R0, 0, 0));
+    build_program(code)
+}
+
+fn assert_constant_stack(
+    label: &str,
+    setup: Vec<Instruction>,
+    body: Vec<Instruction>,
+    iterations: i32,
+    collect_always: bool,
+) {
+    let program = wrap_in_loop(setup, body, iterations);
+    assert_program_constant_stack(label, &program, collect_always);
+}
+
+fn assert_program_constant_stack(label: &str, program: &VerifiedProgram, collect_always: bool) {
+    let probe = StackProbe::default();
+    let mut engine = Engine::builder()
+        .output(probe.clone())
+        .collect_always(collect_always)
+        .build();
+    let result = engine.run(program);
+    assert_eq!(result, Ok(()), "case {label} failed");
+    let samples = probe.take();
+    assert!(
+        samples.len() >= 2,
+        "case {label} recorded fewer than 2 probes: {samples:?}"
+    );
+    // Miri gives each stack frame a fresh allocation address and runs the trampoline loop.
+    if !cfg!(miri) {
+        let before = *samples.first().unwrap();
+        let after = *samples.last().unwrap();
+        assert_eq!(
+            before,
+            after,
+            "case {label} grew the Rust stack by {} bytes (before={before:#x}, after={after:#x})",
+            before.abs_diff(after),
+        );
+    }
+}
+
+/// Checks that `build.rs` enabled or disabled `kringel_tail_calls` exactly as specified.
+#[test]
+fn tail_calls_cfg_matches_build_settings() {
+    let opt_level = env!("KRINGEL_OPT_LEVEL");
+    let expected = cfg!(any(target_arch = "aarch64", target_arch = "x86_64"))
+        && !cfg!(target_os = "windows")
+        && matches!(opt_level, "2" | "3" | "s" | "z")
+        && !cfg!(debug_assertions)
+        && !cfg!(miri)
+        && !cfg!(kringel_no_tail_calls);
+    let actual = cfg!(kringel_tail_calls);
+    let has_sanitizer = option_env!("RUSTFLAGS").is_some_and(|flags| flags.contains("sanitizer="));
+    // Under a sanitizer build, `build.rs` disables tail calls even when `opt_level != 0`.
+    assert_eq!(
+        actual,
+        expected && !has_sanitizer,
+        "kringel_tail_calls mismatch (opt_level={opt_level:?}, has_sanitizer={has_sanitizer})"
+    );
+}
+
+/// Exercises every single `Op` in `Op::ALL` (no wildcard arm so new ops cannot be skipped).
+#[test]
+#[cfg_attr(
+    miri,
+    ignore = "Miri allocates each stack frame separately and does not use tail calls"
+)]
+fn every_op_in_op_all_runs_in_constant_stack() {
+    const N: i32 = if cfg!(miri) { 2 } else { 150 };
+    for &op in Op::ALL {
+        let label = format!("Op::{op:?}");
+        match op {
+            Op::LoadConst => {
+                assert_constant_stack(
+                    &label,
+                    vec![],
+                    vec![wide(Op::LoadConst, R0, C_HI)],
+                    N,
+                    false,
+                );
+            }
+            Op::LoadInt => {
+                assert_constant_stack(&label, vec![], vec![wide(Op::LoadInt, R0, 42)], N, false);
+            }
+            Op::LoadSpecial => {
+                assert_constant_stack(
+                    &label,
+                    vec![],
+                    vec![wide(Op::LoadSpecial, R0, TRUE)],
+                    N,
+                    false,
+                );
+            }
+            Op::Move => {
+                assert_constant_stack(
+                    &label,
+                    vec![wide(Op::LoadInt, R1, 7)],
+                    vec![abc(Op::Move, R0, R1, 0)],
+                    N,
+                    false,
+                );
+            }
+            Op::LoadGlobal => {
+                assert_constant_stack(
+                    &label,
+                    vec![wide(Op::LoadInt, R0, 1), wide(Op::StoreGlobal, R0, G_VAR)],
+                    vec![wide(Op::LoadGlobal, R1, G_VAR)],
+                    N,
+                    false,
+                );
+            }
+            Op::StoreGlobal => {
+                assert_constant_stack(
+                    &label,
+                    vec![wide(Op::LoadInt, R0, 1)],
+                    vec![wide(Op::StoreGlobal, R0, G_VAR)],
+                    N,
+                    false,
+                );
+            }
+            Op::DeleteGlobal => {
+                assert_constant_stack(
+                    &label,
+                    vec![wide(Op::LoadInt, R0, 1)],
+                    vec![
+                        wide(Op::StoreGlobal, R0, G_VAR),
+                        wide(Op::DeleteGlobal, 0, G_VAR),
+                    ],
+                    N,
+                    false,
+                );
+            }
+            Op::CheckLocal => {
+                assert_constant_stack(
+                    &label,
+                    vec![wide(Op::LoadInt, R0, 1)],
+                    vec![abc(Op::CheckLocal, R0, 0, 0)],
+                    N,
+                    false,
+                );
+            }
+            Op::DeleteLocal => {
+                assert_constant_stack(
+                    &label,
+                    vec![],
+                    vec![wide(Op::LoadInt, R0, 1), abc(Op::DeleteLocal, R0, 0, 0)],
+                    N,
+                    false,
+                );
+            }
+            Op::Add
+            | Op::Sub
+            | Op::Mul
+            | Op::FloorDiv
+            | Op::Mod
+            | Op::Pow
+            | Op::TrueDiv
+            | Op::LShift
+            | Op::RShift
+            | Op::And
+            | Op::Or
+            | Op::Xor
+            | Op::InPlaceAdd
+            | Op::InPlaceSub
+            | Op::InPlaceMul
+            | Op::InPlaceFloorDiv
+            | Op::InPlaceMod
+            | Op::InPlacePow
+            | Op::InPlaceTrueDiv
+            | Op::InPlaceLShift
+            | Op::InPlaceRShift
+            | Op::InPlaceAnd
+            | Op::InPlaceOr
+            | Op::InPlaceXor
+            | Op::Eq
+            | Op::Ne
+            | Op::Lt
+            | Op::Le
+            | Op::Gt
+            | Op::Ge
+            | Op::Is
+            | Op::IsNot => {
+                assert_constant_stack(
+                    &label,
+                    vec![wide(Op::LoadInt, R1, 9), wide(Op::LoadInt, R2, 2)],
+                    vec![abc(op, R0, R1, R2)],
+                    N,
+                    false,
+                );
+            }
+            Op::MatMul | Op::InPlaceMatMul => {
+                let mut setup = make_class(R1, FN_CLASS_RICH, R3);
+                setup.extend([wide(Op::LoadInt, R2, 1), abc(Op::Call, R1, R1, 1)]);
+                assert_constant_stack(&label, setup, vec![abc(op, R0, R1, R1)], N, false);
+            }
+            Op::In | Op::NotIn => {
+                assert_constant_stack(
+                    &label,
+                    vec![wide(Op::LoadInt, R1, 1), abc(Op::BuildList, R2, R1, 1)],
+                    vec![abc(op, R0, R1, R2)],
+                    N,
+                    false,
+                );
+            }
+            Op::Neg | Op::Pos | Op::Invert => {
+                assert_constant_stack(
+                    &label,
+                    vec![wide(Op::LoadInt, R1, 5)],
+                    vec![abc(op, R0, R1, 0)],
+                    N,
+                    false,
+                );
+            }
+            Op::Not => {
+                assert_constant_stack(
+                    &label,
+                    vec![wide(Op::LoadSpecial, R1, TRUE)],
+                    vec![abc(Op::Not, R0, R1, 0)],
+                    N,
+                    false,
+                );
+            }
+            Op::Jump => {
+                assert_constant_stack(&label, vec![], vec![wide(Op::Jump, 0, 0)], N, false);
+            }
+            Op::JumpIfFalse => {
+                assert_constant_stack(
+                    &label,
+                    vec![wide(Op::LoadSpecial, R0, FALSE)],
+                    vec![wide(Op::JumpIfFalse, R0, 0)],
+                    N,
+                    false,
+                );
+            }
+            Op::JumpIfTrue => {
+                assert_constant_stack(
+                    &label,
+                    vec![wide(Op::LoadSpecial, R0, TRUE)],
+                    vec![wide(Op::JumpIfTrue, R0, 0)],
+                    N,
+                    false,
+                );
+            }
+            Op::JumpIfSet => {
+                assert_constant_stack(
+                    &label,
+                    vec![wide(Op::LoadInt, R0, 1)],
+                    vec![wide(Op::JumpIfSet, R0, 0)],
+                    N,
+                    false,
+                );
+            }
+            Op::MakeFunction => {
+                assert_constant_stack(
+                    &label,
+                    vec![],
+                    vec![wide(Op::MakeFunction, R0, FN_PLAIN)],
+                    N,
+                    false,
+                );
+            }
+            Op::Call | Op::Return => {
+                assert_constant_stack(
+                    &label,
+                    vec![
+                        wide(Op::MakeFunction, R1, FN_PLAIN),
+                        wide(Op::LoadInt, R2, 7),
+                    ],
+                    vec![abc(Op::Call, R0, R1, 1)],
+                    N,
+                    false,
+                );
+            }
+            Op::MakeCell => {
+                assert_constant_stack(&label, vec![], vec![abc(Op::MakeCell, R0, 0, 0)], N, false);
+            }
+            Op::LoadCell => {
+                assert_constant_stack(
+                    &label,
+                    vec![wide(Op::LoadInt, R1, 5), abc(Op::MakeCell, R1, 1, 0)],
+                    vec![abc(Op::LoadCell, R0, R1, 0)],
+                    N,
+                    false,
+                );
+            }
+            Op::StoreCell => {
+                assert_constant_stack(
+                    &label,
+                    vec![abc(Op::MakeCell, R0, 0, 0), wide(Op::LoadInt, R1, 5)],
+                    vec![abc(Op::StoreCell, R0, R1, 0)],
+                    N,
+                    false,
+                );
+            }
+            Op::DeleteCell => {
+                assert_constant_stack(
+                    &label,
+                    vec![abc(Op::MakeCell, R0, 0, 0), wide(Op::LoadInt, R1, 5)],
+                    vec![abc(Op::StoreCell, R0, R1, 0), abc(Op::DeleteCell, R0, 0, 0)],
+                    N,
+                    false,
+                );
+            }
+            Op::GetIter => {
+                assert_constant_stack(
+                    &label,
+                    vec![wide(Op::LoadInt, R1, 1), abc(Op::BuildList, R2, R1, 1)],
+                    vec![abc(Op::GetIter, R0, R2, 0)],
+                    N,
+                    false,
+                );
+            }
+            Op::ForIter => {
+                assert_constant_stack(
+                    &label,
+                    vec![
+                        wide(Op::LoadGlobal, R1, G_RANGE),
+                        wide(Op::LoadInt, R2, 1000),
+                        abc(Op::Call, R1, R1, 1),
+                        abc(Op::GetIter, R1, R1, 0),
+                    ],
+                    vec![abc(Op::ForIter, R0, R1, 0), wide(Op::Jump, 0, 0)],
+                    N,
+                    false,
+                );
+            }
+            Op::Unpack => {
+                assert_constant_stack(
+                    &label,
+                    vec![
+                        wide(Op::LoadInt, R1, 1),
+                        wide(Op::LoadInt, R2, 2),
+                        abc(Op::BuildTuple, R3, R1, 2),
+                    ],
+                    vec![abc(Op::Unpack, R4, R3, 2)],
+                    N,
+                    false,
+                );
+            }
+            Op::UnpackRest => {
+                assert_constant_stack(
+                    &label,
+                    vec![
+                        wide(Op::LoadInt, R1, 1),
+                        wide(Op::LoadInt, R2, 2),
+                        wide(Op::LoadInt, R3, 3),
+                        abc(Op::BuildTuple, R4, R1, 3),
+                    ],
+                    vec![abc(Op::UnpackRest, R5, R4, (1 << 8) | 1)],
+                    N,
+                    false,
+                );
+            }
+            Op::BuildList | Op::BuildTuple | Op::BuildSet => {
+                assert_constant_stack(
+                    &label,
+                    vec![wide(Op::LoadInt, R1, 1), wide(Op::LoadInt, R2, 2)],
+                    vec![abc(op, R0, R1, 2)],
+                    N,
+                    false,
+                );
+            }
+            Op::BuildString => {
+                assert_constant_stack(
+                    &label,
+                    vec![wide(Op::LoadConst, R1, C_HI), wide(Op::LoadConst, R2, C_LO)],
+                    vec![abc(Op::BuildString, R0, R1, 2)],
+                    N,
+                    false,
+                );
+            }
+            Op::BuildDict => {
+                assert_constant_stack(
+                    &label,
+                    vec![wide(Op::LoadInt, R1, 1), wide(Op::LoadInt, R2, 2)],
+                    vec![abc(Op::BuildDict, R0, R1, 1)],
+                    N,
+                    false,
+                );
+            }
+            Op::ListAppend => {
+                assert_constant_stack(
+                    &label,
+                    vec![abc(Op::BuildList, R0, R1, 0), wide(Op::LoadInt, R1, 1)],
+                    vec![abc(Op::ListAppend, R0, R1, 0)],
+                    N,
+                    false,
+                );
+            }
+            Op::SetAdd => {
+                assert_constant_stack(
+                    &label,
+                    vec![abc(Op::BuildSet, R0, R1, 0), wide(Op::LoadInt, R1, 1)],
+                    vec![abc(Op::SetAdd, R0, R1, 0)],
+                    N,
+                    false,
+                );
+            }
+            Op::DictSet => {
+                assert_constant_stack(
+                    &label,
+                    vec![
+                        abc(Op::BuildDict, R0, R1, 0),
+                        wide(Op::LoadInt, R1, 1),
+                        wide(Op::LoadInt, R2, 2),
+                    ],
+                    vec![abc(Op::DictSet, R0, R1, R2)],
+                    N,
+                    false,
+                );
+            }
+            Op::ListExtend => {
+                assert_constant_stack(
+                    &label,
+                    vec![
+                        abc(Op::BuildList, R0, R1, 0),
+                        wide(Op::LoadInt, R2, 1),
+                        abc(Op::BuildTuple, R1, R2, 1),
+                    ],
+                    vec![abc(Op::ListExtend, R0, R1, 0)],
+                    N,
+                    false,
+                );
+            }
+            Op::SetUpdate => {
+                assert_constant_stack(
+                    &label,
+                    vec![
+                        abc(Op::BuildSet, R0, R1, 0),
+                        wide(Op::LoadInt, R2, 1),
+                        abc(Op::BuildTuple, R1, R2, 1),
+                    ],
+                    vec![abc(Op::SetUpdate, R0, R1, 0)],
+                    N,
+                    false,
+                );
+            }
+            Op::DictUpdate => {
+                assert_constant_stack(
+                    &label,
+                    vec![
+                        abc(Op::BuildDict, R0, R1, 0),
+                        wide(Op::LoadInt, R2, 1),
+                        wide(Op::LoadInt, R3, 2),
+                        abc(Op::BuildDict, R1, R2, 1),
+                    ],
+                    vec![abc(Op::DictUpdate, R0, R1, 0)],
+                    N,
+                    false,
+                );
+            }
+            Op::KeywordsUpdate => {
+                assert_constant_stack(
+                    &label,
+                    vec![
+                        wide(Op::MakeFunction, R0, FN_KW),
+                        wide(Op::LoadConst, R4, C_KEY_B),
+                        wide(Op::LoadInt, R5, 2),
+                        abc(Op::BuildDict, R3, R4, 1),
+                    ],
+                    vec![
+                        abc(Op::BuildDict, R2, R4, 0),
+                        abc(Op::KeywordsUpdate, R2, R3, 0),
+                    ],
+                    N,
+                    false,
+                );
+            }
+            Op::ListToTuple => {
+                assert_constant_stack(
+                    &label,
+                    vec![wide(Op::LoadInt, R1, 1), abc(Op::BuildList, R2, R1, 1)],
+                    vec![abc(Op::ListToTuple, R0, R2, 0)],
+                    N,
+                    false,
+                );
+            }
+            Op::FormatValue => {
+                assert_constant_stack(
+                    &label,
+                    vec![
+                        wide(Op::LoadInt, R1, 42),
+                        wide(Op::LoadConst, R2, C_FMT_SPEC),
+                    ],
+                    vec![abc(Op::FormatValue, R0, R1, 4)],
+                    N,
+                    false,
+                );
+            }
+            Op::BuildSlice => {
+                assert_constant_stack(
+                    &label,
+                    vec![
+                        wide(Op::LoadInt, R1, 0),
+                        wide(Op::LoadInt, R2, 5),
+                        wide(Op::LoadInt, R3, 1),
+                    ],
+                    vec![abc(Op::BuildSlice, R0, R1, 0)],
+                    N,
+                    false,
+                );
+            }
+            Op::GetItem => {
+                assert_constant_stack(
+                    &label,
+                    vec![
+                        wide(Op::LoadInt, R1, 7),
+                        abc(Op::BuildList, R2, R1, 1),
+                        wide(Op::LoadInt, R3, 0),
+                    ],
+                    vec![abc(Op::GetItem, R0, R2, R3)],
+                    N,
+                    false,
+                );
+            }
+            Op::SetItem => {
+                assert_constant_stack(
+                    &label,
+                    vec![
+                        wide(Op::LoadInt, R1, 7),
+                        abc(Op::BuildList, R0, R1, 1),
+                        wide(Op::LoadInt, R2, 0),
+                    ],
+                    vec![abc(Op::SetItem, R0, R2, R1)],
+                    N,
+                    false,
+                );
+            }
+            Op::DeleteItem => {
+                assert_constant_stack(
+                    &label,
+                    vec![
+                        abc(Op::BuildDict, R0, R1, 0),
+                        wide(Op::LoadInt, R1, 1),
+                        wide(Op::LoadInt, R2, 2),
+                    ],
+                    vec![abc(Op::DictSet, R0, R1, R2), abc(Op::DeleteItem, R0, R1, 0)],
+                    N,
+                    false,
+                );
+            }
+            Op::GetAttr => {
+                let mut setup = make_class(R1, FN_CLASS_RICH, R3);
+                setup.extend([wide(Op::LoadInt, R2, 9), abc(Op::Call, R1, R1, 1)]);
+                assert_constant_stack(&label, setup, vec![abc(Op::GetAttr, R0, R1, S_X)], N, false);
+            }
+            Op::SetAttr => {
+                let mut setup = make_class(R0, FN_CLASS_RICH, R3);
+                setup.extend([wide(Op::LoadInt, R1, 9), abc(Op::Call, R0, R0, 1)]);
+                assert_constant_stack(&label, setup, vec![abc(Op::SetAttr, R0, R1, S_X)], N, false);
+            }
+            Op::DeleteAttr => {
+                let mut setup = make_class(R0, FN_CLASS_PLAIN, R3);
+                setup.extend([abc(Op::Call, R0, R0, 0), wide(Op::LoadInt, R1, 1)]);
+                assert_constant_stack(
+                    &label,
+                    setup,
+                    vec![
+                        abc(Op::SetAttr, R0, R1, S_X),
+                        wide(Op::DeleteAttr, R0, N_X as i32),
+                    ],
+                    N,
+                    false,
+                );
+            }
+            Op::LoadMethod | Op::CallMethod => {
+                let mut setup = make_class(R1, FN_CLASS_RICH, R4);
+                setup.extend([
+                    wide(Op::LoadInt, R2, 9),
+                    abc(Op::Call, R1, R1, 1),
+                    wide(Op::LoadInt, R5, 3),
+                ]);
+                assert_constant_stack(
+                    &label,
+                    setup,
+                    vec![
+                        abc(Op::LoadMethod, R3, R1, S_M),
+                        abc(Op::CallMethod, R0, R3, 1),
+                    ],
+                    N,
+                    false,
+                );
+            }
+            Op::CallKeywords => {
+                assert_constant_stack(
+                    &label,
+                    vec![
+                        wide(Op::MakeFunction, R1, FN_KW),
+                        wide(Op::LoadInt, R2, 1),
+                        wide(Op::LoadInt, R3, 2),
+                    ],
+                    vec![
+                        abc(Op::CallKeywords, R0, R1, 2),
+                        wide(Op::KeywordNames, 0, C_KW_TUPLE_B),
+                    ],
+                    N,
+                    false,
+                );
+            }
+            Op::KeywordNames => {
+                // `verify` requires `CallKeywords` immediately before `KeywordNames` and
+                // forbids jumping to `KeywordNames`, so it only appears paired with
+                // `CallKeywords`.
+                assert_constant_stack(
+                    &label,
+                    vec![
+                        wide(Op::MakeFunction, R1, FN_KW),
+                        wide(Op::LoadInt, R2, 1),
+                        wide(Op::LoadInt, R3, 2),
+                    ],
+                    vec![
+                        abc(Op::CallKeywords, R0, R1, 2),
+                        wide(Op::KeywordNames, 0, C_KW_TUPLE_B),
+                    ],
+                    N,
+                    false,
+                );
+            }
+            Op::CallSpread => {
+                assert_constant_stack(
+                    &label,
+                    vec![
+                        wide(Op::MakeFunction, R1, FN_PLAIN),
+                        wide(Op::LoadConst, R2, C_TUPLE_ONE),
+                    ],
+                    vec![abc(Op::CallSpread, R0, R1, 0)],
+                    N,
+                    false,
+                );
+            }
+            Op::SetDefaults => {
+                assert_constant_stack(
+                    &label,
+                    vec![
+                        wide(Op::MakeFunction, R0, FN_PLAIN),
+                        wide(Op::LoadConst, R1, C_TUPLE_ONE),
+                    ],
+                    vec![abc(Op::SetDefaults, R0, R1, 0)],
+                    N,
+                    false,
+                );
+            }
+            Op::SetKeywordDefaults => {
+                assert_constant_stack(
+                    &label,
+                    vec![
+                        wide(Op::MakeFunction, R0, FN_KW),
+                        wide(Op::LoadConst, R2, C_KEY_B),
+                        wide(Op::LoadInt, R3, 1),
+                        abc(Op::BuildDict, R1, R2, 1),
+                    ],
+                    vec![abc(Op::SetKeywordDefaults, R0, R1, 0)],
+                    N,
+                    false,
+                );
+            }
+            Op::SetAnnotations => {
+                assert_constant_stack(
+                    &label,
+                    vec![
+                        wide(Op::MakeFunction, R0, FN_PLAIN),
+                        abc(Op::BuildDict, R1, R2, 0),
+                    ],
+                    vec![abc(Op::SetAnnotations, R0, R1, 0)],
+                    N,
+                    false,
+                );
+            }
+            Op::SetClosure => {
+                assert_constant_stack(
+                    &label,
+                    vec![wide(Op::LoadInt, R1, 7), abc(Op::MakeCell, R1, 1, 0)],
+                    vec![
+                        wide(Op::MakeFunction, R0, FN_CLOSURE),
+                        abc(Op::SetClosure, R0, R1, 1),
+                    ],
+                    N,
+                    false,
+                );
+            }
+            Op::MakeClass => {
+                assert_constant_stack(
+                    &label,
+                    vec![],
+                    make_class(R0, FN_CLASS_EMPTY, R1),
+                    if cfg!(miri) { 2 } else { 40 },
+                    false,
+                );
+            }
+            Op::LoadNamespace | Op::StoreNamespace | Op::DeleteNamespace => {
+                // `FN_CLASS_NS_LOOP` runs `print(1)`, 200 iterations of all three namespace
+                // ops, and `print(2)` inside a live class body.
+                let mut code = make_class(R0, FN_CLASS_NS_LOOP, R1);
+                code.push(wide(Op::LoadSpecial, R0, NONE));
+                code.push(abc(Op::Return, R0, 0, 0));
+                let program = build_program(code);
+                assert_program_constant_stack(&label, &program, false);
+            }
+            Op::RaiseAssertion => {
+                // `RaiseAssertion` always exits via `fail_unwind` -> `done`, never tail-calling
+                // back to dispatch; verify it raises cleanly.
+                let program = build_program(vec![
+                    wide(Op::LoadConst, R0, C_HI),
+                    abc(Op::RaiseAssertion, R0, 1, 0),
+                    abc(Op::Return, R0, 0, 0),
+                ]);
+                let mut engine = Engine::builder().output(StackProbe::default()).build();
+                match engine.run(&program) {
+                    Err(RunError::Python(err)) => assert_eq!(err.kind, ErrorKind::AssertionError),
+                    other => panic!("expected AssertionError, got {other:?}"),
+                }
+            }
+        }
+    }
+}
+
+/// Exercises every fast, slow, interrupt, call, class, attribute and iterator exit path.
+#[test]
+#[cfg_attr(
+    miri,
+    ignore = "Miri allocates each stack frame separately and does not use tail calls"
+)]
+fn every_handler_exit_path_runs_in_constant_stack() {
+    const N: i32 = if cfg!(miri) { 2 } else { 150 };
+
+    // 1. Binary arithmetic slow paths: floats, big ints, str + str (normal and in-place).
+    for (name, op) in [
+        ("Add float", Op::Add),
+        ("Sub float", Op::Sub),
+        ("Mul float", Op::Mul),
+        ("FloorDiv float", Op::FloorDiv),
+        ("Mod float", Op::Mod),
+        ("TrueDiv float", Op::TrueDiv),
+        ("InPlaceAdd float", Op::InPlaceAdd),
+    ] {
+        assert_constant_stack(
+            name,
+            vec![wide(Op::LoadConst, R1, C_F1), wide(Op::LoadConst, R2, C_F2)],
+            vec![abc(op, R0, R1, R2)],
+            N,
+            false,
+        );
+    }
+    for (name, op) in [
+        ("Add bigint", Op::Add),
+        ("InPlaceAdd bigint", Op::InPlaceAdd),
+        ("Pow bigint", Op::Pow),
+    ] {
+        assert_constant_stack(
+            name,
+            vec![wide(Op::LoadConst, R1, C_BIG), wide(Op::LoadInt, R2, 2)],
+            vec![abc(op, R0, R1, R2)],
+            N,
+            false,
+        );
+    }
+    for (name, op) in [("Add str", Op::Add), ("InPlaceAdd str", Op::InPlaceAdd)] {
+        assert_constant_stack(
+            name,
+            vec![wide(Op::LoadConst, R1, C_HI), wide(Op::LoadConst, R2, C_LO)],
+            vec![abc(op, R0, R1, R2)],
+            N,
+            false,
+        );
+    }
+
+    // 2. Comparison slow paths: floats and strings.
+    for (name, op) in [
+        ("Eq float", Op::Eq),
+        ("Ne float", Op::Ne),
+        ("Lt float", Op::Lt),
+        ("Le float", Op::Le),
+        ("Gt float", Op::Gt),
+        ("Ge float", Op::Ge),
+    ] {
+        assert_constant_stack(
+            name,
+            vec![wide(Op::LoadConst, R1, C_F1), wide(Op::LoadConst, R2, C_F2)],
+            vec![abc(op, R0, R1, R2)],
+            N,
+            false,
+        );
+    }
+    assert_constant_stack(
+        "Lt str",
+        vec![wide(Op::LoadConst, R1, C_HI), wide(Op::LoadConst, R2, C_LO)],
+        vec![abc(Op::Lt, R0, R1, R2)],
+        N,
+        false,
+    );
+
+    // 3. Unary and branch slow paths (`op_other` truthiness and float negation).
+    assert_constant_stack(
+        "Neg float",
+        vec![wide(Op::LoadConst, R1, C_F1)],
+        vec![abc(Op::Neg, R0, R1, 0)],
+        N,
+        false,
+    );
+    assert_constant_stack(
+        "Not slow int",
+        vec![wide(Op::LoadInt, R1, 5)],
+        vec![abc(Op::Not, R0, R1, 0)],
+        N,
+        false,
+    );
+    assert_constant_stack(
+        "JumpIfFalse slow truthy & falsy",
+        vec![wide(Op::LoadInt, R1, 5), wide(Op::LoadInt, R2, 0)],
+        vec![
+            wide(Op::JumpIfFalse, R1, 0),
+            wide(Op::JumpIfFalse, R2, 0),
+            wide(Op::JumpIfTrue, R1, 0),
+            wide(Op::JumpIfTrue, R2, 0),
+        ],
+        N,
+        false,
+    );
+    assert_constant_stack(
+        "JumpIfSet unset fallthrough",
+        vec![],
+        vec![wide(Op::JumpIfSet, R10, 0)],
+        N,
+        false,
+    );
+
+    // 4. Interrupt handler (`op_interrupt`) on backward jump and calls via `collect_always`.
+    assert_constant_stack(
+        "op_interrupt on jump and call",
+        vec![
+            wide(Op::MakeFunction, R1, FN_PLAIN),
+            wide(Op::LoadInt, R2, 1),
+        ],
+        vec![abc(Op::Call, R0, R1, 1)],
+        if cfg!(miri) { 2 } else { 40 },
+        true,
+    );
+
+    // 5. Call paths: stack growth, frames capacity growth, native direct, native fallback,
+    //    `str(int)` fast path, class with `__init__` (`op_return_init`), class without `__init__`,
+    //    class with custom `__new__`, class with non-plain `__init__`, callable instance.
+    assert_constant_stack(
+        "Call plain grow_stack",
+        vec![
+            wide(Op::MakeFunction, R1, FN_LARGE),
+            wide(Op::LoadInt, R2, 7),
+        ],
+        vec![abc(Op::Call, R0, R1, 1)],
+        if cfg!(miri) { 2 } else { 20 },
+        false,
+    );
+    assert_constant_stack(
+        "Call plain grow frames vec",
+        vec![
+            wide(Op::MakeFunction, R1, FN_RECURSE),
+            wide(Op::StoreGlobal, R1, G_VAR),
+            wide(Op::LoadInt, R2, if cfg!(miri) { 10 } else { 40 }),
+        ],
+        vec![abc(Op::Call, R0, R1, 1)],
+        if cfg!(miri) { 2 } else { 20 },
+        false,
+    );
+    assert_constant_stack(
+        "Call len fast paths (str, list, tuple, dict) and native direct fallback (set)",
+        vec![
+            wide(Op::LoadGlobal, R1, G_LEN),
+            wide(Op::LoadConst, R3, C_HI),
+            wide(Op::LoadInt, R7, 1),
+            abc(Op::BuildList, R4, R7, 1),
+            abc(Op::BuildTuple, R5, R7, 1),
+            abc(Op::BuildDict, R6, R7, 0),
+            abc(Op::BuildSet, R8, R7, 1),
+        ],
+        vec![
+            abc(Op::Move, R2, R3, 0),
+            abc(Op::Call, R0, R1, 1),
+            abc(Op::Move, R2, R4, 0),
+            abc(Op::Call, R0, R1, 1),
+            abc(Op::Move, R2, R5, 0),
+            abc(Op::Call, R0, R1, 1),
+            abc(Op::Move, R2, R6, 0),
+            abc(Op::Call, R0, R1, 1),
+            abc(Op::Move, R2, R8, 0),
+            abc(Op::Call, R0, R1, 1),
+        ],
+        N,
+        false,
+    );
+    assert_constant_stack(
+        "Call native call_built_in fallback (int())",
+        vec![wide(Op::LoadGlobal, R1, G_INT)],
+        vec![abc(Op::Call, R0, R1, 0)],
+        N,
+        false,
+    );
+    assert_constant_stack(
+        "Call str(small_int) fast path",
+        vec![wide(Op::LoadGlobal, R1, G_STR), wide(Op::LoadInt, R2, 123)],
+        vec![abc(Op::Call, R0, R1, 1)],
+        N,
+        false,
+    );
+    {
+        let mut setup = make_class(R1, FN_CLASS_RICH, R4);
+        setup.push(wide(Op::LoadInt, R3, 10));
+        assert_constant_stack(
+            "Call class with plain __init__ and op_return_init",
+            setup,
+            vec![abc(Op::Move, R2, R1, 0), abc(Op::Call, R0, R2, 1)],
+            N,
+            false,
+        );
+    }
+    {
+        let setup = make_class(R1, FN_CLASS_PLAIN, R4);
+        assert_constant_stack(
+            "Call class without __init__",
+            setup,
+            vec![abc(Op::Move, R2, R1, 0), abc(Op::Call, R0, R2, 0)],
+            N,
+            false,
+        );
+    }
+    {
+        let setup = make_class(R1, FN_CLASS_CUSTOM_NEW, R4);
+        assert_constant_stack(
+            "Call class with custom __new__",
+            setup,
+            vec![abc(Op::Move, R2, R1, 0), abc(Op::Call, R0, R2, 0)],
+            N,
+            false,
+        );
+    }
+    {
+        let setup = make_class(R1, FN_CLASS_NONPLAIN_INIT, R4);
+        assert_constant_stack(
+            "Call class with non-plain __init__",
+            setup,
+            vec![abc(Op::Move, R2, R1, 0), abc(Op::Call, R0, R2, 0)],
+            N,
+            false,
+        );
+    }
+    {
+        let mut setup = make_class(R1, FN_CLASS_RICH, R3);
+        setup.extend([
+            wide(Op::LoadInt, R2, 1),
+            abc(Op::Call, R1, R1, 1),
+            wide(Op::LoadInt, R2, 5),
+        ]);
+        assert_constant_stack(
+            "Call callable instance (__call__)",
+            setup,
+            vec![abc(Op::Call, R0, R1, 1)],
+            N,
+            false,
+        );
+    }
+
+    // 6. CallMethod paths: list.append (fast + grow), dict.get (2-arg hit/miss, 3-arg, slow),
+    //    other native method (`str.upper`), non-method function and class attributes.
+    assert_constant_stack(
+        "CallMethod list.append fast and slow",
+        vec![abc(Op::BuildList, R1, R2, 0), wide(Op::LoadInt, R4, 1)],
+        vec![
+            abc(Op::LoadMethod, R2, R1, S_APPEND),
+            abc(Op::CallMethod, R0, R2, 1),
+        ],
+        N,
+        false,
+    );
+    assert_constant_stack(
+        "CallMethod dict.get fast hit, miss, 3-arg, and slow float key",
+        vec![
+            wide(Op::LoadInt, R10, 1),
+            wide(Op::LoadInt, R11, 2),
+            abc(Op::BuildDict, R1, R10, 1),
+            wide(Op::LoadInt, R4, 1),
+            wide(Op::LoadInt, R5, 99),
+            wide(Op::LoadConst, R8, C_F1),
+        ],
+        vec![
+            // hit (2 args)
+            abc(Op::LoadMethod, R2, R1, S_GET),
+            abc(Op::CallMethod, R0, R2, 1),
+            // miss (3 args)
+            abc(Op::LoadMethod, R2, R1, S_GET),
+            abc(Op::CallMethod, R0, R2, 2),
+            // slow key (float -> Found::Unknown)
+            abc(Op::LoadMethod, R6, R1, S_GET),
+            abc(Op::CallMethod, R0, R6, 1),
+        ],
+        N,
+        false,
+    );
+    assert_constant_stack(
+        "CallMethod str.upper",
+        vec![wide(Op::LoadConst, R1, C_HI)],
+        vec![
+            abc(Op::LoadMethod, R2, R1, S_UPPER),
+            abc(Op::CallMethod, R0, R2, 0),
+        ],
+        N,
+        false,
+    );
+    {
+        let mut setup = make_class(R1, FN_CLASS_PLAIN, R6);
+        setup.extend(make_class(R2, FN_CLASS_RICH, R6));
+        setup.extend([
+            abc(Op::Call, R1, R1, 0),
+            wide(Op::MakeFunction, R3, FN_PLAIN),
+            abc(Op::SetAttr, R1, R3, S_FN_ATTR),
+            abc(Op::SetAttr, R1, R2, S_CLS_ATTR),
+            wide(Op::LoadInt, R6, 7),
+        ]);
+        assert_constant_stack(
+            "CallMethod non-method function and class attributes",
+            setup,
+            vec![
+                // obj.fn_attr(7)
+                abc(Op::LoadMethod, R4, R1, S_FN_ATTR),
+                abc(Op::CallMethod, R0, R4, 1),
+                // obj.cls_attr(7) -> class with __init__ through LoadMethod!
+                abc(Op::LoadMethod, R4, R1, S_CLS_ATTR),
+                abc(Op::CallMethod, R0, R4, 1),
+            ],
+            N,
+            false,
+        );
+    }
+
+    // 7. CallKeywords native + CallSpread with kwargs dict.
+    assert_constant_stack(
+        "CallKeywords native (sorted with reverse=True)",
+        vec![
+            wide(Op::LoadGlobal, R1, G_SORTED),
+            wide(Op::LoadInt, R5, 1),
+            abc(Op::BuildList, R2, R5, 1),
+            wide(Op::LoadSpecial, R3, TRUE),
+        ],
+        vec![
+            abc(Op::CallKeywords, R0, R1, 2),
+            wide(Op::KeywordNames, 0, C_KW_TUPLE_REVERSE),
+        ],
+        N,
+        false,
+    );
+    assert_constant_stack(
+        "CallSpread with kwargs dict",
+        vec![
+            wide(Op::MakeFunction, R1, FN_KW),
+            wide(Op::LoadInt, R5, 1),
+            abc(Op::BuildTuple, R2, R5, 1),
+            wide(Op::LoadConst, R6, C_KEY_B),
+            wide(Op::LoadInt, R7, 2),
+            abc(Op::BuildDict, R3, R6, 1),
+        ],
+        vec![abc(Op::CallSpread, R0, R1, 1)],
+        N,
+        false,
+    );
+
+    // 8. ForIter paths: list, tuple, exhausted, custom __next__.
+    assert_constant_stack(
+        "ForIter list, tuple, and exhausted",
+        vec![
+            wide(Op::LoadInt, R4, 1),
+            abc(Op::BuildList, R1, R4, 1),
+            abc(Op::BuildTuple, R2, R4, 1),
+        ],
+        vec![
+            abc(Op::GetIter, R3, R1, 0),
+            abc(Op::ForIter, R0, R3, 0),
+            wide(Op::Jump, 0, 1),
+            abc(Op::ForIter, R0, R3, 0),
+            wide(Op::Jump, 0, 0),
+            abc(Op::GetIter, R3, R2, 0),
+            abc(Op::ForIter, R0, R3, 0),
+            wide(Op::Jump, 0, 1),
+            abc(Op::ForIter, R0, R3, 0),
+            wide(Op::Jump, 0, 0),
+        ],
+        N,
+        false,
+    );
+    {
+        let mut setup = make_class(R1, FN_CLASS_RICH, R3);
+        setup.extend([wide(Op::LoadInt, R2, 1), abc(Op::Call, R1, R1, 1)]);
+        assert_constant_stack(
+            "ForIter custom __next__",
+            setup,
+            vec![abc(Op::ForIter, R0, R1, 0), wide(Op::Jump, 0, 0)],
+            N,
+            false,
+        );
+    }
+
+    // 9. GetItem / SetItem slow paths: tuple, dict (existing + new + grow), custom __getitem__/__setitem__.
+    assert_constant_stack(
+        "GetItem tuple and dict; SetItem dict update and grow",
+        vec![
+            wide(Op::LoadInt, R1, 7),
+            abc(Op::BuildTuple, R2, R1, 1),
+            abc(Op::BuildDict, R3, R1, 0),
+            wide(Op::LoadInt, R4, 0),
+        ],
+        vec![
+            abc(Op::GetItem, R0, R2, R4),
+            abc(Op::SetItem, R3, R_I, R1),
+            abc(Op::GetItem, R0, R3, R_I),
+        ],
+        N,
+        false,
+    );
+    {
+        let mut setup = make_class(R1, FN_CLASS_RICH, R3);
+        setup.extend([wide(Op::LoadInt, R2, 1), abc(Op::Call, R1, R1, 1)]);
+        assert_constant_stack(
+            "GetItem and SetItem custom __getitem__/__setitem__",
+            setup,
+            vec![abc(Op::GetItem, R0, R1, R2), abc(Op::SetItem, R1, R2, R2)],
+            N,
+            false,
+        );
+    }
+
+    // 10. GetAttr / SetAttr paths: InlineAddition, overflow Place (5th attr), ClassValue,
+    //     property get/set, custom __getattr__/__setattr__.
+    {
+        let mut setup = make_class(R1, FN_CLASS_PLAIN, R6);
+        setup.extend(make_class(R2, FN_CLASS_RICH, R6));
+        setup.extend(make_class(R3, FN_CLASS_DYNAMIC, R6));
+        setup.extend([
+            wide(Op::LoadInt, R5, 1),
+            abc(Op::Call, R2, R2, 1), // rich instance
+            abc(Op::Call, R3, R3, 0), // dynamic instance
+            // Give a plain instance 5 attributes so `e` lives in overflow (`CacheKind::Place`).
+            abc(Op::Call, R4, R1, 0),
+            abc(Op::SetAttr, R4, R5, S_A),
+            abc(Op::SetAttr, R4, R5, S_B),
+            abc(Op::SetAttr, R4, R5, S_C),
+            abc(Op::SetAttr, R4, R5, S_D),
+            abc(Op::SetAttr, R4, R5, S_E),
+        ]);
+        assert_constant_stack(
+            "GetAttr and SetAttr all cache and slow paths",
+            setup,
+            vec![
+                // InlineAddition on fresh plain instance
+                abc(Op::Move, R8, R1, 0),
+                abc(Op::Call, R7, R8, 0),
+                abc(Op::SetAttr, R7, R5, S_X),
+                abc(Op::SetAttr, R7, R5, S_Y),
+                // Overflow Place read + write
+                abc(Op::GetAttr, R0, R4, S_E),
+                abc(Op::SetAttr, R4, R5, S_E),
+                // ClassValue read
+                abc(Op::GetAttr, R0, R2, S_CLS_VAL),
+                // Property get + set
+                abc(Op::GetAttr, R0, R2, S_PROP),
+                abc(Op::SetAttr, R2, R5, S_PROP),
+                // Custom __getattr__ + __setattr__
+                abc(Op::GetAttr, R0, R3, S_X),
+                abc(Op::SetAttr, R3, R5, S_X),
+            ],
+            N,
+            false,
+        );
+    }
+
+    // 11. ListAppend slow path (repeated growth in a loop).
+    assert_constant_stack(
+        "ListAppend fast and slow growth",
+        vec![abc(Op::BuildList, R1, R2, 0), wide(Op::LoadInt, R2, 1)],
+        vec![abc(Op::ListAppend, R1, R2, 0)],
+        if cfg!(miri) { 10 } else { 200 },
+        false,
+    );
+}
+
+/// Runs 100,000 iterations of a mixed workload on a small 256 KiB thread stack.
+#[test]
+fn hundred_thousand_iterations_on_small_stack() {
+    let iterations = if cfg!(miri) { 20 } else { 100_000 };
+    let handle = thread::Builder::new()
+        .stack_size(256 * 1024)
+        .spawn(move || {
+            let mut setup = make_class(R1, FN_CLASS_RICH, R9);
+            setup.extend([
+                wide(Op::LoadInt, R2, 1),
+                abc(Op::Call, R1, R1, 1), // rich instance
+                wide(Op::MakeFunction, R3, FN_PLAIN),
+                wide(Op::LoadConst, R5, C_HI),
+                wide(Op::LoadConst, R6, C_LO),
+                wide(Op::LoadGlobal, R7, G_LEN),
+                wide(Op::LoadInt, R9, 3),
+                wide(Op::LoadInt, R12, 9),
+            ]);
+            setup.extend(make_class(R13, FN_CLASS_RICH, R15));
+            setup.push(wide(Op::LoadInt, R15, 5));
+            let body = vec![
+                // Plain function call
+                abc(Op::Move, R4, R_I, 0),
+                abc(Op::Call, R0, R3, 1),
+                // Method call on rich instance (`R10 = fn`, `R11 = self`, `R12 = arg`)
+                abc(Op::LoadMethod, R10, R1, S_M),
+                abc(Op::CallMethod, R0, R10, 1),
+                // Attribute read/write
+                abc(Op::GetAttr, R0, R1, S_X),
+                abc(Op::SetAttr, R1, R_I, S_X),
+                // Native call (`len(hi)` at `R7`, arg at `R8`)
+                abc(Op::Move, R8, R5, 0),
+                abc(Op::Call, R0, R7, 1),
+                // Slow binary (`str + str`), `op_other` (`Xor`), `op_build` (`BuildTuple`)
+                abc(Op::Add, R0, R5, R6),
+                abc(Op::Xor, R0, R_I, R9),
+                abc(Op::BuildTuple, R0, R5, 2),
+                // Class instantiation + `__init__` + `op_return_init` (reload callee `R14` from `R13`)
+                abc(Op::Move, R14, R13, 0),
+                abc(Op::Call, R0, R14, 1),
+            ];
+            assert_constant_stack(
+                "100k mixed loop on 256 KiB stack",
+                setup,
+                body,
+                iterations,
+                false,
+            );
+        })
+        .unwrap();
+    handle.join().unwrap();
+}
