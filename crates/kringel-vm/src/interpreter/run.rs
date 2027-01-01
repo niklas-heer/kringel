@@ -1,11 +1,16 @@
 //! The main loop, and what it does when a program ends early.
 //!
-//! Each bytecode operation has its own handler function in [`HANDLERS`]. In release builds
-//! (outside Miri), every handler ends with a tail call to the next handler, giving each
-//! operation its own indirect branch instead of routing every instruction through one shared
-//! jump. In debug builds and under Miri, where tail-call optimization does not run, handlers
-//! return the next state to a trampoline loop in [`Vm::execute`] so deep loops never grow
-//! the Rust call stack.
+//! Each bytecode operation has a handler in [`HANDLERS`]. When `cfg(kringel_tail_calls)` is
+//! active, every handler ends with a sibling tail call to the next handler so each operation
+//! gets its own indirect branch instead of routing all instructions through one shared jump.
+//! Otherwise, handlers return the next state to a trampoline loop in [`dispatch::run`] so deep
+//! loops never grow the Rust call stack.
+//!
+//! `crates/kringel-vm/build.rs` sets `kringel_tail_calls` only when targeting `aarch64` or
+//! `x86_64` (excluding Windows), `OPT_LEVEL` is `2`, `3`, `s` or `z`, and debug assertions,
+//! Miri and sanitizers are all off. `OPT_LEVEL` `0` and `1` stay on the trampoline loop
+//! because `opt-level = 1` with `lto = "fat"` missed sibling tail calls. A host program can
+//! force the trampoline loop on any target by compiling with `--cfg kringel_no_tail_calls`.
 
 #![allow(
     unsafe_code,
@@ -18,6 +23,11 @@
     reason = "register positions are far below the limits of usize, an i32 fits into an isize, \
               and no index in a linked instruction is negative"
 )]
+#![allow(
+    clippy::inline_always,
+    reason = "State holds 40 bytes of pointers; outlining any State helper or dispatch call \
+              passes State on the stack and prevents LLVM sibling tail-call optimization"
+)]
 
 use std::ptr;
 
@@ -27,10 +37,14 @@ use super::arguments::Given;
 use super::instructions::unknown_instruction;
 use super::items::check_set;
 use super::{Code, Frame, FrameKind, Site, numbers};
+use crate::builtins::BUILT_INS;
 use crate::error::{ErrorKind, Raised, RunError, TraceEntry};
-use crate::heap::{CellObject, Function, Instance, NativeFunction, NativeKind, Type, TypeId};
+use crate::heap::{
+    CellObject, Dict, Function, Instance, IteratorObject, IteratorState, List, NativeFunction,
+    NativeKind, Type, TypeId,
+};
 use crate::int::small;
-use crate::native::{Args, Keywords};
+use crate::native::{Args, Keywords, NativeSpec};
 use crate::types::{Comparison, Operator, Special, UnaryOperator, dict, is_built_in, list, str};
 use crate::value::{Truth, Value};
 use crate::vm::Vm;
@@ -57,10 +71,8 @@ impl Vm {
         self.interpreter.push_module(index)
     }
 
-    /// Ends a run: uses up a stop request, so that it cannot stop the next program.
-    ///
-    /// The main loop does not notice a request that comes after its last check. An
-    /// exception wins over the request, because its details would be lost.
+    /// Ends a run: uses up a stop request so it cannot stop the next program. An exception
+    /// wins over the request, because its details would be lost.
     pub(super) fn finish(&self, result: Result<Value, Raised>) -> Result<(), RunError> {
         let must_stop = self.take_stop_request();
         match result {
@@ -85,97 +97,290 @@ impl Vm {
         }
     }
 
-    /// Returns the first register of the innermost frame. The pointer is valid until the
-    /// stack moves.
+    /// Returns the first register of the innermost frame. Valid until the stack moves.
     ///
     /// # Safety
     ///
     /// At least one frame must be active on `self.interpreter.frames`.
     #[inline]
     unsafe fn current_registers(&mut self) -> *mut Value {
-        // SAFETY: Caller guarantees `frames` is non-empty, and `base` is inside `stack` by
-        // rule 3.
+        // SAFETY: Caller guarantees `frames` is non-empty, and `base` stays inside `stack`
+        // by rule 3.
         let base = unsafe { self.interpreter.frames.last().unwrap_unchecked().base };
-        // SAFETY: The position is inside the stack by rule 3.
+        // SAFETY: The position is inside `stack` by rule 3.
         unsafe { self.interpreter.stack.as_mut_ptr().add(base) }
     }
 }
 
-/// Newtype to break the recursive type alias between [`Handler`] and the dispatch table.
+/// Breaks the recursive type alias between [`Handler`] and the dispatch table.
 #[derive(Clone, Copy)]
 #[repr(transparent)]
 struct Table(*const Handler);
 
-/// What a handler returns.
-///
-/// In release builds outside Miri, every handler tail-calls the next one and returns the
-/// final `Value` directly (or [`Value::UNSET`] when an error was stored through `error`).
-/// In debug builds and Miri, handlers return [`Step::Next`] to the trampoline loop.
-#[cfg(all(not(debug_assertions), not(miri)))]
-type Step = Value;
+/// Every handler receives the six live pointers as separate arguments so all of them stay in
+/// registers on arm64 (`x0..x5`) and x86-64 System V (`rdi..r9`).
+type Handler = fn(
+    &mut Vm,
+    *const Instruction,
+    *mut Value,
+    *const Site,
+    Table,
+    *mut Option<Raised>,
+) -> dispatch::Step;
 
-#[cfg(any(debug_assertions, miri))]
-enum Step {
-    Next {
-        next: *const Instruction,
-        registers: *mut Value,
-        sites: *const Site,
-    },
-    Done(Value),
+/// Loop pointers grouped inside a handler so the safety rules of `interpreter/mod.rs`
+/// (rules 1 to 5) live in one place: `next` points into the current frame's instructions
+/// (rules 1 and 5), `registers` to its base in `stack` (rule 3), `sites` to its `Code::sites`
+/// (rule 2), `table` to [`HANDLERS`], and `error` to [`Vm::execute`]'s stack slot.
+#[derive(Clone, Copy)]
+struct State {
+    next: *const Instruction,
+    registers: *mut Value,
+    sites: *const Site,
+    table: Table,
+    error: *mut Option<Raised>,
 }
 
-/// Every handler shares this six-argument signature so all arguments stay in registers on
-/// both arm64 and x86-64 System V, enabling sibling tail calls without stack frames.
-type Handler =
-    fn(&mut Vm, *const Instruction, *mut Value, *const Site, Table, *mut Option<Raised>) -> Step;
+impl State {
+    #[inline(always)]
+    const fn ins(self) -> Instruction {
+        // SAFETY: `next` points to the current instruction by rules 1 and 5.
+        unsafe { *self.next }
+    }
 
-const HANDLER_COUNT: usize = Op::ALL.len();
+    #[inline(always)]
+    fn get(self, r: u16) -> Value {
+        self.at(usize::from(r))
+    }
 
-const fn handler_for(op: Op) -> Handler {
-    match op {
-        Op::LoadConst => op_load_const,
-        Op::LoadInt => op_load_int,
-        Op::LoadSpecial => op_load_special,
-        Op::Move => op_move,
-        Op::LoadGlobal => op_load_global,
-        Op::StoreGlobal => op_store_global,
-        Op::CheckLocal => op_check_local,
-        Op::Add | Op::InPlaceAdd => op_add,
-        Op::Sub | Op::InPlaceSub => op_sub,
-        Op::Mul | Op::InPlaceMul => op_mul,
-        Op::FloorDiv | Op::InPlaceFloorDiv => op_floor_div,
-        Op::Mod | Op::InPlaceMod => op_mod,
-        Op::Eq => op_eq,
-        Op::Ne => op_ne,
-        Op::Lt => op_lt,
-        Op::Le => op_le,
-        Op::Gt => op_gt,
-        Op::Ge => op_ge,
-        Op::Is => op_is,
-        Op::IsNot => op_is_not,
-        Op::Neg => op_neg,
-        Op::Not => op_not,
-        Op::Jump => op_jump,
-        Op::JumpIfFalse => op_jump_if_false,
-        Op::JumpIfTrue => op_jump_if_true,
-        Op::JumpIfSet => op_jump_if_set,
-        Op::Call => op_call,
-        Op::CallMethod => op_call_method,
-        Op::Return => op_return,
-        Op::ForIter => op_for_iter,
-        Op::GetItem => op_get_item,
-        Op::SetItem => op_set_item,
-        Op::GetAttr => op_get_attr,
-        Op::SetAttr => op_set_attr,
-        Op::LoadMethod => op_load_method,
-        Op::LoadCell => op_load_cell,
-        Op::StoreCell => op_store_cell,
-        Op::BuildList | Op::BuildTuple | Op::BuildSlice => op_build,
-        Op::ListAppend => op_list_append,
-        Op::KeywordNames => op_keyword_names,
-        _ => op_other,
+    #[inline(always)]
+    const fn at(self, r: usize) -> Value {
+        // SAFETY: Verified register indexes stay inside the frame (rule 1) and `stack` (rule 3).
+        unsafe { *self.registers.add(r) }
+    }
+
+    #[inline(always)]
+    fn set(self, r: u16, value: Value) {
+        self.set_at(usize::from(r), value);
+    }
+
+    #[inline(always)]
+    const fn set_at(self, r: usize, value: Value) {
+        // SAFETY: As in `at`.
+        unsafe { *self.registers.add(r) = value }
+    }
+
+    #[inline(always)]
+    fn site(&self, index: u16) -> &Site {
+        // SAFETY: Site indexes stay in bounds (rule 1), and `sites` stays valid (rule 2).
+        unsafe { &*self.sites.add(usize::from(index)) }
+    }
+
+    #[inline(always)]
+    const fn handler(self, op: usize) -> Handler {
+        // SAFETY: `table` points to `HANDLERS` and every `Op` discriminant is `< HANDLER_COUNT`.
+        unsafe { *self.table.0.add(op) }
+    }
+
+    #[inline(always)]
+    const fn step_by(&mut self, count: usize) {
+        // SAFETY: Rule 1 keeps non-terminating steps inside the function.
+        self.next = unsafe { self.next.add(count) };
+    }
+
+    #[inline(always)]
+    fn method_args(self, ins: Instruction) -> (usize, usize) {
+        let m = usize::from(self.at(usize::from(ins.b) + 1) != Value::UNSET);
+        (usize::from(ins.b) + 2 - m, usize::from(ins.c) + m)
+    }
+
+    #[inline(always)]
+    fn reload_registers(&mut self, vm: &mut Vm) {
+        // SAFETY: At least one frame is active while the main loop runs.
+        self.registers = unsafe { vm.current_registers() };
+    }
+
+    #[inline(always)]
+    fn next(self, vm: &mut Vm) -> dispatch::Step {
+        dispatch::next(vm, self)
+    }
+
+    #[inline(always)]
+    fn step_next(mut self, vm: &mut Vm) -> dispatch::Step {
+        self.step_by(1);
+        self.next(vm)
+    }
+
+    #[inline(always)]
+    fn set_next(mut self, vm: &mut Vm, r: u16, value: Value) -> dispatch::Step {
+        self.step_by(1);
+        self.set(r, value);
+        self.next(vm)
+    }
+
+    #[inline(always)]
+    fn jump_next(mut self, vm: &mut Vm, distance: i32) -> dispatch::Step {
+        // SAFETY: Rule 1 keeps jump targets inside the function.
+        self.next = unsafe { self.next.offset(distance as isize + 1) };
+        if distance < 0 && vm.interrupt().is_any_requested() {
+            return self.tail(vm, op_interrupt);
+        }
+        self.next(vm)
+    }
+
+    #[inline(always)]
+    fn check_interrupts_next(self, vm: &mut Vm) -> dispatch::Step {
+        if vm.interrupt().is_any_requested() {
+            return self.tail(vm, op_interrupt);
+        }
+        self.next(vm)
+    }
+
+    #[inline(always)]
+    fn tail(self, vm: &mut Vm, handler: Handler) -> dispatch::Step {
+        handler(
+            vm,
+            self.next,
+            self.registers,
+            self.sites,
+            self.table,
+            self.error,
+        )
+    }
+
+    #[inline(always)]
+    fn fail(self, vm: &mut Vm, raised: Raised) -> dispatch::Step {
+        fail_unwind(vm, self.next, self.error, raised)
+    }
+
+    #[inline(always)]
+    fn finish_result(
+        mut self,
+        vm: &mut Vm,
+        result: Result<Value, Raised>,
+        dst: u16,
+    ) -> dispatch::Step {
+        match result {
+            Ok(value) => {
+                self.reload_registers(vm);
+                self.set_next(vm, dst, value)
+            }
+            Err(raised) => self.fail(vm, raised),
+        }
+    }
+
+    #[inline(always)]
+    fn finish_call(
+        mut self,
+        vm: &mut Vm,
+        after: *const Instruction,
+        result: Result<Value, Raised>,
+        dst: u16,
+    ) -> dispatch::Step {
+        let value = match result {
+            Ok(value) => value,
+            Err(raised) => return self.fail(vm, raised),
+        };
+        self.reload_registers(vm);
+        if value == Value::UNSET {
+            if let Some(frame) = vm.interpreter.frames.last() {
+                self.next = frame.next;
+                self.sites = frame.code().sites.as_ptr();
+            }
+        } else {
+            self.next = after;
+            self.set(dst, value);
+        }
+        self.check_interrupts_next(vm)
+    }
+
+    #[inline(always)]
+    fn resume_caller(mut self, vm: &mut Vm, result: u16, value: Value) -> dispatch::Step {
+        // SAFETY: A non-`Entry` frame always has a caller below it on `frames`.
+        let caller = unsafe { vm.interpreter.frames.last().unwrap_unchecked() };
+        self.next = caller.next;
+        self.sites = caller.code().sites.as_ptr();
+        // SAFETY: `caller.base` is inside `stack` by rule 3.
+        self.registers = unsafe { vm.interpreter.stack.as_mut_ptr().add(caller.base) };
+        self.set(result, value);
+        self.next(vm)
     }
 }
+
+/// The single compile-time switch between tail-call dispatch and the trampoline loop.
+#[cfg(kringel_tail_calls)]
+mod dispatch {
+    use super::{State, Value, Vm};
+    pub(super) type Step = Value;
+
+    #[inline(always)]
+    pub(super) fn next(vm: &mut Vm, st: State) -> Step {
+        let handler = st.handler(st.ins().op as usize);
+        handler(vm, st.next, st.registers, st.sites, st.table, st.error)
+    }
+
+    #[inline(always)]
+    pub(super) const fn done(value: Value) -> Step {
+        value
+    }
+
+    #[inline]
+    pub(super) fn run(vm: &mut Vm, st: State) -> Value {
+        next(vm, st)
+    }
+}
+
+#[cfg(not(kringel_tail_calls))]
+mod dispatch {
+    use super::{Instruction, Site, State, Value, Vm};
+
+    pub(super) enum Step {
+        Next {
+            next: *const Instruction,
+            registers: *mut Value,
+            sites: *const Site,
+        },
+        Done(Value),
+    }
+
+    #[allow(
+        clippy::missing_const_for_fn,
+        reason = "the tail-call counterpart calls the next handler and cannot be const"
+    )]
+    #[inline]
+    pub(super) fn next(_vm: &mut Vm, st: State) -> Step {
+        Step::Next {
+            next: st.next,
+            registers: st.registers,
+            sites: st.sites,
+        }
+    }
+
+    #[inline]
+    pub(super) const fn done(value: Value) -> Step {
+        Step::Done(value)
+    }
+
+    pub(super) fn run(vm: &mut Vm, mut st: State) -> Value {
+        loop {
+            let handler = st.handler(st.ins().op as usize);
+            match handler(vm, st.next, st.registers, st.sites, st.table, st.error) {
+                Step::Next {
+                    next,
+                    registers,
+                    sites,
+                } => {
+                    st.next = next;
+                    st.registers = registers;
+                    st.sites = sites;
+                }
+                Step::Done(value) => return value,
+            }
+        }
+    }
+}
+
+const HANDLER_COUNT: usize = Op::ALL.len();
 
 #[allow(
     clippy::indexing_slicing,
@@ -186,60 +391,121 @@ static HANDLERS: [Handler; HANDLER_COUNT] = {
     let mut index = 0;
     while index < HANDLER_COUNT {
         let op = Op::ALL[index];
-        table[op as usize] = handler_for(op);
+        table[op as usize] = match op {
+            Op::LoadConst => op_load_const,
+            Op::LoadInt => op_load_int,
+            Op::LoadSpecial => op_load_special,
+            Op::Move => op_move,
+            Op::LoadGlobal => op_load_global,
+            Op::StoreGlobal => op_store_global,
+            Op::CheckLocal => op_check_local,
+            Op::Add | Op::InPlaceAdd => op_add,
+            Op::Sub | Op::InPlaceSub => op_sub,
+            Op::Mul | Op::InPlaceMul => op_mul,
+            Op::FloorDiv | Op::InPlaceFloorDiv => op_floor_div,
+            Op::Mod | Op::InPlaceMod => op_mod,
+            Op::Eq => op_eq,
+            Op::Ne => op_ne,
+            Op::Lt => op_lt,
+            Op::Le => op_le,
+            Op::Gt => op_gt,
+            Op::Ge => op_ge,
+            Op::Is => op_is,
+            Op::IsNot => op_is_not,
+            Op::Neg => op_neg,
+            Op::Not => op_not,
+            Op::Jump => op_jump,
+            Op::JumpIfFalse => op_jump_if_false,
+            Op::JumpIfTrue => op_jump_if_true,
+            Op::JumpIfSet => op_jump_if_set,
+            Op::Call => op_call,
+            Op::CallMethod => op_call_method,
+            Op::Return => op_return,
+            Op::ForIter => op_for_iter,
+            Op::GetItem => op_get_item,
+            Op::SetItem => op_set_item,
+            Op::GetAttr => op_get_attr,
+            Op::SetAttr => op_set_attr,
+            Op::LoadMethod => op_load_method,
+            Op::LoadCell => op_load_cell,
+            Op::StoreCell => op_store_cell,
+            Op::BuildList | Op::BuildTuple | Op::BuildSlice => op_build,
+            Op::ListAppend => op_list_append,
+            Op::KeywordNames => op_keyword_names,
+            _ => op_other,
+        };
         index += 1;
     }
     table
 };
 
-#[cfg(all(not(debug_assertions), not(miri)))]
+/// Pointer to built-in `len`, located at compile time so reordering [`BUILT_INS`] stays safe.
 #[allow(
-    clippy::inline_always,
-    reason = "each handler must emit its own indirect tail branch"
+    clippy::indexing_slicing,
+    reason = "compile-time scan over BUILT_INS with explicit bounds checks"
 )]
-#[inline(always)]
-fn dispatch(
-    vm: &mut Vm,
-    next: *const Instruction,
-    registers: *mut Value,
-    sites: *const Site,
-    table: Table,
-    error: *mut Option<Raised>,
-) -> Step {
-    // SAFETY: `next` points to an instruction by rules 1 and 5, and `op` is in `0..HANDLER_COUNT`.
-    let op = unsafe { (*next).op as usize };
-    // SAFETY: `table` points to `HANDLERS`, which has `HANDLER_COUNT` entries.
-    let handler = unsafe { *table.0.add(op) };
-    handler(vm, next, registers, sites, table, error)
-}
-
-#[cfg(any(debug_assertions, miri))]
-#[inline]
-const fn dispatch(
-    _vm: &mut Vm,
-    next: *const Instruction,
-    registers: *mut Value,
-    sites: *const Site,
-    _table: Table,
-    _error: *mut Option<Raised>,
-) -> Step {
-    Step::Next {
-        next,
-        registers,
-        sites,
+const LEN_SPEC: *const NativeSpec = {
+    let mut index = 0;
+    let mut found: *const NativeSpec = ptr::null();
+    while index < BUILT_INS.len() {
+        let name = BUILT_INS[index].name.as_bytes();
+        if name.len() == 3 && name[0] == b'l' && name[1] == b'e' && name[2] == b'n' {
+            found = &raw const BUILT_INS[index];
+            break;
+        }
+        index += 1;
     }
+    assert!(!found.is_null(), "built-in len must exist");
+    found
+};
+
+/// Defines bytecode handlers sharing the six-register signature and binds [`State`].
+macro_rules! handlers {
+    ($($(#[$meta:meta])* fn $name:ident($vm:ident, $st:ident) $body:block)*) => {
+        $(
+            $(#[$meta])*
+            fn $name(
+                $vm: &mut Vm,
+                next: *const Instruction,
+                registers: *mut Value,
+                sites: *const Site,
+                table: Table,
+                error: *mut Option<Raised>,
+            ) -> dispatch::Step {
+                #[allow(unused_mut, reason = "one macro covers mutating and non-mutating handlers")]
+                let mut $st = State { next, registers, sites, table, error };
+                $body
+            }
+        )*
+    };
 }
 
-#[cfg(all(not(debug_assertions), not(miri)))]
-#[inline]
-const fn done(value: Value) -> Step {
-    value
+macro_rules! define_binary_op {
+    ($($name:ident => $small:path),+ $(,)?) => {
+        handlers! {
+            $(fn $name(vm, st) {
+                let ins = st.ins();
+                if let Some(value) = $small(st.get(ins.b), st.get(ins.c)) {
+                    return st.set_next(vm, ins.a, value);
+                }
+                st.tail(vm, op_slow_binary)
+            })+
+        }
+    };
 }
 
-#[cfg(any(debug_assertions, miri))]
-#[inline]
-const fn done(value: Value) -> Step {
-    Step::Done(value)
+macro_rules! define_cmp_op {
+    ($($name:ident => $cmp:path),+ $(,)?) => {
+        handlers! {
+            $(fn $name(vm, st) {
+                let ins = st.ins();
+                if let Some(value) = small::compare(st.get(ins.b), st.get(ins.c), $cmp) {
+                    return st.set_next(vm, ins.a, value);
+                }
+                st.tail(vm, op_slow_cmp)
+            })+
+        }
+    };
 }
 
 #[cold]
@@ -249,598 +515,46 @@ fn fail_unwind(
     next: *const Instruction,
     error: *mut Option<Raised>,
     raised: Raised,
-) -> Step {
-    // SAFETY: `next` points to the instruction that failed, so `next.add(1)` is at most
-    // one past the end of its function by rule 1.
+) -> dispatch::Step {
+    // SAFETY: `next` points to the failed instruction, so `next.add(1)` is at most one past
+    // the end of its function by rule 1.
     let unwound = vm.unwind(raised, unsafe { next.add(1) });
-    // SAFETY: `error` points to the `Option<Raised>` slot on `execute`'s stack.
+    // SAFETY: `error` points to `Vm::execute`'s local slot.
     unsafe { *error = Some(unwound) };
-    done(Value::UNSET)
+    dispatch::done(Value::UNSET)
 }
 
-#[cold]
-#[inline(never)]
-fn fail_unset(
-    vm: &mut Vm,
-    next: *const Instruction,
-    _registers: *mut Value,
-    _sites: *const Site,
-    _table: Table,
-    error: *mut Option<Raised>,
-) -> Step {
-    fail_unwind(vm, next, error, Raised::unset())
-}
-
-#[cold]
-#[inline(never)]
-fn fail_recursion(
-    vm: &mut Vm,
-    next: *const Instruction,
-    _registers: *mut Value,
-    _sites: *const Site,
-    _table: Table,
-    error: *mut Option<Raised>,
-) -> Step {
-    fail_unwind(vm, next, error, Raised::recursion_error())
-}
-
-#[cold]
-#[inline(never)]
-fn fail_missing_global(
-    vm: &mut Vm,
-    next: *const Instruction,
-    _registers: *mut Value,
-    _sites: *const Site,
-    _table: Table,
-    error: *mut Option<Raised>,
-) -> Step {
-    // SAFETY: `next` points to the `LoadGlobal` instruction.
-    let slot = unsafe { (*next).value() } as usize;
-    let raised = vm.missing_global(slot);
-    fail_unwind(vm, next, error, raised)
-}
-
-#[cold]
-#[inline(never)]
-fn fail_unbound_local(
-    vm: &mut Vm,
-    next: *const Instruction,
-    _registers: *mut Value,
-    _sites: *const Site,
-    _table: Table,
-    error: *mut Option<Raised>,
-) -> Step {
-    // SAFETY: `next` points to the `CheckLocal` instruction.
-    let local = unsafe { (*next).a };
-    let raised = vm.unbound_local(local);
-    fail_unwind(vm, next, error, raised)
-}
-
-#[cold]
-#[inline(never)]
-fn op_interrupt(
-    vm: &mut Vm,
-    next: *const Instruction,
-    registers: *mut Value,
-    sites: *const Site,
-    table: Table,
-    error: *mut Option<Raised>,
-) -> Step {
-    if vm.handle_interrupts(next) {
-        // SAFETY: `error` points to `execute`'s slot.
-        unsafe { *error = Some(Raised::Stopped) };
-        return done(Value::UNSET);
-    }
-    dispatch(vm, next, registers, sites, table, error)
-}
-
-fn op_load_const(
-    vm: &mut Vm,
-    next: *const Instruction,
-    registers: *mut Value,
-    sites: *const Site,
-    table: Table,
-    error: *mut Option<Raised>,
-) -> Step {
-    // SAFETY: `next` points to a valid instruction by rules 1 and 5.
-    let ins = unsafe { *next };
-    let index = ins.value() as usize;
-    // SAFETY: The constant exists by rule 1.
-    let value = unsafe { *vm.interpreter.constants.get_unchecked(index) };
-    // SAFETY: Rule 1 guarantees `next.add(1)` stays within the function.
-    let next = unsafe { next.add(1) };
-    // SAFETY: Destination register is in bounds by rule 1.
-    unsafe { *registers.add(usize::from(ins.a)) = value };
-    dispatch(vm, next, registers, sites, table, error)
-}
-
-fn op_load_int(
-    vm: &mut Vm,
-    next: *const Instruction,
-    registers: *mut Value,
-    sites: *const Site,
-    table: Table,
-    error: *mut Option<Raised>,
-) -> Step {
-    // SAFETY: `next` points to a valid instruction by rules 1 and 5.
-    let ins = unsafe { *next };
-    // SAFETY: Rule 1 guarantees `next.add(1)` stays within the function.
-    let next = unsafe { next.add(1) };
-    // SAFETY: Destination register is in bounds by rule 1.
-    unsafe { *registers.add(usize::from(ins.a)) = Value::from_i32(ins.value()) };
-    dispatch(vm, next, registers, sites, table, error)
-}
-
-fn op_load_special(
-    vm: &mut Vm,
-    next: *const Instruction,
-    registers: *mut Value,
-    sites: *const Site,
-    table: Table,
-    error: *mut Option<Raised>,
-) -> Step {
-    // SAFETY: `next` points to a valid instruction by rules 1 and 5.
-    let ins = unsafe { *next };
-    let value = match ins.value() {
-        0 => Value::NONE,
-        1 => Value::FALSE,
-        2 => Value::TRUE,
-        3 => Value::ELLIPSIS,
-        _ => Value::NOT_IMPLEMENTED,
-    };
-    // SAFETY: Rule 1 guarantees `next.add(1)` stays within the function.
-    let next = unsafe { next.add(1) };
-    // SAFETY: Destination register is in bounds by rule 1.
-    unsafe { *registers.add(usize::from(ins.a)) = value };
-    dispatch(vm, next, registers, sites, table, error)
-}
-
-fn op_move(
-    vm: &mut Vm,
-    next: *const Instruction,
-    registers: *mut Value,
-    sites: *const Site,
-    table: Table,
-    error: *mut Option<Raised>,
-) -> Step {
-    // SAFETY: `next` points to a valid instruction by rules 1 and 5.
-    let ins = unsafe { *next };
-    // SAFETY: Source register is in bounds by rule 1.
-    let value = unsafe { *registers.add(usize::from(ins.b)) };
-    if value == Value::UNSET {
-        return fail_unset(vm, next, registers, sites, table, error);
-    }
-    // SAFETY: Rule 1 guarantees `next.add(1)` stays within the function.
-    let next = unsafe { next.add(1) };
-    // SAFETY: Destination register is in bounds by rule 1.
-    unsafe { *registers.add(usize::from(ins.a)) = value };
-    dispatch(vm, next, registers, sites, table, error)
-}
-
-fn op_load_global(
-    vm: &mut Vm,
-    next: *const Instruction,
-    registers: *mut Value,
-    sites: *const Site,
-    table: Table,
-    error: *mut Option<Raised>,
-) -> Step {
-    // SAFETY: `next` points to a valid instruction by rules 1 and 5.
-    let ins = unsafe { *next };
-    let slot = ins.value() as usize;
-    // SAFETY: The global exists by rule 1. Reading through `globals` here avoids a cached
-    // pointer that could dangle when Step 4 loads new code.
-    let value = unsafe { *vm.interpreter.globals.get_unchecked(slot) };
-    if value == Value::UNSET {
-        return fail_missing_global(vm, next, registers, sites, table, error);
-    }
-    // SAFETY: Rule 1 guarantees `next.add(1)` stays within the function.
-    let next = unsafe { next.add(1) };
-    // SAFETY: Destination register is in bounds by rule 1.
-    unsafe { *registers.add(usize::from(ins.a)) = value };
-    dispatch(vm, next, registers, sites, table, error)
-}
-
-fn op_store_global(
-    vm: &mut Vm,
-    next: *const Instruction,
-    registers: *mut Value,
-    sites: *const Site,
-    table: Table,
-    error: *mut Option<Raised>,
-) -> Step {
-    // SAFETY: `next` points to a valid instruction by rules 1 and 5.
-    let ins = unsafe { *next };
-    // SAFETY: Source register is in bounds by rule 1.
-    let value = unsafe { *registers.add(usize::from(ins.a)) };
-    if value == Value::UNSET {
-        return fail_unset(vm, next, registers, sites, table, error);
-    }
-    let slot = ins.value() as usize;
-    // SAFETY: Rule 1 guarantees `next.add(1)` stays within the function.
-    let next = unsafe { next.add(1) };
-    // SAFETY: The global and `is_own` slot exist by rule 1.
-    unsafe {
-        *vm.interpreter.globals.get_unchecked_mut(slot) = value;
-        *vm.interpreter.is_own.get_unchecked_mut(slot) = true;
-    }
-    dispatch(vm, next, registers, sites, table, error)
-}
-
-fn op_check_local(
-    vm: &mut Vm,
-    next: *const Instruction,
-    registers: *mut Value,
-    sites: *const Site,
-    table: Table,
-    error: *mut Option<Raised>,
-) -> Step {
-    // SAFETY: `next` points to a valid instruction by rules 1 and 5.
-    let local = unsafe { (*next).a };
-    // SAFETY: Register is in bounds by rule 1.
-    if unsafe { *registers.add(usize::from(local)) } == Value::UNSET {
-        return fail_unbound_local(vm, next, registers, sites, table, error);
-    }
-    // SAFETY: Rule 1 guarantees `next.add(1)` stays within the function.
-    let next = unsafe { next.add(1) };
-    dispatch(vm, next, registers, sites, table, error)
-}
-
-#[cold]
-#[inline(never)]
-fn op_slow_binary(
-    vm: &mut Vm,
-    next: *const Instruction,
-    registers: *mut Value,
-    sites: *const Site,
-    table: Table,
-    error: *mut Option<Raised>,
-) -> Step {
-    // SAFETY: `next` points to a valid instruction by rules 1 and 5.
-    let ins = unsafe { *next };
-    // SAFETY: Operand registers are in bounds by rule 1.
-    let left = unsafe { *registers.add(usize::from(ins.b)) };
-    // SAFETY: Operand registers are in bounds by rule 1.
-    let right = unsafe { *registers.add(usize::from(ins.c)) };
-    let value = match vm.slow_operator(ins.op, left, right) {
-        Ok(value) => value,
-        Err(raised) => return fail_unwind(vm, next, error, raised),
-    };
-    // SAFETY: An active frame is running.
-    let registers = unsafe { vm.current_registers() };
-    // SAFETY: Rule 1 guarantees `next.add(1)` stays within the function.
-    let next = unsafe { next.add(1) };
-    // SAFETY: Destination register is in bounds by rule 1.
-    unsafe { *registers.add(usize::from(ins.a)) = value };
-    dispatch(vm, next, registers, sites, table, error)
-}
-
-macro_rules! define_binary_op {
-    ($name:ident, $small:path) => {
-        fn $name(
-            vm: &mut Vm,
-            next: *const Instruction,
-            registers: *mut Value,
-            sites: *const Site,
-            table: Table,
-            error: *mut Option<Raised>,
-        ) -> Step {
-            // SAFETY: `next` points to a valid instruction by rules 1 and 5.
-            let ins = unsafe { *next };
-            // SAFETY: Operand registers are in bounds by rule 1.
-            let left = unsafe { *registers.add(usize::from(ins.b)) };
-            // SAFETY: Operand registers are in bounds by rule 1.
-            let right = unsafe { *registers.add(usize::from(ins.c)) };
-            if let Some(value) = $small(left, right) {
-                // SAFETY: Rule 1 guarantees `next.add(1)` stays within the function.
-                let next = unsafe { next.add(1) };
-                // SAFETY: Destination register is in bounds by rule 1.
-                unsafe { *registers.add(usize::from(ins.a)) = value };
-                return dispatch(vm, next, registers, sites, table, error);
-            }
-            op_slow_binary(vm, next, registers, sites, table, error)
-        }
-    };
-}
-
-define_binary_op!(op_add, small::add);
-define_binary_op!(op_sub, small::sub);
-define_binary_op!(op_mul, small::mul);
-define_binary_op!(op_floor_div, small::floor_div);
-define_binary_op!(op_mod, small::modulo);
-
-#[cold]
-#[inline(never)]
-fn op_slow_cmp(
-    vm: &mut Vm,
-    next: *const Instruction,
-    _registers: *mut Value,
-    sites: *const Site,
-    table: Table,
-    error: *mut Option<Raised>,
-) -> Step {
-    // SAFETY: `next` points to a valid instruction by rules 1 and 5.
-    let ins = unsafe { *next };
-    let value = match vm.slow_comparison(ins) {
-        Ok(value) => value,
-        Err(raised) => return fail_unwind(vm, next, error, raised),
-    };
-    // SAFETY: An active frame is running.
-    let registers = unsafe { vm.current_registers() };
-    // SAFETY: Rule 1 guarantees `next.add(1)` stays within the function.
-    let next = unsafe { next.add(1) };
-    // SAFETY: Destination register is in bounds by rule 1.
-    unsafe { *registers.add(usize::from(ins.a)) = value };
-    dispatch(vm, next, registers, sites, table, error)
-}
-
-macro_rules! define_cmp_op {
-    ($name:ident, $cmp:path) => {
-        fn $name(
-            vm: &mut Vm,
-            next: *const Instruction,
-            registers: *mut Value,
-            sites: *const Site,
-            table: Table,
-            error: *mut Option<Raised>,
-        ) -> Step {
-            // SAFETY: `next` points to a valid instruction by rules 1 and 5.
-            let ins = unsafe { *next };
-            // SAFETY: Operand registers are in bounds by rule 1.
-            let left = unsafe { *registers.add(usize::from(ins.b)) };
-            // SAFETY: Operand registers are in bounds by rule 1.
-            let right = unsafe { *registers.add(usize::from(ins.c)) };
-            if let Some(value) = small::compare(left, right, $cmp) {
-                // SAFETY: Rule 1 guarantees `next.add(1)` stays within the function.
-                let next = unsafe { next.add(1) };
-                // SAFETY: Destination register is in bounds by rule 1.
-                unsafe { *registers.add(usize::from(ins.a)) = value };
-                return dispatch(vm, next, registers, sites, table, error);
-            }
-            op_slow_cmp(vm, next, registers, sites, table, error)
-        }
-    };
-}
-
-define_cmp_op!(op_eq, i64::eq);
-define_cmp_op!(op_ne, i64::ne);
-define_cmp_op!(op_lt, i64::lt);
-define_cmp_op!(op_le, i64::le);
-define_cmp_op!(op_gt, i64::gt);
-define_cmp_op!(op_ge, i64::ge);
-
-fn op_is(
-    vm: &mut Vm,
-    next: *const Instruction,
-    registers: *mut Value,
-    sites: *const Site,
-    table: Table,
-    error: *mut Option<Raised>,
-) -> Step {
-    // SAFETY: `next` points to a valid instruction by rules 1 and 5.
-    let ins = unsafe { *next };
-    // SAFETY: Operand registers are in bounds by rule 1.
-    let is_same =
-        unsafe { *registers.add(usize::from(ins.b)) == *registers.add(usize::from(ins.c)) };
-    // SAFETY: Rule 1 guarantees `next.add(1)` stays within the function.
-    let next = unsafe { next.add(1) };
-    // SAFETY: Destination register is in bounds by rule 1.
-    unsafe { *registers.add(usize::from(ins.a)) = Value::bool(is_same) };
-    dispatch(vm, next, registers, sites, table, error)
-}
-
-fn op_is_not(
-    vm: &mut Vm,
-    next: *const Instruction,
-    registers: *mut Value,
-    sites: *const Site,
-    table: Table,
-    error: *mut Option<Raised>,
-) -> Step {
-    // SAFETY: `next` points to a valid instruction by rules 1 and 5.
-    let ins = unsafe { *next };
-    // SAFETY: Operand registers are in bounds by rule 1.
-    let is_same =
-        unsafe { *registers.add(usize::from(ins.b)) == *registers.add(usize::from(ins.c)) };
-    // SAFETY: Rule 1 guarantees `next.add(1)` stays within the function.
-    let next = unsafe { next.add(1) };
-    // SAFETY: Destination register is in bounds by rule 1.
-    unsafe { *registers.add(usize::from(ins.a)) = Value::bool(!is_same) };
-    dispatch(vm, next, registers, sites, table, error)
-}
-
-fn op_neg(
-    vm: &mut Vm,
-    next: *const Instruction,
-    registers: *mut Value,
-    sites: *const Site,
-    table: Table,
-    error: *mut Option<Raised>,
-) -> Step {
-    // SAFETY: `next` points to a valid instruction by rules 1 and 5.
-    let ins = unsafe { *next };
-    // SAFETY: Operand register is in bounds by rule 1.
-    let operand = unsafe { *registers.add(usize::from(ins.b)) };
-    if let Some(value) = small::negate(operand) {
-        // SAFETY: Rule 1 guarantees `next.add(1)` stays within the function.
-        let next = unsafe { next.add(1) };
-        // SAFETY: Destination register is in bounds by rule 1.
-        unsafe { *registers.add(usize::from(ins.a)) = value };
-        return dispatch(vm, next, registers, sites, table, error);
-    }
-    op_other(vm, next, registers, sites, table, error)
-}
-
-fn op_not(
-    vm: &mut Vm,
-    next: *const Instruction,
-    registers: *mut Value,
-    sites: *const Site,
-    table: Table,
-    error: *mut Option<Raised>,
-) -> Step {
-    // SAFETY: `next` points to a valid instruction by rules 1 and 5.
-    let ins = unsafe { *next };
-    // SAFETY: Operand register is in bounds by rule 1.
-    let value = match unsafe { *registers.add(usize::from(ins.b)) } {
-        Value::TRUE => Value::FALSE,
-        Value::FALSE | Value::NONE => Value::TRUE,
-        _ => return op_other(vm, next, registers, sites, table, error),
-    };
-    // SAFETY: Rule 1 guarantees `next.add(1)` stays within the function.
-    let next = unsafe { next.add(1) };
-    // SAFETY: Destination register is in bounds by rule 1.
-    unsafe { *registers.add(usize::from(ins.a)) = value };
-    dispatch(vm, next, registers, sites, table, error)
-}
-
-fn op_jump(
-    vm: &mut Vm,
-    next: *const Instruction,
-    registers: *mut Value,
-    sites: *const Site,
-    table: Table,
-    error: *mut Option<Raised>,
-) -> Step {
-    // SAFETY: `next` points to a valid jump instruction by rules 1 and 5.
-    let distance = unsafe { (*next).value() };
-    // SAFETY: Jump target stays inside the function by rule 1.
-    let next = unsafe { next.offset(distance as isize + 1) };
-    if distance < 0 && vm.interrupt().is_any_requested() {
-        return op_interrupt(vm, next, registers, sites, table, error);
-    }
-    dispatch(vm, next, registers, sites, table, error)
-}
-
-fn op_jump_if_false(
-    vm: &mut Vm,
-    next: *const Instruction,
-    registers: *mut Value,
-    sites: *const Site,
-    table: Table,
-    error: *mut Option<Raised>,
-) -> Step {
-    // SAFETY: `next` points to a valid instruction by rules 1 and 5.
-    let ins = unsafe { *next };
-    // SAFETY: Operand register is in bounds by rule 1.
-    match unsafe { *registers.add(usize::from(ins.a)) } {
-        Value::TRUE => {
-            // SAFETY: Rule 1 guarantees `next.add(1)` stays within the function.
-            let next = unsafe { next.add(1) };
-            dispatch(vm, next, registers, sites, table, error)
-        }
-        Value::FALSE | Value::NONE => {
-            let distance = ins.value();
-            // SAFETY: Jump target stays inside the function by rule 1.
-            let next = unsafe { next.offset(distance as isize + 1) };
-            if distance < 0 && vm.interrupt().is_any_requested() {
-                return op_interrupt(vm, next, registers, sites, table, error);
-            }
-            dispatch(vm, next, registers, sites, table, error)
-        }
-        _ => op_other(vm, next, registers, sites, table, error),
-    }
-}
-
-fn op_jump_if_true(
-    vm: &mut Vm,
-    next: *const Instruction,
-    registers: *mut Value,
-    sites: *const Site,
-    table: Table,
-    error: *mut Option<Raised>,
-) -> Step {
-    // SAFETY: `next` points to a valid instruction by rules 1 and 5.
-    let ins = unsafe { *next };
-    // SAFETY: Operand register is in bounds by rule 1.
-    match unsafe { *registers.add(usize::from(ins.a)) } {
-        Value::TRUE => {
-            let distance = ins.value();
-            // SAFETY: Jump target stays inside the function by rule 1.
-            let next = unsafe { next.offset(distance as isize + 1) };
-            if distance < 0 && vm.interrupt().is_any_requested() {
-                return op_interrupt(vm, next, registers, sites, table, error);
-            }
-            dispatch(vm, next, registers, sites, table, error)
-        }
-        Value::FALSE | Value::NONE => {
-            // SAFETY: Rule 1 guarantees `next.add(1)` stays within the function.
-            let next = unsafe { next.add(1) };
-            dispatch(vm, next, registers, sites, table, error)
-        }
-        _ => op_other(vm, next, registers, sites, table, error),
-    }
-}
-
-fn op_jump_if_set(
-    vm: &mut Vm,
-    next: *const Instruction,
-    registers: *mut Value,
-    sites: *const Site,
-    table: Table,
-    error: *mut Option<Raised>,
-) -> Step {
-    // SAFETY: `next` points to a valid instruction by rules 1 and 5.
-    let ins = unsafe { *next };
-    // SAFETY: Operand register is in bounds by rule 1.
-    if unsafe { *registers.add(usize::from(ins.a)) } != Value::UNSET {
-        let distance = ins.value();
-        // SAFETY: Jump target stays inside the function by rule 1.
-        let next = unsafe { next.offset(distance as isize + 1) };
-        if distance < 0 && vm.interrupt().is_any_requested() {
-            return op_interrupt(vm, next, registers, sites, table, error);
-        }
-        return dispatch(vm, next, registers, sites, table, error);
-    }
-    // SAFETY: Rule 1 guarantees `next.add(1)` stays within the function.
-    let next = unsafe { next.add(1) };
-    dispatch(vm, next, registers, sites, table, error)
-}
-
-#[allow(
-    clippy::inline_always,
-    clippy::too_many_arguments,
-    reason = "inlined into the two leaf call handlers so plain calls stay frame-free"
-)]
 #[inline(always)]
 fn enter_plain(
     vm: &mut Vm,
-    next: *const Instruction,
-    registers: *mut Value,
-    sites: *const Site,
-    table: Table,
-    error: *mut Option<Raised>,
+    mut st: State,
     result_reg: u16,
     first: usize,
     count: usize,
     code: *const Code,
-    fallback: Handler,
-) -> Step {
+) -> dispatch::Step {
     // SAFETY: The code lives as long as the engine by rule 2.
     let code_ref = unsafe { &*code };
-    // SAFETY: `first..first + count` are registers of the caller by rule 1.
-    let arguments = unsafe { registers.add(first) };
-    // SAFETY: Every index in `0..count` is inside the caller's registers.
-    if (0..count).any(|index| unsafe { *arguments.add(index) } == Value::UNSET) {
-        return fail_unset(vm, next, registers, sites, table, error);
+    if (0..count).any(|index| st.at(first + index) == Value::UNSET) {
+        return st.tail(vm, fail_unset);
     }
     let depth = vm.interpreter.frames.len();
     if depth >= vm.recursion_limit() {
-        return fail_recursion(vm, next, registers, sites, table, error);
+        return st.tail(vm, fail_recursion);
     }
     if depth == vm.interpreter.frames.capacity() {
-        return fallback(vm, next, registers, sites, table, error);
+        return st.tail(vm, op_call_other);
     }
     // SAFETY: An active frame is running.
     let current = unsafe { vm.interpreter.frames.last_mut().unwrap_unchecked() };
     let base = current.base + first;
     let end = base + usize::from(code_ref.registers);
     if end > vm.interpreter.stack.len() {
-        return fallback(vm, next, registers, sites, table, error);
+        return st.tail(vm, op_call_other);
     }
-    // SAFETY: By rule 1, the instruction after this call stays inside the function.
-    current.next = unsafe { next.add(1) };
-    // SAFETY: `end <= stack.len()`, so the registers of the new frame are inside `stack`.
+    // SAFETY: Rule 1 keeps the instruction after a call inside the function.
+    current.next = unsafe { st.next.add(1) };
+    // SAFETY: `end <= stack.len()`, so the new frame's registers are inside `stack`.
     let registers = unsafe { vm.interpreter.stack.as_mut_ptr().add(base) };
     for index in count..usize::from(code_ref.registers) {
         // A normal write becomes a call to `bzero`, which takes longer than setting the few
@@ -848,12 +562,13 @@ fn enter_plain(
         // SAFETY: `index < code_ref.registers` and `base + code_ref.registers <= stack.len()`.
         unsafe { registers.add(index).write_volatile(Value::UNSET) };
     }
-    let next = code_ref.instructions.as_ptr();
-    let sites = code_ref.sites.as_ptr();
+    st.next = code_ref.instructions.as_ptr();
+    st.registers = registers;
+    st.sites = code_ref.sites.as_ptr();
     // SAFETY: `depth < frames.capacity()` was checked above.
     unsafe {
         vm.interpreter.frames.as_mut_ptr().add(depth).write(Frame {
-            next,
+            next: st.next,
             code,
             base,
             result: result_reg,
@@ -861,1015 +576,512 @@ fn enter_plain(
         });
         vm.interpreter.frames.set_len(depth + 1);
     }
-    if vm.interrupt().is_any_requested() {
-        return op_interrupt(vm, next, registers, sites, table, error);
-    }
-    dispatch(vm, next, registers, sites, table, error)
+    st.check_interrupts_next(vm)
 }
 
-fn op_call(
-    vm: &mut Vm,
-    next: *const Instruction,
-    registers: *mut Value,
-    sites: *const Site,
-    table: Table,
-    error: *mut Option<Raised>,
-) -> Step {
-    // SAFETY: `next` points to a valid `Call` instruction by rules 1 and 5.
-    let ins = unsafe { *next };
-    // SAFETY: Callee register is in bounds by rule 1.
-    let callee = unsafe { *registers.add(usize::from(ins.b)) };
-    let first = usize::from(ins.b) + 1;
-    let count = usize::from(ins.c);
-    if let Some(code) = vm.plain_code(callee, count) {
-        return enter_plain(
-            vm,
-            next,
-            registers,
-            sites,
-            table,
-            error,
-            ins.a,
-            first,
-            count,
-            code,
-            op_call_other,
-        );
-    }
-    op_call_other(vm, next, registers, sites, table, error)
-}
-
-fn op_call_method(
-    vm: &mut Vm,
-    next: *const Instruction,
-    registers: *mut Value,
-    sites: *const Site,
-    table: Table,
-    error: *mut Option<Raised>,
-) -> Step {
-    // SAFETY: `next` points to a valid `CallMethod` instruction by rules 1 and 5.
-    let ins = unsafe { *next };
-    // SAFETY: Callee register is in bounds by rule 1.
-    let callee = unsafe { *registers.add(usize::from(ins.b)) };
-    // SAFETY: Receiver register is `b + 1`, in bounds by rule 1.
-    let is_method = usize::from(unsafe { *registers.add(usize::from(ins.b) + 1) } != Value::UNSET);
-    let first = usize::from(ins.b) + 2 - is_method;
-    let count = usize::from(ins.c) + is_method;
-    if let Some(code) = vm.plain_code(callee, count) {
-        return enter_plain(
-            vm,
-            next,
-            registers,
-            sites,
-            table,
-            error,
-            ins.a,
-            first,
-            count,
-            code,
-            op_call_other,
-        );
-    }
-    op_call_other(vm, next, registers, sites, table, error)
-}
-
-/// Handles `Call` and `CallMethod` when the callee is not a plain Python function, or when
-/// the stack or frame vector must grow.
-#[inline(never)]
-#[allow(clippy::too_many_lines)]
-fn op_call_other(
-    vm: &mut Vm,
-    mut next: *const Instruction,
-    mut registers: *mut Value,
-    mut sites: *const Site,
-    table: Table,
-    error: *mut Option<Raised>,
-) -> Step {
-    // SAFETY: `next` points to a valid `Call` or `CallMethod` instruction.
-    let ins = unsafe { *next };
-    let (a, b, c) = (ins.a, ins.b, ins.c);
-    // SAFETY: Callee register is in bounds by rule 1.
-    let callee = unsafe { *registers.add(usize::from(b)) };
-    let (mut first, mut count) = if ins.op == Op::CallMethod {
-        // SAFETY: Receiver register is in bounds by rule 1.
-        let is_method = usize::from(unsafe { *registers.add(usize::from(b) + 1) } != Value::UNSET);
-        (usize::from(b) + 2 - is_method, usize::from(c) + is_method)
+#[inline]
+fn fast_len(vm: &Vm, value: Value) -> Option<Value> {
+    let n = if let Some(l) = vm.heap.get_exact::<List>(value) {
+        l.items.len()
+    } else if let Some(s) = vm.heap.str_exact(value) {
+        s.char_len()
+    } else if let Some(t) = vm.heap.tuple_exact(value) {
+        t.len()
     } else {
-        (usize::from(b) + 1, usize::from(c))
+        vm.heap.get_exact::<Dict>(value)?.table.len()
     };
-    let mut new_object = Value::UNSET;
-    let code: *const Code = if let Some(native) = vm.heap.get::<NativeFunction>(callee) {
-        let (function, mut kind) = (native.function, native.kind);
-        if count >= 2 {
-            if ptr::eq(function, &raw const list::APPEND) && count == 2 {
-                // SAFETY: Argument registers `first` and `first + 1` are in bounds by rule 1.
-                let (list_val, item_val) =
-                    unsafe { (*registers.add(first), *registers.add(first + 1)) };
-                if vm.push_to_list(list_val, item_val) {
-                    // SAFETY: Rule 1 guarantees `next.add(1)` stays within the function.
-                    let next = unsafe { next.add(1) };
-                    // SAFETY: Destination register is in bounds by rule 1.
-                    unsafe { *registers.add(usize::from(a)) = Value::NONE };
-                    return dispatch(vm, next, registers, sites, table, error);
-                }
-            }
-            if ptr::eq(function, &raw const dict::GET) && count <= 3 {
-                let default = if count == 3 {
-                    // SAFETY: Third argument register is in bounds when `count == 3`.
-                    unsafe { *registers.add(first + 2) }
-                } else {
-                    Value::NONE
-                };
-                // SAFETY: First two argument registers are in bounds by rule 1.
-                let (dict_val, key_val) =
-                    unsafe { (*registers.add(first), *registers.add(first + 1)) };
-                let value = vm.get_from_dict(dict_val, key_val, default);
-                if value != Value::UNSET {
-                    // SAFETY: Rule 1 guarantees `next.add(1)` stays within the function.
-                    let next = unsafe { next.add(1) };
-                    // SAFETY: Destination register is in bounds by rule 1.
-                    unsafe { *registers.add(usize::from(a)) = value };
-                    return dispatch(vm, next, registers, sites, table, error);
-                }
-                kind = NativeKind::Method(TypeId::DICT);
-            }
+    Value::small_int(i64::try_from(n).ok()?)
+}
+
+define_binary_op! { op_add => small::add, op_sub => small::sub, op_mul => small::mul, op_floor_div => small::floor_div, op_mod => small::modulo }
+define_cmp_op! { op_eq => i64::eq, op_ne => i64::ne, op_lt => i64::lt, op_le => i64::le, op_gt => i64::gt, op_ge => i64::ge }
+
+macro_rules! result_handlers {
+    ($($(#[$meta:meta])* fn $name:ident($vm:ident, $st:ident, $ins:ident) => $expr:expr;)*) => {
+        handlers! {
+            $($(#[$meta])* fn $name($vm, $st) {
+                let $ins = $st.ins();
+                let res = $expr;
+                $st.finish_result($vm, res, $ins.a)
+            })*
         }
-        // SAFETY: By rule 1, `first..first + count` are registers of the current frame, or
-        // one-past-the-end when `count == 0`.
-        let args_ptr = unsafe { registers.add(first) };
-        // SAFETY: `index < count`, so every register is in bounds.
-        let has_unset = (0..count).any(|index| unsafe { *args_ptr.add(index) == Value::UNSET });
-        let parameters = &function.parameters;
-        let named = parameters.positional.len();
-        let receiver_ok = match kind {
-            NativeKind::Method(id) => {
-                count > 0 && {
-                    // SAFETY: `count > 0` guarantees `*args_ptr` is a register.
-                    let actual = vm.type_of(unsafe { *args_ptr });
-                    actual == id || id == TypeId::OBJECT
-                }
-            }
-            _ => true,
-        };
-        let fits = !has_unset
-            && receiver_ok
-            && count >= usize::from(parameters.required)
-            && (count <= named || parameters.rest);
-        let result = if fits {
-            // SAFETY: An active frame is running.
-            let base = unsafe { vm.interpreter.frames.last().unwrap_unchecked().base };
-            let args = Args::direct(base + first, count, named);
-            (function.code)(vm, args)
-        } else {
-            vm.call_built_in(function, kind, first, count)
-        };
-        let value = match result {
-            Ok(value) => value,
-            Err(raised) => return fail_unwind(vm, next, error, raised),
-        };
-        // SAFETY: Rule 1 guarantees `next.add(1)` stays within the function.
-        next = unsafe { next.add(1) };
-        // SAFETY: An active frame is running.
-        registers = unsafe { vm.current_registers() };
-        // SAFETY: Destination register is in bounds by rule 1.
-        unsafe { *registers.add(usize::from(a)) = value };
-        if vm.interrupt().is_any_requested() {
-            return op_interrupt(vm, next, registers, sites, table, error);
+    };
+}
+
+result_handlers! {
+    #[cold] #[inline(never)] fn op_slow_binary(vm, st, ins) => vm.slow_operator(ins.op, st.get(ins.b), st.get(ins.c));
+    #[cold] #[inline(never)] fn op_slow_cmp(vm, st, ins) => vm.slow_comparison(ins);
+    #[cold] #[inline(never)] fn op_get_item_other(vm, st, ins) => vm.other_item(st.get(ins.b), st.get(ins.c));
+    #[inline(never)] fn op_set_item_other(vm, st, ins) => vm.set_other_item(st.get(ins.a), st.get(ins.b), st.get(ins.c));
+    #[cold] #[inline(never)] fn op_get_attr_other(vm, st, ins) => vm.load_attribute(st.get(ins.b), st.site(ins.c));
+    #[cold] #[inline(never)] fn op_set_attr_other(vm, st, ins) => vm.store_attribute(st.get(ins.a), st.get(ins.b), st.site(ins.c));
+    fn op_build(vm, st, ins) => vm.build(ins);
+}
+
+handlers! {
+    #[cold] #[inline(never)] fn fail_unset(vm, st) { st.fail(vm, Raised::unset()) }
+    #[cold] #[inline(never)] fn fail_recursion(vm, st) { st.fail(vm, Raised::recursion_error()) }
+    #[cold] #[inline(never)] fn fail_missing_global(vm, st) { let r = vm.missing_global(st.ins().value() as usize); st.fail(vm, r) }
+    #[cold] #[inline(never)] fn fail_unbound_local(vm, st) { let r = vm.unbound_local(st.ins().a); st.fail(vm, r) }
+
+    #[cold] #[inline(never)]
+    fn fail_wrong_init(vm, st) {
+        let value = st.get(st.ins().a);
+        // SAFETY: Caller verified `frames.last()` is an `Init` frame with a caller below it.
+        let _ = unsafe { vm.interpreter.frames.pop().unwrap_unchecked() };
+        // SAFETY: An `Init` frame always has a caller below it.
+        let caller_next = unsafe { vm.interpreter.frames.last().unwrap_unchecked().next };
+        let _ = vm.interpreter.new_objects.pop();
+        let unwound = vm.unwind(vm.wrong_init_result(value), caller_next);
+        // SAFETY: `error` points to `Vm::execute`'s local slot.
+        unsafe { *st.error = Some(unwound) };
+        dispatch::done(Value::UNSET)
+    }
+
+    #[cold] #[inline(never)]
+    fn op_interrupt(vm, st) {
+        if vm.handle_interrupts(st.next) {
+            // SAFETY: `error` points to `Vm::execute`'s local slot.
+            unsafe { *st.error = Some(Raised::Stopped) };
+            return dispatch::done(Value::UNSET);
         }
-        return dispatch(vm, next, registers, sites, table, error);
-    } else if let Some(code) = vm.plain_code(callee, count) {
-        // Reached only when the stack or frame vector needed to grow.
-        code
-    } else {
-        let (object, init_code) = vm.new_instance(callee, first, count);
-        if init_code.is_null() {
-            if object != Value::UNSET {
-                // SAFETY: Rule 1 guarantees `next.add(1)` stays within the function.
-                let next = unsafe { next.add(1) };
-                // SAFETY: Destination register is in bounds by rule 1.
-                unsafe { *registers.add(usize::from(a)) = object };
-                return dispatch(vm, next, registers, sites, table, error);
-            }
-            // SAFETY: Rule 1 guarantees `next.add(1)` stays within the function.
-            let after = unsafe { next.add(1) };
-            vm.set_next(after);
-            let result = match vm.begin_local_call(callee, first, count, a) {
-                Ok(value) => value,
-                Err(raised) => return fail_unwind(vm, next, error, raised),
-            };
-            // SAFETY: An active frame is running.
-            registers = unsafe { vm.current_registers() };
-            if result == Value::UNSET {
-                if let Some(frame) = vm.interpreter.frames.last() {
-                    next = frame.next;
-                    sites = frame.code().sites.as_ptr();
-                }
-            } else {
-                next = after;
-                // SAFETY: Destination register is in bounds by rule 1.
-                unsafe { *registers.add(usize::from(a)) = result };
-            }
-            if vm.interrupt().is_any_requested() {
-                return op_interrupt(vm, next, registers, sites, table, error);
-            }
-            return dispatch(vm, next, registers, sites, table, error);
-        }
-        new_object = object;
-        first -= 1;
-        // After `LoadMethod`, this register is unset instead of the class. The check for
-        // unset arguments below includes it.
-        // SAFETY: By rule 1, the class is in a register before the arguments.
-        unsafe { registers.add(first).write(callee) };
-        count += 1;
-        init_code
-    };
-    // SAFETY: The code lives as long as the engine by rule 2.
-    let code = unsafe { &*code };
-    // SAFETY: By rule 1, `first..first + count` are registers of the caller.
-    let arguments = unsafe { registers.add(first) };
-    // SAFETY: The arguments are registers as above.
-    if (0..count).any(|index| unsafe { *arguments.add(index) } == Value::UNSET) {
-        return fail_unwind(vm, next, error, Raised::unset());
+        st.next(vm)
     }
-    if vm.interpreter.frames.len() >= vm.recursion_limit() {
-        return fail_unwind(vm, next, error, Raised::recursion_error());
-    }
-    // SAFETY: An active frame is running.
-    let current = unsafe { vm.interpreter.frames.last_mut().unwrap_unchecked() };
-    // SAFETY: By rule 1, the instruction after this call stays inside the function.
-    current.next = unsafe { next.add(1) };
-    let base = current.base + first;
-    let end = base + usize::from(code.registers);
-    if end > vm.interpreter.stack.len() {
-        vm.interpreter.grow_stack(end);
-    }
-    // SAFETY: The registers of the new frame are inside the stack now, which rule 3 requires.
-    registers = unsafe { vm.interpreter.stack.as_mut_ptr().add(base) };
-    for index in count..usize::from(code.registers) {
-        // SAFETY: As in `enter_plain`.
-        unsafe { registers.add(index).write_volatile(Value::UNSET) };
-    }
-    next = code.instructions.as_ptr();
-    sites = code.sites.as_ptr();
-    let kind = if new_object == Value::UNSET {
-        FrameKind::Call
-    } else {
-        // SAFETY: This is `self`, the first register of the new frame.
-        unsafe { registers.write(new_object) };
-        vm.interpreter.new_objects.push(new_object);
-        FrameKind::Init
-    };
-    vm.interpreter.frames.push(Frame {
-        next,
-        code,
-        base,
-        result: a,
-        kind,
-    });
-    if vm.interrupt().is_any_requested() {
-        return op_interrupt(vm, next, registers, sites, table, error);
-    }
-    dispatch(vm, next, registers, sites, table, error)
-}
 
-#[cold]
-#[inline(never)]
-fn op_return_init(
-    vm: &mut Vm,
-    next: *const Instruction,
-    registers: *mut Value,
-    _sites: *const Site,
-    table: Table,
-    error: *mut Option<Raised>,
-) -> Step {
-    // SAFETY: `next` points to the `Return` instruction and register is in bounds by rule 1.
-    let reg = unsafe { (*next).a };
-    // SAFETY: Return register is in bounds by rule 1.
-    let value = unsafe { *registers.add(usize::from(reg)) };
-    // SAFETY: Caller verified `frames.last()` is an `Init` frame.
-    let frame = unsafe { vm.interpreter.frames.pop().unwrap_unchecked() };
-    // SAFETY: An `Init` frame has a caller below it on `frames`.
-    let caller = unsafe { vm.interpreter.frames.last().unwrap_unchecked() };
-    let next = caller.next;
-    let sites = caller.code().sites.as_ptr();
-    // SAFETY: `caller.base` is inside `stack` by rule 3.
-    let registers = unsafe { vm.interpreter.stack.as_mut_ptr().add(caller.base) };
-    let object = vm.interpreter.new_objects.pop().unwrap_or(Value::NONE);
-    if value != Value::NONE {
-        // `caller.next` already points after the call instruction.
-        let unwound = vm.unwind(vm.wrong_init_result(value), next);
-        // SAFETY: `error` points to `execute`'s slot.
-        unsafe { *error = Some(unwound) };
-        return done(Value::UNSET);
+    fn op_load_const(vm, st) {
+        let ins = st.ins();
+        // SAFETY: Constant index is in bounds by rule 1.
+        let value = unsafe { *vm.interpreter.constants.get_unchecked(ins.value() as usize) };
+        st.set_next(vm, ins.a, value)
     }
-    // SAFETY: `frame.result` belongs to the caller frame.
-    unsafe { *registers.add(usize::from(frame.result)) = object };
-    dispatch(vm, next, registers, sites, table, error)
-}
 
-fn op_return(
-    vm: &mut Vm,
-    next: *const Instruction,
-    registers: *mut Value,
-    sites: *const Site,
-    table: Table,
-    error: *mut Option<Raised>,
-) -> Step {
-    // SAFETY: `next` points to a valid `Return` instruction by rules 1 and 5.
-    let reg = unsafe { (*next).a };
-    // SAFETY: Register is in bounds by rule 1.
-    let value = unsafe { *registers.add(usize::from(reg)) };
-    if value == Value::UNSET {
-        return fail_unset(vm, next, registers, sites, table, error);
+    fn op_load_int(vm, st) { let ins = st.ins(); st.set_next(vm, ins.a, Value::from_i32(ins.value())) }
+    fn op_is(vm, st) { let ins = st.ins(); st.set_next(vm, ins.a, Value::bool(st.get(ins.b) == st.get(ins.c))) }
+    fn op_is_not(vm, st) { let ins = st.ins(); st.set_next(vm, ins.a, Value::bool(st.get(ins.b) != st.get(ins.c))) }
+    fn op_jump(vm, st) { st.jump_next(vm, st.ins().value()) }
+    fn op_keyword_names(vm, st) { st.step_next(vm) }
+
+    fn op_load_special(vm, st) {
+        let ins = st.ins();
+        let v = match ins.value() {
+            0 => Value::NONE, 1 => Value::FALSE, 2 => Value::TRUE, 3 => Value::ELLIPSIS,
+            _ => Value::NOT_IMPLEMENTED,
+        };
+        st.set_next(vm, ins.a, v)
     }
-    // SAFETY: An active frame is always on `frames`.
-    let kind = unsafe { vm.interpreter.frames.last().unwrap_unchecked().kind };
-    if kind == FrameKind::Init {
-        return op_return_init(vm, next, registers, sites, table, error);
+    fn op_move(vm, st) {
+        let ins = st.ins();
+        let v = st.get(ins.b);
+        if v == Value::UNSET { return st.tail(vm, fail_unset); }
+        st.set_next(vm, ins.a, v)
     }
-    // SAFETY: Checked `frames` is non-empty above.
-    let frame = unsafe { vm.interpreter.frames.pop().unwrap_unchecked() };
-    if kind == FrameKind::Entry {
-        return done(value);
+    fn op_load_global(vm, st) {
+        let ins = st.ins();
+        // SAFETY: Global slot is in bounds by rule 1; reading through `globals` stays valid
+        // when Step 4 loads new code.
+        let v = unsafe { *vm.interpreter.globals.get_unchecked(ins.value() as usize) };
+        if v == Value::UNSET { return st.tail(vm, fail_missing_global); }
+        st.set_next(vm, ins.a, v)
     }
-    // SAFETY: A non-`Entry` frame has a caller below it on `frames`.
-    let caller = unsafe { vm.interpreter.frames.last().unwrap_unchecked() };
-    let next = caller.next;
-    let sites = caller.code().sites.as_ptr();
-    // SAFETY: `caller.base` is inside `stack` by rule 3.
-    let registers = unsafe { vm.interpreter.stack.as_mut_ptr().add(caller.base) };
-    // SAFETY: `frame.result` is a register of the caller.
-    unsafe { *registers.add(usize::from(frame.result)) = value };
-    dispatch(vm, next, registers, sites, table, error)
-}
-
-#[cold]
-#[inline(never)]
-fn op_for_iter_other(
-    vm: &mut Vm,
-    next: *const Instruction,
-    registers: *mut Value,
-    sites: *const Site,
-    table: Table,
-    error: *mut Option<Raised>,
-) -> Step {
-    // SAFETY: `next` points to a valid `ForIter` instruction.
-    let ins = unsafe { *next };
-    // SAFETY: Iterator register is in bounds by rule 1.
-    let iterator = unsafe { *registers.add(usize::from(ins.b)) };
-    let item = match vm.next_other(iterator) {
-        Ok(item) => item,
-        Err(raised) => return fail_unwind(vm, next, error, raised),
-    };
-    // SAFETY: An active frame is running.
-    let registers = unsafe { vm.current_registers() };
-    if item == Value::UNSET {
-        // The next instruction leaves the loop.
-        // SAFETY: Rule 1 guarantees `next.add(1)` stays within the function.
-        let next = unsafe { next.add(1) };
-        return dispatch(vm, next, registers, sites, table, error);
-    }
-    // SAFETY: A jump follows by rule 1, and it is not the last instruction.
-    let next = unsafe { next.add(2) };
-    // SAFETY: Destination register is in bounds by rule 1.
-    unsafe { *registers.add(usize::from(ins.a)) = item };
-    dispatch(vm, next, registers, sites, table, error)
-}
-
-fn op_for_iter(
-    vm: &mut Vm,
-    next: *const Instruction,
-    registers: *mut Value,
-    sites: *const Site,
-    table: Table,
-    error: *mut Option<Raised>,
-) -> Step {
-    // SAFETY: `next` points to a valid `ForIter` instruction by rules 1 and 5.
-    let ins = unsafe { *next };
-    // SAFETY: Iterator register is in bounds by rule 1.
-    let iterator = unsafe { *registers.add(usize::from(ins.b)) };
-    if let Some(item) = vm.next_known(iterator) {
-        // SAFETY: A jump follows by rule 1, and it is not the last instruction.
-        let next = unsafe { next.add(2) };
-        // SAFETY: Destination register is in bounds by rule 1.
-        unsafe { *registers.add(usize::from(ins.a)) = item };
-        return dispatch(vm, next, registers, sites, table, error);
-    }
-    op_for_iter_other(vm, next, registers, sites, table, error)
-}
-
-#[cold]
-#[inline(never)]
-fn op_get_item_other(
-    vm: &mut Vm,
-    next: *const Instruction,
-    registers: *mut Value,
-    sites: *const Site,
-    table: Table,
-    error: *mut Option<Raised>,
-) -> Step {
-    // SAFETY: `next` points to a valid `GetItem` instruction.
-    let ins = unsafe { *next };
-    // SAFETY: Operand registers are in bounds by rule 1.
-    let object = unsafe { *registers.add(usize::from(ins.b)) };
-    // SAFETY: Operand registers are in bounds by rule 1.
-    let key = unsafe { *registers.add(usize::from(ins.c)) };
-    let value = match vm.other_item(object, key) {
-        Ok(value) => value,
-        Err(raised) => return fail_unwind(vm, next, error, raised),
-    };
-    // SAFETY: An active frame is running.
-    let registers = unsafe { vm.current_registers() };
-    // SAFETY: Rule 1 guarantees `next.add(1)` stays within the function.
-    let next = unsafe { next.add(1) };
-    // SAFETY: Destination register is in bounds by rule 1.
-    unsafe { *registers.add(usize::from(ins.a)) = value };
-    dispatch(vm, next, registers, sites, table, error)
-}
-
-fn op_get_item(
-    vm: &mut Vm,
-    next: *const Instruction,
-    registers: *mut Value,
-    sites: *const Site,
-    table: Table,
-    error: *mut Option<Raised>,
-) -> Step {
-    // SAFETY: `next` points to a valid `GetItem` instruction by rules 1 and 5.
-    let ins = unsafe { *next };
-    // SAFETY: Operand registers are in bounds by rule 1.
-    let object = unsafe { *registers.add(usize::from(ins.b)) };
-    // SAFETY: Operand registers are in bounds by rule 1.
-    let key = unsafe { *registers.add(usize::from(ins.c)) };
-    if let Some(value) = vm.list_item(object, key) {
-        // SAFETY: Rule 1 guarantees `next.add(1)` stays within the function.
-        let next = unsafe { next.add(1) };
-        // SAFETY: Destination register is in bounds by rule 1.
-        unsafe { *registers.add(usize::from(ins.a)) = value };
-        return dispatch(vm, next, registers, sites, table, error);
-    }
-    op_get_item_other(vm, next, registers, sites, table, error)
-}
-
-#[inline(never)]
-fn op_set_item_other(
-    vm: &mut Vm,
-    next: *const Instruction,
-    registers: *mut Value,
-    sites: *const Site,
-    table: Table,
-    error: *mut Option<Raised>,
-) -> Step {
-    // SAFETY: `next` points to a valid `SetItem` instruction.
-    let ins = unsafe { *next };
-    // SAFETY: Operand registers are in bounds by rule 1.
-    let object = unsafe { *registers.add(usize::from(ins.a)) };
-    // SAFETY: Operand registers are in bounds by rule 1.
-    let key = unsafe { *registers.add(usize::from(ins.b)) };
-    // SAFETY: Operand registers are in bounds by rule 1.
-    let value = unsafe { *registers.add(usize::from(ins.c)) };
-    let result = match vm.set_other_item(object, key, value) {
-        Ok(value) => value,
-        Err(raised) => return fail_unwind(vm, next, error, raised),
-    };
-    // SAFETY: An active frame is running.
-    let registers = unsafe { vm.current_registers() };
-    // SAFETY: Rule 1 guarantees `next.add(1)` stays within the function.
-    let next = unsafe { next.add(1) };
-    // SAFETY: Destination register is in bounds by rule 1.
-    unsafe { *registers.add(usize::from(ins.a)) = result };
-    dispatch(vm, next, registers, sites, table, error)
-}
-
-fn op_set_item(
-    vm: &mut Vm,
-    next: *const Instruction,
-    registers: *mut Value,
-    sites: *const Site,
-    table: Table,
-    error: *mut Option<Raised>,
-) -> Step {
-    // SAFETY: `next` points to a valid `SetItem` instruction by rules 1 and 5.
-    let ins = unsafe { *next };
-    // SAFETY: Operand registers are in bounds by rule 1.
-    let object = unsafe { *registers.add(usize::from(ins.a)) };
-    // SAFETY: Operand registers are in bounds by rule 1.
-    let key = unsafe { *registers.add(usize::from(ins.b)) };
-    // SAFETY: Operand registers are in bounds by rule 1.
-    let value = unsafe { *registers.add(usize::from(ins.c)) };
-    if vm.set_list_item(object, key, value) {
-        // SAFETY: Rule 1 guarantees `next.add(1)` stays within the function.
-        let next = unsafe { next.add(1) };
-        return dispatch(vm, next, registers, sites, table, error);
-    }
-    op_set_item_other(vm, next, registers, sites, table, error)
-}
-
-#[cold]
-#[inline(never)]
-fn op_get_attr_other(
-    vm: &mut Vm,
-    next: *const Instruction,
-    registers: *mut Value,
-    sites: *const Site,
-    table: Table,
-    error: *mut Option<Raised>,
-) -> Step {
-    // SAFETY: `next` points to a valid `GetAttr` instruction.
-    let ins = unsafe { *next };
-    // SAFETY: Operand register and site index are in bounds by rule 1.
-    let object = unsafe { *registers.add(usize::from(ins.b)) };
-    // SAFETY: Site index is in bounds by rule 1, and `sites` stays valid by rule 2.
-    let site = unsafe { &*sites.add(usize::from(ins.c)) };
-    let value = match vm.load_attribute(object, site) {
-        Ok(value) => value,
-        Err(raised) => return fail_unwind(vm, next, error, raised),
-    };
-    // SAFETY: An active frame is running.
-    let registers = unsafe { vm.current_registers() };
-    // SAFETY: Rule 1 guarantees `next.add(1)` stays within the function.
-    let next = unsafe { next.add(1) };
-    // SAFETY: Destination register is in bounds by rule 1.
-    unsafe { *registers.add(usize::from(ins.a)) = value };
-    dispatch(vm, next, registers, sites, table, error)
-}
-
-fn op_get_attr(
-    vm: &mut Vm,
-    next: *const Instruction,
-    registers: *mut Value,
-    sites: *const Site,
-    table: Table,
-    error: *mut Option<Raised>,
-) -> Step {
-    // SAFETY: `next` points to a valid `GetAttr` instruction by rules 1 and 5.
-    let ins = unsafe { *next };
-    // SAFETY: Operand register is in bounds by rule 1.
-    let object = unsafe { *registers.add(usize::from(ins.b)) };
-    // SAFETY: Site index is in bounds by rule 1, and `sites` stays valid by rule 2.
-    let site = unsafe { &*sites.add(usize::from(ins.c)) };
-    let value = vm.cached_attribute(object, site);
-    if value != Value::UNSET {
-        // SAFETY: Rule 1 guarantees `next.add(1)` stays within the function.
-        let next = unsafe { next.add(1) };
-        // SAFETY: Destination register is in bounds by rule 1.
-        unsafe { *registers.add(usize::from(ins.a)) = value };
-        return dispatch(vm, next, registers, sites, table, error);
-    }
-    op_get_attr_other(vm, next, registers, sites, table, error)
-}
-
-#[cold]
-#[inline(never)]
-fn op_set_attr_other(
-    vm: &mut Vm,
-    next: *const Instruction,
-    registers: *mut Value,
-    sites: *const Site,
-    table: Table,
-    error: *mut Option<Raised>,
-) -> Step {
-    // SAFETY: `next` points to a valid `SetAttr` instruction.
-    let ins = unsafe { *next };
-    // SAFETY: Operand registers are in bounds by rule 1.
-    let object = unsafe { *registers.add(usize::from(ins.a)) };
-    // SAFETY: Operand registers are in bounds by rule 1.
-    let value = unsafe { *registers.add(usize::from(ins.b)) };
-    // SAFETY: Site index is in bounds by rule 1, and `sites` stays valid by rule 2.
-    let site = unsafe { &*sites.add(usize::from(ins.c)) };
-    let result = match vm.store_attribute(object, value, site) {
-        Ok(value) => value,
-        Err(raised) => return fail_unwind(vm, next, error, raised),
-    };
-    // SAFETY: An active frame is running.
-    let registers = unsafe { vm.current_registers() };
-    // SAFETY: Rule 1 guarantees `next.add(1)` stays within the function.
-    let next = unsafe { next.add(1) };
-    // SAFETY: Destination register is in bounds by rule 1.
-    unsafe { *registers.add(usize::from(ins.a)) = result };
-    dispatch(vm, next, registers, sites, table, error)
-}
-
-fn op_set_attr(
-    vm: &mut Vm,
-    next: *const Instruction,
-    registers: *mut Value,
-    sites: *const Site,
-    table: Table,
-    error: *mut Option<Raised>,
-) -> Step {
-    // SAFETY: `next` points to a valid `SetAttr` instruction by rules 1 and 5.
-    let ins = unsafe { *next };
-    // SAFETY: Operand registers are in bounds by rule 1.
-    let object = unsafe { *registers.add(usize::from(ins.a)) };
-    // SAFETY: Operand registers are in bounds by rule 1.
-    let value = unsafe { *registers.add(usize::from(ins.b)) };
-    // SAFETY: Site index is in bounds by rule 1, and `sites` stays valid by rule 2.
-    let site = unsafe { &*sites.add(usize::from(ins.c)) };
-    if vm.set_cached_attribute(object, value, site) {
-        // SAFETY: Rule 1 guarantees `next.add(1)` stays within the function.
-        let next = unsafe { next.add(1) };
-        return dispatch(vm, next, registers, sites, table, error);
-    }
-    op_set_attr_other(vm, next, registers, sites, table, error)
-}
-
-#[cold]
-#[inline(never)]
-fn op_load_method_other(
-    vm: &mut Vm,
-    next: *const Instruction,
-    registers: *mut Value,
-    sites: *const Site,
-    table: Table,
-    error: *mut Option<Raised>,
-) -> Step {
-    // SAFETY: `next` points to a valid `LoadMethod` instruction.
-    let ins = unsafe { *next };
-    // SAFETY: Operand register is in bounds by rule 1.
-    let object = unsafe { *registers.add(usize::from(ins.b)) };
-    // SAFETY: Site index is in bounds by rule 1, and `sites` stays valid by rule 2.
-    let site = unsafe { &*sites.add(usize::from(ins.c)) };
-    if let Err(raised) = vm.load_method(object, site, ins.a) {
-        return fail_unwind(vm, next, error, raised);
-    }
-    // SAFETY: Rule 1 guarantees `next.add(1)` stays within the function.
-    let next = unsafe { next.add(1) };
-    // SAFETY: An active frame is running.
-    let registers = unsafe { vm.current_registers() };
-    dispatch(vm, next, registers, sites, table, error)
-}
-
-fn op_load_method(
-    vm: &mut Vm,
-    next: *const Instruction,
-    registers: *mut Value,
-    sites: *const Site,
-    table: Table,
-    error: *mut Option<Raised>,
-) -> Step {
-    // SAFETY: `next` points to a valid `LoadMethod` instruction by rules 1 and 5.
-    let ins = unsafe { *next };
-    // SAFETY: Operand register is in bounds by rule 1.
-    let object = unsafe { *registers.add(usize::from(ins.b)) };
-    // SAFETY: Site index is in bounds by rule 1, and `sites` stays valid by rule 2.
-    let site = unsafe { &*sites.add(usize::from(ins.c)) };
-    let function = vm.cached_method(object, site);
-    if function != Value::UNSET {
-        // SAFETY: Rule 1 guarantees `next.add(1)` stays within the function.
-        let next = unsafe { next.add(1) };
-        let dst = usize::from(ins.a);
-        // SAFETY: Both `dst` and `dst + 1` are in bounds by rule 1.
+    fn op_store_global(vm, st) {
+        let ins = st.ins();
+        let v = st.get(ins.a);
+        if v == Value::UNSET { return st.tail(vm, fail_unset); }
+        let slot = ins.value() as usize;
+        // SAFETY: Global and `is_own` slots exist by rules 1 and 2.
         unsafe {
-            *registers.add(dst) = function;
-            *registers.add(dst + 1) = object;
+            *vm.interpreter.globals.get_unchecked_mut(slot) = v;
+            *vm.interpreter.is_own.get_unchecked_mut(slot) = true;
         }
-        return dispatch(vm, next, registers, sites, table, error);
+        st.step_next(vm)
     }
-    op_load_method_other(vm, next, registers, sites, table, error)
-}
-
-fn op_build(
-    vm: &mut Vm,
-    next: *const Instruction,
-    _registers: *mut Value,
-    sites: *const Site,
-    table: Table,
-    error: *mut Option<Raised>,
-) -> Step {
-    // SAFETY: `next` points to a valid `BuildList`, `BuildTuple` or `BuildSlice` instruction.
-    let ins = unsafe { *next };
-    let value = match vm.build(ins) {
-        Ok(value) => value,
-        Err(raised) => return fail_unwind(vm, next, error, raised),
-    };
-    // SAFETY: An active frame is running.
-    let registers = unsafe { vm.current_registers() };
-    // SAFETY: Rule 1 guarantees `next.add(1)` stays within the function.
-    let next = unsafe { next.add(1) };
-    // SAFETY: Destination register is in bounds by rule 1.
-    unsafe { *registers.add(usize::from(ins.a)) = value };
-    dispatch(vm, next, registers, sites, table, error)
-}
-
-fn op_load_cell(
-    vm: &mut Vm,
-    next: *const Instruction,
-    registers: *mut Value,
-    sites: *const Site,
-    table: Table,
-    error: *mut Option<Raised>,
-) -> Step {
-    // SAFETY: `next` points to a valid `LoadCell` instruction by rules 1 and 5.
-    let ins = unsafe { *next };
-    // SAFETY: Source register is in bounds by rule 1.
-    let cell_value = unsafe { *registers.add(usize::from(ins.b)) };
-    let cell = vm.heap.get::<CellObject>(cell_value);
-    let value = cell.map_or(Value::UNSET, |cell| cell.value);
-    if value == Value::UNSET {
-        return op_other(vm, next, registers, sites, table, error);
+    fn op_check_local(vm, st) {
+        if st.get(st.ins().a) == Value::UNSET { return st.tail(vm, fail_unbound_local); }
+        st.step_next(vm)
     }
-    // SAFETY: Rule 1 guarantees `next.add(1)` stays within the function.
-    let next = unsafe { next.add(1) };
-    // SAFETY: Destination register is in bounds by rule 1.
-    unsafe { *registers.add(usize::from(ins.a)) = value };
-    dispatch(vm, next, registers, sites, table, error)
-}
-
-fn op_store_cell(
-    vm: &mut Vm,
-    next: *const Instruction,
-    registers: *mut Value,
-    sites: *const Site,
-    table: Table,
-    error: *mut Option<Raised>,
-) -> Step {
-    // SAFETY: `next` points to a valid `StoreCell` instruction by rules 1 and 5.
-    let ins = unsafe { *next };
-    // SAFETY: Value register is in bounds by rule 1.
-    let value = unsafe { *registers.add(usize::from(ins.b)) };
-    // SAFETY: Cell register is in bounds by rule 1.
-    let cell_value = unsafe { *registers.add(usize::from(ins.a)) };
-    if let Some(cell) = vm.heap.get_mut::<CellObject>(cell_value)
-        && value != Value::UNSET
-    {
-        cell.value = value;
-        // SAFETY: Rule 1 guarantees `next.add(1)` stays within the function.
-        let next = unsafe { next.add(1) };
-        return dispatch(vm, next, registers, sites, table, error);
+    fn op_neg(vm, st) {
+        let ins = st.ins();
+        if let Some(v) = small::negate(st.get(ins.b)) { return st.set_next(vm, ins.a, v); }
+        st.tail(vm, op_other)
     }
-    op_other(vm, next, registers, sites, table, error)
-}
-
-fn op_list_append(
-    vm: &mut Vm,
-    next: *const Instruction,
-    registers: *mut Value,
-    sites: *const Site,
-    table: Table,
-    error: *mut Option<Raised>,
-) -> Step {
-    // SAFETY: `next` points to a valid `ListAppend` instruction by rules 1 and 5.
-    let ins = unsafe { *next };
-    // SAFETY: Operand registers are in bounds by rule 1.
-    let list = unsafe { *registers.add(usize::from(ins.a)) };
-    // SAFETY: Operand registers are in bounds by rule 1.
-    let item = unsafe { *registers.add(usize::from(ins.b)) };
-    if vm.push_to_list(list, item) {
-        // SAFETY: Rule 1 guarantees `next.add(1)` stays within the function.
-        let next = unsafe { next.add(1) };
-        return dispatch(vm, next, registers, sites, table, error);
-    }
-    op_other(vm, next, registers, sites, table, error)
-}
-
-#[allow(
-    clippy::missing_const_for_fn,
-    reason = "dispatch is only const in the debug/Miri trampoline"
-)]
-fn op_keyword_names(
-    vm: &mut Vm,
-    next: *const Instruction,
-    registers: *mut Value,
-    sites: *const Site,
-    table: Table,
-    error: *mut Option<Raised>,
-) -> Step {
-    // SAFETY: `KeywordNames` is followed by another instruction by rule 1.
-    let next = unsafe { next.add(1) };
-    dispatch(vm, next, registers, sites, table, error)
-}
-
-/// Runs one remaining or slow-path instruction, then continues via [`dispatch`].
-#[inline(never)]
-#[allow(clippy::too_many_lines)]
-fn op_other(
-    vm: &mut Vm,
-    mut next: *const Instruction,
-    mut registers: *mut Value,
-    mut sites: *const Site,
-    table: Table,
-    error: *mut Option<Raised>,
-) -> Step {
-    macro_rules! instruction {
-        () => {
-            // SAFETY: `next` points to the current instruction by rules 1 and 5.
-            unsafe { *next }
+    fn op_not(vm, st) {
+        let ins = st.ins();
+        let v = match st.get(ins.b) {
+            Value::TRUE => Value::FALSE,
+            Value::FALSE | Value::NONE => Value::TRUE,
+            _ => return st.tail(vm, op_other),
         };
+        st.set_next(vm, ins.a, v)
     }
-    macro_rules! operand {
-        (value) => {
-            instruction!().value()
-        };
-        ($name:ident) => {
-            instruction!().$name
-        };
+    fn op_jump_if_false(vm, st) {
+        let ins = st.ins();
+        match st.get(ins.a) {
+            Value::TRUE => st.step_next(vm),
+            Value::FALSE | Value::NONE => st.jump_next(vm, ins.value()),
+            _ => st.tail(vm, op_other),
+        }
     }
-    macro_rules! step {
-        () => {
-            // SAFETY: Rule 1 guarantees `next.add(1)` stays within the function.
-            next = unsafe { next.add(1) };
-        };
+    fn op_jump_if_true(vm, st) {
+        let ins = st.ins();
+        match st.get(ins.a) {
+            Value::TRUE => st.jump_next(vm, ins.value()),
+            Value::FALSE | Value::NONE => st.step_next(vm),
+            _ => st.tail(vm, op_other),
+        }
     }
-    macro_rules! get {
-        ($register:expr) => {{
-            let register = usize::from($register);
-            // SAFETY: The register belongs to the current frame by rule 1.
-            unsafe { *registers.add(register) }
-        }};
+    fn op_jump_if_set(vm, st) {
+        let ins = st.ins();
+        if st.get(ins.a) != Value::UNSET { return st.jump_next(vm, ins.value()); }
+        st.step_next(vm)
     }
-    macro_rules! set {
-        ($register:expr, $value:expr) => {{
-            let (register, value) = (usize::from($register), $value);
-            // SAFETY: As in `get`.
-            unsafe { *registers.add(register) = value }
-        }};
+    fn op_call(vm, st) {
+        let ins = st.ins();
+        let (first, count) = (usize::from(ins.b) + 1, usize::from(ins.c));
+        if let Some(code) = vm.plain_code(st.get(ins.b), count) {
+            return enter_plain(vm, st, ins.a, first, count, code);
+        }
+        st.tail(vm, op_call_fast)
     }
-    macro_rules! check {
-        ($result:expr) => {
-            match $result {
-                Ok(value) => value,
-                Err(raised) => return fail_unwind(vm, next, error, raised),
+    /// Frame-free fast path for `len(x)` on exact built-in containers.
+    #[inline(never)]
+    fn op_call_fast(vm, st) {
+        let ins = st.ins();
+        if ins.c == 1
+            && let Some(native) = vm.heap.get::<NativeFunction>(st.get(ins.b))
+            && ptr::eq(native.function, LEN_SPEC)
+            && let Some(length) = fast_len(vm, st.at(usize::from(ins.b) + 1))
+        {
+            return st.set_next(vm, ins.a, length);
+        }
+        st.tail(vm, op_call_other)
+    }
+    fn op_call_method(vm, st) {
+        let ins = st.ins();
+        let (first, count) = st.method_args(ins);
+        if let Some(code) = vm.plain_code(st.get(ins.b), count) {
+            return enter_plain(vm, st, ins.a, first, count, code);
+        }
+        st.tail(vm, op_call_method_fast)
+    }
+    /// Frame-free fast path for `list.append(x)` and slim handoff for `dict.get`.
+    #[inline(never)]
+    fn op_call_method_fast(vm, st) {
+        let ins = st.ins();
+        let (first, count) = st.method_args(ins);
+        if count >= 2
+            && let Some(function) = vm.heap.get::<NativeFunction>(st.get(ins.b)).map(|n| n.function)
+        {
+            if count == 2 && ptr::eq(function, &raw const list::APPEND)
+                && vm.push_to_list(st.at(first), st.at(first + 1))
+            {
+                return st.set_next(vm, ins.a, Value::NONE);
             }
-        };
-    }
-    macro_rules! finish {
-        () => {
-            return dispatch(vm, next, registers, sites, table, error)
-        };
-    }
-    macro_rules! handle_interrupts {
-        () => {
-            if vm.interrupt().is_any_requested() && vm.handle_interrupts(next) {
-                // SAFETY: `error` points to `execute`'s slot.
-                unsafe { *error = Some(Raised::Stopped) };
-                return done(Value::UNSET);
+            if count <= 3 && ptr::eq(function, &raw const dict::GET) {
+                return st.tail(vm, op_call_dict_get);
             }
+        }
+        st.tail(vm, op_call_other)
+    }
+    /// Slim handler for `dict.get` so it does not pay `op_call_other`'s register spills.
+    #[inline(never)]
+    fn op_call_dict_get(vm, st) {
+        let ins = st.ins();
+        let (first, count) = st.method_args(ins);
+        let default = if count == 3 { st.at(first + 2) } else { Value::NONE };
+        if default != Value::UNSET {
+            let v = vm.get_from_dict(st.at(first), st.at(first + 1), default);
+            if v != Value::UNSET { return st.set_next(vm, ins.a, v); }
+        }
+        st.tail(vm, op_call_other)
+    }
+
+    /// Handles `Call` and `CallMethod` when no fast path applies, or when the stack or
+    /// frame vector must grow.
+    #[inline(never)]
+    #[allow(clippy::too_many_lines)]
+    fn op_call_other(vm, st) {
+        let ins = st.ins();
+        let (a, b, c) = (ins.a, ins.b, ins.c);
+        let callee = st.get(b);
+        let (mut first, mut count) = if ins.op == Op::CallMethod {
+            st.method_args(ins)
+        } else {
+            (usize::from(b) + 1, usize::from(c))
         };
-    }
-    macro_rules! jump {
-        () => {{
-            let distance = operand!(value);
-            // SAFETY: Target is inside the function by rule 1.
-            next = unsafe { next.offset(distance as isize + 1) };
-            if distance < 0 {
-                handle_interrupts!();
-            }
-            finish!();
-        }};
-    }
-    macro_rules! truth {
-        ($register:expr) => {
-            match get!($register) {
-                Value::TRUE => true,
-                Value::FALSE | Value::NONE => false,
-                value => {
-                    let truth = check!(vm.slow_truth(value));
-                    // SAFETY: An active frame is running.
-                    registers = unsafe { vm.current_registers() };
-                    truth == Value::TRUE
+        let mut new_object = Value::UNSET;
+        let code: *const Code = if let Some(native) = vm.heap.get::<NativeFunction>(callee) {
+            let (function, kind) = (native.function, native.kind);
+            let has_unset = (0..count).any(|index| st.at(first + index) == Value::UNSET);
+            let parameters = &function.parameters;
+            let named = parameters.positional.len();
+            let receiver_ok = match kind {
+                NativeKind::Method(id) => {
+                    count > 0 && {
+                        let actual = vm.type_of(st.at(first));
+                        actual == id || id == TypeId::OBJECT
+                    }
                 }
-            }
-        };
-    }
-    macro_rules! begin {
-        ($register:expr, $skip:expr, $call:expr) => {{
-            let dst = $register;
-            // SAFETY: By rule 1, the instruction after this call stays inside the function.
-            let after = unsafe { next.add($skip) };
-            vm.set_next(after);
-            let result = check!($call);
-            // SAFETY: An active frame is running.
-            registers = unsafe { vm.current_registers() };
-            if result == Value::UNSET {
-                if let Some(frame) = vm.interpreter.frames.last() {
-                    next = frame.next;
-                    sites = frame.code().sites.as_ptr();
-                }
+                _ => true,
+            };
+            let fits = !has_unset
+                && receiver_ok
+                && count >= usize::from(parameters.required)
+                && (count <= named || parameters.rest);
+            let result = if fits {
+                // SAFETY: An active frame is running.
+                let base = unsafe { vm.interpreter.frames.last().unwrap_unchecked().base };
+                (function.code)(vm, Args::direct(base + first, count, named))
             } else {
-                next = after;
-                set!(dst, result);
+                vm.call_built_in(function, kind, first, count)
+            };
+            let value = match result {
+                Ok(value) => value,
+                Err(raised) => return st.fail(vm, raised),
+            };
+            st.step_by(1);
+            st.reload_registers(vm);
+            st.set(a, value);
+            return st.check_interrupts_next(vm);
+        } else if let Some(code) = vm.plain_code(callee, count) {
+            code
+        } else {
+            let (object, init_code) = vm.new_instance(callee, first, count);
+            if init_code.is_null() {
+                if object != Value::UNSET { return st.set_next(vm, a, object); }
+                // SAFETY: Rule 1 keeps the instruction after a call inside the function.
+                let after = unsafe { st.next.add(1) };
+                vm.set_next(after);
+                let result = vm.begin_local_call(callee, first, count, a);
+                return st.finish_call(vm, after, result, a);
             }
-            handle_interrupts!();
-            finish!();
-        }};
+            new_object = object;
+            first -= 1;
+            // After `LoadMethod`, this register is unset instead of the class. The check for
+            // unset arguments below includes it.
+            st.set_at(first, callee);
+            count += 1;
+            init_code
+        };
+        // SAFETY: The code lives as long as the engine by rule 2.
+        let code = unsafe { &*code };
+        if (0..count).any(|index| st.at(first + index) == Value::UNSET) {
+            return st.fail(vm, Raised::unset());
+        }
+        if vm.interpreter.frames.len() >= vm.recursion_limit() {
+            return st.fail(vm, Raised::recursion_error());
+        }
+        // SAFETY: An active frame is running.
+        let current = unsafe { vm.interpreter.frames.last_mut().unwrap_unchecked() };
+        // SAFETY: Rule 1 keeps the instruction after a call inside the function.
+        current.next = unsafe { st.next.add(1) };
+        let base = current.base + first;
+        let end = base + usize::from(code.registers);
+        if end > vm.interpreter.stack.len() { vm.interpreter.grow_stack(end); }
+        // SAFETY: `end <= stack.len()`, so the new frame's registers are inside `stack`.
+        st.registers = unsafe { vm.interpreter.stack.as_mut_ptr().add(base) };
+        for index in count..usize::from(code.registers) {
+            // SAFETY: As in `enter_plain`.
+            unsafe { st.registers.add(index).write_volatile(Value::UNSET) };
+        }
+        st.next = code.instructions.as_ptr();
+        st.sites = code.sites.as_ptr();
+        let kind = if new_object == Value::UNSET {
+            FrameKind::Call
+        } else {
+            st.set_at(0, new_object);
+            vm.interpreter.new_objects.push(new_object);
+            FrameKind::Init
+        };
+        vm.interpreter.frames.push(Frame { next: st.next, code, base, result: a, kind });
+        st.check_interrupts_next(vm)
     }
 
-    // SAFETY: `next` points to an instruction by rules 1 and 5.
-    let op = unsafe { (*next).op };
-    let result = match op {
-        Op::TrueDiv | Op::InPlaceTrueDiv => {
-            let (left, right) = (get!(operand!(b)), get!(operand!(c)));
-            if let Some(value) = numbers::true_div(left, right) {
-                let dst = operand!(a);
-                step!();
-                set!(dst, value);
-                finish!();
+    /// Frame-free return from `__init__` when it returns `None`.
+    #[inline(never)]
+    fn op_return_init(vm, st) {
+        if st.get(st.ins().a) != Value::NONE { return st.tail(vm, fail_wrong_init); }
+        // SAFETY: Caller verified `frames.last()` is an `Init` frame.
+        let frame = unsafe { vm.interpreter.frames.pop().unwrap_unchecked() };
+        let object = vm.interpreter.new_objects.pop().unwrap_or(Value::NONE);
+        st.resume_caller(vm, frame.result, object)
+    }
+    fn op_return(vm, st) {
+        let value = st.get(st.ins().a);
+        if value == Value::UNSET { return st.tail(vm, fail_unset); }
+        // SAFETY: An active frame is always on `frames`.
+        let kind = unsafe { vm.interpreter.frames.last().unwrap_unchecked().kind };
+        if kind == FrameKind::Init { return st.tail(vm, op_return_init); }
+        // SAFETY: Checked `frames` is non-empty above.
+        let frame = unsafe { vm.interpreter.frames.pop().unwrap_unchecked() };
+        if kind == FrameKind::Entry { return dispatch::done(value); }
+        st.resume_caller(vm, frame.result, value)
+    }
+    #[inline(never)]
+    fn op_for_iter_other(vm, st) {
+        let ins = st.ins();
+        let iter = st.get(ins.b);
+        if let Some(item) = vm.next_known(iter) {
+            st.step_by(2);
+            st.set(ins.a, item);
+            return st.next(vm);
+        }
+        let item = match vm.next_other(iter) {
+            Ok(item) => item,
+            Err(raised) => return st.fail(vm, raised),
+        };
+        st.reload_registers(vm);
+        if item == Value::UNSET { return st.step_next(vm); }
+        st.step_by(2);
+        st.set(ins.a, item);
+        st.next(vm)
+    }
+    fn op_for_iter(vm, st) {
+        let ins = st.ins();
+        if let Some(iter) = vm.heap.get_mut::<IteratorObject>(st.get(ins.b))
+            && let IteratorState::Range { next, step, remaining } = &mut iter.state
+            && let Some(item) = Value::small_int(*next)
+            && let Some(left) = remaining.checked_sub(1)
+        {
+            *remaining = left;
+            *next = next.wrapping_add(*step);
+            st.step_by(2);
+            st.set(ins.a, item);
+            return st.next(vm);
+        }
+        st.tail(vm, op_for_iter_other)
+    }
+    fn op_get_item(vm, st) {
+        let ins = st.ins();
+        if let Some(v) = vm.list_item(st.get(ins.b), st.get(ins.c)) { return st.set_next(vm, ins.a, v); }
+        st.tail(vm, op_get_item_other)
+    }
+    fn op_set_item(vm, st) {
+        let ins = st.ins();
+        if vm.set_list_item(st.get(ins.a), st.get(ins.b), st.get(ins.c)) { return st.step_next(vm); }
+        st.tail(vm, op_set_item_other)
+    }
+    fn op_get_attr(vm, st) {
+        let ins = st.ins();
+        let v = vm.cached_attribute(st.get(ins.b), st.site(ins.c));
+        if v != Value::UNSET { return st.set_next(vm, ins.a, v); }
+        st.tail(vm, op_get_attr_other)
+    }
+    fn op_set_attr(vm, st) {
+        let ins = st.ins();
+        if vm.set_cached_attribute(st.get(ins.a), st.get(ins.b), st.site(ins.c)) { return st.step_next(vm); }
+        st.tail(vm, op_set_attr_other)
+    }
+    #[cold] #[inline(never)]
+    fn op_load_method_other(vm, st) {
+        let ins = st.ins();
+        if let Err(raised) = vm.load_method(st.get(ins.b), st.site(ins.c), ins.a) { return st.fail(vm, raised); }
+        st.reload_registers(vm);
+        st.step_next(vm)
+    }
+    fn op_load_method(vm, st) {
+        let ins = st.ins();
+        let object = st.get(ins.b);
+        let function = vm.cached_method(object, st.site(ins.c));
+        if function != Value::UNSET {
+            st.step_by(1);
+            let dst = usize::from(ins.a);
+            st.set_at(dst, function);
+            st.set_at(dst + 1, object);
+            return st.next(vm);
+        }
+        st.tail(vm, op_load_method_other)
+    }
+    fn op_load_cell(vm, st) {
+        let ins = st.ins();
+        let v = vm.heap.get::<CellObject>(st.get(ins.b)).map_or(Value::UNSET, |c| c.value);
+        if v == Value::UNSET { return st.tail(vm, op_other); }
+        st.set_next(vm, ins.a, v)
+    }
+    fn op_store_cell(vm, st) {
+        let ins = st.ins();
+        let value = st.get(ins.b);
+        if let Some(cell) = vm.heap.get_mut::<CellObject>(st.get(ins.a)) && value != Value::UNSET {
+            cell.value = value;
+            return st.step_next(vm);
+        }
+        st.tail(vm, op_other)
+    }
+    fn op_list_append(vm, st) {
+        let ins = st.ins();
+        if vm.push_to_list(st.get(ins.a), st.get(ins.b)) { return st.step_next(vm); }
+        st.tail(vm, op_other)
+    }
+
+    /// Runs one remaining or slow-path instruction, then continues via [`State::next`].
+    #[inline(never)]
+    #[allow(clippy::too_many_lines)]
+    fn op_other(vm, st) {
+        macro_rules! check {
+            ($r:expr) => { match $r { Ok(v) => v, Err(e) => return st.fail(vm, e) } };
+        }
+        macro_rules! truth {
+            ($r:expr) => {
+                match st.get($r) {
+                    Value::TRUE => true,
+                    Value::FALSE | Value::NONE => false,
+                    v => { let t = check!(vm.slow_truth(v)); st.reload_registers(vm); t == Value::TRUE }
+                }
+            };
+        }
+
+        let ins = st.ins();
+        let result = match ins.op {
+            Op::TrueDiv | Op::InPlaceTrueDiv => {
+                let (left, right) = (st.get(ins.b), st.get(ins.c));
+                if let Some(value) = numbers::true_div(left, right) {
+                    return st.set_next(vm, ins.a, value);
+                }
+                vm.slow_operator(ins.op, left, right)
             }
-            vm.slow_operator(op, left, right)
-        }
-        Op::Pow
-        | Op::InPlacePow
-        | Op::MatMul
-        | Op::LShift
-        | Op::RShift
-        | Op::And
-        | Op::Or
-        | Op::Xor
-        | Op::InPlaceMatMul
-        | Op::InPlaceLShift
-        | Op::InPlaceRShift
-        | Op::InPlaceAnd
-        | Op::InPlaceOr
-        | Op::InPlaceXor => vm.slow_operator(op, get!(operand!(b)), get!(operand!(c))),
-        Op::In | Op::NotIn => vm.membership(instruction!()),
-        Op::Neg | Op::Pos | Op::Invert => vm.slow_unary(instruction!()),
-        Op::Not => {
-            let truth = truth!(operand!(b));
-            let dst = operand!(a);
-            step!();
-            set!(dst, Value::bool(!truth));
-            finish!();
-        }
-        Op::JumpIfFalse => {
-            if !truth!(operand!(a)) {
-                jump!();
+            Op::Pow | Op::InPlacePow | Op::MatMul | Op::LShift | Op::RShift | Op::And | Op::Or
+            | Op::Xor | Op::InPlaceMatMul | Op::InPlaceLShift | Op::InPlaceRShift
+            | Op::InPlaceAnd | Op::InPlaceOr | Op::InPlaceXor => {
+                vm.slow_operator(ins.op, st.get(ins.b), st.get(ins.c))
             }
-            step!();
-            finish!();
-        }
-        Op::JumpIfTrue => {
-            if truth!(operand!(a)) {
-                jump!();
+            Op::In | Op::NotIn => vm.membership(ins),
+            Op::Neg | Op::Pos | Op::Invert => vm.slow_unary(ins),
+            Op::Not => { let t = truth!(ins.b); return st.set_next(vm, ins.a, Value::bool(!t)); }
+            Op::JumpIfFalse => if truth!(ins.a) { return st.step_next(vm); } else { return st.jump_next(vm, ins.value()); }
+            Op::JumpIfTrue => if truth!(ins.a) { return st.jump_next(vm, ins.value()); } else { return st.step_next(vm); }
+            Op::CallKeywords => {
+                // SAFETY: `KeywordNames` follows `CallKeywords`, and is not last by rule 1.
+                let (after, names) = unsafe { (st.next.add(2), (*st.next.add(1)).value() as usize) };
+                vm.set_next(after);
+                let result = vm.begin_keyword_call(ins, names);
+                return st.finish_call(vm, after, result, ins.a);
             }
-            step!();
-            finish!();
-        }
-        Op::CallKeywords => {
-            let call = instruction!();
-            // SAFETY: `Op::KeywordNames` follows by rule 1.
-            let names = unsafe { (*next.add(1)).value() } as usize;
-            begin!(call.a, 2, vm.begin_keyword_call(call, names))
-        }
-        Op::CallSpread => begin!(operand!(a), 1, vm.begin_spread(instruction!())),
-        Op::GetIter => vm.get_iter(get!(operand!(b))),
-        Op::LoadCell => return fail_unwind(vm, next, error, vm.no_cell_value(operand!(b))),
-        Op::StoreCell => return fail_unwind(vm, next, error, vm.no_store(instruction!())),
-        Op::Unpack => {
-            check!(vm.unpack(instruction!()));
-            step!();
-            // SAFETY: An active frame is running.
-            registers = unsafe { vm.current_registers() };
-            finish!();
-        }
-        Op::ListAppend => {
-            check!(vm.append_to_list(get!(operand!(a)), get!(operand!(b))));
-            step!();
-            finish!();
-        }
-        Op::DeleteLocal
-        | Op::DeleteGlobal
-        | Op::MakeFunction
-        | Op::MakeCell
-        | Op::DeleteCell
-        | Op::DeleteItem
-        | Op::DeleteAttr
-        | Op::UnpackRest
-        | Op::BuildSet
-        | Op::BuildDict
-        | Op::BuildString
-        | Op::SetAdd
-        | Op::DictSet
-        | Op::ListExtend
-        | Op::SetUpdate
-        | Op::DictUpdate
-        | Op::KeywordsUpdate
-        | Op::ListToTuple
-        | Op::FormatValue
-        | Op::SetDefaults
-        | Op::SetKeywordDefaults
-        | Op::SetAnnotations
-        | Op::SetClosure
-        | Op::MakeClass
-        | Op::LoadNamespace
-        | Op::StoreNamespace
-        | Op::DeleteNamespace
-        | Op::RaiseAssertion => {
-            check!(vm.execute_other(instruction!()));
-            step!();
-            // SAFETY: An active frame is running.
-            registers = unsafe { vm.current_registers() };
-            finish!();
-        }
-        _ => Err(unknown_instruction()),
-    };
-    let value = check!(result);
-    // SAFETY: An active frame is running.
-    registers = unsafe { vm.current_registers() };
-    let dst = operand!(a);
-    step!();
-    set!(dst, value);
-    finish!();
+            Op::CallSpread => {
+                // SAFETY: Rule 1 keeps the instruction after a call inside the function.
+                let after = unsafe { st.next.add(1) };
+                vm.set_next(after);
+                let result = vm.begin_spread(ins);
+                return st.finish_call(vm, after, result, ins.a);
+            }
+            Op::GetIter => vm.get_iter(st.get(ins.b)),
+            Op::LoadCell => return st.fail(vm, vm.no_cell_value(ins.b)),
+            Op::StoreCell => return st.fail(vm, vm.no_store(ins)),
+            Op::Unpack => { check!(vm.unpack(ins)); st.reload_registers(vm); return st.step_next(vm); }
+            Op::ListAppend => { check!(vm.append_to_list(st.get(ins.a), st.get(ins.b))); return st.step_next(vm); }
+            Op::DeleteLocal | Op::DeleteGlobal | Op::MakeFunction | Op::MakeCell | Op::DeleteCell
+            | Op::DeleteItem | Op::DeleteAttr | Op::UnpackRest | Op::BuildSet | Op::BuildDict
+            | Op::BuildString | Op::SetAdd | Op::DictSet | Op::ListExtend | Op::SetUpdate
+            | Op::DictUpdate | Op::KeywordsUpdate | Op::ListToTuple | Op::FormatValue
+            | Op::SetDefaults | Op::SetKeywordDefaults | Op::SetAnnotations | Op::SetClosure
+            | Op::MakeClass | Op::LoadNamespace | Op::StoreNamespace | Op::DeleteNamespace
+            | Op::RaiseAssertion => {
+                check!(vm.execute_other(ins));
+                st.reload_registers(vm);
+                return st.step_next(vm);
+            }
+            _ => Err(unknown_instruction()),
+        };
+        st.finish_result(vm, result, ins.a)
+    }
 }
 
 /// The main loop.
@@ -1885,12 +1097,19 @@ impl Vm {
         let Some(frame) = self.interpreter.frames.last() else {
             return Ok(Value::NONE);
         };
-        let next: *const Instruction = frame.next;
-        let sites: *const Site = frame.code().sites.as_ptr();
+        let next = frame.next;
+        let sites = frame.code().sites.as_ptr();
         // SAFETY: Checked `frames.last()` above.
         let registers = unsafe { self.current_registers() };
         let mut error: Option<Raised> = None;
-        let value = run_threaded(self, next, registers, sites, &raw mut error);
+        let state = State {
+            next,
+            registers,
+            sites,
+            table: Table(HANDLERS.as_ptr()),
+            error: &raw mut error,
+        };
+        let value = dispatch::run(self, state);
         if let Some(raised) = error {
             return Err(raised);
         }
@@ -1936,7 +1155,7 @@ impl Vm {
     fn slow_operator(&mut self, op: Op, left: Value, right: Value) -> Result<Value, Raised> {
         check_set(left)?;
         check_set(right)?;
-        let operator = match op {
+        let (operator, fast) = match op {
             Op::Add | Op::InPlaceAdd => {
                 // Programs often build text like this.
                 if let Some(first) = self.heap.str_exact(left)
@@ -1944,51 +1163,28 @@ impl Vm {
                 {
                     return str::concat(self, (left, first), (right, second));
                 }
-                if let Some(result) = numbers::add(left, right) {
-                    return Ok(result);
-                }
-                Operator::Add
+                (Operator::Add, numbers::add(left, right))
             }
-            Op::Sub | Op::InPlaceSub => {
-                if let Some(result) = numbers::sub(left, right) {
-                    return Ok(result);
-                }
-                Operator::Sub
-            }
-            Op::Mul | Op::InPlaceMul => {
-                if let Some(result) = numbers::mul(left, right) {
-                    return Ok(result);
-                }
-                Operator::Mul
-            }
-            Op::TrueDiv | Op::InPlaceTrueDiv => Operator::TrueDiv,
+            Op::Sub | Op::InPlaceSub => (Operator::Sub, numbers::sub(left, right)),
+            Op::Mul | Op::InPlaceMul => (Operator::Mul, numbers::mul(left, right)),
+            Op::TrueDiv | Op::InPlaceTrueDiv => (Operator::TrueDiv, None),
             Op::FloorDiv | Op::InPlaceFloorDiv => {
-                if let Some(result) = numbers::floor_div(left, right) {
-                    return Ok(result);
-                }
-                Operator::FloorDiv
+                (Operator::FloorDiv, numbers::floor_div(left, right))
             }
-            Op::Mod | Op::InPlaceMod => {
-                if let Some(result) = numbers::modulo(left, right) {
-                    return Ok(result);
-                }
-                Operator::Mod
-            }
-            Op::Pow | Op::InPlacePow => {
-                if let Some(result) = small::pow(left, right) {
-                    return Ok(result);
-                }
-                Operator::Pow
-            }
-            Op::MatMul | Op::InPlaceMatMul => Operator::MatMul,
-            Op::LShift | Op::InPlaceLShift => Operator::LShift,
-            Op::RShift | Op::InPlaceRShift => Operator::RShift,
-            Op::And | Op::InPlaceAnd => Operator::And,
-            Op::Or | Op::InPlaceOr => Operator::Or,
-            Op::Xor | Op::InPlaceXor => Operator::Xor,
+            Op::Mod | Op::InPlaceMod => (Operator::Mod, numbers::modulo(left, right)),
+            Op::Pow | Op::InPlacePow => (Operator::Pow, small::pow(left, right)),
+            Op::MatMul | Op::InPlaceMatMul => (Operator::MatMul, None),
+            Op::LShift | Op::InPlaceLShift => (Operator::LShift, None),
+            Op::RShift | Op::InPlaceRShift => (Operator::RShift, None),
+            Op::And | Op::InPlaceAnd => (Operator::And, None),
+            Op::Or | Op::InPlaceOr => (Operator::Or, None),
+            Op::Xor | Op::InPlaceXor => (Operator::Xor, None),
             _ => return Err(unknown_instruction()),
         };
-        let is_in_place = matches!(
+        if let Some(result) = fast {
+            return Ok(result);
+        }
+        if matches!(
             op,
             Op::InPlaceAdd
                 | Op::InPlaceSub
@@ -2003,8 +1199,7 @@ impl Vm {
                 | Op::InPlaceAnd
                 | Op::InPlaceOr
                 | Op::InPlaceXor
-        );
-        if is_in_place {
+        ) {
             return self.in_place_in_registers(operator, left, right);
         }
         self.binary_in_registers(operator, left, right)
@@ -2040,14 +1235,13 @@ impl Vm {
 
     #[inline(never)]
     fn slow_unary(&mut self, instruction: Instruction) -> Result<Value, Raised> {
-        let value = self.interpreter.local(instruction.b);
         let op = match instruction.op {
             Op::Neg => UnaryOperator::Neg,
             Op::Pos => UnaryOperator::Pos,
             Op::Invert => UnaryOperator::Invert,
             _ => return Err(unknown_instruction()),
         };
-        self.unary_in_registers(op, value)
+        self.unary_in_registers(op, self.interpreter.local(instruction.b))
     }
 
     #[inline(never)]
@@ -2057,8 +1251,10 @@ impl Vm {
 
     /// Returns the registers `b` and `c`. `==` would give a result for unset ones.
     fn operands(&self, instruction: Instruction) -> Result<(Value, Value), Raised> {
-        let left = self.interpreter.local(instruction.b);
-        let right = self.interpreter.local(instruction.c);
+        let (left, right) = (
+            self.interpreter.local(instruction.b),
+            self.interpreter.local(instruction.c),
+        );
         check_set(left)?;
         check_set(right)?;
         Ok((left, right))
@@ -2069,44 +1265,41 @@ impl Vm {
     #[inline]
     fn plain_code(&self, callee: Value, count: usize) -> Option<*const Code> {
         let function = self.heap.get_exact::<Function>(callee)?;
-        let index = function.code.0 as usize;
         // SAFETY: The code exists by rule 1, see `CodeId`.
-        let code: &Code = unsafe { self.interpreter.codes.get_unchecked(index) };
+        let code: &Code = unsafe {
+            self.interpreter
+                .codes
+                .get_unchecked(function.code.0 as usize)
+        };
         (code.plain_count as usize == count).then_some(ptr::from_ref(code))
     }
 
     /// Creates an object if `callee` is a class that needs only that and a frame for its
-    /// `__init__`. Returns it together with the code of `__init__`, in two registers. The
-    /// object must get the place of the class, before the arguments.
-    ///
-    /// For `str(number)`, this returns the finished text without any code. In all other cases,
-    /// and for all errors, it returns no object either.
+    /// `__init__`. Returns it together with the code of `__init__`, in two registers. For
+    /// `str(number)`, returns the finished text without any code.
     #[inline(never)]
     fn new_instance(&self, callee: Value, first: usize, count: usize) -> (Value, *const Code) {
         let Some(id) = self.heap.get_exact::<Type>(callee).map(|class| class.id) else {
             return (Value::UNSET, ptr::null());
         };
         if is_built_in(id) {
-            let is_text = id == TypeId::STR && count == 1;
-            let argument =
-                is_text.then(|| self.interpreter.register(self.interpreter.base() + first));
-            let number = argument.and_then(Value::as_small_int);
-            let text = number.and_then(|number| str::from_small_int(self, number).ok());
+            let text = (id == TypeId::STR && count == 1)
+                .then(|| self.interpreter.register(self.interpreter.base() + first))
+                .and_then(Value::as_small_int)
+                .and_then(|number| str::from_small_int(self, number).ok());
             return (text.unwrap_or(Value::UNSET), ptr::null());
         }
         let class = self.type_object(id);
         if !class.flags.has_default_new() {
             return (Value::UNSET, ptr::null());
         }
-        let init = class.special(Special::Init);
-        let Some(code) = self.plain_code(init, count + 1) else {
+        let Some(code) = self.plain_code(class.special(Special::Init), count + 1) else {
             return (Value::UNSET, ptr::null());
         };
         (self.alloc_as(Instance {}, id), code)
     }
 
     /// Calls any value with the `count` registers of the running function from `first` on.
-    /// See [`Vm::begin_call`] about the result.
     #[inline(never)]
     fn begin_local_call(
         &mut self,
@@ -2115,12 +1308,10 @@ impl Vm {
         count: usize,
         result: u16,
     ) -> Result<Value, Raised> {
-        let start = self.interpreter.base() + first;
-        let keywords = Keywords::None;
         let given = Given {
-            start,
+            start: self.interpreter.base() + first,
             count,
-            keywords,
+            keywords: Keywords::None,
         };
         self.begin_call(callee, given, result)
     }
@@ -2130,17 +1321,23 @@ impl Vm {
     fn begin_keyword_call(&mut self, call: Instruction, constant: usize) -> Result<Value, Raised> {
         let position = self.interpreter.base() + usize::from(call.b);
         let callee = self.interpreter.register(position);
-        let names = self.interpreter.constants.get(constant);
-        let names = names.copied().unwrap_or(Value::UNSET);
+        let names = self
+            .interpreter
+            .constants
+            .get(constant)
+            .copied()
+            .unwrap_or(Value::UNSET);
         let keyword_count = self.tuple(names).map_or(0, <[Value]>::len);
         // Loading has checked that there are not more names than arguments.
         let count = usize::from(call.c).saturating_sub(keyword_count);
         let start = position + 1;
-        let first = start + count;
         let given = Given {
             start,
             count,
-            keywords: Keywords::Named { names, first },
+            keywords: Keywords::Named {
+                names,
+                first: start + count,
+            },
         };
         self.begin_call(callee, given, call.a)
     }
@@ -2188,46 +1385,5 @@ impl Vm {
                 "cannot access local variable '{name}' where it is not associated with a value"
             ),
         )
-    }
-}
-
-#[cfg(all(not(debug_assertions), not(miri)))]
-#[inline]
-fn run_threaded(
-    vm: &mut Vm,
-    next: *const Instruction,
-    registers: *mut Value,
-    sites: *const Site,
-    error: *mut Option<Raised>,
-) -> Value {
-    dispatch(vm, next, registers, sites, Table(HANDLERS.as_ptr()), error)
-}
-
-#[cfg(any(debug_assertions, miri))]
-fn run_threaded(
-    vm: &mut Vm,
-    mut next: *const Instruction,
-    mut registers: *mut Value,
-    mut sites: *const Site,
-    error: *mut Option<Raised>,
-) -> Value {
-    let table = Table(HANDLERS.as_ptr());
-    loop {
-        // SAFETY: `next` points to an instruction by rules 1 and 5.
-        let op = unsafe { (*next).op as usize };
-        // SAFETY: `op < HANDLER_COUNT`.
-        let handler = unsafe { *table.0.add(op) };
-        match handler(vm, next, registers, sites, table, error) {
-            Step::Next {
-                next: n,
-                registers: r,
-                sites: s,
-            } => {
-                next = n;
-                registers = r;
-                sites = s;
-            }
-            Step::Done(value) => return value,
-        }
     }
 }
