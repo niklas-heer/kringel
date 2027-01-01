@@ -222,7 +222,24 @@ fn unsupported_features_are_rejected() {
     });
 }
 
-/// Writes source files that are not plain UTF-8 and returns their paths.
+#[test]
+fn threading_is_not_registered() {
+    let [file] = write_sources("imports", [("no_threads", b"import threading\n")]);
+    for run in [
+        run_kringel(&file),
+        run_compiled(&file, &folder("compiled_imports")),
+    ] {
+        assert_eq!(run.outcome.exit_code, Some(1));
+        assert!(
+            run.error_output
+                .ends_with("ModuleNotFoundError: No module named 'threading'\n"),
+            "{}",
+            run.describe()
+        );
+    }
+}
+
+/// Writes source files and returns their paths.
 fn write_sources<const COUNT: usize>(
     test: &str,
     sources: [(&str, &[u8]); COUNT],

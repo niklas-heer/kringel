@@ -677,8 +677,9 @@ fn messages_have_no_internal_names() {
 #[test]
 fn unsupported_features_are_named() {
     for (source, line, feature) in [
-        ("import os", 1, "import"),
-        ("\nfrom os import path", 2, "import"),
+        ("from . import x", 1, "a relative import"),
+        ("from __future__ import annotations", 1, "a future import"),
+        ("\nfrom os import *", 2, "a star import"),
         ("try: pass\nexcept* Exception: pass", 1, "except*"),
         ("async with x: pass", 1, "async with"),
         ("type X = 1", 1, "a type alias"),
@@ -697,7 +698,11 @@ fn unsupported_features_are_named() {
         ("print(__debug__)", 1, "the built-in name '__debug__'"),
         // Code that never runs is checked too.
         ("def f():\n return\n 1j", 3, "a complex number"),
-        ("def f():\n while 0: import os", 2, "import"),
+        (
+            "def f():\n while 0: from .os import x",
+            2,
+            "a relative import",
+        ),
     ] {
         let error = error(source);
         assert_eq!(
@@ -742,8 +747,8 @@ fn syntax_after_python_3_12_is_unsupported() {
 #[test]
 fn errors_look_like_in_cpython() {
     assert_eq!(
-        error("x = 1\r\n\r\nimport os\r\n").to_string(),
-        "  File \"app.py\", line 3\nUnsupported: import is not supported yet"
+        error("x = 1\r\n\r\nfrom os import *\r\n").to_string(),
+        "  File \"app.py\", line 3\nUnsupported: a star import is not supported yet"
     );
     assert_eq!(
         error("\n\nreturn").to_string(),

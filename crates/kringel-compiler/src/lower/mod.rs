@@ -10,6 +10,7 @@ mod expressions;
 mod f_strings;
 mod functions;
 mod generators;
+mod imports;
 mod patterns;
 mod statements;
 #[cfg(test)]

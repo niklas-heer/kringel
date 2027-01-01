@@ -76,7 +76,8 @@ impl Lowering<'_> {
             Stmt::Raise(node) => return self.raise_statement(node),
             Stmt::Try(node) if node.is_star => "except*",
             Stmt::Try(node) => return self.try_statement(node),
-            Stmt::Import(_) | Stmt::ImportFrom(_) => "import",
+            Stmt::Import(node) => return self.import(node),
+            Stmt::ImportFrom(node) => return self.import_from(node),
             Stmt::IpyEscapeCommand(_) => "an IPython command",
         };
         Err(self.unsupported(statement, feature))

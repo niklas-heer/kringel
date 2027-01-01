@@ -904,3 +904,38 @@ fn each_context_manager_counts_as_one_block() {
         python(common::ERRORS, &[&too_deep])
     );
 }
+
+#[test]
+fn imports_check_full_paths_and_bind_aliases_in_order() {
+    assert_instructions(
+        "import pkg.child, pkg.child as t\nfrom pkg.child import answer as n, other",
+        "<module>",
+        &[
+            "Import 0 pkg.child",
+            "Import 0 pkg",
+            "StoreGlobal 0 pkg",
+            "Import 0 pkg.child",
+            "StoreGlobal 0 t",
+            "Import 0 pkg.child",
+            "LoadConst 1 \"answer\"",
+            "ImportFrom 1 0 1",
+            "StoreGlobal 1 n",
+            "LoadConst 1 \"other\"",
+            "ImportFrom 1 0 1",
+            "StoreGlobal 1 other",
+        ],
+    );
+    assert_instructions(
+        "def f():\n import tools as t\n from t import item as value\n return value",
+        "f",
+        &[
+            "Import 2 tools",
+            "Move 0 2",
+            "Import 2 t",
+            "LoadConst 3 \"item\"",
+            "ImportFrom 3 2 3",
+            "Move 1 3",
+            "Return 1",
+        ],
+    );
+}
