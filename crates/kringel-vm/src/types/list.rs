@@ -233,7 +233,11 @@ fn fill(vm: &mut Vm, list: Value, iterable: Value) -> Result<Value, Raised> {
         append(vm, list, item)?;
         Ok(ControlFlow::Continue(list))
     };
+<<<<<<< crates/kringel-vm/src/types/list.rs
+    if is_built_in(vm.type_of(iterable)) {
+=======
     if is_built_in(vm.type_of(iterable)) || !vm.has_special(iterable, Special::Len) {
+>>>>>>> /private/tmp/kringel-task-17/new.tmp
         return vm.fold(iterable, list, step);
     }
     let iterator = vm.iter(iterable)?;

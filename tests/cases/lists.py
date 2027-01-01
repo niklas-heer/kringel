@@ -1237,3 +1237,16 @@ class A:
 x = [1]
 x.extend(A())
 print(x)
+<<<<<<< tests/cases/lists.py
+# ---
+# The class gets its `__len__` in `__iter__`.
+def add_to(x):
+    class A:
+        def __iter__(self):
+            A.__len__ = lambda self: print("len") or 2
+            return iter([1, 2])
+    x += A()
+    return x
+print(add_to([]), add_to([3]))
+=======
+>>>>>>> /private/tmp/kringel-task-17/new.tmp
