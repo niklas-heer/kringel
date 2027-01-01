@@ -220,3 +220,62 @@ dict[str, int].__or__(str)
 # ---
 # waits for: unpacking a generic alias
 print(tuple[*tuple[int, str]])
+# ---
+# An exception tuple and a union have different matching rules.
+kind = ValueError | TypeError
+try:
+    try:
+        raise ValueError(42)
+    except kind:
+        print("unexpected union match")
+except TypeError as error:
+    print(isinstance(error, kind), error.__context__.args)
+try:
+    raise ValueError(17)
+except kind.__args__ as caught:
+    print(isinstance(caught, kind), caught.args)
+# ---
+# A failing type check in a handler keeps the original exception.
+try:
+    raise KeyError("previous")
+except KeyError as previous:
+    print(isinstance(1, int | list[str]))
+    try:
+        isinstance(1, list[str] | int)
+    except TypeError as error:
+        print(error.__context__ is previous)
+    try:
+        raise
+    except KeyError as same:
+        print(same is previous)
+# ---
+# A failed annotation leaves the old function in place and runs cleanup.
+events = []
+def mark():
+    events.append("type")
+    raise LookupError("bad hint")
+def original():
+    return "old"
+try:
+    def original(arg: list[mark()]) -> int | None:
+        return arg
+except LookupError as error:
+    events.append(error.args[0])
+finally:
+    events.append(original())
+print(events)
+# ---
+# Check a custom exception after a Python callback through a built-in.
+class ParseError(ValueError):
+    pass
+def parse(x: str | None) -> list[int]:
+    try:
+        return [int(x)]
+    except ValueError as error:
+        raise ParseError(x) from error
+try:
+    list(map(parse, ["1", "oops"]))
+except ParseError as error:
+    print(error.args, error.__cause__ is error.__context__, error.__suppress_context__)
+    print(isinstance(error.__cause__, ValueError | TypeError))
+    print(parse.__annotations__["return"].__origin__ is list)

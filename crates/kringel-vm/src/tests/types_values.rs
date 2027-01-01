@@ -1003,3 +1003,40 @@ fn methods_of_collections() {
     let result = vm.delete_item(table, int(1)).map(|()| Value::NONE);
     assert_eq!(show(&mut vm, result), "KeyError: 1");
 }
+
+#[test]
+fn nested_aliases_survive_collection_through_a_union() {
+    use crate::types::Operator;
+
+    let (mut vm, _) = new_vm(true);
+    let list_type = vm.type_value(TypeId::LIST);
+    let dict_type = vm.type_value(TypeId::DICT);
+    let name = text(&vm, "Node");
+    let inner = vm.get_item(list_type, name).unwrap();
+    let pair = vm
+        .heap
+        .alloc_tuple(&[vm.type_value(TypeId::STR), inner])
+        .unwrap();
+    let alias = vm.get_item(dict_type, pair).unwrap();
+    let union = vm.binary(Operator::Or, alias, Value::NONE).unwrap();
+
+    vm.with_roots(&[union], |vm| {
+        vm.collect();
+        assert_eq!(repr(vm, union), "dict[str, list['Node']] | None");
+        let args = vm.get_attr_str(union, "__args__")?;
+        let first = vm.get_item(args, int(0))?;
+        let reversed = vm.binary(Operator::Or, Value::NONE, first)?;
+        vm.with_roots(&[reversed], |vm| {
+            assert_eq!(
+                vm.compare_in_registers(Comparison::Eq, union, reversed)?,
+                Value::TRUE
+            );
+            assert_eq!(
+                vm.hash_in_registers(union)?,
+                vm.hash_in_registers(reversed)?
+            );
+            Ok(())
+        })
+    })
+    .unwrap();
+}
