@@ -2,7 +2,9 @@
 
 Kringel is a Python engine for Rust programs. It should be small, start fast, and need no C compiler or installed Python.
 
-This is an early prototype that tests whether the engine can be fast enough. The [newest result](evidence/step-2-results.md) is good: in seven small programs, Kringel is faster than PocketPy, a small Python engine in C. It uses about as much memory or less. The [first result](evidence/step-1-results.md) covered numbers and functions only. The repository also holds the [prototype design](docs/superpowers/specs/2026-12-31-kringel-prototype-design.md), the [plan for step 1](docs/superpowers/plans/2026-12-31-step-1-speed.md) and the [measurements](evidence/README.md) behind it.
+This early prototype runs seven small programs faster than PocketPy, a small Python engine in C. In the [first speed round](evidence/speed-round-1-results.md), the runner took 1.13 MB and used about as much memory as PocketPy or less. Kringel passes 18 of 25 Python feature checks.
+
+The [prototype design](docs/superpowers/specs/2026-12-31-kringel-prototype-design.md) sets the limits. The [initial measurements](evidence/README.md), [step 1](evidence/step-1-results.md) and [step 2](evidence/step-2-results.md) show how we chose and tested them.
 
 Its first user would be [Kipferl](https://github.com/niklas-heer/kipferl), which turns Python command-line scripts into single executables. A *Kringel* is a ring-shaped pastry in German, and also a coil or squiggle.
 
