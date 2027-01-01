@@ -75,4 +75,3 @@ The class of an error and its message are the same in both, except for the cases
 | Nested calls through built-in functions, such as `__repr__` inside `repr` | counts them in its own way | can reach the limit earlier or later | The limit for plain calls of functions is 1,000 in both. |
 | One object of more than 4 GiB | possible | `MemoryError` | Lengths fit into 32 bits, and a typing mistake cannot freeze the computer. |
 | `repr` or `hash` of a long collection whose items create garbage | frees it at once | frees it at the end | The garbage collector cannot run in the middle. |
-| `KeyError` for a key whose `__repr__` fails | raises the `KeyError` | raises the error of `__repr__` | Kringel writes the message at once. This can change when programs can catch exceptions. |

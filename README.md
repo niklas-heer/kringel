@@ -25,7 +25,11 @@ target/release/kringel compile evidence/benchmarks/fib.py target/fib.kringel
 target/release/kringel-run target/fib.kringel
 ```
 
+The runner reads format 3. If you compiled a file with an earlier version, compile it again from the Python source.
+
 Today Kringel runs functions, classes, comprehensions and all built-in types that the [design](docs/superpowers/specs/2026-12-31-kringel-prototype-design.md#python-support) asks for, with their methods and the built-in functions. The [case programs](tests/cases/README.md) show what works.
+
+Python programs can create exception objects and define their own exception classes. Rust callers can inspect an uncaught error through `PythonError`. Its `type_name` names the Python class. Its `kind` is `Some(ErrorKind)` for a built-in exception and `None` for a user-defined class. The traceback and the chain of earlier errors remain available after the engine is dropped.
 
 These are still missing:
 
