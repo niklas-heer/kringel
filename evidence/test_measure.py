@@ -278,13 +278,42 @@ class Saving(unittest.TestCase):
 
     def test_counting_instructions_neither_waits_nor_saves(self):
         run_benchmark = mock.Mock()
-        count = mock.Mock(return_value={"pocketpy": None, "kringel": None})
-        self.assertEqual(
-            self.call_main("--instructions", run_benchmark=run_benchmark, count_program=count), 0
+        count = mock.Mock(
+            return_value={
+                "pocketpy": {
+                    "instructions": 20_000_000,
+                    "cycles": 10_000_000,
+                    "peak_megabytes": 4.0,
+                },
+                "kringel": {
+                    "instructions": 15_000_000,
+                    "cycles": 5_000_000,
+                    "peak_megabytes": 2.0,
+                },
+            }
         )
+        output = io.StringIO()
+        arguments = ["measure.py", "--runs", str(self.file), "--instructions"]
+        for name in measure.BUILT:
+            path = self.folder / name
+            path.write_text(name)
+            arguments += [f"--{name}", str(path)]
+        (self.folder / "pocketpy.build").write_text(RECORD)
+        with (
+            mock.patch("sys.argv", arguments),
+            mock.patch.multiple(measure, run_benchmark=run_benchmark, count_program=count),
+            contextlib.redirect_stdout(output),
+            contextlib.redirect_stderr(io.StringIO()),
+        ):
+            status = measure.main()
+        self.assertEqual(status, 0)
         self.assertEqual(count.call_count, len(POCKETPY))
         run_benchmark.assert_not_called()
         self.assertFalse(self.file.exists())
+        text = output.getvalue()
+        self.assertIn("million cycles", text)
+        self.assertIn("0.500", text)
+        self.assertIn("fairly quiet machine", text)
 
     def test_the_benchmark_belongs_to_the_build(self):
         paths = {name: self.folder / name for name in measure.BUILT}
@@ -315,7 +344,7 @@ class Saving(unittest.TestCase):
 
 
 # Stands in for `/usr/bin/time -l -o FILE COMMAND`, which only macOS has.
-# The number of instructions changes from start to start.
+# The number of instructions and cycles change from start to start.
 FAKE_TIME = """\
 import pathlib, subprocess, sys
 option, output_option, report, *command = sys.argv[1:]
@@ -325,12 +354,13 @@ starts = pathlib.Path(__file__).with_suffix(".starts")
 number = int(starts.read_text()) if starts.exists() else 0
 starts.write_text(str(number + 1))
 instructions = [90_000_000, 20_000_000, 30_000_000][number % 3]
+cycles = [80_000_000, 30_000_000, 40_000_000][number % 3]
 pathlib.Path(report).write_text(f'''\
         0.02 real         0.01 user         0.00 sys
              {(number % 3 + 1) * 1_000_000}  maximum resident set size
                   25  involuntary context switches
            {instructions}  instructions retired
-            40865988  cycles elapsed
+           {cycles}  cycles elapsed
              1212776  peak memory footprint
 ''')
 sys.exit(status)
@@ -357,16 +387,20 @@ class Engines(unittest.TestCase):
 
     def test_counts_the_median_and_keeps_the_highest_memory(self):
         self.assertEqual(
-            self.count(sys.executable), {"instructions": 30_000_000, "peak_megabytes": 3.0}
+            self.count(sys.executable),
+            {"instructions": 30_000_000, "cycles": 40_000_000, "peak_megabytes": 3.0},
         )
 
     def test_a_wrong_result_has_no_count(self):
         self.assertIsNone(self.count(self.script("wrong.py", "print('something else')")))
         self.assertIsNone(self.count(self.script("fails.py", "print('hi'); raise SystemExit(1)")))
 
-    def test_a_report_without_instructions_is_no_measurement(self):
+    def test_a_report_without_instructions_or_cycles_is_no_measurement(self):
         with self.assertRaises(measure.MeasurementError):
             self.count(sys.executable, "import sys; sys.exit(125)")
+        without_cycles = FAKE_TIME.replace("           {cycles}  cycles elapsed\n", "")
+        with self.assertRaisesRegex(measure.MeasurementError, "cycles elapsed"):
+            self.count(sys.executable, without_cycles)
 
     def time_engine(self, engine):
         return benchmark.measure("hello", {"engine": engine}, self.folder)["engine"]

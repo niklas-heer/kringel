@@ -20,9 +20,10 @@ the three programs together with benchmark.py and the benchmarks. A later call
 with the same build continues there, so a bad run cannot be lost by starting
 again.
 
---instructions decides nothing and saves nothing. It counts the instructions and
-the peak memory of every program with `/usr/bin/time -l`, which only macOS has.
-Both hardly depend on the load, so it does not wait for a quiet machine.
+--instructions decides nothing and saves nothing. It counts the instructions,
+the cycles and the peak memory of every program with `/usr/bin/time -l`, which
+only macOS has. Instructions and memory hardly depend on the load, so it does
+not wait for a quiet machine; cycles need a fairly quiet machine.
 
 Exit status:
     0  continue: every limit is met
@@ -195,7 +196,7 @@ def run_benchmark(options):
 
 
 def count_start(command, expected):
-    """Start a program once. Return its instructions and peak memory, or None if it failed."""
+    """Start a program once. Return instructions, cycles and peak memory, or None if it failed."""
     with tempfile.NamedTemporaryFile("r") as report:
         process = subprocess.run(
             [*TIME, "-o", report.name, *command],
@@ -205,18 +206,22 @@ def count_start(command, expected):
         )
         text = report.read()
     counts = {}
-    for name in ["instructions retired", "maximum resident set size"]:
+    for name in ["instructions retired", "cycles elapsed", "maximum resident set size"]:
         found = re.search(rf"^\s*(\d+)\s+{name}$", text, re.MULTILINE)
         if not found:
             raise MeasurementError(f"{shlex.join(TIME)} does not report {name!r} on this machine")
         counts[name] = int(found[1])
     if process.returncode != 0 or process.stdout != expected:
         return None
-    return counts["instructions retired"], counts["maximum resident set size"]
+    return (
+        counts["instructions retired"],
+        counts["cycles elapsed"],
+        counts["maximum resident set size"],
+    )
 
 
 def count_program(program, engines, folder):
-    """Return the median instructions and the peak memory of each engine, or None if it failed."""
+    """Return the median instructions and cycles, and peak memory, of each engine."""
     commands, expected = benchmark.prepare(program, engines, folder)
     counted = dict.fromkeys(engines)
     for name, command in commands.items():
@@ -224,9 +229,10 @@ def count_program(program, engines, folder):
             continue
         starts = [count_start(command, expected) for _ in range(COUNTED_STARTS)]
         if None not in starts:
-            instructions, memory = zip(*starts)
+            instructions, cycles, memory = zip(*starts)
             counted[name] = {
                 "instructions": statistics.median(instructions),
+                "cycles": statistics.median(cycles),
                 "peak_megabytes": max(memory) / 1_000_000,
             }
     return counted
@@ -235,18 +241,23 @@ def count_program(program, engines, folder):
 def print_counts(options):
     """Print one row per program: PocketPy, Kringel and how many times as much Kringel needs."""
     engines = engine_commands(options)
-    print(f"{'':<12}{'million instructions':>30}{'peak memory in MB':>30}")
-    print(f"{'program':<12}" + f"{'PocketPy':>10}{'Kringel':>10}{'ratio':>10}" * 2)
+    print(f"{'':<12}{'million instructions':>30}{'million cycles':>30}{'peak memory in MB':>30}")
+    print(f"{'program':<12}" + f"{'PocketPy':>10}{'Kringel':>10}{'ratio':>10}" * 3)
     with tempfile.TemporaryDirectory() as folder:
         for program in benchmark.PROGRAMS:
             counted = count_program(program, engines, folder)
             row = f"{program:<12}"
-            for unit, scale in [("instructions", 1_000_000), ("peak_megabytes", 1)]:
+            for unit, scale in [
+                ("instructions", 1_000_000),
+                ("cycles", 1_000_000),
+                ("peak_megabytes", 1),
+            ]:
                 values = [result and result[unit] / scale for result in counted.values()]
                 row += "".join("failed".rjust(10) if v is None else f"{v:10.1f}" for v in values)
                 pocketpy, kringel = values
                 row += "-".rjust(10) if None in values else f"{kringel / pocketpy:10.3f}"
             print(row, flush=True)
+    print("note: cycles need a fairly quiet machine", flush=True)
 
 
 def sha256(file):
