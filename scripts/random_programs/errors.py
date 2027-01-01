@@ -47,7 +47,6 @@ ACCEPTED = [
 ]
 # Mistakes of Kringel that are not fixed yet. Whoever fixes one removes its line here.
 OPEN = [
-    r"\.mapping\b",  # `{'a': 1}.keys().mapping` is empty
     r"A\.__dict__\n.*\.__(lt|le|gt|ge|eq|ne)__\(",  # a comparison of a mappingproxy gives no error
     r"type\(.*\)\.__(lt|le|gt|ge|eq|ne)__\(",  # these do not check the object
     r"type\(.*\)\.__getattribute__\(|^x = (int|A|type)\n.*__getattribute__",  # the number of arguments comes first

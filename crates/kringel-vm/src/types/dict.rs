@@ -4,8 +4,7 @@ use std::ops::ControlFlow;
 
 use crate::error::{ErrorKind, Raised};
 use crate::heap::{
-    Dict, DictPart, DictView, Heap, HeapType, IteratorObject, IteratorState, List, MappingProxy,
-    Set, TypeId,
+    Dict, DictPart, DictView, Heap, HeapType, IteratorObject, IteratorState, List, Set, TypeId,
 };
 use crate::native::{Args, NativeSpec, Parameters};
 use crate::protocol::avoid_minus_one;
@@ -112,13 +111,11 @@ static VIEW_IS_DISJOINT: NativeSpec = NativeSpec::new(
     |vm, args| view_is_disjoint(vm, args.receiver(vm), args.required(vm, 1)).map(Value::bool),
 );
 
-/// `mapping`, a view of the dictionary that cannot change it.
+/// `mapping` would be a `mappingproxy` of a dictionary. Ours shows only the attributes of an
+/// object.
 const VIEW_PROPERTIES: &[PropertySpec] = &[PropertySpec::new(
     "mapping",
-    |vm, args| {
-        let object = vm.object::<DictView>(args.receiver(vm))?.dict;
-        Ok(vm.heap.alloc(MappingProxy { object }))
-    },
+    |_vm, _args| Err(Raised::not_supported("'mapping' of a view of a dictionary")),
     None,
 )];
 

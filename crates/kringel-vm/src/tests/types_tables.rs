@@ -128,18 +128,22 @@ fn long_operations_can_be_stopped() {
     }
 }
 
-/// A view gives its dictionary to `mappingproxy`.
+/// An empty `mappingproxy` would be wrong, so this must be an error.
 #[test]
-fn a_view_knows_its_dictionary() {
+fn mapping_of_a_view_is_not_supported() {
     let (mut vm, _) = new_vm(false);
     let table = dict_of(&mut vm, 0..2);
     let name = vm.intern("mapping");
     for view in ["keys", "values", "items"] {
         let view = call_method(&mut vm, table, view, &[]);
-        let proxy = vm.get_attr(view, name).unwrap();
-        assert_eq!(vm.type_of(proxy), TypeId::MAPPING_PROXY);
-        let proxy = vm.object::<crate::heap::MappingProxy>(proxy).unwrap();
-        assert_eq!(proxy.object, table);
+        let Err(Raised::Error(error)) = vm.get_attr(view, name) else {
+            panic!("no error");
+        };
+        assert!(
+            error.message.ends_with("is not supported yet"),
+            "{}",
+            error.message
+        );
     }
 }
 
