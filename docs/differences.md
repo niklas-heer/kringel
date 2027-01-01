@@ -28,6 +28,7 @@ The random programs do not compare source lines and marks in tracebacks, suggest
 | A key whose hash changes while it is in a `dict` or `set` | is sometimes still found | is not found | CPython can pass the old place by chance. |
 | `__eq__` of a key calls `clear()` of the same `dict`, while another key is added | 3.11 and 3.12 can lose the new key | keeps it, like 3.13 | This is a mistake in CPython that 3.13 no longer has. |
 | A comparison, `repr`, `hash` or `iter`, if the special method is a descriptor whose `__get__` raises an error | ignores the error and goes on as if the method did not exist | raises the error | An error should not get lost. |
+| `f(**x)`, if `keys` or `__getitem__` of `x` raises a `KeyError` | raises `TypeError: f() got multiple values for keyword argument` | raises the `KeyError` | The message of CPython names the wrong cause. |
 | Sorting, if `__lt__` returns `NotImplemented` | calls `__lt__` twice before it asks the other side | calls it once | The second call gives the same answer. |
 | Sorting lists of 64 or more items | | sometimes asks for other comparisons | The result is the same if the comparisons make sense. With `nan`, it can have another order. |
 
