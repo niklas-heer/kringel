@@ -149,6 +149,17 @@ pub(super) fn unknown_instruction() -> Raised {
     Raised::not_supported("this instruction")
 }
 
+/// Creates a table for a display, reserving room up front when it does not fit inline.
+fn table_for<V: Copy>(count: usize) -> Result<Table<V>, Raised> {
+    let mut table = Table::new();
+    if count > 8 {
+        table
+            .try_reserve(count)
+            .map_err(|_| Raised::memory_error())?;
+    }
+    Ok(table)
+}
+
 /// Collections.
 impl Vm {
     /// `BuildList` and the other instructions that create a collection.
@@ -163,13 +174,9 @@ impl Vm {
             }
             Op::BuildTuple => self.heap.alloc_tuple(self.set_values(b, count)?),
             Op::BuildSet => {
-                let mut table = Table::new();
-                if count > 8 {
-                    table
-                        .try_reserve(count)
-                        .map_err(|_| Raised::memory_error())?;
-                }
-                let set = self.heap.alloc(Set { table });
+                let set = self.heap.alloc(Set {
+                    table: table_for(count)?,
+                });
                 self.without_collection(|vm| {
                     for index in 0..c {
                         let item = vm.set_value(b + index)?;
@@ -179,13 +186,9 @@ impl Vm {
                 })
             }
             Op::BuildDict => {
-                let mut table = Table::new();
-                if count > 8 {
-                    table
-                        .try_reserve(count)
-                        .map_err(|_| Raised::memory_error())?;
-                }
-                let dict = self.heap.alloc(Dict { table });
+                let dict = self.heap.alloc(Dict {
+                    table: table_for(count)?,
+                });
                 self.without_collection(|vm| {
                     for index in 0..c {
                         let key = vm.set_value(b + 2 * index)?;
@@ -233,6 +236,8 @@ impl Vm {
         let Instruction { op, a, b, c } = instruction;
         let collection = self.interpreter.local(a);
         let item = self.set_value(b)?;
+        // No `without_collection` wrapper is needed here: the operands live in frame registers,
+        // and `set::add` and `dict::insert` forbid collections inside `Vm::hash` and `Vm::equal`.
         if op == Op::SetAdd {
             self.expect::<Set>(collection, "set")?;
             return set::add(self, collection, item);

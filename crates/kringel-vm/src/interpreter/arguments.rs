@@ -183,37 +183,6 @@ impl Vm {
         let mut filled_positional = 0_usize;
         let mut filled_kwonly = 0_usize;
         let mut index = 0_usize;
-        if dict == Value::UNSET
-            && let Keywords::Dict(source) = keywords
-            && let Some(source_dict) = self.heap.get_exact::<Dict>(source)
-        {
-            while let Some((at, _, name, value)) = source_dict.table.next_entry(index) {
-                let Some(text) = self.heap.str_exact(name) else {
-                    index = at;
-                    break;
-                };
-                let Some(parameter) = by_name.iter().position(|known| known == text.as_str())
-                else {
-                    index = at;
-                    break;
-                };
-                let position = base + only + parameter;
-                if self.interpreter.register(position) != Value::UNSET {
-                    index = at;
-                    break;
-                }
-                self.interpreter.set_register(position, value);
-                if only + parameter < positional {
-                    filled_positional += 1;
-                } else {
-                    filled_kwonly += 1;
-                }
-                index = at + 1;
-            }
-            if source_dict.table.next_entry(index).is_none() {
-                return Ok((filled_positional, filled_kwonly));
-            }
-        }
         while let Some((name, value, next)) = keywords.next(self, index) {
             index = next;
             let Some(text) = self.heap.str(name) else {
