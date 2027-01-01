@@ -336,14 +336,20 @@ impl State {
 
     #[inline(always)]
     fn resume_caller(&mut self, vm: &mut Vm, result: u16, value: Value) -> dispatch::Step {
+        self.leave_frame(vm);
+        self.set(result, value);
+        self.next(vm)
+    }
+
+    /// Continues in the caller of the frame that was just removed.
+    #[inline(always)]
+    fn leave_frame(&mut self, vm: &mut Vm) {
         // SAFETY: A non-`Entry` frame always has a caller below it on `frames`.
         let caller = unsafe { vm.interpreter.frames.last().unwrap_unchecked() };
         self.next = caller.next;
         self.sites = caller.code().sites.as_ptr();
         // SAFETY: `caller.base` is inside `stack` by rule 3.
         self.registers = unsafe { vm.interpreter.stack.as_mut_ptr().add(caller.base) };
-        self.set(result, value);
-        self.next(vm)
     }
 
     #[inline(always)]
@@ -1262,12 +1268,7 @@ split_handlers! {
         // SAFETY: Checked `frames` is non-empty above.
         let _ = unsafe { vm.interpreter.frames.pop().unwrap_unchecked() };
         if kind == FrameKind::Discard {
-            // SAFETY: A `Discard` frame always has a caller below it on `frames`.
-            let caller = unsafe { vm.interpreter.frames.last().unwrap_unchecked() };
-            st.next = caller.next;
-            st.sites = caller.code().sites.as_ptr();
-            // SAFETY: `caller.base` is inside `stack` by rule 3.
-            st.registers = unsafe { vm.interpreter.stack.as_mut_ptr().add(caller.base) };
+            st.leave_frame(vm);
             return st.next(vm);
         }
         dispatch::done(value)
