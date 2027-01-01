@@ -10,7 +10,7 @@
 
 **Spec:** [Kringel prototype design](../specs/2026-12-31-kringel-prototype-design.md)
 
-**Status:** revised after a review by two Neon reviewers, who scored the first version 6/10 and 5/10, and the second one 8.5/10 and 7/10. Their findings are part of the tasks below.
+**Status:** done. Step 2 passed on 2027-01-01, and its [results](../../../evidence/step-2-results.md) have the numbers. Two reviews changed the first version of this plan, and their findings are part of the tasks below.
 
 ## Scope
 
@@ -252,7 +252,7 @@ enum Overflow { Slots(Vec<Value>), Table(Table<Value>) }
 pub struct ShapeId(pub u32);     // below 256: an exact built-in type. u32::MAX: attributes in a table, never cached.
 ```
 
-**Changed after the review by Neon.** These rules replace the older text here and in later tasks:
+**Changed after the review.** These rules replace the older text here and in later tasks:
 - `shape` sits in the header, `type_id` is a `u16`, and the mark is one bit. `Attributes` has no shape. Class number 65,536 raises `MemoryError`.
 - Tuples are one allocation, like strings: `alloc_tuple`, `alloc_tuple_subclass`, `tuple`, `tuple_exact`. There is no `Tuple` type for `alloc` and `get`.
 - Fast paths for exact built-in types use `get_exact`, `get_exact_mut`, `str_exact` and `tuple_exact`.
@@ -554,7 +554,7 @@ pub enum Raised { Error { kind: ErrorKind, message: String }, Stopped }   // ste
 - `__init__` and `__call__` run in ordinary frames without a nested main loop. The frame of `__init__` starts at the register of the class, which then holds the new instance as `self`. A copy waits in one extra register after the frame's last one, so `self = 1` inside `__init__` does not matter. A flag tells the frame that this register exists, and the frame's end counts it. A result other than `None` raises `TypeError: __init__() should return None, not 'int'`.
 - The compiler gives `CallSpread` any iterable in `r[b+1]` for a call with a single `*x`. The engine turns it into a tuple at the call, after the keywords, as CPython does. Correct the comment in `kringel-bytecode`.
 - For `KeywordsUpdate a`, the called function is in `r[a-2]`. Messages name it with its module: `__main__.f() got multiple values for keyword argument 'a'`. For a class statement, `r[a-2]` holds the name of the class as a string, and the message starts with `__build_class__()`. Keys that are not strings fail only at the call.
-- `task-7-programs.py` and `task-8-programs.py` in the SDD workspace become case files of this task.
+- The test programs of tasks 7 and 8 become case files of this task.
 - The main loop names every instruction, so the shared `_` arm of Task 1 and its cost disappear. Rare instructions share one arm and one function outside the main loop. The name indexes of `DeleteAttr` and of the namespace instructions are linked at load time. The documentation of `VerifiedProgram` lists what the engine still has to check. An unlinked name index would be an invalid memory access, so a test covers each instruction that has one. Names of parameters can repeat in a damaged file. Constant tuples can share entries, so the engine builds one object per constant and never expands a tuple.
 - The engine checks at runtime that `SetClosure` gives the right number of cells, that a cell register holds a cell and that a class body still has its namespace. A damaged file leads to an error.
 
@@ -658,7 +658,7 @@ pub enum Raised { Error { kind: ErrorKind, message: String }, Stopped }   // ste
 - The class epoch is a `u64` for the engine. It changes when a class attribute is added or removed, or when the old or the new value is a Python or built-in function or has `__get__`, `__set__` or `__delete__`. So `Counter.total += 1` keeps all caches.
 - The collector does not look at caches. An entry with an old epoch is never used.
 - A cache lies in `Site`, inside the code that the main loop reads through a shared reference, so its fields are `Cell`s.
-- `task-10a-neon-review.md` in the SDD workspace proposes the fast paths for `a.x`, `a.x = i` and method calls, with about 30 instructions each. Check every condition before you use one: deleted slots, objects with a table, subclasses of built-in types, `__getattribute__`, and a class attribute that becomes a descriptor.
+- Add fast paths for `a.x`, `a.x = i` and method calls, with about 30 instructions each. Check every condition before you use one: deleted slots, objects with a table, subclasses of built-in types, `__getattribute__`, and a class attribute that becomes a descriptor.
 
 **Rules for behaviour:**
 - `type.__new__` takes `__classcell__` out of the namespace and fills it, then calls `__set_name__` in order, then `__init_subclass__`. If a metaclass drops `__classcell__`, `MakeClass` raises `RuntimeError`.
@@ -721,11 +721,11 @@ pub enum Raised { Error { kind: ErrorKind, message: String }, Stopped }   // ste
 ### Task 18: Measurement and decision
 
 - [ ] **Step 1: Run** `mise run measure --instructions` and look for a program above its limit.
-- [ ] **Step 2: Optimize with Neon.** Each attempt has a written reason, one measurement and a record in `evidence/step-2-results.md`, including failures. Stop when every limit is met with 20% to spare, or after six attempts.
+- [ ] **Step 2: Optimize.** Each attempt has a written reason, one measurement and a record in `evidence/step-2-results.md`, including failures. Stop when every limit is met with 20% to spare, or after six attempts.
   Known candidates, in this order: free lists for objects up to 64 bytes (`malloc` and `free` are 56% of a small tuple and 72% of a small list), `f(*items)` without a tuple in between, the end of a `for` loop, the split of `execute_other`, and operators with a small constant.
 - [ ] **Step 3: Run** `mise run measure`. The same build must pass three runs in a row.
 - [ ] **Step 4: Write `evidence/step-2-results.md`** with the runs, the limits, the size of each crate, lines of code and what the result does not show.
-- [ ] **Step 5: Neon reviews the finished step.** Fix what it finds, measure again if the runner changed, and commit.
+- [ ] **Step 5: Review the finished step.** Fix what the review finds, measure again if the runner changed, and commit.
 
 ## After this plan
 
