@@ -2,7 +2,9 @@
 
 Kringel follows CPython 3.12. If it does not support something yet, it stops with the message "... is not supported yet". This page lists the other cases: programs that run in both engines and behave differently. We know these differences and accept them.
 
-[Random programs](../scripts/compare_random.py) search for more of them. If you find one that is not on this page, it is a bug.
+[Random programs](../scripts/compare_random.py) search for more of them. If you find one that is not on this page, it is a bug. The known bugs are in the list `OPEN` in [errors.py](../scripts/random_programs/errors.py).
+
+The random programs do not compare source lines and marks in tracebacks, suggestions, the text of a `SyntaxError`, warnings and the order of a `set`.
 
 ## Numbers and text
 
@@ -35,7 +37,7 @@ Kringel follows CPython 3.12. If it does not support something yet, it stops wit
 | Order of a `set`, also in its text and in `pop` | by hash | by the time of adding | Python promises no order. Kringel uses the same table for both types. |
 | A loop removes an item of a `set` and adds it again | usually goes on | can raise `RuntimeError: Set changed during iteration` | The items have moved, and the loop could miss one. |
 | A loop over a `dict` replaces keys with `popitem` or `del` | sometimes goes on | raises `RuntimeError: dictionary keys changed during iteration` | as above |
-| `x[key] = y` and `del x[key]`, if `x` has no such operation | calls `__index__` of the key first, and raises `IndexError` if the number is larger than 2^63 | raises the `TypeError` at once | The program ends with an error in both. |
+| `x[key] = y` and `del x[key]`, if `x` is a `tuple`, `str`, `bytes`, `range`, `set`, a view of a `dict` or an object of a Python class without this operation | calls `__index__` of the key first. So `del A()[2**70]` raises `IndexError` | raises the `TypeError` at once | The program makes a mistake in both. For other types, such as `5[key] = 2`, both do the same. |
 | `__length_hint__` of a Python class | `list(x)` and others call it | nobody calls it | It only helps to reserve memory. |
 | `f(**x)`, if `x[key]` raises a `KeyError` | `TypeError` about several values for the keyword | the `KeyError` | The message in CPython is wrong. |
 | Two empty tuples | one object | can be two objects | You only see it with `is` and `id`. |
@@ -50,6 +52,17 @@ Kringel follows CPython 3.12. If it does not support something yet, it stops wit
 | `x.__dir__()` of a built-in type | another order | | `dir(x)` sorts the names, so it is the same. |
 | A class that nobody uses any more | goes away | stays until the engine ends | A class is small, and instructions remember where its attributes are. |
 | Traceback, if `next(x)` passes on a `StopIteration` from `__next__` or from the function of a `map` | has a line for that function | ends at `next(x)` | Inside the engine, the end of an iterator is not an error. This changes when programs can catch errors. |
+
+## Error messages
+
+The class of an error and its message are the same in both, except for the cases on this page. These parts differ:
+
+| What | CPython | Kringel | Reason |
+|---|---|---|---|
+| Traceback | shows each source line and marks a part of it with `^^^^` | shows only the file, the line number and the function | A compiled file does not contain the source. |
+| Suggestions | `NameError: name 'lenght' is not defined. Did you mean: 'length'?` | the same without "Did you mean" | They are not needed to understand the error, and they need more code. |
+| Text of a `SyntaxError` | for `print "a"`: "Missing parentheses in call to 'print'. Did you mean print(...)?" | "Simple statements must be separated by newlines or semicolons" | Kringel uses another parser. Both refuse the same programs. |
+| `SyntaxWarning`, for example for `x is 1` | is shown | is not shown | Kringel has no warnings yet. |
 
 ## Limits
 
