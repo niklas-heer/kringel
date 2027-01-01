@@ -1013,13 +1013,16 @@ fn one_of_each_kind() -> Vec<Instruction> {
 
 /// A damaged file can pass anything to an instruction, as long as the numbers in it are
 /// inside their tables. Each instruction then works or raises a Python error.
-#[test]
-fn every_instruction_survives_every_operand() {
+///
+/// Every test below takes one part of the instructions, so that Miri can run them at once.
+#[track_caller]
+fn instructions_survive_every_operand(part: usize) {
+    const PARTS: usize = 4;
     const REGISTERS: u16 = 13;
     let operands = || (0..REGISTERS).step_by(if cfg!(miri) { 6 } else { 1 });
     let mut runs = 0_u32;
     let (mut engine, output) = engine();
-    for &op in Op::ALL {
+    for &op in Op::ALL.iter().skip(part).step_by(PARTS) {
         let all = operands()
             .flat_map(|a| operands().map(move |b| (a, b)))
             .flat_map(|(a, b)| operands().map(move |c| (a, b, c)));
@@ -1077,7 +1080,27 @@ fn every_instruction_survives_every_operand() {
             }
         }
     }
-    assert!(runs > if cfg!(miri) { 300 } else { 50_000 }, "{runs}");
+    assert!(runs > if cfg!(miri) { 75 } else { 12_500 }, "{runs}");
+}
+
+#[test]
+fn every_instruction_survives_every_operand_1() {
+    instructions_survive_every_operand(0);
+}
+
+#[test]
+fn every_instruction_survives_every_operand_2() {
+    instructions_survive_every_operand(1);
+}
+
+#[test]
+fn every_instruction_survives_every_operand_3() {
+    instructions_survive_every_operand(2);
+}
+
+#[test]
+fn every_instruction_survives_every_operand_4() {
+    instructions_survive_every_operand(3);
 }
 
 /// These numbers do not fit together only in a damaged file.
