@@ -49,25 +49,14 @@ pub struct FoundMethod {
     pub function: Value,
     /// The first argument, or an unset value if the call only gets its own arguments.
     pub receiver: Value,
-    /// Whether every object with the same shape gives the same function, as long as the epoch
-    /// of the classes stays the same.
-    #[cfg(test)]
-    pub is_plain: bool,
     pub cache: MethodCache,
 }
 
 impl FoundMethod {
-    const fn new(
-        function: Value,
-        receiver: Value,
-        #[allow(unused_variables, reason = "only tests inspect `is_plain`")] is_plain: bool,
-        cache: MethodCache,
-    ) -> Self {
+    const fn new(function: Value, receiver: Value, cache: MethodCache) -> Self {
         Self {
             function,
             receiver,
-            #[cfg(test)]
-            is_plain,
             cache,
         }
     }
@@ -445,7 +434,6 @@ impl Vm {
                     return Ok(FoundMethod::new(
                         found.attribute,
                         found.object,
-                        true,
                         MethodCache::None,
                     ));
                 }
@@ -458,12 +446,7 @@ impl Vm {
             }
         }
         let attribute = self.get_attr_in_registers(object, name)?;
-        Ok(FoundMethod::new(
-            attribute,
-            Value::UNSET,
-            false,
-            MethodCache::None,
-        ))
+        Ok(FoundMethod::new(attribute, Value::UNSET, MethodCache::None))
     }
 
     /// Resolves `LoadMethod` on a class object `object` with `Type::id == class` and metaclass
@@ -497,7 +480,7 @@ impl Vm {
                     } else {
                         MethodCache::None
                     };
-                    FoundMethod::new(function, object, true, cache)
+                    FoundMethod::new(function, object, cache)
                 }));
         };
         if self.type_of(attribute) == TypeId::CLASS_METHOD {
@@ -508,7 +491,7 @@ impl Vm {
                 } else {
                     MethodCache::None
                 };
-                return Ok(Some(FoundMethod::new(function, object, true, cache)));
+                return Ok(Some(FoundMethod::new(function, object, cache)));
             }
             return Ok(None);
         }
@@ -522,7 +505,6 @@ impl Vm {
             return Ok(Some(FoundMethod::new(
                 attribute,
                 Value::UNSET,
-                false,
                 MethodCache::TypeUnboundMethod(class),
             )));
         }
@@ -530,7 +512,6 @@ impl Vm {
             return Ok(Some(FoundMethod::new(
                 attribute,
                 Value::UNSET,
-                false,
                 MethodCache::TypeClassValue(attr_owner, position),
             )));
         }
@@ -560,7 +541,6 @@ impl Vm {
                 return Ok(Some(FoundMethod::new(
                     function,
                     Value::UNSET,
-                    false,
                     MethodCache::OwnSlot(slot),
                 )));
             }
@@ -574,7 +554,7 @@ impl Vm {
             } else {
                 MethodCache::None
             };
-            return Ok(Some(FoundMethod::new(function, Value::UNSET, false, cache)));
+            return Ok(Some(FoundMethod::new(function, Value::UNSET, cache)));
         }
         if self.copies_attribute(object, name) {
             return Ok(None);
@@ -589,7 +569,6 @@ impl Vm {
             return Ok(Some(FoundMethod::new(
                 attribute,
                 object,
-                true,
                 MethodCache::Method,
             )));
         }
@@ -600,7 +579,6 @@ impl Vm {
                     FoundMethod::new(
                         function,
                         Value::UNSET,
-                        false,
                         MethodCache::ClassValue(class, position),
                     )
                 }));
@@ -634,7 +612,6 @@ impl Vm {
                 Ok((function != Value::UNSET).then_some(FoundMethod::new(
                     function,
                     Value::UNSET,
-                    false,
                     unbound_cache,
                 )))
             }
@@ -644,7 +621,6 @@ impl Vm {
                     (self.type_of(function) == TypeId::FUNCTION).then_some(FoundMethod::new(
                         function,
                         class_value,
-                        false,
                         bound_cache,
                     )),
                 )
@@ -654,12 +630,11 @@ impl Vm {
                 match kind {
                     NativeKind::ClassMethod(decl_class) => Ok(self
                         .is_subclass(class, decl_class)
-                        .then_some(FoundMethod::new(attribute, class_value, false, bound_cache))),
+                        .then_some(FoundMethod::new(attribute, class_value, bound_cache))),
                     NativeKind::Function | NativeKind::StaticMethod(_) | NativeKind::Method(_) => {
                         Ok(Some(FoundMethod::new(
                             attribute,
                             Value::UNSET,
-                            false,
                             unbound_cache,
                         )))
                     }
