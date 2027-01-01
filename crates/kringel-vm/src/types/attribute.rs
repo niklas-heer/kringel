@@ -9,6 +9,7 @@ use crate::heap::{
 };
 use crate::native::{Args, Keywords, NativeSpec, Parameters};
 use crate::table::Search;
+use crate::types::descriptor::known_instance;
 use crate::types::function::{is_slot_wrapper, owner_and_name};
 use crate::types::shape::Symbol;
 use crate::types::super_type::Inherited;
@@ -24,6 +25,35 @@ pub struct FoundMethod {
     /// Whether every object with the same shape gives the same function, as long as the epoch
     /// of the classes stays the same.
     pub is_plain: bool,
+}
+
+/// `__get__` of class methods that are written in Rust. In `CPython` they have a type of their
+/// own. Here they share it with functions such as `len`, which have no `__get__`.
+static GET_CLASS_METHOD: NativeSpec = NativeSpec::new(
+    "__get__",
+    Parameters::positional(&["self", "instance", "owner"]).optional(1),
+    |vm, args| {
+        let (method, object) = (args.receiver(vm), known_instance(vm, args)?);
+        let owner = args.get(vm, 2).filter(|&owner| owner != Value::NONE);
+        let class = match owner {
+            None => vm.type_of(object),
+            Some(owner) => match vm.heap.get::<Type>(owner) {
+                Some(class) => class.id,
+                None => return Err(no_owner(vm, method, owner)?),
+            },
+        };
+        vm.bind(method, object, class)
+    },
+);
+
+#[cold]
+#[inline(never)]
+fn no_owner(vm: &Vm, method: Value, owner: Value) -> Result<Raised, Raised> {
+    let (class, name) = owner_and_name(vm, method)?;
+    let (class, given) = (&vm.type_object(class).name, vm.type_name(owner));
+    Ok(Raised::type_error(format!(
+        "descriptor '{name}' for type '{class}' needs a type, not a '{given}' as arg 2"
+    )))
 }
 
 /// The operators of Python for attributes. No collection happens while they run.
@@ -201,6 +231,16 @@ impl Vm {
             return self
                 .get_attr_in_registers(function, name)
                 .map(MaybeValue::some);
+        }
+        if self.symbol_name(name) == "__get__"
+            && let Some(function) = self.heap.get::<NativeFunction>(object)
+            && matches!(function.kind, NativeKind::ClassMethod(_))
+        {
+            let get = self.heap.alloc(NativeFunction {
+                function: &GET_CLASS_METHOD,
+                kind: NativeKind::Method(owner),
+            });
+            return Ok(MaybeValue::some(self.bound_method(get, object)));
         }
         self.check_known(object, name)?;
         Ok(MaybeValue::NONE)

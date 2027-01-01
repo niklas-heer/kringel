@@ -851,3 +851,48 @@ del s.foo
 sm = staticmethod(len)
 del sm.__doc__
 print(sm.__name__)
+# ---
+# `__get__` of class methods that are written in C.
+f = dict.__dict__["fromkeys"]
+print(type(f.__get__).__name__, f.__get__.__name__)
+print(f.__get__(None, dict)([1]), f.__get__({})([1]), f.__get__({}, dict)([1]), type(f.__get__(None, dict)).__name__)
+class D(dict): pass
+print(type(f.__get__(None, D)([1])).__name__, f.__get__(5, D)([1]), f.__get__(D())([1]))
+# ---
+# raises: TypeError
+dict.__dict__["fromkeys"].__get__(5)
+# ---
+# raises: TypeError
+dict.__dict__["fromkeys"].__get__(None, int)
+# ---
+# raises: TypeError
+dict.__dict__["fromkeys"].__get__(5, 6)
+# ---
+# raises: TypeError
+dict.__dict__["fromkeys"].__get__(None, None)
+# ---
+# raises: TypeError
+dict.__dict__["fromkeys"].__get__(None)
+# ---
+# raises: TypeError
+dict.__dict__["fromkeys"].__get__()
+# ---
+# raises: TypeError
+dict.__dict__["fromkeys"].__get__(1,2,3)
+# ---
+# raises: AttributeError
+len.__get__
+# ---
+# raises: AttributeError
+dict.fromkeys.__get__
+# ---
+# raises: AttributeError
+object.__new__.__get__
+# ---
+f = int.__dict__["from_bytes"]
+print(f.__get__(True)(b"a"), f.__get__(5, bool)(b"a"))
+# ---
+# raises: TypeError
+class A: f = dict.__dict__["fromkeys"]
+print(A.__dict__["f"].__get__(None, dict)("a"))
+A.f
