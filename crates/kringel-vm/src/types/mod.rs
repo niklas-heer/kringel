@@ -1049,7 +1049,7 @@ impl TypeTable {
                 attributes: NameTable::new(),
                 layout: spec.id,
                 root_shape: None,
-                solid: spec.id,
+                solid: exception::solid(spec.id, &meta.mro),
                 instances: InstanceParts::of_built_in(spec.id),
                 can_be_base: spec.can_be_base,
                 filled: false,

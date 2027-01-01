@@ -304,6 +304,7 @@ heap_type! {
         pub name: Value,
         pub obj: Value,
         pub path: Value,
+        pub name_from: Value,
         pub encoding: Value,
         pub start: Value,
         pub end: Value,
@@ -312,6 +313,7 @@ heap_type! {
         pub strerror: Value,
         pub filename: Value,
         pub filename2: Value,
+        pub characters_written: Value,
     }
 }
 

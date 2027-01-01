@@ -2,7 +2,7 @@
 //! calling a Python constructor while another error is in flight.
 
 use super::{PropertySpec, TypeSpec, list, proxy, str, tuple};
-use crate::error::Raised;
+use crate::error::{ErrorKind, Raised};
 use crate::heap::{Bytes, ExceptionObject, Traceback, TypeId};
 use crate::native::{Args, NativeSpec, Parameters};
 use crate::value::Value;
@@ -71,18 +71,58 @@ const UNICODE: &[PropertySpec] = &[
     field!("encoding", encoding),
     field!("object", obj),
     field!("reason", reason),
-    field!("start", start),
-    field!("end", end),
+    PropertySpec::new(
+        "start",
+        |vm, args| Ok(vm.object::<ExceptionObject>(args.receiver(vm))?.start),
+        Some(|vm, args| {
+            let value = position(vm, args)?;
+            vm.object_mut::<ExceptionObject>(args.receiver(vm))?.start = value;
+            Ok(Value::NONE)
+        }),
+    ),
+    PropertySpec::new(
+        "end",
+        |vm, args| Ok(vm.object::<ExceptionObject>(args.receiver(vm))?.end),
+        Some(|vm, args| {
+            let value = position(vm, args)?;
+            vm.object_mut::<ExceptionObject>(args.receiver(vm))?.end = value;
+            Ok(Value::NONE)
+        }),
+    ),
 ];
 const OS: &[PropertySpec] = &[
     field!("errno", errno),
     field!("strerror", strerror),
     field!("filename", filename),
     field!("filename2", filename2),
+    PropertySpec::new(
+        "characters_written",
+        |vm, args| {
+            let count = vm
+                .object::<ExceptionObject>(args.receiver(vm))?
+                .characters_written;
+            if count == Value::UNSET {
+                return Err(Raised::attribute_error("characters_written"));
+            }
+            Ok(count)
+        },
+        Some(|vm, args| {
+            let count = vm.index_or(args.required(vm, 1), ErrorKind::OverflowError)?;
+            let value = if count == -1 {
+                Value::UNSET
+            } else {
+                vm.int(count)
+            };
+            vm.object_mut::<ExceptionObject>(args.receiver(vm))?
+                .characters_written = value;
+            Ok(Value::NONE)
+        }),
+    ),
 ];
 const IMPORT: &[PropertySpec] = &[
     field!("name", name),
     field!("path", path),
+    field!("name_from", name_from),
     field!("msg", value),
 ];
 const ATTR: &[PropertySpec] = &[field!("name", name), field!("obj", obj)];
@@ -125,7 +165,7 @@ const ATTR_INIT: &[&NativeSpec] = &[&NativeSpec::new(
 )];
 const IMPORT_INIT: &[&NativeSpec] = &[&NativeSpec::new(
     "__init__",
-    INIT.keyword_only(&["name", "path"]),
+    INIT.keyword_only(&["name", "path", "name_from"]),
     init,
 )];
 
@@ -158,11 +198,63 @@ pub const fn spec(id: TypeId, base: TypeId) -> TypeSpec {
         },
         missing: match id {
             TypeId::BASE_EXCEPTION => "__setstate__",
-            TypeId::OS_ERROR => "characters_written",
-            TypeId::IMPORT_ERROR => "name_from",
+            #[cfg(windows)]
+            TypeId::OS_ERROR => "winerror",
             _ => "",
         },
         ..TypeSpec::built_in(id)
+    }
+}
+
+/// Only classes that add fields impose a new layout constraint on multiple
+/// inheritance. For example, `TypeError` and `ValueError` can share the same base.
+pub fn solid(id: TypeId, mro: &[TypeId]) -> TypeId {
+    if ErrorKind::from_type(id).is_none() {
+        return id;
+    }
+    mro.iter()
+        .copied()
+        .find(|&base| {
+            matches!(
+                base,
+                TypeId::BASE_EXCEPTION
+                    | TypeId::STOP_ITERATION
+                    | TypeId::SYSTEM_EXIT
+                    | TypeId::NAME_ERROR
+                    | TypeId::ATTRIBUTE_ERROR
+                    | TypeId::IMPORT_ERROR
+                    | TypeId::OS_ERROR
+                    | TypeId::UNICODE_DECODE_ERROR
+                    | TypeId::UNICODE_ENCODE_ERROR
+            )
+        })
+        .unwrap_or(id)
+}
+
+fn position(vm: &mut Vm, args: Args) -> Result<Value, Raised> {
+    let value = args.required(vm, 1);
+    if vm.as_int(value).is_none() {
+        return Err(Raised::type_error("an integer is required"));
+    }
+    let index = vm.index_or(value, ErrorKind::OverflowError)?;
+    Ok(vm.int(index))
+}
+
+/// For object-valued members, deleting the attribute resets the field to None.
+pub fn deletion(vm: &mut Vm, object: Value, name: &str) -> Result<Option<Value>, Raised> {
+    match name {
+        "__dict__" => Err(Raised::type_error("cannot delete __dict__")),
+        "__suppress_context__" | "start" | "end" => {
+            Err(Raised::type_error("can't delete numeric/char attribute"))
+        }
+        "args" | "__context__" | "__cause__" | "__traceback__" => {
+            Err(Raised::type_error(format!("{name} may not be deleted")))
+        }
+        "characters_written" => {
+            vm.object_mut::<ExceptionObject>(object)?.characters_written = Value::UNSET;
+            Ok(None)
+        }
+        _ => Ok(Some(Value::NONE)),
     }
 }
 
@@ -232,6 +324,7 @@ impl ExceptionObject {
             name: Value::NONE,
             obj: Value::NONE,
             path: Value::NONE,
+            name_from: Value::NONE,
             encoding: Value::NONE,
             start: Value::from_i32(0),
             end: Value::from_i32(0),
@@ -240,11 +333,15 @@ impl ExceptionObject {
             strerror: Value::NONE,
             filename: Value::NONE,
             filename2: Value::NONE,
+            characters_written: Value::UNSET,
         }
     }
 }
 
 fn arguments(vm: &Vm, args: Args) -> Result<Value, Raised> {
+    if args.rest_len() <= 1 {
+        return vm.heap.alloc_tuple(args.rest(vm, 0).as_slice());
+    }
     let values: Vec<_> = (0..args.rest_len())
         .filter_map(|i| args.rest(vm, i))
         .collect();
@@ -259,11 +356,17 @@ fn new(vm: &mut Vm, args: Args) -> Result<Value, Raised> {
 fn init(vm: &mut Vm, args: Args) -> Result<Value, Raised> {
     let object = args.receiver(vm);
     let id = vm.type_of(object);
-    let items = arguments(vm, args)?;
-    let first = args.rest(vm, 0).unwrap_or(Value::NONE);
+    // __new__ installs args even when a Python __init__ never calls super.
+    // Reuse that tuple on an ordinary construction.
+    let old = vm.object::<ExceptionObject>(object)?.args;
     let count = args.rest_len();
-    let exc = vm.object_mut::<ExceptionObject>(object)?;
-    exc.args = items;
+    let same = tuple::items(vm, old)
+        .iter()
+        .copied()
+        .eq((0..count).filter_map(|i| args.rest(vm, i)));
+    let items = if same { old } else { arguments(vm, args)? };
+    let first = args.rest(vm, 0).unwrap_or(Value::NONE);
+    vm.object_mut::<ExceptionObject>(object)?.args = items;
     if vm.is_subclass(id, TypeId::STOP_ITERATION) {
         vm.object_mut::<ExceptionObject>(object)?.value = first;
     } else if vm.is_subclass(id, TypeId::SYSTEM_EXIT) {
@@ -290,11 +393,13 @@ fn init(vm: &mut Vm, args: Args) -> Result<Value, Raised> {
     } else {
         let name = args.get(vm, 1).unwrap_or(Value::NONE);
         let extra = args.get(vm, 2).unwrap_or(Value::NONE);
+        let name_from = args.get(vm, 3).unwrap_or(Value::NONE);
         let import = vm.is_subclass(id, TypeId::IMPORT_ERROR);
         let exc = vm.object_mut::<ExceptionObject>(object)?;
         exc.name = name;
         if import {
             exc.path = extra;
+            exc.name_from = name_from;
             if count == 1 {
                 exc.value = first;
             }
@@ -328,8 +433,8 @@ fn init_unicode(vm: &mut Vm, object: Value, items: Value) -> Result<(), Raised> 
             )));
         }
     }
-    let start = vm.index_or(start, crate::error::ErrorKind::OverflowError)?;
-    let end = vm.index_or(end, crate::error::ErrorKind::OverflowError)?;
+    let start = vm.index_or(start, ErrorKind::OverflowError)?;
+    let end = vm.index_or(end, ErrorKind::OverflowError)?;
     let (start, end) = (vm.int(start), vm.int(end));
     let exc = vm.object_mut::<ExceptionObject>(object)?;
     exc.encoding = encoding;

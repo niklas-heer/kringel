@@ -1,8 +1,8 @@
 //! Exercise each hierarchy before another call can populate its base classes.
 
 use super::*;
-use crate::error::ErrorKind;
-use crate::heap::Bytes;
+use crate::error::{ChainLink, ErrorKind, RunError};
+use crate::heap::{Bytes, ExceptionObject};
 
 #[test]
 fn each_exception_can_be_the_first_type_used() {
@@ -45,9 +45,6 @@ fn each_exception_can_be_the_first_type_used() {
         );
     }
 }
-
-use crate::error::{ChainLink, RunError};
-use crate::heap::ExceptionObject;
 
 #[test]
 fn forwarding_preserves_identity_attributes_and_context() {

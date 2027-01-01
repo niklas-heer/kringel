@@ -48,3 +48,43 @@ ValueError().__cause__ = 1
 # ---
 # raises: TypeError
 ValueError().__traceback__ = 1
+# ---
+class Combination(ValueError, TypeError):
+    pass
+e = Combination("both")
+print(e.args, isinstance(e, ValueError), isinstance(e, TypeError))
+print(issubclass(BrokenPipeError, ConnectionError))
+# ---
+# raises: TypeError
+class Conflict(NameError, AttributeError):
+    pass
+# ---
+e = ImportError("bad", name="mod", path="/pkg", name_from="x")
+print(e.name_from, e.args, e)
+e.name_from = "y"
+print(e.name_from)
+e = OSError(100, "bad", "one", None, "two")
+print(e.args, e.errno, e.strerror, e.filename, e.filename2, e)
+print(hasattr(e, "characters_written"))
+e.characters_written = 12
+print(e.characters_written)
+# ---
+e = ValueError('x')
+e.add_note('one')
+e.add_note('two')
+print(e.__notes__)
+e = StopIteration(3)
+del e.value
+print(e.value, e.args)
+# ---
+# raises: TypeError
+del Exception().args
+# ---
+# raises: TypeError
+UnicodeEncodeError('utf-8', 'text', 1, 2, 'reason').start = 'start'
+# ---
+# raises: KeyError
+class BrokenKey:
+    def __repr__(self):
+        return 1 / 0
+{}[BrokenKey()]

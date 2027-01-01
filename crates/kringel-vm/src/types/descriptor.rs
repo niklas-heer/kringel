@@ -512,6 +512,16 @@ impl Vm {
                     .ok_or_else(|| Raised::attribute_error(self.symbol_name(name)))
             }
             (Member::Computed(spec), value) => {
+                let value = if value.is_none()
+                    && crate::error::ErrorKind::from_type(class).is_some()
+                {
+                    let Some(reset) = super::exception::deletion(self, object, spec.name)? else {
+                        return Ok(());
+                    };
+                    Some(reset)
+                } else {
+                    value
+                };
                 let (Some(value), Some(set)) = (value, spec.set.as_ref()) else {
                     return Err(self.no_member_change(class, spec, value.is_some()));
                 };

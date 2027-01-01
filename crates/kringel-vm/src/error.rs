@@ -8,10 +8,9 @@ use std::{
     sync::{Arc, Weak},
 };
 
+use crate::heap::{ExceptionObject, Traceback, TypeId};
 use crate::value::Value;
 use crate::vm::Vm;
-
-use crate::heap::{ExceptionObject, Traceback, TypeId};
 
 /// Keep the public kind, type ID, name and Python base together. The heap and
 /// the type table expand the same list in the same order.
@@ -25,6 +24,7 @@ macro_rules! exceptions {
             BaseException = BASE_EXCEPTION : OBJECT,
             BrokenPipeError = BROKEN_PIPE_ERROR : CONNECTION_ERROR,
             BufferError = BUFFER_ERROR : EXCEPTION,
+            ConnectionError = CONNECTION_ERROR : OS_ERROR,
             EOFError = EOF_ERROR : EXCEPTION,
             Exception = EXCEPTION : BASE_EXCEPTION,
             FloatingPointError = FLOATING_POINT_ERROR : ARITHMETIC_ERROR,
@@ -52,7 +52,6 @@ macro_rules! exceptions {
             UnicodeError = UNICODE_ERROR : VALUE_ERROR,
             ValueError = VALUE_ERROR : EXCEPTION,
             ZeroDivisionError = ZERO_DIVISION_ERROR : ARITHMETIC_ERROR,
-            ConnectionError = CONNECTION_ERROR : OS_ERROR,
         }
     };
 }
@@ -79,7 +78,6 @@ macro_rules! error_kinds {
             pub(crate) const fn from_type(id: TypeId) -> Option<Self> {
                 match id { $(TypeId::$id => Some(Self::$name),)+ _ => None }
             }
-
         }
     };
 }

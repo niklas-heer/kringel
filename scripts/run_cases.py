@@ -51,7 +51,11 @@ def split(source):
 
 def describe(error):
     # The text of a SyntaxError also names the file and the line.
-    message = error.msg if isinstance(error, SyntaxError) else str(error)
+    try:
+        message = error.msg if isinstance(error, SyntaxError) else str(error)
+    except BaseException:
+        # Match CPython's uncaught exception display when a user hook fails.
+        message = "<exception str() failed>"
     name = type(error).__name__
     return f"{name}: {message}" if message else name
 
