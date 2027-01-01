@@ -74,7 +74,14 @@ fn run_kringel(file: &Path) -> Finished {
 
 fn run_cpython(file: &Path) -> Finished {
     // Without the site packages, it starts faster.
-    run(Command::new("python3.12").args(["-I", "-S"]).arg(file))
+    let mut finished = run(Command::new("python3.12")
+        .args(["-I", "-S", "-X", "utf8"])
+        .arg(file));
+    if cfg!(windows) {
+        // There, CPython ends each line with two characters. Kringel writes the same everywhere.
+        finished.outcome.output = finished.outcome.output.replace("\r\n", "\n");
+    }
+    finished
 }
 
 /// Compiles a file into the folder and runs it with `kringel-run`.
@@ -180,7 +187,7 @@ fn unsupported_features_are_rejected() {
     // This starts CPython only once.
     let check = "import sys\nfor name in sys.argv[1:]: compile(open(name).read(), name, 'exec')";
     let cpython = Command::new("python3.12")
-        .args(["-I", "-S", "-W", "ignore", "-c", check])
+        .args(["-I", "-S", "-X", "utf8", "-W", "ignore", "-c", check])
         .args(&files)
         .output()
         .unwrap();

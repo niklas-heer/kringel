@@ -4,7 +4,7 @@ on:
   push:
     # GitHub starts a workflow by hand only if it is on main. So a branch for a large step
     # gets its checks with each push.
-    branches: [main, "step-*"]
+    branches: [main, "step-*", "speed-*"]
   pull_request:
   workflow_dispatch:
 
@@ -62,3 +62,27 @@ jobs:
         env:
           # mise-action hands its token to all later steps. The checks need none.
           MISE_GITHUB_TOKEN: ""
+
+  windows:
+    name: Windows
+    runs-on: windows-2025
+    timeout-minutes: 30
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Give Python the name that the tests use
+        run: |
+          for folder in "$(cygpath "$RUNNER_TOOL_CACHE")"/Python/3.12.*/x64; do :; done
+          cp "$folder/python.exe" "$folder/python3.12"
+          echo "$(cygpath -w "$folder")" >> "$GITHUB_PATH"
+          "$folder/python3.12" --version
+      # The engine uses the loop without tail calls on Windows.
+      - run: cargo test --locked --release -p kringel-vm --no-fail-fast
+      - run: cargo test --locked --release -p kringel-cli --no-fail-fast
+        if: ${{ !cancelled() }}

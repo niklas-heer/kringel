@@ -143,6 +143,10 @@ fn names_of_encodings_match_cpython() {
     .map(str::to_owned)
     .into();
     for name in names[0].split(' ') {
+        // CPython knows these only on Windows. Kringel is the same everywhere.
+        if cfg!(windows) && ["ansi", "dbcs", "mbcs", "oem"].contains(&name) {
+            continue;
+        }
         all.push(name.to_owned());
         all.push(name.to_uppercase().replace('_', "-"));
         all.push(format!("{name}x"));

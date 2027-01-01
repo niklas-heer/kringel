@@ -1066,9 +1066,14 @@ def show(function, *arguments):
         let mut expected = expected.iter();
         for operand in operands {
             for spec in specs {
+                let expected = expected.next().unwrap();
+                // A C long has only 32 bits there, so this message comes for smaller numbers.
+                if cfg!(windows) && expected.ends_with("too large to convert to C long") {
+                    continue;
+                }
                 assert_eq!(
-                    Some(&operand.format(spec)),
-                    expected.next(),
+                    &operand.format(spec),
+                    expected,
                     "format({operand:?}, {spec:?})"
                 );
             }
