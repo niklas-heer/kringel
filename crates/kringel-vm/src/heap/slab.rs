@@ -374,8 +374,8 @@ impl Slabs {
     /// Frees empty slabs after a sweep.
     ///
     /// Classes with zero live objects release all of their slabs immediately. Classes
-    /// whose slab memory exceeds `threshold` release every slab that holds no surviving
-    /// object.
+    /// whose slab memory exceeds `threshold` release their empty slabs once those empty
+    /// slabs hold at least one quarter of `slab_bytes`.
     ///
     /// # Safety
     ///
