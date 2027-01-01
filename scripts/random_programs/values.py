@@ -273,9 +273,9 @@ class Generator:
         ])()
 
     def finite(self, name, d):
-        """An iterator over the list that grows would never end."""
+        """An iterator over the list that grows would never end, and a list could double often."""
         source = self.iterable(d)
-        return f"list({source})" if name in source and "(" in source else source
+        return f"list({source})[:9]" if name in source else source
 
     def function_of_one(self, d):
         return self.pick(["lambda x: str(show(x))", "type", "bool", "show", f"lambda x: (x, {self.make('int', d)})", "lambda x, *y: [x, y]", "log"])
