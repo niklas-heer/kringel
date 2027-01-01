@@ -24,7 +24,7 @@ Each row starts from the checked result of the previous row. Tasks on the same r
 
 A root is a value the garbage collector must keep alive. Row 1 establishes the type layout and roots. Row 2 makes errors catchable in Python.
 
-Paths below are relative to `crates/kringel-vm/src` unless they name a crate or a repository directory. The lead edits the shared tables in `heap/{mod,objects}.rs`, `types/mod.rs`, `interpreter/{mod,load,run}.rs`, the bytecode crate and the compiler's central visitors. Task 2 owns the format files during row 1. Other authors supply small patches for these files with their private modules and tests. The lead applies the patches in task order. Each task must pass alone with its patches. Keep unfinished instructions rejected by the verifier until their handlers work. Never accept a silent placeholder.
+Paths below are relative to `crates/kringel-vm/src` unless they name a crate or a repository directory. The lead edits the shared tables in `heap/{mod,objects}.rs`, `types/mod.rs`, `interpreter/{mod,load,run}.rs`, the bytecode crate and the compiler's central visitors. Task 2 owns the format files during row 1. Other authors supply small patches for these files with their private modules and tests. The lead applies the patches in task order. Each task must pass alone with its patches. For task 1 use a Rust test that propagates the same exception instance twice. Add the Python identity case in task 3. Keep unfinished instructions rejected by the verifier until their handlers work. Never accept a silent placeholder.
 
 ## Size and speed
 
@@ -45,9 +45,11 @@ The runner has 366,512 bytes left under the 1,500,000-byte limit. These are plan
 
 The estimates add up to 208,000 bytes. That leaves 158,512 bytes for step 4 and overruns. Compare each row with its parent on the same quiet Mac. Use `mise run measure -- --instructions` for a first look at changes in instruction counts. Confirm a suspected slowdown with alternating timed runs. Track the size of the compiler separately. Keep one build for the final decision. If size becomes tight, measure `opt-level = "s"` for the VM before splitting crates.
 
+Add three timed programs in `evidence/benchmarks`. Start with a loop that raises and catches `ValueError` in row 2. Add a generator loop and repeated `with` blocks after row 3. Check outputs against CPython. Keep them separate from the seven required benchmarks. Record instruction counts and median times from seven alternating runs on a quiet Mac. Compare with PocketPy where it can run the same code. Before row 4, save the first passing Kringel build for each program as its baseline. Investigate later slowdowns above 10% and record the reason.
+
 ## 1. Give Python errors an identity
 
-Own `error.rs`, `types/exception.rs`, the error conversion in `lib.rs` and the built-in exception list. Start with a failing test that raises the same instance twice and checks its identity and custom attributes.
+Own `error.rs`, `types/exception.rs`, the error conversion in `lib.rs` and the built-in exception list. Test identity and custom attributes after propagation.
 
 - Register the hierarchy in `ErrorKind` with real Python types. Use one source for names, parents and built-in IDs. Allow subclasses, instance dictionaries and overrides. Remove supported names from `kringel-bytecode/src/built_ins.rs`. Check the reserved type and shape ranges.
 - Add a traced `ExceptionObject` with `args`, `cause`, `context`, `traceback`, `suppress_context` and the extra fields of built-in errors. Keep `StopIteration.value` independently writable. Preserve a missing key itself in `KeyError.args` and an assertion's original argument. Audit message-only constructors for structured data such as Unicode errors and name lookups.
@@ -62,16 +64,17 @@ Test nested callbacks during formatting, cyclic causes, a failing key representa
 
 Own `kringel-bytecode/src/{lib,encode,decode,verify}.rs`. Bump version 2 to 3. Add `kind: FunctionKind` and `handlers: Vec<ExceptionHandler>` to `Function` and linked `Code`. Encode `Plain = 0`, `Generator = 1` and `Coroutine = 2` as one byte. Reject other values and a resumable module or class body. Update every constructor, stored test program and version error test.
 
-An `ExceptionHandler` is `{ start: u32, end: u32, target: u32, exc: u16, keep: u16 }`. Instruction indexes count from zero. The compiler splits nested regions into sorted, disjoint half-open ranges. At each instruction store only the innermost action. Protect its handler with the outer action, so propagation can continue there. `keep` counts handled exceptions to retain in this frame before pushing the new one. Search by `start` only on failure.
+An `ExceptionHandler` is `{ start: u32, end: u32, target: u32, exc: u16, keep: u16 }`. Instruction indexes count from zero. The compiler splits nested regions into sorted, disjoint half-open ranges. At each instruction store only the innermost action. Protect its handler with the outer action, so propagation can continue there. `keep` counts slots to retain in this frame before pushing the new exception. Count empty slots too. Search by `start` only on failure.
 
-Reject empty, overlapping, out-of-order or out-of-bounds ranges. Check every target and register. Reject targets inside their own range and `keep` greater than the number of handler entries. Bound counts by the remaining file before allocation. Treat `CallKeywords` and its `KeywordNames` as a pair. No boundary may split them. No jump, handler or resume may enter metadata. Preserve the final `Return` or `Jump` rule by emitting a terminal return even after a raise.
+Reject empty, overlapping, out-of-order or out-of-bounds ranges. Check every target and register. Reject targets inside their own range. Bound the depth per frame by the number of instructions. Check each push and reject invalid depths even on cyclic paths. Bound counts by the remaining file before allocation. Treat `CallKeywords` and its `KeywordNames` as a pair. No boundary may split them. No jump, handler or resume may enter metadata. Preserve the final `Return` or `Jump` rule by emitting a terminal return even after a raise.
 
 Use this operand contract in both dispatch modes. Letters denote registers unless described otherwise. Append opcodes after `RaiseAssertion`. Require zero for unused fields of new instructions.
 
 | Instruction | Effect |
 |---|---|
 | `Raise a b` | Mode `b` is 0 for bare raise, 1 for `a`, 2 for `a from a+1`. |
-| `Reraise`, `PopExc` | Propagate the current handler's exception without adding this instruction to its traceback, or end the handler. |
+| `PushNoExc` | Push an empty slot on a normal path into a shared cleanup body. |
+| `Reraise`, `PopExc` | Propagate and pop the top exception without adding a traceback entry, or discard the top slot. Reject an empty slot for `Reraise`. |
 | `CheckExc a b c` | Write whether exception `b` matches type or tuple `c` into `a`. |
 | `BindSpecial a b c` | Bind method number `c` on the type of `b` into `a`. Allow only enter, exit, async enter and async exit. |
 | `ExcInfo a b` | Write the actual type, exception `b` and traceback into `a..a+3`. |
@@ -83,7 +86,7 @@ Use this operand contract in both dispatch modes. Letters denote registers unles
 | `MatchClass a b c` | Read subject, class and keyword names at `b..b+3`. Use positional count `c`. Write a tuple or `None`. |
 | `Import a index`, `ImportFrom a b c` | Load a registered module by name index into `a`, or read name `c` from module `b` into `a`. |
 
-Check all operand spans with widened arithmetic. Read all inputs before writing overlapping destinations. Validate mode, kind, the successor of `Yield` and both successors of `Send` including the required jump. Restrict delegation mode to the matching kind. For `Import`, check the wide index against `Program::names` and link it to a symbol. For `ImportFrom` use a register holding a string for `c` to avoid narrowing a linked symbol. Validate all dynamic values, including tuples of strings, before use. Reject unset inputs and invalid handler depths at runtime. Never let a forged `PopExc` remove a caller's state.
+Check all operand spans with widened arithmetic. Read all inputs before writing overlapping destinations. Validate mode, kind, the successor of `Yield` and both successors of `Send` including the required jump. Restrict delegation mode to the matching kind. Require `Send a b c`, a completion jump, `Yield a c` and a jump back to that `Send`. Reject jumps or handler entries into the middle of the sequence. Require distinct result, delegate and send registers. For `Import`, check the wide index against `Program::names` and link it to a symbol. For `ImportFrom` use a register holding a string for `c` to avoid narrowing a linked symbol. Validate all dynamic values, including tuples of strings, before use. Reject unset inputs and invalid handler depths at runtime. Never let a forged `PopExc` remove a caller's state.
 
 Make `Tables::link` return a private transparent `LinkedInstruction(Instruction)`. Only the linker and checked internal test builders can create one. Keep the exhaustive match, update the pointer types and assert unchanged layout. Exercise every new operand at the limit and one beyond it, truncated tables, incompatible versions, jumps into metadata and a valid round trip.
 
@@ -93,14 +96,14 @@ Own `interpreter/unwind.rs`, `kringel-compiler/src/lower/exceptions.rs` and the 
 
 ### Returning to a handler
 
-Add `exc_base: u32` in the padding of `Frame`. Assert 32 bytes. Initialize it on every push, including direct property calls, constructors and Rust entries. Store handled exceptions in a traced `Interpreter::handled: Vec<Value>`. A called function can see its caller's active error for bare `raise`. It may only pop its own entries.
+Add `exc_base: u32` in the padding of `Frame`. Assert 32 bytes. Initialize it on every push, including direct property calls, constructors and Rust entries. Store handled exceptions in a traced `Interpreter::handled: Vec<Value>`. A called function can see its caller's active error for bare `raise`. It may only pop its own entries. Use `Value::NONE` for an empty slot. Skip empty slots for bare raise and implicit context, including across calls. Keep the slots across suspension.
 
 1. Save the continuation in `frame.next` before any call that may enter Python. Cover direct native calls, built-in argument binding, slow operators, attribute hooks and `op_for_iter_other`. Keep the range and integer fast paths free of stores. For `CallKeywords` save the position after the pair and map back to the call for traceback and handler lookup.
 2. Check argument registers and recursion limits before writing a receiver in `op_call_other`. In the constructor path validate the real arguments before decrementing `first`. The reserved receiver slot may be unset. Keep locals, saved exit methods and pending returns below the temporary registers a child call can overwrite.
 3. Change `State::fail` to take `&mut self`. Use `fail_unwind(vm: &mut Vm, st: &mut State, error: Raised) -> dispatch::Step`. A cold helper returns `Caught` or `Escaped(Raised)`. Return to the inlined dispatch path before continuing so repeated catches cannot grow the Rust stack. On a stop keep the existing stop path. Python cannot catch, suppress or delay it with cleanup code.
-4. For a fresh exception, attach the active context before dropping any handlers. Avoid cycles, preserve explicit causes and set suppression for `from None`. Prepend the failing frame's location once, including a frame that catches the error. A bare raise or compiler reraising an existing exception skips the duplicate location in that frame. An explicit `raise e` adds its own location.
+4. For a fresh exception, attach the active context before dropping any handlers. Avoid cycles, preserve explicit causes and set suppression for `from None`. Prepend the failing frame's location once, including a frame that catches the error. A bare raise or compiler reraising an existing exception skips the duplicate location in that frame. An explicit `raise e` adds its own location. Bare `raise` outside an active exception raises `RuntimeError`.
 5. Search using the failing instruction index. On a hit, validate `keep` against the current frame's handled count. Truncate to `exc_base + keep`, push the exception and write it into `exc`. Keep the frame. Reload `st.next`, `st.registers` and `st.sites` from that frame and the current stack. Resume via `st.next(vm)` after dropping Rust temporaries. Keep the tail-call and switch loops equivalent.
-6. On a miss truncate to `exc_base`, use `pop_frame` to release any pending `__init__` object, then inspect the parent at its saved call site. A failed property setter must skip its success path. Stop at each Rust entry and let the native caller handle or propagate the error. Only an escape writes `st.error` and uses `done_error`. Check interrupts on repeated transfers, including a handler cycle in a damaged file.
+6. On a miss truncate to `exc_base`, use `pop_frame` to release any pending `__init__` object, then inspect the parent at its saved call site. A failed property setter must skip its success path. Stop at each Rust entry and let the native caller handle or propagate the error. For `fail_wrong_init`, capture the invalid result and remove the initializer and its pending object once. Restore the caller's pointers and use its saved call location, including the two-instruction keyword form. Never pair the initializer's instruction pointer with the caller's code. Only an escape writes `st.error` and uses `done_error`. Check interrupts on repeated transfers, including a handler cycle in a damaged file.
 7. Restore handled depth on every return, including the direct `FrameKind::Call` pop. Reset temporary state after a stop or host panic. A second run must keep valid globals and see no stale handler.
 
 ### Compiling the exits
@@ -110,7 +113,11 @@ Record an action stack on `Lowering::body` and the action depth of each loop. Em
 - Evaluate handler types in order only on failure. Validate every member of an exception tuple before matching. Match real exception ancestry. A failing type expression escapes to the enclosing handler. Run `else` only after normal fallthrough and outside the sibling handlers.
 - Clear and delete an `except as` name on every exit, even if rebound. Restore the earlier handled state before leaving. Generate a protected cleanup path for a failure in the handler itself. Reject a bare handler before another handler.
 - Route fallthrough, return, break, continue and exceptional exit to one body per `finally`. Reserve hidden registers for the reason and saved result. Use compiler-generated comparisons and jumps to fixed labels. Never jump to an address from a register. Evaluate a return expression once before cleanup. Only cross actions between the exit and its destination.
+- Give every path into a shared `finally` the same handled depth. The handler pushes the pending exception. Other paths emit `PushNoExc`. Nested handlers retain this slot in `keep`. Pop it exactly once by reraising, discarding it or unwinding to an outer depth.
+- Restore the previous `.comprehension` marker on exceptional exits from class comprehensions. Check `vars()` in the class body after a caught failure.
 - Compile the cleanup body with its own action removed. A new exit replaces the pending one. Restore handled depth even when that exit suppresses an exception. An ordinary end dispatches the saved reason, forwarding it through enclosing actions. Keep the saved registers live over `yield`. Bound nesting and test that nested cleanup does not duplicate bodies exponentially.
+
+Test one `finally` that catches an inner `ValueError` on both return and failure. On return its context is `None`. On failure it sees the pending `KeyError`. After the inner catch, a new `TypeError` must still have that `KeyError` as context. Also catch the error from `__init__` returning an integer with both positional and keyword calls.
 
 Run both dispatch modes with a handler that calls a cached property after a deep callback grows the stack. Test failing constructors and setters, keyword calls, nested bare raise, an exception in `else`, deleted aliases, return inside `finally` and loop control across two managers. Check traceback line numbers through a native callback and a stopped engine reused for another run.
 
@@ -120,7 +127,7 @@ Own `types/annotations.rs` and the corresponding type methods. Use the existing 
 
 Add traced union members and generic alias origin and arguments. Implement `__or__`, `__ror__` and built-in `__class_getitem__` through the normal protocol. Honor metaclass overrides. Flatten nested unions, remove duplicates in order, normalize `None` and collapse singletons. Support equality, hashing, display, `__args__`, alias `__origin__`, construction through the origin and use as a base through `__mro_entries__`.
 
-Test `isinstance` and `issubclass` with unions. Compare `isinstance(1, int | list[str])` with the reverse order, where the parameterized type raises first. Cover custom classes, reflected operators, nested aliases and side effects in function and class annotations. Remove the corresponding waits in `tests/cases/expressions.py`. Leave `type` statements and type parameter syntax unsupported.
+Test `isinstance` and `issubclass` with unions. Test members lazily from left to right. `isinstance(1, int | list[str])` returns `True`. The reverse order raises `TypeError` before reaching `int`. Cover custom classes, reflected operators, nested aliases and side effects in function and class annotations. Remove the corresponding waits in `tests/cases/expressions.py`. Leave `type` statements and type parameter syntax unsupported.
 
 ## 5. Suspend and resume one Python frame
 
@@ -130,13 +137,14 @@ Own `types/generator.rs`, `interpreter/resume.rs`, the collection changes, and `
 
 Classify a scope before lowering, including unreachable yields. Respect nested functions, lambdas and comprehensions. Reject illegal yields at compile time. For a generator expression, evaluate and obtain the outer iterator immediately. Pass it into a hidden generator function. Defer inner iterables, filters and the result expression. Preserve closure cells and the binding rules for assignment expressions.
 
-Only plain functions qualify for plain call, constructor and property frame shortcuts. Exercise the other paths for bound methods, defaults, keywords, spread calls and Rust callbacks. Bind arguments and copy free cells at call time with the existing binder. Run the initial `MakeCell` instructions on first resume. Copy them into initialized storage before releasing temporary roots. Do not execute the body yet.
+Only plain functions qualify for plain call, constructor and property frame shortcuts. Exercise the other paths for bound methods, defaults, keywords, spread calls and Rust callbacks. Use the existing binder at call time. Copy the arguments and free cells into initialized storage before releasing temporary roots. Defer the initial `MakeCell` instructions and the body until first resume.
 
-Use one traced payload for generator and coroutine types. Store `function: Value`, `code: CodeId`, `pc: u32`, `send_reg: u16`, `registers: Box<[Value]>`, `handled: Vec<Value>`, `delegate: Value` and the state. Store indexes only. Account for owned buffers in the collector. Keep running owners on a separate traced stack indexed by resumable frames.
+Use one traced payload for generator and coroutine types. Store `function: Value`, `code: CodeId`, `pc: u32`, `send_reg: u16`, `registers: Box<[Value]>`, `handled: Vec<Value>`, `delegate: Value`, `delegate_pc: Option<u32>` and the state. Store indexes only. Account for owned buffers in the collector. Keep running owners on a separate traced stack indexed by resumable frames.
 
 | State | Operation | Result |
 |---|---|---|
 | Created | First `next` or `send(None)` | Enter at zero. Reject a non-`None` send without starting the body. |
+| Created | Valid `throw` before first resume | Close and raise at the definition line. Skip the body and its handlers. |
 | Running | Recursive resume, throw or close | Raise the appropriate re-entry error and keep the original activation. |
 | Suspended | Send or throw | Restore registers and local handlers. Write the sent value or inject at the preceding yield. |
 | Created or suspended | Close | Close an unstarted frame directly. Otherwise inject `GeneratorExit`. |
@@ -153,9 +161,13 @@ Use `ResumeInput::{Send(Value), Throw(Value), Close}` and `ResumeResult::{Yielde
 
 Trace all suspended values, active owners, pending exceptions and queued generators. Follow `vm.rs` for every collecting call. Root surviving locals before binding descriptors or invoking callbacks. Audit `fold`, `map`, `filter`, `sum`, `list`, `sorted`, unpacking and dictionary iteration. Move long-running paths to rooted `*_in_registers` or `call_values` calls. Never reset an outer `without_collection` counter to force collection.
 
-After marking ordinary roots, identify unreachable suspended owners with pending cleanup, active delegation or a protected yield. Queue them once, then mark the queue and everything it reaches **before sweeping**. Apply the same rule to collection during debug checks. After releasing all heap borrows, drain from a VM safe point with the current item rooted. Prevent recursive draining. A finalizer can allocate, raise or publish itself in a global. Keep resurrected objects valid and report unhandled cleanup failures separately from any pending error.
+After marking ordinary roots, identify unreachable suspended owners with pending cleanup, active delegation or a protected yield. Queue them once, then mark the queue and everything it reaches **before sweeping**. Apply the same rule to collection during debug checks. Keep collection free of Python calls.
 
-At engine shutdown close outstanding suspended owners while code, globals and output still exist. Keep Python calls out of heap destructors. Guard host panic unwinding, respect stop requests and bound repeated scheduling of new finalizers. Test cycles, resurrection, cleanup that starts another collection, a stopped running owner and a generator retained across two runs. Use a Rust collection hook for timing assertions. CPython can finalize earlier than Kringel.
+Request a drain at `op_interrupt` or normal run completion. Release heap borrows first. Root the current item and isolate its handled exceptions from those of the interrupted code. Keep the saved state traced. Save the continuation before draining. An interrupt that observes a stop must bypass all finalizers. Restore the interrupted state and reload `st.registers`, `st.next` and `st.sites` before dispatch. Test a finalizer that grows the stack after `shrink_stack` in both modes under AddressSanitizer and in the Miri suite. Prevent recursive draining. A finalizer can allocate, raise or publish itself in a global. Keep resurrected objects valid and report unhandled cleanup failures separately from any pending error.
+
+Define orderly shutdown as `Engine::close(self) -> Result<(), RunError>`. Have both command-line programs call it after execution, including a Python failure. Close outstanding suspended owners while code, globals and output still exist. Keep Python out of Rust `Drop`. Check `StopHandle` during explicit shutdown. Bound repeated scheduling of new finalizers.
+
+On a host stop, discard queued cleanup and close suspended owners without running Python. Handle `Raised::Stopped` even if the interrupt already consumed the request. Cover a pending stop before entry as well. A stopped engine must never restart abandoned cleanup on shutdown. Test a suspended generator with an endless `finally`. Verify that stop, reuse and drop all finish. Also interrupt explicit close from another thread. Test cycles, resurrection, cleanup that starts another collection, a stopped running owner and a generator retained across two runs. Use a Rust collection hook for timing assertions. CPython can finalize earlier than Kringel.
 
 ## 6. Enter and leave context managers
 
@@ -166,7 +178,7 @@ Own `kringel-compiler/src/lower/with.rs` and `interpreter/context.rs`. Reuse tas
 3. On normal flow, return, break or continue call exit with three `None` values. Ignore the result. On error use `ExcInfo` and keep that error active. Test truth only here. Suppress on truth, otherwise reraise. A failure during exit or truth testing gets the original context.
 4. In task 9 await both calls for `async with`. Leave the protected range before invoking exit so it cannot call itself on failure.
 
-Compare the exact log of descriptor binding, calls and assignments. Test a failed unpack, suppression by the inner manager, a raising `__bool__`, a generator closed inside `with` and an exception whose traceback the manager inspects.
+Compare the exact log of descriptor binding, calls and assignments. Test a failed unpack, suppression by the inner manager, a raising `__bool__` and an exception whose traceback the manager inspects.
 
 ## 7. Match a subject once
 
@@ -183,15 +195,15 @@ Test a subject with side effects, a false guard that leaves a name and equal key
 
 Own `types/module.rs` and `kringel-compiler/src/lower/imports.rs`. Use a private, traced registry per engine keyed by absolute module name. Provide `Vm::register_module(&mut self, name: &str, namespace: Value) -> Result<Value, Raised>` for a dictionary namespace and `Vm::import_module(&mut self, name: &str) -> Result<Value, Raised>`. Use the same module object on repeated import. Keep module attributes in its namespace. Step 4 will populate it from the Rust builder.
 
-Handle `import tools`, `import tools as t` and `from tools import name as alias`, including multiple names and normal local binding rules. Support dotted names when the parent packages and child are registered. Bind the first component for an unaliased dotted import. Give a clear unsupported error for relative, star and future imports until their semantics exist. No filesystem search. Raise `ModuleNotFoundError` for an unknown module and `ImportError` for a missing member.
+Handle `import tools`, `import tools as t` and `from tools import name as alias`, including multiple names and normal local binding rules. Support dotted names when the parent packages and child are registered. Set the child attribute on its registered parent so `from pkg import child` resolves the same module. Bind the first component for an unaliased dotted import. Give a clear unsupported error for relative, star and future imports until their semantics exist. No filesystem search. Raise `ModuleNotFoundError` for an unknown module and `ImportError` for a missing member.
 
 Move the two unsupported import fixtures to runtime cases with controlled missing names. Test a registered value through compiled bytecode in Rust, repeated identity, aliasing, independent engines and collection. Check that `import threading` still fails. Leave the public builder, callable host values, indexed globals per module and module attribute caches to step 4.
 
 ## 9. Delegate to another iterator and await a coroutine
 
-Own `interpreter/delegate.rs` and `types/coroutine.rs`. Extend task 5's lowering and task 6's manager calls. Add `Special::Await`. Start from a generator that returns a tuple through two levels of `yield from`.
+Own `interpreter/delegate.rs` and `types/coroutine.rs`. Extend task 5's lowering and task 6's manager calls. Add `Special::Await`. Start from a generator that returns a tuple through two levels of `yield from`. Now test closing a generator suspended inside `with` from tasks 5 and 6.
 
-Compile `yield from expr` as `Delegate`, an initial send of `None`, then `Send`, the completion jump, `Yield` and a back edge. Retain the active delegate and the instruction to resume. On normal completion clear the delegate and use the returned value. A yielded `None` is still a yield.
+Compile `yield from expr` as `Delegate`, an initial send of `None`, then `Send`, the completion jump, `Yield` and a back edge. Save the index of `Send` in `delegate_pc` while delegation is active. When the delegate returns, including during forwarded `throw`, write the result to `Send.a` and take its completion jump. Clear both delegate fields on completion or escape. After forwarding close, inject `GeneratorExit` in the outer frame unless close raised another error. A yielded `None` is still a yield.
 
 - For ordinary iterators, use `next` on a `None` send and the delegate's `send` otherwise. Consume only `StopIteration` from advancement and extract its value. Propagate errors from lookup correctly. If `throw` is missing, inject the original error into the outer generator. Forward close and `GeneratorExit` to an available `close` first. Test errors raised during each operation.
 - Keep chains of Python generators and coroutines on the VM stack for send, throw and close. Guard every transition across a Rust callback. Test a chain deeper than a small configured recursion limit. Verify recovery after a rejected resume.

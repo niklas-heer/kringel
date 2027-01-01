@@ -99,7 +99,7 @@ Start with a mark-and-sweep garbage collector. Reference counting adds work to e
 
 This makes cleanup later than in CPython in two cases:
 
-- **Abandoned generators.** After `for x in items(): break`, CPython runs the generator's `finally` block immediately. Kringel runs it at the next collection, or when the engine shuts down.
+- **Abandoned generators.** After `for x in items(): break`, CPython runs the generator's `finally` block immediately. Kringel schedules cleanup at the next collection or during orderly shutdown. The [step 3 plan](../plans/2027-01-01-step-3-control-flow.md#collection-and-shutdown) proposes an explicit `Engine::close` so the host can interrupt Python cleanup. Dropping the engine or stopping a run skips pending Python cleanup.
 - **Unreachable files.** They stay open until the next collection. `with` still closes them immediately. When Kringel gains files, it must also flush them at shutdown.
 
 PocketPy also collects later, so Kipferl scripts already live with this for files. `__del__` is not supported.
