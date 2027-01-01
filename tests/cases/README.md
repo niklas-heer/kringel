@@ -18,11 +18,13 @@ Every program runs a second time with a garbage collection at every possible pla
 
 The [prototype design](../../docs/superpowers/specs/2026-12-31-kringel-prototype-design.md) lists what Kringel must support. This table names one example for normal use, one for an edge case and one for an error. Search for the text in the file to find the program. There are many more programs for each row.
 
-The cases cover exception objects. Tests for `try`, `raise`, `with`, generators, `async`, `match` and imports will follow.
+Tests for `with`, generators, `async`, `match` and imports will follow.
 
 | Part | Normal | Edge | Error |
 |---|---|---|---|
 | Exception objects | exceptions: `ZeroDivisionError('x')` | exceptions: `class Combination(ValueError, TypeError)` | exceptions: `class BrokenKey` |
+| Exception handling | handlers: `Two handlers, else and finally` | handlers: `The pending error survives inner handlers` | handlers: `Invalid raises` |
+| Type hints | annotations: `Built-in subscriptions and argument tuples` | annotations: `The first matching member wins` | annotations: `isinstance(1, list[str] \| int)` |
 | Functions with every kind of argument | calls: `Every kind of parameter, filled in every way` | calls: `A positional-only name can come again as a keyword` | calls: `Too many arguments and a keyword-only one` |
 | Closures | calls: `Closures share the variable and not its value` | calls: `Every run in a loop has its own variable` | calls: `A free variable that was deleted` |
 | Decorators | calls: `A decorator with arguments` | calls: `Decorators come before the default values` | calls: `A variable keeps its value if its decorator fails` |

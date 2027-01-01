@@ -2,7 +2,7 @@
 
 Kringel is a Python engine for Rust programs. It should be small, start fast, and need no C compiler or installed Python.
 
-This early prototype runs seven small programs faster than PocketPy, a small Python engine in C. In the [first speed round](evidence/speed-round-1-results.md), the runner took 1.13 MB and used about as much memory as PocketPy or less. Kringel passes 18 of 25 Python feature checks.
+This early prototype runs seven small programs faster than PocketPy, a small Python engine in C. In the [latest measurements](evidence/step-3-results.md), the runner was 1.22 MB and passed 20 of 25 Python feature checks. The separate exception benchmark ran faster in PocketPy and used less memory in Kringel.
 
 The [prototype design](docs/superpowers/specs/2026-12-31-kringel-prototype-design.md) sets the limits. The [initial measurements](evidence/README.md), [step 1](evidence/step-1-results.md) and [step 2](evidence/step-2-results.md) show how we chose and tested them.
 
@@ -29,13 +29,15 @@ The runner reads format 3. If you compiled a file with an earlier version, compi
 
 Today Kringel runs functions, classes, comprehensions and all built-in types that the [design](docs/superpowers/specs/2026-12-31-kringel-prototype-design.md#python-support) asks for, with their methods and the built-in functions. The [case programs](tests/cases/README.md) show what works.
 
-Python programs can create exception objects and define their own exception classes. Rust callers can inspect an uncaught error through `PythonError`. Its `type_name` names the Python class. Its `kind` is `Some(ErrorKind)` for a built-in exception and `None` for a user-defined class. The traceback and the chain of earlier errors remain available after the engine is dropped.
+Python programs can use `try`, `except`, `else` and `finally`, raise exceptions with a cause and define their own exception classes. Type hints such as `list[int]` and `int | None` also work as ordinary expressions.
+
+Rust callers can inspect an uncaught error through `PythonError`. Its `type_name` names the Python class. Its `kind` is `Some(ErrorKind)` for a built-in exception and `None` for a user-defined class. The traceback and the chain of earlier errors remain available after the engine is dropped.
 
 These are still missing:
 
-- `try` and `raise`, `with`, `match`, `async` and imports
+- `with`, `match`, `async` and imports
 - generators, also generator expressions such as `sum(x for x in numbers)`
-- type hints such as `list[int]` and `int | None` (plain ones such as `int` work)
+- exception groups and `except*`, generic type parameters, `type` statements and unpacking generic aliases
 
 Kringel stops there with the message "... is not supported yet".
 

@@ -53,7 +53,7 @@ The random programs do not compare source lines and marks in tracebacks, suggest
 | `type(iter("a"))` | `str_ascii_iterator` | `str_iterator` | There is one iterator for all strings. |
 | `x.__dir__()` of a built-in type | another order | | `dir(x)` sorts the names, so it is the same. |
 | A class that nobody uses any more | goes away | stays until the engine ends | A class is small, and instructions remember where its attributes are. |
-| Traceback, if `next(x)` passes on a `StopIteration` from `__next__` or from the function of a `map` | has a line for that function | ends at `next(x)` | Inside the engine, the end of an iterator is not an error. This changes when programs can catch errors. |
+| `next(x)` when `__next__` or a function called by `map` raises `StopIteration` | preserves the exception and the line inside that function | creates a fresh exception at `next(x)` | The iterator protocol currently reports only that the iterator ended. |
 | `super.__new__(super)` | an empty `super` object, which `__init__` fills | does the same as `super()`, so it raises `RuntimeError` outside of a method | Only `super(...)` itself is useful, and it is faster in one step. |
 
 ## Error messages

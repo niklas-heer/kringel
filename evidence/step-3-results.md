@@ -1,6 +1,6 @@
 # Step 3 measurements
 
-Step 3 is in progress. These checks cover the first two tasks in the [plan](../docs/superpowers/plans/2027-01-01-step-3-control-flow.md). Python programs can create exception objects. The compiler still rejects `try` and `raise`.
+Step 3 is in progress. These checks cover the first four tasks in the [plan](../docs/superpowers/plans/2027-01-01-step-3-control-flow.md).
 
 ## Exception objects and bytecode format 3
 
@@ -16,3 +16,20 @@ The runner grew 12,832 bytes more than the 54,000 we estimated. On this Mac, `si
 The runner has 299,680 bytes left under the 1,500,000-byte limit. We kept the estimates for the remaining tasks at 154,000 bytes in total. That leaves 145,680 bytes for step 4 and further overruns.
 
 We also [compared the two builds directly](step-3-row-1-comparison.json). Each build compiled the same seven programs with its own compiler. We alternated which build ran first across seven trials. The median paired increase for `hello` was 0.028 ms including startup. We estimated up to 0.15 ms. The median change for each longer program was at most 1.1% of its earlier time.
+
+## Exception handling and type hints
+
+Build `2cd598b` passed [three more runs](step-3-row-2-runs.json) on the same Mac on 2027-01-01. The runner grew by 16,656 bytes to 1,216,976 bytes. The compiler grew by 49,760 bytes to 2,507,792 bytes. The runner has 283,024 bytes left under the limit.
+
+Both source and compiled files passed the same 20 of 25 feature checks. The new passes cover `raise from` and the context of a second exception. The five remaining checks cover generator expressions, `async def`, sending to a generator, `finally` in a generator and importing `threading`. The prototype excludes threads.
+
+Across [seven alternating trials](step-3-row-2-comparison.json) against the previous build, the median paired time rose by 1.65% for `fib` and 0.83% for `methods`. The plan allowed 3% for each. The loop took 0.11% less time. We also passed `len` into a function that summed 500,000 calls on the same two-item list. The median time including startup went from 7.10 to 6.70 ms. Each pair of times in `native_calls_ms` lists the earlier build first.
+
+The [exception benchmark](benchmarks/exceptions.py) raises and catches 50,000 instances of `ValueError`. Both engines printed the same sum as CPython. These seven timed runs establish the first Kringel baseline for this program. They are separate from the seven required programs.
+
+| Engine | Median time | Peak memory | Million instructions |
+|---|---:|---:|---:|
+| PocketPy | 16.13 ms | 16.6 MB | 159.3 |
+| Kringel | 19.01 ms | 3.8 MB | 282.2 |
+
+We counted instructions separately with `mise run measure -- --instructions --programs exceptions`. The [measurement guide](README.md) gives both commands.
