@@ -20,7 +20,7 @@ env = { MIRIFLAGS = "-Zmiri-strict-provenance" }
 run = "python3.12 scripts/run_miri.py"
 
 [tasks.asan]
-description = "Run the case programs and the tests of the engine with AddressSanitizer, which finds uses of freed memory"
+description = "Run the case programs, the tests of the engine and random programs with AddressSanitizer, which finds uses of freed memory"
 # With `--target`, build scripts and macros of the compiler run without it. On Linux, local
 # variables would move to another place than the stack, and the engine could not measure how
 # deep its calls are. `ASAN_OPTIONS` turns that off.
@@ -31,6 +31,10 @@ host=$(rustc +nightly-2026-09-06 -vV | sed -n 's/^host: //p')
 # Two tests compare all letters with CPython. This compiler has older Unicode tables.
 cargo +nightly-2026-09-06 test --locked --target "$host" -p kringel-vm --lib -p kringel-cli --test cases -- \\
   --skip upper_and_lower_match_cpython --skip other_changes_of_case_match_cpython
+cargo +nightly-2026-09-06 build --locked --target "$host" -p kringel-cli --example run_many
+# Always the same programs, so that this only fails after a change of Kringel.
+python3.12 scripts/compare_random.py --runner "${CARGO_TARGET_DIR:-target}/$host/debug/examples/run_many" \\
+  --runner-is-slow --always --seconds 60 --seed 1 --programs 200
 # The engine takes small objects from slabs. The run above does without them, because they hide
 # uses of freed objects. This one tests the slabs.
 RUSTFLAGS="-Zsanitizer=address --cfg kringel_force_slabs" \\
@@ -44,7 +48,7 @@ run = ["dagger call check", "dagger call miri", "dagger call asan"]
 [tasks.compare-random]
 description = "Compare random programs with CPython, optionally with --seed NUMBER"
 run = [
-  "cargo build --locked --release -p kringel-cli",
+  "cargo build --locked --release -p kringel-cli --example run_many",
   "python3.12 scripts/compare_random.py",
 ]
 
