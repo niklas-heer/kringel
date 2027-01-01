@@ -66,7 +66,7 @@ fn python_error(result: Result<(), RunError>) -> PythonError {
 
 fn assert_raises(program: &VerifiedProgram, kind: ErrorKind, message: &str) {
     let error = python_error(run(program).0);
-    assert_eq!((error.kind, error.message.as_str()), (kind, message));
+    assert_eq!((error.kind, error.message.as_str()), (Some(kind), message));
 }
 
 fn text(text: &str) -> Constant {
@@ -169,7 +169,7 @@ fn print_writes_the_arguments_before_an_error() {
     let load = vec![wide(Op::LoadInt, 1, 1), wide(Op::LoadConst, 2, 0)];
     let (result, output) = run(&print_after(load, 2, vec![digits]));
     let error = python_error(result);
-    assert_eq!(error.kind, ErrorKind::ValueError);
+    assert_eq!(error.kind, Some(ErrorKind::ValueError));
     assert!(error.message.starts_with("Exceeds the limit (4300 digits)"));
     assert_eq!(output, "1 ");
 }
@@ -305,7 +305,7 @@ fn globals_can_change() {
     let (result, output) = run(&program(&["print"], vec![], vec![module(2, instructions)]));
     assert_eq!(output, "1\n");
     let error = python_error(result);
-    assert_eq!(error.kind, ErrorKind::TypeError);
+    assert_eq!(error.kind, Some(ErrorKind::TypeError));
     assert_eq!(error.message, "'int' object is not callable");
 }
 
@@ -464,7 +464,7 @@ fn unset_registers_raise_errors() {
         let name = format!("{instructions:?}");
         let functions = vec![module(2, instructions), take_one()];
         let error = python_error(run(&program(&["print", "x"], vec![], functions)).0);
-        assert_eq!(error.kind, ErrorKind::TypeError, "{name}");
+        assert_eq!(error.kind, Some(ErrorKind::TypeError), "{name}");
         assert_eq!(error.message, message, "{name}");
     }
 }
@@ -511,7 +511,7 @@ fn endless_recursion() {
         .spawn(|| python_error(run(&recurse_forever()).0))
         .unwrap();
     let error = thread.join().unwrap();
-    assert_eq!(error.kind, ErrorKind::RecursionError);
+    assert_eq!(error.kind, Some(ErrorKind::RecursionError));
     assert_eq!(error.message, "maximum recursion depth exceeded");
     // The module and 999 calls, as in CPython.
     assert_eq!(error.traceback.len(), 1000);
@@ -565,7 +565,7 @@ fn count_down(n: i32) -> VerifiedProgram {
 fn recursion_limit_matches_cpython() {
     assert_prints(&count_down(998), "998\n");
     let error = python_error(run(&count_down(999)).0);
-    assert_eq!(error.kind, ErrorKind::RecursionError);
+    assert_eq!(error.kind, Some(ErrorKind::RecursionError));
 }
 
 #[test]
@@ -579,7 +579,7 @@ fn recursion_limit_can_change() {
     }
     let mut engine = Engine::builder().recursion_limit(0).build();
     let error = python_error(engine.run(&count_down(1)));
-    assert_eq!(error.kind, ErrorKind::RecursionError);
+    assert_eq!(error.kind, Some(ErrorKind::RecursionError));
     assert_eq!(error.traceback, []);
 }
 
@@ -736,14 +736,14 @@ fn a_stop_at_the_end_does_not_reach_the_next_program() {
 fn an_error_uses_up_the_stop_request() {
     let error = stop_in_the_last_print(|| Some(io::Error::from_raw_os_error(28)));
     let error = python_error(Err(error));
-    assert_eq!(error.kind, ErrorKind::OSError);
+    assert_eq!(error.kind, Some(ErrorKind::OSError));
 }
 
 #[test]
 fn engine_works_after_an_error() {
     let (mut engine, output) = engine();
     let error = python_error(engine.run(&recurse_forever()));
-    assert_eq!(error.kind, ErrorKind::RecursionError);
+    assert_eq!(error.kind, Some(ErrorKind::RecursionError));
     assert_eq!(engine.run(&fib(FIB.0)), Ok(()));
     assert_eq!(output.take(), FIB.1);
 }
@@ -962,7 +962,7 @@ fn failed_writes_raise_errors() {
         };
         let mut engine = Engine::builder().output(output).build();
         let error = python_error(engine.run(&print_after(vec![], 0, vec![])));
-        assert_eq!((error.kind, error.message.as_str()), (kind, message));
+        assert_eq!((error.kind, error.message.as_str()), (Some(kind), message));
     }
 }
 

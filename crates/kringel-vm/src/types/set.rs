@@ -505,7 +505,11 @@ fn pop(vm: &mut Vm, args: Args) -> Result<Value, Raised> {
     let set = args.receiver(vm);
     let last = vm.object_mut::<Set>(set)?.table.pop_last();
     let last = last.map(|(item, ())| item);
-    last.ok_or_else(|| Raised::new(ErrorKind::KeyError, "'pop from an empty set'"))
+    if let Some(value) = last {
+        return Ok(value);
+    }
+    let key = vm.heap.alloc_str("pop from an empty set")?;
+    Err(Raised::key_error(vm, key))
 }
 
 /// The argument of a constructor. The error has the name of the class, also for a subclass.
@@ -733,7 +737,7 @@ pub fn find_item(vm: &mut Vm, set: Value, item: Value) -> Result<Option<usize>, 
         Ok(hash) => hash,
         Err(raised) => {
             let is_set = vm.layout_of(item) == TypeId::SET;
-            if !is_set || !raised.is(ErrorKind::TypeError) {
+            if !is_set || !vm.is_error(&raised, ErrorKind::TypeError) {
                 return Err(raised);
             }
             let table = clone_table(vm, item)?;

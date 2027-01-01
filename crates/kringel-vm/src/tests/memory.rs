@@ -569,7 +569,7 @@ fn getattr_finds_unfilled_built_in_attributes_without_interning_unknowns() {
     let before = vm.symbol_count();
     let missing_cpython = text(&vm, "casefold");
     let error = vm.call(hasattr_fn, &[sample, missing_cpython]).unwrap_err();
-    assert!(error.is(crate::error::ErrorKind::NotImplementedError));
+    assert!(vm.is_error(&error, crate::error::ErrorKind::NotImplementedError));
     assert_eq!(vm.symbol_count(), before);
     assert_at_rest(&vm);
 }

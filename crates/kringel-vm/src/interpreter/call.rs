@@ -51,11 +51,11 @@ pub struct RunningMethod {
 }
 
 impl Code {
-    /// The line of the instruction before `next`.
-    pub(super) fn line_before(&self, next: *const Instruction) -> u32 {
+    /// The index of the instruction before `next`.
+    pub(super) fn index_before(&self, next: *const Instruction) -> u32 {
         let bytes = next.addr() - self.instructions.as_ptr().addr();
         let index = (bytes / size_of::<Instruction>()).saturating_sub(1);
-        self.line_at(index)
+        u32::try_from(index).unwrap_or(u32::MAX)
     }
 
     fn line_at(&self, index: usize) -> u32 {
@@ -70,6 +70,16 @@ impl Code {
 }
 
 impl Interpreter {
+    pub fn trace_entry(&self, tb: &crate::heap::Traceback) -> crate::error::TraceEntry {
+        crate::error::TraceEntry {
+            file: self
+                .code(tb.code)
+                .map_or_else(String::new, |code| code.file.to_string()),
+            line: self.trace_line(tb),
+            function: self.name(tb.code).to_owned(),
+        }
+    }
+
     pub fn trace_line(&self, tb: &crate::heap::Traceback) -> u32 {
         self.code(tb.code).map_or(0, |code| {
             code.line_at(usize::try_from(tb.instruction).unwrap_or(usize::MAX))

@@ -406,11 +406,11 @@ fn deeply_nested_methods_raise_an_error() {
     for _ in 0..if cfg!(miri) { 100 } else { 200_000 } {
         nested = vm.bound_method(nested, Value::NONE);
     }
-    let is_recursion = |result: Result<(), Raised>| {
-        assert!(result.unwrap_err().is(ErrorKind::RecursionError));
+    let is_recursion = |result: Result<(), Raised>, vm: &Vm| {
+        assert!(vm.is_error(&result.unwrap_err(), ErrorKind::RecursionError));
     };
-    is_recursion(vm.hash(nested).map(drop));
-    is_recursion(vm.call(nested, &[]).map(drop));
+    is_recursion(vm.hash(nested).map(drop), &vm);
+    is_recursion(vm.call(nested, &[]).map(drop), &vm);
     assert!(vm.repr(nested).is_ok());
     let same = vm.compare(Comparison::Eq, nested, nested);
     assert_eq!(same, Ok(Value::TRUE));
@@ -436,12 +436,12 @@ fn endless_recursion_in_a_special_method_raises_an_error() {
         &mut vm,
         &[("__repr__", repr), ("__hash__", hash), ("__eq__", equal)],
     );
-    let is_recursion = |result: Result<(), Raised>| {
-        assert!(result.unwrap_err().is(ErrorKind::RecursionError));
+    let is_recursion = |result: Result<(), Raised>, vm: &Vm| {
+        assert!(vm.is_error(&result.unwrap_err(), ErrorKind::RecursionError));
     };
-    is_recursion(vm.repr(object).map(drop));
-    is_recursion(vm.hash(object).map(drop));
-    is_recursion(vm.equal(object, int(1)).map(drop));
+    is_recursion(vm.repr(object).map(drop), &vm);
+    is_recursion(vm.hash(object).map(drop), &vm);
+    is_recursion(vm.equal(object, int(1)).map(drop), &vm);
     assert_at_rest(&vm);
 }
 
@@ -714,7 +714,7 @@ fn a_repeat_count_is_any_kind_of_integer() {
     assert_eq!(vm.repeat_count(Value::float(1.0)), Ok(None));
     let big = vm.big_int(BigInt::from(1_u128 << 70));
     let error = vm.repeat_count(big).unwrap_err();
-    assert!(error.is(ErrorKind::OverflowError));
+    assert!(vm.is_error(&error, ErrorKind::OverflowError));
 }
 
 #[test]
@@ -1017,7 +1017,7 @@ fn an_object_has_a_largest_size() {
     let (vm, _) = new_vm(false);
     assert_eq!(vm.reserve(0xFFFF_FFFF), Ok(()));
     let error = vm.reserve(usize::MAX).unwrap_err();
-    assert!(error.is(ErrorKind::MemoryError));
+    assert!(vm.is_error(&error, ErrorKind::MemoryError));
 }
 
 /// Returns an object of a new class with this base, whose special methods return these.
@@ -1177,11 +1177,11 @@ fn conversions_to_float() {
 #[test]
 fn a_key_error_shows_the_key() {
     let (mut vm, _) = new_vm(true);
-    let error = Raised::key_error(&mut vm, int(5));
+    let error = Raised::key_error(&vm, int(5));
     assert_eq!(show(&mut vm, Err(error)), "KeyError: 5");
     let broken = returns(&mut vm, "__repr__", int(1));
-    let error = Raised::key_error(&mut vm, broken);
-    let expected = type_error("__repr__ returned non-string (type int)");
+    let error = Raised::key_error(&vm, broken);
+    let expected = "KeyError: <exception str() failed>";
     assert_eq!(show(&mut vm, Err(error)), expected);
 }
 
@@ -1191,6 +1191,7 @@ fn errors_belong_to_groups() {
         ArithmeticError, BaseException, Exception, IndexError, KeyError, KeyboardInterrupt,
         LookupError, OverflowError, RecursionError, RuntimeError, UnicodeDecodeError, ValueError,
     };
+    let (vm, _) = new_vm(false);
     for (error, class, expected) in [
         (KeyError, LookupError, true),
         (IndexError, LookupError, true),
@@ -1205,12 +1206,12 @@ fn errors_belong_to_groups() {
         (BaseException, BaseException, true),
     ] {
         assert_eq!(
-            Raised::new(error, "").is(class),
+            vm.is_error(&Raised::new(error, ""), class),
             expected,
             "{error:?} {class:?}"
         );
     }
-    assert!(!Raised::Stopped.is(BaseException));
+    assert!(!vm.is_error(&Raised::Stopped, BaseException));
 }
 
 /// The types of numbers will list these. `vm.to_int` asks them for a subclass, so they must

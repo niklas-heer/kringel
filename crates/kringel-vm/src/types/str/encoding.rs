@@ -30,10 +30,11 @@ enum Handler {
 /// `text.encode(encoding, errors)`. `None` stands for a missing argument.
 pub fn encode(
     vm: &Vm,
-    text: &str,
+    input: Value,
     encoding: Option<&str>,
     errors: Option<&str>,
 ) -> Result<Value, Raised> {
+    let text = super::read(vm, input)?.as_str();
     check_names(encoding, errors)?;
     let encoding = find_encoding(encoding)?;
     // No character needs more bytes in another encoding.
@@ -73,7 +74,11 @@ pub fn encode(
             Handler::Strict => {
                 let wrong = text.chars().skip(position);
                 let count = wrong.take_while(|&next| to_byte(next).is_none()).count();
-                return Err(cannot_encode(encoding, character, position, count));
+                let (name, reason) = match encoding {
+                    Encoding::Latin1 => ("latin-1", "ordinal not in range(256)"),
+                    _ => ("ascii", "ordinal not in range(128)"),
+                };
+                return unicode_error(vm, input, name, position, count, reason);
             }
         }
     }
@@ -84,11 +89,12 @@ pub fn encode(
 /// `data.decode(encoding, errors)`. `None` stands for a missing argument.
 pub fn decode(
     vm: &Vm,
-    data: &[u8],
+    input: Value,
     encoding: Option<&str>,
     errors: Option<&str>,
 ) -> Result<Value, Raised> {
     check_names(encoding, errors)?;
+    let data = &*vm.object::<Bytes>(input)?.data;
     if data.is_empty() {
         // `CPython` does not even look for the encoding.
         return vm.heap.alloc_str("");
@@ -120,7 +126,7 @@ pub fn decode(
                 }
                 Handler::Strict => {
                     let reason = "ordinal not in range(128)";
-                    return Err(cannot_decode("ascii", &[byte], position, reason));
+                    return unicode_error(vm, input, "ascii", position, 1, reason);
                 }
             }
         }
@@ -138,7 +144,7 @@ pub fn decode(
             (_, Some(0xC2..=0xF4)) => "invalid continuation byte",
             _ => "invalid start byte",
         };
-        return Err(cannot_decode("utf-8", wrong, position, reason));
+        return unicode_error(vm, input, "utf-8", position, wrong.len(), reason);
     }
     // Both languages take the longest start of a character as one mistake.
     for chunk in data.utf8_chunks() {
@@ -308,37 +314,33 @@ fn find_handler(name: Option<&str>) -> Result<Handler, Raised> {
     }
 }
 
-/// `position` counts characters, and `count` is the number of wrong ones in a row.
+/// Keep the original text or bytes. The message depends on writable fields,
+/// so formatting belongs to the exception type.
 #[cold]
-fn cannot_encode(encoding: Encoding, character: char, position: usize, count: usize) -> Raised {
-    let (name, limit) = match encoding {
-        Encoding::Latin1 => ("latin-1", 256),
-        _ => ("ascii", 128),
-    };
-    let what = if count > 1 {
-        let last = position.saturating_add(count).saturating_sub(1);
-        format!("characters in position {position}-{last}")
+fn unicode_error(
+    vm: &Vm,
+    input: Value,
+    encoding: &str,
+    position: usize,
+    count: usize,
+    reason: &str,
+) -> Result<Value, Raised> {
+    let kind = if vm.heap.str(input).is_some() {
+        ErrorKind::UnicodeEncodeError
     } else {
-        let mut escape = String::new();
-        write_number(&mut escape, character);
-        format!("character '{escape}' in position {position}")
+        ErrorKind::UnicodeDecodeError
     };
-    Raised::new(
-        ErrorKind::UnicodeEncodeError,
-        format!("'{name}' codec can't encode {what}: ordinal not in range({limit})"),
-    )
-}
-
-#[cold]
-fn cannot_decode(encoding: &str, wrong: &[u8], position: usize, reason: &str) -> Raised {
-    let what = if let &[byte] = wrong {
-        format!("byte {byte:#04x} in position {position}")
-    } else {
-        let last = position.saturating_add(wrong.len()).saturating_sub(1);
-        format!("bytes in position {position}-{last}")
-    };
-    Raised::new(
-        ErrorKind::UnicodeDecodeError,
-        format!("'{encoding}' codec can't decode {what}: {reason}"),
+    let encoding = vm.heap.alloc_str(encoding)?;
+    let reason = vm.heap.alloc_str(reason)?;
+    let start = vm.int(position);
+    let end = vm.int(position.saturating_add(count));
+    Err(
+        vm.structured_error(kind, &[encoding, input, start, end, reason], |exc| {
+            exc.encoding = encoding;
+            exc.obj = input;
+            exc.start = start;
+            exc.end = end;
+            exc.reason = reason;
+        }),
     )
 }

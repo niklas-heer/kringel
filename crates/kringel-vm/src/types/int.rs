@@ -726,7 +726,9 @@ pub mod testing {
                     int_to_string(&self.vm.heap, value)
                 }
             });
-            result.unwrap_or_else(|error| format!("{}: {}", error.kind.class_name(), error.message))
+            result.unwrap_or_else(|error| {
+                format!("{}: {}", error.native().0.class_name(), error.native().1)
+            })
         }
 
         pub fn binary(&self, left: &str, op: BinaryOp, right: &str) -> String {

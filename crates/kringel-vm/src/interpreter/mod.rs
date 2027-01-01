@@ -71,6 +71,7 @@ struct SuperMethod {
 
 /// A loaded function. Its instructions refer to the tables of the engine.
 struct Code {
+    id: CodeId,
     name: String,
     qualified_name: String,
     /// A string or `None`.
@@ -117,6 +118,7 @@ impl Code {
         instructions: Vec<Instruction>,
     ) -> Box<Self> {
         Box::new(Self {
+            id: CodeId(0),
             name: String::new(),
             qualified_name: String::new(),
             doc: Value::NONE,
@@ -277,6 +279,9 @@ pub struct Interpreter {
     /// register cannot keep it: `__init__` can assign to `self`, and the functions that it
     /// calls use the registers after its own.
     new_objects: Vec<Value>,
+    /// Active exceptions, with None for a normal cleanup path.
+    pub(crate) handled: Vec<Value>,
+    pub(crate) error_roots: crate::error::ErrorRoots,
     paused_frames: Vec<Option<PausedFrame>>,
     #[allow(
         clippy::vec_box,
@@ -304,6 +309,8 @@ impl Interpreter {
             reserved_end: 0,
             frames: Vec::new(),
             new_objects: Vec::new(),
+            handled: Vec::new(),
+            error_roots: crate::error::ErrorRoots::default(),
             paused_frames: Vec::new(),
             codes: Vec::new(),
             constants: Vec::new(),
@@ -326,6 +333,7 @@ impl Interpreter {
     pub fn reset(&mut self) {
         self.frames.clear();
         self.new_objects.clear();
+        self.handled.clear();
         self.reserved_end = 0;
         self.class_cell = Value::UNSET;
     }
@@ -384,7 +392,7 @@ impl Interpreter {
     }
 
     /// Every value that the program can still reach from here.
-    fn roots(&self) -> impl Iterator<Item = Value> {
+    fn roots(&mut self) -> impl Iterator<Item = Value> {
         // The registers after this position are garbage, and some of them hold values
         // that an earlier collection has freed.
         let paused = self.paused_frames.iter().flatten();
@@ -393,10 +401,12 @@ impl Interpreter {
             .take(self.stack_end())
             .chain(paused.flat_map(|paused| &paused.registers))
             .chain(&self.new_objects)
+            .chain(&self.handled)
             .chain(&self.constants)
             .chain(&self.globals)
             .chain([&self.class_cell])
             .copied()
             .chain(self.built_ins.iter().map(|(_, value)| value))
+            .chain(self.error_roots.live())
     }
 }

@@ -201,7 +201,10 @@ pub fn extend(vm: &mut Vm, list: Value, iterable: Value) -> Result<(), Raised> {
 pub fn extend_display(vm: &mut Vm, list: Value, iterable: Value) -> Result<(), Raised> {
     extend(vm, list, iterable).map_err(|raised| {
         let has = |method| vm.has_special(iterable, method);
-        if !raised.is(ErrorKind::TypeError) || has(Special::Iter) || has(Special::GetItem) {
+        if !vm.is_error(&raised, ErrorKind::TypeError)
+            || has(Special::Iter)
+            || has(Special::GetItem)
+        {
             return raised;
         }
         let name = vm.type_name(iterable);
@@ -216,7 +219,7 @@ fn fill(vm: &mut Vm, list: Value, iterable: Value) -> Result<Value, Raised> {
         // Without a copy, a subclass that extends itself would never end. Like `CPython`, this
         // asks only the iterator for its length.
         let iterator = vm.iter(iterable).map_err(|raised| {
-            if raised.is(ErrorKind::TypeError) {
+            if vm.is_error(&raised, ErrorKind::TypeError) {
                 return Raised::type_error("argument must be iterable");
             }
             raised
@@ -288,7 +291,7 @@ pub fn ask_for_length(vm: &mut Vm, iterable: Value, size: usize) -> Result<(), R
     }
     match vm.len_in_registers(iterable) {
         Ok(length) => vm.reserve(length.saturating_mul(size)),
-        Err(raised) if raised.is(ErrorKind::TypeError) => Ok(()),
+        Err(raised) if vm.is_error(&raised, ErrorKind::TypeError) => Ok(()),
         Err(raised) => Err(raised),
     }
 }
@@ -1224,7 +1227,7 @@ fn read_new_items(vm: &mut Vm, iterable: Value) -> Result<Vec<Value>, Raised> {
         return joined(vm, items, &[]);
     }
     let iterator = vm.iter(iterable).map_err(|raised| {
-        if raised.is(ErrorKind::TypeError) {
+        if vm.is_error(&raised, ErrorKind::TypeError) {
             return Raised::type_error("must assign iterable to extended slice");
         }
         raised

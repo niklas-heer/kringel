@@ -238,7 +238,9 @@ fn next_in_reverse(
         Err(raised) => {
             // Unlike for a `for` loop over `__getitem__`, every error ends this iterator.
             end(vm, iterator)?;
-            if raised.is(ErrorKind::IndexError) || raised.is(ErrorKind::StopIteration) {
+            if vm.is_error(&raised, ErrorKind::IndexError)
+                || vm.is_error(&raised, ErrorKind::StopIteration)
+            {
                 return Ok(None);
             }
             Err(raised)
@@ -263,7 +265,10 @@ fn next_in_sequence(
             }
             Ok(Some(item))
         }
-        Err(raised) if raised.is(ErrorKind::IndexError) || raised.is(ErrorKind::StopIteration) => {
+        Err(raised)
+            if vm.is_error(&raised, ErrorKind::IndexError)
+                || vm.is_error(&raised, ErrorKind::StopIteration) =>
+        {
             end(vm, iterator)
         }
         Err(raised) => Err(raised),
@@ -274,7 +279,7 @@ fn next_in_sequence(
 fn call_again(vm: &mut Vm, iterator: Value, function: Value) -> Result<Option<Value>, Raised> {
     let item = match vm.call_values(function, None, &[], Keywords::None) {
         Ok(item) => item,
-        Err(raised) if raised.is(ErrorKind::StopIteration) => return end(vm, iterator),
+        Err(raised) if vm.is_error(&raised, ErrorKind::StopIteration) => return end(vm, iterator),
         Err(raised) => return Err(raised),
     };
     // The function can have ended this iterator itself.

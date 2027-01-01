@@ -214,8 +214,8 @@ fn create(vm: &mut Vm, args: Args) -> Result<Value, Raised> {
     let errors = codec_argument(vm, "bytes", "errors", args.get(vm, 3))?;
     let text = source.and_then(|source| vm.heap.str(source));
     let bytes = match (source, text) {
-        (_, Some(text)) if encoding.is_some() => {
-            encoding::encode(vm, text.as_str(), encoding, errors)?
+        (Some(input), Some(_)) if encoding.is_some() => {
+            encoding::encode(vm, input, encoding, errors)?
         }
         _ if encoding.is_some() => {
             return Err(Raised::type_error("encoding without a string argument"));
@@ -262,7 +262,9 @@ fn from_source(vm: &mut Vm, source: Value) -> Result<Value, Raised> {
     let size = match vm.index_or(source, ErrorKind::OverflowError) {
         Ok(size) => size,
         // `CPython` tries to iterate then.
-        Err(raised) if raised.is(ErrorKind::TypeError) => return from_object(vm, source),
+        Err(raised) if vm.is_error(&raised, ErrorKind::TypeError) => {
+            return from_object(vm, source);
+        }
         Err(raised) => return Err(raised),
     };
     let size = usize::try_from(size).map_err(|_| Raised::value_error("negative count"))?;
@@ -291,7 +293,7 @@ pub fn from_object(vm: &mut Vm, object: Value) -> Result<Value, Raised> {
         // CPython also replaces a `TypeError` from `__iter__`.
         match vm.iter(object) {
             Ok(iterator) => Some(iterator),
-            Err(error) if error.is(ErrorKind::TypeError) => None,
+            Err(error) if vm.is_error(&error, ErrorKind::TypeError) => None,
             Err(error) => return Err(error),
         }
     };
@@ -329,7 +331,7 @@ pub fn from_object(vm: &mut Vm, object: Value) -> Result<Value, Raised> {
 fn decode(vm: &mut Vm, args: Args) -> Result<Value, Raised> {
     let encoding = codec_argument(vm, "decode", "encoding", args.get(vm, 1))?;
     let errors = codec_argument(vm, "decode", "errors", args.get(vm, 2))?;
-    encoding::decode(vm, data_of(vm, args.receiver(vm))?, encoding, errors)
+    encoding::decode(vm, args.receiver(vm), encoding, errors)
 }
 
 /// `bytes.startswith` and `bytes.endswith`, which also take a tuple.
@@ -490,7 +492,7 @@ fn join(vm: &mut Vm, args: Args) -> Result<Value, Raised> {
     } else {
         // The list must not ask `iterable` for its length.
         let iterator = vm.iter(iterable).map_err(|raised| {
-            if raised.is(ErrorKind::TypeError) {
+            if vm.is_error(&raised, ErrorKind::TypeError) {
                 return Raised::type_error("can only join an iterable");
             }
             raised
@@ -928,7 +930,7 @@ pub fn contains(vm: &mut Vm, bytes: Value, part: Value) -> Result<bool, Raised> 
     match byte_argument(vm, part) {
         Ok(Some(byte)) => return Ok(data_of(vm, bytes)?.contains(&byte)),
         // `CPython` goes on if `__index__` fails.
-        Err(raised) if !raised.is(ErrorKind::TypeError) => return Err(raised),
+        Err(raised) if !vm.is_error(&raised, ErrorKind::TypeError) => return Err(raised),
         _ => {}
     }
     let (data, part) = (data_of(vm, bytes)?, data_of(vm, part)?);

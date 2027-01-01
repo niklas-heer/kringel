@@ -295,7 +295,7 @@ impl Vm {
         match self.call_special_with_type(id, iterator, Special::Next, &[]) {
             Ok(item) if item.is_some() => Ok(item),
             Ok(_) => Err(self.not_iterator(iterator)),
-            Err(raised) if raised.is(ErrorKind::StopIteration) => Ok(MaybeValue::NONE),
+            Err(raised) if self.is_error(&raised, ErrorKind::StopIteration) => Ok(MaybeValue::NONE),
             Err(raised) => Err(raised),
         }
     }
@@ -313,7 +313,7 @@ impl Vm {
         let item = if iterators::can_nest(id) {
             match self.with_stack(|vm| iterators::next(vm, iterator)) {
                 Ok(item) => item,
-                Err(raised) => return end_of_step(raised),
+                Err(raised) => return end_of_step(self, raised),
             }
         } else {
             iterators::next(self, iterator)?
@@ -413,7 +413,7 @@ impl Vm {
     #[cold]
     #[inline(never)]
     fn not_iterable_for_in(&self, container: Value, raised: Raised) -> Raised {
-        if !raised.is(ErrorKind::TypeError) {
+        if !self.is_error(&raised, ErrorKind::TypeError) {
             return raised;
         }
         let name = self.type_name(container);
@@ -1685,8 +1685,8 @@ fn float_to_big_int(number: f64) -> BigInt {
 /// loop, but the iterator stays as it is, so a `map` can go on after it.
 #[cold]
 #[inline(never)]
-fn end_of_step(raised: Raised) -> Result<MaybeValue, Raised> {
-    if raised.is(ErrorKind::StopIteration) {
+fn end_of_step(vm: &Vm, raised: Raised) -> Result<MaybeValue, Raised> {
+    if vm.is_error(&raised, ErrorKind::StopIteration) {
         Ok(MaybeValue::NONE)
     } else {
         Err(raised)

@@ -3,7 +3,21 @@
 use super::types_values::compare_with_cpython;
 use super::*;
 use crate::error::ErrorKind;
-use crate::types::str::encoding::{decode, encode};
+use crate::types::str::encoding;
+
+fn encode(vm: &Vm, input: &str, name: Option<&str>, errors: Option<&str>) -> Result<Value, Raised> {
+    encoding::encode(vm, text(vm, input), name, errors)
+}
+
+fn decode(
+    vm: &Vm,
+    input: &[u8],
+    name: Option<&str>,
+    errors: Option<&str>,
+) -> Result<Value, Raised> {
+    let bytes = vm.heap.alloc(crate::heap::Bytes { data: input.into() });
+    encoding::decode(vm, bytes, name, errors)
+}
 use crate::types::testing::cpython;
 
 const ENCODINGS: [&str; 3] = ["utf-8", "ascii", "latin-1"];

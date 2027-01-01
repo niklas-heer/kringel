@@ -489,14 +489,14 @@ impl Vm {
     }
 
     /// The heap, the interpreter with its roots, and every root outside of it.
-    pub fn heap_and_roots(&mut self) -> (&mut Heap, &Interpreter, impl Iterator<Item = Value>) {
+    pub fn heap_and_roots(&mut self) -> (&mut Heap, &mut Interpreter, impl Iterator<Item = Value>) {
         // Clear the non-root lookup cache before a collection can free and reuse addresses.
         self.symbols.clear_cache();
         let names = self.symbols.values();
         let others = names
             .chain(self.types.values())
             .chain(self.active_reprs.iter().copied());
-        (&mut self.heap, &self.interpreter, others)
+        (&mut self.heap, &mut self.interpreter, others)
     }
 
     /// Raises `MemoryError` if one object would need more than 4 GiB. Ask before you

@@ -971,7 +971,9 @@ mod tests {
 
     /// Shows a result like the `show` function of [`cpython`].
     fn show(result: Result<String, Raised>) -> String {
-        result.unwrap_or_else(|error| format!("{}: {}", error.kind.class_name(), error.message))
+        result.unwrap_or_else(|error| {
+            format!("{}: {}", error.native().0.class_name(), error.native().1)
+        })
     }
 
     fn spec(text: &str) -> FormatSpec {

@@ -188,7 +188,7 @@ impl Vm {
             };
             let is_missing = match &found {
                 Ok(value) => !value.is_some(),
-                Err(raised) => raised.is(ErrorKind::AttributeError),
+                Err(raised) => vm.is_error(raised, ErrorKind::AttributeError),
             };
             if !is_missing || fallback == Value::UNSET {
                 return found;
@@ -214,7 +214,9 @@ impl Vm {
             self.read_attr(object, name)
         };
         match found {
-            Err(raised) if raised.is(ErrorKind::AttributeError) => Ok(MaybeValue::NONE),
+            Err(raised) if self.is_error(&raised, ErrorKind::AttributeError) => {
+                Ok(MaybeValue::NONE)
+            }
             found => found,
         }
     }
@@ -989,14 +991,21 @@ impl Vm {
     #[cold]
     #[inline(never)]
     fn no_attribute_text(&self, object: Value, name: &str) -> Raised {
-        if let Some(class) = self.heap.get::<Type>(object) {
-            let class = &self.type_object(class.id).name;
-            return Raised::attribute_error(format!(
-                "type object '{class}' has no attribute '{name}'"
-            ));
-        }
-        let class = self.type_name(object);
-        Raised::attribute_error(format!("'{class}' object has no attribute '{name}'"))
+        let message = self.heap.get::<Type>(object).map_or_else(
+            || {
+                format!(
+                    "'{}' object has no attribute '{name}'",
+                    self.type_name(object)
+                )
+            },
+            |class| {
+                format!(
+                    "type object '{}' has no attribute '{name}'",
+                    self.type_object(class.id).name
+                )
+            },
+        );
+        self.lookup_error(name, Some(object), &message)
     }
 
     #[cold]
@@ -1175,9 +1184,9 @@ fn hidden_attribute_name() -> Raised {
 }
 
 #[inline]
-fn catch_attribute_error(found: Result<MaybeValue, Raised>) -> Result<MaybeValue, Raised> {
+fn catch_attribute_error(vm: &Vm, found: Result<MaybeValue, Raised>) -> Result<MaybeValue, Raised> {
     match found {
-        Err(raised) if raised.is(ErrorKind::AttributeError) => Ok(MaybeValue::NONE),
+        Err(raised) if vm.is_error(&raised, ErrorKind::AttributeError) => Ok(MaybeValue::NONE),
         found => found,
     }
 }
@@ -1455,7 +1464,7 @@ impl Vm {
         } else {
             self.read_missing_attr_value(object, name, owner)
         };
-        catch_attribute_error(found)
+        catch_attribute_error(self, found)
     }
 
     /// Reads an attribute whose name has no symbol. Can collect. The caller keeps the

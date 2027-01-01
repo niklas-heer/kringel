@@ -932,10 +932,7 @@ mod tests {
         let part = "x".repeat(1 << 22);
         let parts = vec![part.as_str(); 1 << 10];
         let error = heap.alloc_str_joined(&parts).unwrap_err();
-        assert_eq!(
-            (error.kind, error.message.as_str()),
-            (ErrorKind::MemoryError, "")
-        );
+        assert_eq!(error.native(), (ErrorKind::MemoryError, ""));
         assert_eq!((heap.live_objects(), heap.bytes()), (0, 0));
     }
 
@@ -951,7 +948,7 @@ mod tests {
             heap.alloc_str_subclass("a", TypeId(300), ShapeId(400)),
         ];
         for result in results {
-            assert_eq!(result.unwrap_err().kind, ErrorKind::MemoryError);
+            assert_eq!(result.unwrap_err().native().0, ErrorKind::MemoryError);
         }
         assert_eq!((heap.live_objects(), heap.bytes()), (1, bytes));
         heap.fails_to_allocate.set(false);
@@ -1150,7 +1147,7 @@ mod tests {
                 Err(Raised::new(ErrorKind::ValueError, "boom"))
             })
             .unwrap_err();
-        assert_eq!(err.kind, ErrorKind::ValueError);
+        assert_eq!(err.native().0, ErrorKind::ValueError);
         assert_eq!((heap.live_objects(), heap.bytes()), before);
 
         // Panic unwinds and frees the raw buffer cleanly.
@@ -1180,21 +1177,25 @@ mod tests {
         let snap = (heap.live_objects(), heap.bytes());
         heap.fails_to_allocate.set(true);
         assert_eq!(
-            heap.alloc_str_ascii("a").unwrap_err().kind,
+            heap.alloc_str_ascii("a").unwrap_err().native().0,
             ErrorKind::MemoryError
         );
         assert_eq!(
-            heap.alloc_str_with_chars("a", 1).unwrap_err().kind,
+            heap.alloc_str_with_chars("a", 1).unwrap_err().native().0,
             ErrorKind::MemoryError
         );
         assert_eq!(
             heap.alloc_str_concat(heap.str(kept).unwrap(), heap.str(outer).unwrap())
                 .unwrap_err()
-                .kind,
+                .native()
+                .0,
             ErrorKind::MemoryError
         );
         assert_eq!(
-            heap.alloc_str_with(8, 8, |_| Ok(())).unwrap_err().kind,
+            heap.alloc_str_with(8, 8, |_| Ok(()))
+                .unwrap_err()
+                .native()
+                .0,
             ErrorKind::MemoryError
         );
         assert_eq!((heap.live_objects(), heap.bytes()), snap);
@@ -1204,7 +1205,8 @@ mod tests {
         assert_eq!(
             heap.alloc_str_with(to_usize(u32::MAX) + 1, 0, |_| Ok(()))
                 .unwrap_err()
-                .kind,
+                .native()
+                .0,
             ErrorKind::MemoryError
         );
 

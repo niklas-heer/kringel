@@ -95,7 +95,7 @@ fn numbers_that_are_too_large_raise_at_once() {
         (trillion, Operator::Mul, data),
     ] {
         let error = vm.binary(op, left, right).unwrap_err();
-        assert_eq!(error.kind, ErrorKind::MemoryError, "{op:?}");
+        assert!(vm.is_error(&error, ErrorKind::MemoryError), "{op:?}");
     }
     // Nothing has to be computed for these.
     for (left, op, right, expected) in [
@@ -110,7 +110,7 @@ fn numbers_that_are_too_large_raise_at_once() {
     }
     let to_bytes = vm.type_value(TypeId::BYTES);
     let error = vm.call(to_bytes, &[trillion]).unwrap_err();
-    assert_eq!(error.kind, ErrorKind::MemoryError);
+    assert!(vm.is_error(&error, ErrorKind::MemoryError));
     // `bytes.replace` must check the memory limit before allocating the result.
     let many_a = bytes(&vm, &b"a".repeat(5_000));
     let one_a = bytes(&vm, b"a");
@@ -120,7 +120,7 @@ fn numbers_that_are_too_large_raise_at_once() {
     let replace = vm.get_attr(many_a, replace_sym).unwrap();
     for needle in [one_a, empty_b] {
         let error = vm.call(replace, &[needle, one_mb]).unwrap_err();
-        assert_eq!(error.kind, ErrorKind::MemoryError);
+        assert!(vm.is_error(&error, ErrorKind::MemoryError));
     }
     // Miri needs longer for everything.
     assert!(cfg!(miri) || start.elapsed() < Duration::from_secs(1));
@@ -424,7 +424,8 @@ fn reading_a_number_that_is_too_large_raises_at_once() {
             vm.call(to_int, &[digits, int(16)]),
         ] {
             let error = result.err();
-            let is_memory_error = error.is_some_and(|error| error.is(ErrorKind::MemoryError));
+            let is_memory_error =
+                error.is_some_and(|error| vm.is_error(&error, ErrorKind::MemoryError));
             assert_eq!(is_memory_error, is_too_large);
         }
         assert_eq!(vm.call(to_int, &[zeros, int(16)]), Ok(int(1)));

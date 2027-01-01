@@ -1075,7 +1075,7 @@ mod tests {
         let text = sandbox.value("'1'");
         for value in [Value::NONE, Value::UNSET, text] {
             let error = int_to_string(&sandbox.vm.heap, value).unwrap_err();
-            assert_eq!(error.kind, ErrorKind::TypeError);
+            assert_eq!(error.native().0, ErrorKind::TypeError);
         }
     }
 

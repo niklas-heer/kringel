@@ -21,7 +21,7 @@ use std::sync::Arc;
 
 use kringel_bytecode::VerifiedProgram;
 
-pub use error::{ErrorKind, PythonError, RunError, TraceEntry};
+pub use error::{ChainLink, ChainedError, ErrorKind, PythonError, RunError, TraceEntry};
 use heap::Interrupt;
 use vm::{Options, Vm};
 

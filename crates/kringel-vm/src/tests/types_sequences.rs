@@ -228,7 +228,7 @@ fn a_failed_pop_does_not_count_as_a_change_during_a_sort() {
         let name = vm.intern("x");
         let list = vm.interpreter.global(name);
         let result = call_method(vm, list, "pop", &[]);
-        assert!(result.unwrap_err().is(ErrorKind::IndexError));
+        assert!(vm.is_error(&result.unwrap_err(), ErrorKind::IndexError));
         Ok(args.rest(vm, 0).unwrap())
     });
     let key = function(&vm, key);
@@ -292,7 +292,7 @@ fn a_search_finds_items_at_every_position() {
         assert_eq!(call_method(&mut vm, numbers, "index", &[item]), Ok(item));
         assert_eq!(call_method(&mut vm, numbers, "count", &[item]), Ok(int(1)));
         let result = call_method(&mut vm, numbers, "index", &[item, int(0), item]);
-        assert!(result.unwrap_err().is(ErrorKind::ValueError));
+        assert!(vm.is_error(&result.unwrap_err(), ErrorKind::ValueError));
     }
     for count in [4095, 4096, 4097, 8192] {
         let numbers = list(&vm, vec![int(1); count]);
@@ -376,13 +376,16 @@ fn very_deep_collections_raise_a_recursion_error() {
             for result in results {
                 // The answer to `in` for a slice is another error.
                 let raised = result.unwrap_err();
-                assert!(raised.is(ErrorKind::RecursionError) || raised.is(ErrorKind::TypeError));
+                assert!(
+                    vm.is_error(&raised, ErrorKind::RecursionError)
+                        || vm.is_error(&raised, ErrorKind::TypeError)
+                );
             }
             assert_at_rest(&vm);
         }
         let tuple = nested(&vm, depth, wraps[1]);
         let error = vm.hash(tuple).unwrap_err();
-        assert!(error.is(ErrorKind::RecursionError));
+        assert!(vm.is_error(&error, ErrorKind::RecursionError));
         assert_at_rest(&vm);
     };
     // This is the default size for threads of Rust.
@@ -406,7 +409,7 @@ fn endless_recursion_through_a_sort_raises_an_error_in_a_small_thread() {
         let name = vm.intern("key");
         vm.interpreter.set_global(name, key).unwrap();
         let result = vm.sort(vec![int(1), int(2)], Some(key), false);
-        assert!(result.unwrap_err().is(ErrorKind::RecursionError));
+        assert!(vm.is_error(&result.unwrap_err(), ErrorKind::RecursionError));
         assert_at_rest(&vm);
 
         // The comparison sorts the same objects again.
@@ -418,7 +421,7 @@ fn endless_recursion_through_a_sort_raises_an_error_in_a_small_thread() {
         let class = class(&mut vm, "C", TypeId::OBJECT, &[("__lt__", less)]);
         let all = vec![instance(&vm, class), instance(&vm, class)];
         let result = vm.sort(all, None, false);
-        assert!(result.unwrap_err().is(ErrorKind::RecursionError));
+        assert!(vm.is_error(&result.unwrap_err(), ErrorKind::RecursionError));
         assert_at_rest(&vm);
     };
     let small = thread::Builder::new().stack_size(2 << 20);

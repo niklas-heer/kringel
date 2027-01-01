@@ -885,7 +885,7 @@ fn keys_of(vm: &mut Vm, mapping: Value) -> Result<Value, Raised> {
         return Ok(keys);
     }
     let iterator = vm.iter(keys).map_err(|raised| {
-        if !raised.is(ErrorKind::TypeError) {
+        if !vm.is_error(&raised, ErrorKind::TypeError) {
             return raised;
         }
         let (class, given) = (vm.type_name(mapping), vm.type_name(keys));
@@ -914,7 +914,7 @@ fn merge_entry<const UNIQUE: bool>(
 /// Adds the entries for `{**mapping}`. Like [`merge`], but with the error of a display.
 pub fn merge_display(vm: &mut Vm, dict: Value, mapping: Value) -> Result<(), Raised> {
     merge(vm, dict, mapping).map_err(|raised| {
-        if !raised.is(ErrorKind::AttributeError) {
+        if !vm.is_error(&raised, ErrorKind::AttributeError) {
             return raised;
         }
         let name = vm.type_name(mapping);
@@ -1006,7 +1006,7 @@ fn add_pair(vm: &mut Vm, dict: Value, pair: Value, number: usize) -> Result<(), 
         tuple::from_iterable(vm, iterator, TypeId::TUPLE)
     });
     let items = items.map_err(|raised| {
-        if !raised.is(ErrorKind::TypeError) {
+        if !vm.is_error(&raised, ErrorKind::TypeError) {
             return raised;
         }
         Raised::type_error(format!(
@@ -1091,8 +1091,8 @@ fn pop(vm: &mut Vm, args: Args) -> Result<Value, Raised> {
 fn pop_item(vm: &mut Vm, args: Args) -> Result<Value, Raised> {
     let dict = args.receiver(vm);
     let Some(last) = vm.object_mut::<Dict>(dict)?.table.pop_last() else {
-        let message = "'popitem(): dictionary is empty'";
-        return Err(Raised::new(ErrorKind::KeyError, message));
+        let key = vm.heap.alloc_str("popitem(): dictionary is empty")?;
+        return Err(Raised::key_error(vm, key));
     };
     vm.heap.alloc_tuple(&<[Value; 2]>::from(last))
 }

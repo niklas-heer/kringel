@@ -211,10 +211,10 @@ pub static TYPE: TypeSpec = TypeSpec {
                 return vm.alloc_str_as("", class);
             };
             let text = if encoding.is_some() || errors.is_some() {
-                let Some(data) = vm.heap.get::<Bytes>(object) else {
+                if vm.heap.get::<Bytes>(object).is_none() {
                     return Err(cannot_decode(vm, object));
-                };
-                encoding::decode(vm, &data.data, encoding, errors)?
+                }
+                encoding::decode(vm, object, encoding, errors)?
             } else if let Some(number) = object.as_small_int() {
                 from_small_int(vm, number)?
             } else {
@@ -404,8 +404,7 @@ fn text_argument<'vm>(
 fn encode(vm: &mut Vm, args: Args) -> Result<Value, Raised> {
     let encoding = text_argument(vm, args, 1, "encode", "argument 'encoding'")?;
     let errors = text_argument(vm, args, 2, "encode", "argument 'errors'")?;
-    let text = read(vm, args.receiver(vm))?.as_str();
-    encoding::encode(vm, text, encoding, errors)
+    encoding::encode(vm, args.receiver(vm), encoding, errors)
 }
 
 #[cold]

@@ -2,11 +2,16 @@
 
 use std::error::Error;
 use std::fmt;
+use std::{
+    cell::RefCell,
+    collections::HashSet,
+    sync::{Arc, Weak},
+};
 
 use crate::value::Value;
 use crate::vm::Vm;
 
-use crate::heap::TypeId;
+use crate::heap::{ExceptionObject, Traceback, TypeId};
 
 /// Keep the public kind, type ID, name and Python base together. The heap and
 /// the type table expand the same list in the same order.
@@ -75,9 +80,6 @@ macro_rules! error_kinds {
                 match id { $(TypeId::$id => Some(Self::$name),)+ _ => None }
             }
 
-            const fn base(self) -> Option<Self> {
-                Self::from_type(match self { $(Self::$name => TypeId::$parent,)+ })
-            }
         }
     };
 }
@@ -108,9 +110,30 @@ impl Error for RunError {}
 /// It displays like in `CPython`, without the source lines.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PythonError {
-    pub kind: ErrorKind,
+    pub type_name: String,
+    /// Only exact built-in exceptions have a kind.
+    pub kind: Option<ErrorKind>,
     pub message: String,
     /// The calls that led to the error. The outermost one comes first.
+    pub traceback: Vec<TraceEntry>,
+    /// Visible predecessors, starting with the immediate cause or context.
+    pub chain: Vec<ChainedError>,
+}
+
+/// How an earlier error led to the one that followed it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChainLink {
+    Cause,
+    Context,
+}
+
+/// An earlier exception in an uncaught error's visible chain.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChainedError {
+    pub link: ChainLink,
+    pub type_name: String,
+    pub kind: Option<ErrorKind>,
+    pub message: String,
     pub traceback: Vec<TraceEntry>,
 }
 
@@ -127,23 +150,49 @@ const MAX_EQUAL_LINES: usize = 3;
 
 impl fmt::Display for PythonError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        writeln!(formatter, "Traceback (most recent call last):")?;
-        for equal in self.traceback.chunk_by(|left, right| left == right) {
-            for entry in equal.iter().take(MAX_EQUAL_LINES) {
-                writeln!(formatter, "{entry}")?;
-            }
-            let more = equal.len().saturating_sub(MAX_EQUAL_LINES);
-            if more > 0 {
-                let times = if more == 1 { "time" } else { "times" };
-                writeln!(formatter, "  [Previous line repeated {more} more {times}]")?;
-            }
+        for error in self.chain.iter().rev() {
+            display_error(
+                formatter,
+                &error.type_name,
+                &error.message,
+                &error.traceback,
+            )?;
+            let explanation = match error.link {
+                ChainLink::Cause => {
+                    "The above exception was the direct cause of the following exception:"
+                }
+                ChainLink::Context => {
+                    "During handling of the above exception, another exception occurred:"
+                }
+            };
+            write!(formatter, "\n\n{explanation}\n\n")?;
         }
-        write!(formatter, "{}", self.kind.class_name())?;
-        if !self.message.is_empty() {
-            write!(formatter, ": {}", self.message)?;
-        }
-        Ok(())
+        display_error(formatter, &self.type_name, &self.message, &self.traceback)
     }
+}
+
+fn display_error(
+    formatter: &mut fmt::Formatter<'_>,
+    name: &str,
+    message: &str,
+    traceback: &[TraceEntry],
+) -> fmt::Result {
+    writeln!(formatter, "Traceback (most recent call last):")?;
+    for equal in traceback.chunk_by(|left, right| left == right) {
+        for entry in equal.iter().take(MAX_EQUAL_LINES) {
+            writeln!(formatter, "{entry}")?;
+        }
+        let more = equal.len().saturating_sub(MAX_EQUAL_LINES);
+        if more > 0 {
+            let times = if more == 1 { "time" } else { "times" };
+            writeln!(formatter, "  [Previous line repeated {more} more {times}]")?;
+        }
+    }
+    formatter.write_str(name)?;
+    if !message.is_empty() {
+        write!(formatter, ": {message}")?;
+    }
+    Ok(())
 }
 
 impl Error for PythonError {}
@@ -161,7 +210,7 @@ impl fmt::Display for TraceEntry {
 
 /// Why Rust code ends early. It passes through built-in code like any error.
 ///
-/// Built-in code creates errors with the functions below and asks with [`Raised::is`].
+/// Built-in code creates errors with the functions below and asks with [`Vm::is_error`].
 /// It does not need to look inside.
 //
 // The box makes a `Result<Value, Raised>` fit into two processor registers.
@@ -169,7 +218,7 @@ impl fmt::Display for TraceEntry {
 pub enum Raised {
     /// A Python exception on its way to the code that handles it. The traceback has
     /// only the functions that the exception has left already.
-    Error(Box<PythonError>),
+    Error(Box<Failure>),
     /// Somebody wants to stop the program. Never treat this like an exception that the
     /// program can handle.
     Stopped,
@@ -179,11 +228,7 @@ impl Raised {
     #[cold]
     #[inline(never)]
     fn error(kind: ErrorKind, message: String) -> Self {
-        Self::Error(Box::new(PythonError {
-            kind,
-            message,
-            traceback: Vec::new(),
-        }))
+        Self::Error(Box::new(Failure::Native(kind, message)))
     }
 
     #[cold]
@@ -210,20 +255,9 @@ impl Raised {
         Self::error(ErrorKind::AttributeError, message.into())
     }
 
-    /// The error for a key that does not exist. The message is the `repr` of the key. If
-    /// that fails, the result is its error.
-    //
-    // `RunError` has a public conversion from this type. With `pub`, the compiler would
-    // take the whole `Vm` for a part of the public interface, and not find unused code.
     #[cold]
-    #[inline(never)]
-    pub(crate) fn key_error(vm: &mut Vm, key: Value) -> Self {
-        let text = match vm.repr(key) {
-            Ok(text) => text,
-            Err(raised) => return raised,
-        };
-        let text = vm.heap.str(text).map_or("", |text| text.as_str());
-        Self::new(ErrorKind::KeyError, text)
+    pub(crate) fn key_error(vm: &Vm, key: Value) -> Self {
+        vm.structured_error(ErrorKind::KeyError, &[key], |_| {})
     }
 
     /// `CPython` gives this error no message either.
@@ -265,44 +299,283 @@ impl Raised {
     pub fn unset() -> Self {
         Self::type_error("a value of type 'unset' cannot be used")
     }
+}
 
-    /// Whether `except` with this class handles the exception. So `is(LookupError)` is
-    /// also true for a `KeyError`. A request to stop is no exception, so code that handles
-    /// only what it asked for never swallows one.
-    pub fn is(&self, kind: ErrorKind) -> bool {
-        let Self::Error(error) = self else {
+/// A live error has a strong token. Only the owning engine can turn it back
+/// into a value, even if a different heap later reuses the same address.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RootedException {
+    token: Arc<()>,
+    value: Value,
+}
+
+#[derive(Default)]
+pub struct ErrorRoots(RefCell<Vec<(Weak<()>, Value)>>);
+
+impl ErrorRoots {
+    fn insert(&self, value: Value) -> RootedException {
+        Self::register(&mut self.0.borrow_mut(), value)
+    }
+
+    fn register(roots: &mut Vec<(Weak<()>, Value)>, value: Value) -> RootedException {
+        let token = Arc::new(());
+        if roots.len() == roots.capacity() {
+            roots.retain(|(weak, _)| weak.strong_count() != 0);
+        }
+        roots.push((Arc::downgrade(&token), value));
+        RootedException { token, value }
+    }
+
+    fn contains(&self, root: &RootedException) -> bool {
+        self.0
+            .borrow()
+            .iter()
+            .rev()
+            .any(|(token, _)| token.as_ptr() == Arc::as_ptr(&root.token))
+    }
+
+    pub(crate) fn live(&mut self) -> impl Iterator<Item = Value> {
+        let roots = self.0.get_mut();
+        roots.retain(|(weak, _)| weak.strong_count() != 0);
+        roots.iter().map(|&(_, value)| value)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.0.borrow().len()
+    }
+}
+
+/// Native errors have no context yet. Objects already received theirs at
+/// the raise site. Forwarding through another Rust call must preserve it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Failure {
+    Native(ErrorKind, String),
+    Object(RootedException),
+}
+
+const _: () = assert!(size_of::<Result<Value, Raised>>() == 16);
+
+impl Vm {
+    pub fn is_error(&self, raised: &Raised, kind: ErrorKind) -> bool {
+        let Raised::Error(failure) = raised else {
             return false;
         };
-        let mut class = Some(error.kind);
-        while let Some(current) = class {
-            if current == kind {
-                return true;
+        let id = match &**failure {
+            Failure::Native(kind, _) => kind.type_id(),
+            Failure::Object(root) if self.interpreter.error_roots.contains(root) => {
+                self.type_of(root.value)
             }
-            class = current.base();
+            Failure::Object(_) => return false,
+        };
+        self.is_subclass(id, kind.type_id())
+    }
+
+    /// Propagate an existing exception without assigning a new context.
+    #[cold]
+    pub fn raise_object(&mut self, exc: Value) -> Raised {
+        if self.heap.get::<ExceptionObject>(exc).is_none() {
+            return Raised::type_error("exceptions must derive from BaseException");
         }
-        false
+        let root = ErrorRoots::register(self.interpreter.error_roots.0.get_mut(), exc);
+        Raised::Error(Box::new(Failure::Object(root)))
+    }
+
+    fn root_error(&self, exc: Value) -> Raised {
+        let root = self.interpreter.error_roots.insert(exc);
+        Raised::Error(Box::new(Failure::Object(root)))
+    }
+
+    fn active_error(&self) -> Value {
+        self.interpreter
+            .handled
+            .iter()
+            .rev()
+            .copied()
+            .find(|&v| v != Value::NONE)
+            .unwrap_or(Value::NONE)
+    }
+
+    /// Attach the current context at a new explicit raise. Cut a back edge
+    /// if this instance was already in the active context chain.
+    pub fn attach_context(&mut self, exc: Value) {
+        let active = self.active_error();
+        if exc == active || active == Value::NONE {
+            return;
+        }
+        let mut seen = HashSet::new();
+        let mut cursor = active;
+        while seen.insert(cursor.raw_addr()) {
+            let Some(link) = self.heap.get_mut::<ExceptionObject>(cursor) else {
+                break;
+            };
+            if link.context == exc {
+                link.context = Value::NONE;
+                break;
+            }
+            cursor = link.context;
+        }
+        if let Some(object) = self.heap.get_mut::<ExceptionObject>(exc) {
+            object.context = active;
+        }
+    }
+
+    /// The caller must put this value in a traced slot before any callback.
+    #[cold]
+    pub fn materialize(&mut self, error: Raised) -> Result<Value, Raised> {
+        let Raised::Error(failure) = error else {
+            return Err(Raised::Stopped);
+        };
+        match *failure {
+            Failure::Native(kind, message) => {
+                let args = if message.is_empty()
+                    && matches!(kind, ErrorKind::StopIteration | ErrorKind::MemoryError)
+                {
+                    self.heap.alloc_tuple(&[])?
+                } else {
+                    self.heap.alloc_tuple(&[self.heap.alloc_str(&message)?])?
+                };
+                let value = self.alloc_as(ExceptionObject::new(args), kind.type_id());
+                self.attach_context(value);
+                Ok(value)
+            }
+            Failure::Object(root) if self.interpreter.error_roots.contains(&root) => Ok(root.value),
+            Failure::Object(_) => Err(Raised::type_error("exception belongs to another engine")),
+        }
+    }
+
+    /// Structured native failures already own Python arguments. These
+    /// constructors can also run while borrowing immutable text from the heap.
+    #[cold]
+    pub fn structured_error(
+        &self,
+        kind: ErrorKind,
+        arguments: &[Value],
+        fill: impl FnOnce(&mut ExceptionObject),
+    ) -> Raised {
+        let args = match self.heap.alloc_tuple(arguments) {
+            Ok(args) => args,
+            Err(error) => return error,
+        };
+        let mut object = ExceptionObject::new(args);
+        fill(&mut object);
+        object.context = self.active_error();
+        self.root_error(self.alloc_as(object, kind.type_id()))
+    }
+
+    #[cold]
+    pub fn lookup_error(&self, name: &str, object: Option<Value>, message: &str) -> Raised {
+        let kind = if object.is_some() {
+            ErrorKind::AttributeError
+        } else {
+            ErrorKind::NameError
+        };
+        let name = match self.heap.alloc_str(name) {
+            Ok(name) => name,
+            Err(error) => return error,
+        };
+        let message = match self.heap.alloc_str(message) {
+            Ok(message) => message,
+            Err(error) => return error,
+        };
+        self.structured_error(kind, &[message], |exc| {
+            exc.name = name;
+            exc.obj = object.unwrap_or(Value::NONE);
+        })
+    }
+
+    #[cold]
+    pub(crate) fn run_error(&mut self, error: Raised) -> RunError {
+        let mut value = match self.materialize(error) {
+            Ok(value) => value,
+            Err(Raised::Stopped) => return RunError::Stopped,
+            Err(Raised::Error(failure)) => {
+                // Allocation failed while constructing the exception, or a
+                // caller passed a token from another engine. Do not retry.
+                let Failure::Native(kind, message) = *failure else {
+                    return RunError::Stopped;
+                };
+                return RunError::Python(PythonError {
+                    type_name: kind.class_name().to_owned(),
+                    kind: Some(kind),
+                    message,
+                    traceback: vec![],
+                    chain: vec![],
+                });
+            }
+        };
+        let mut seen = HashSet::new();
+        let mut chain = Vec::new();
+        let mut link = ChainLink::Context;
+        // A custom __str__ can remove links, replace tracebacks or invoke
+        // another interpreter loop. Snapshot and root the whole visible chain first.
+        let mut roots = Vec::new();
+        while seen.insert(value.raw_addr()) {
+            let Some(exc) = self.heap.get::<ExceptionObject>(value) else {
+                break;
+            };
+            roots.push(self.interpreter.error_roots.insert(value));
+            chain.push(ChainedError {
+                link,
+                type_name: self.type_name(value).to_owned(),
+                kind: ErrorKind::from_type(self.type_of(value)),
+                message: String::new(),
+                traceback: self.trace_entries(exc.traceback),
+            });
+            if exc.cause != Value::NONE {
+                link = ChainLink::Cause;
+                value = exc.cause;
+            } else if !exc.suppress_context && exc.context != Value::NONE {
+                link = ChainLink::Context;
+                value = exc.context;
+            } else {
+                break;
+            }
+        }
+        for (detail, root) in chain.iter_mut().zip(&roots).rev() {
+            let text = match self.str_in_registers(root.value) {
+                Ok(value) => self.heap.str(value).map_or("", |s| s.as_str()),
+                Err(Raised::Stopped) => return RunError::Stopped,
+                Err(Raised::Error(_)) => "<exception str() failed>",
+            };
+            text.clone_into(&mut detail.message);
+        }
+        let ChainedError {
+            type_name,
+            kind,
+            message,
+            traceback,
+            ..
+        } = chain.remove(0);
+        RunError::Python(PythonError {
+            type_name,
+            kind,
+            message,
+            traceback,
+            chain,
+        })
+    }
+
+    fn trace_entries(&self, mut value: Value) -> Vec<TraceEntry> {
+        let mut entries = Vec::new();
+        while let Some(tb) = self.heap.get::<Traceback>(value) {
+            entries.push(self.interpreter.trace_entry(tb));
+            value = tb.next;
+        }
+        entries
     }
 }
 
-impl From<Raised> for RunError {
-    fn from(raised: Raised) -> Self {
-        match raised {
-            Raised::Error(error) => Self::Python(*error),
-            Raised::Stopped => Self::Stopped,
-        }
-    }
-}
-
-/// Lets tests read `kind` and `message` directly.
 #[cfg(test)]
-impl std::ops::Deref for Raised {
-    type Target = PythonError;
-
-    fn deref(&self) -> &PythonError {
-        match self {
-            Self::Error(error) => error,
-            Self::Stopped => panic!("a request to stop is no exception"),
+impl Raised {
+    /// Low-level tests with a standalone heap have no VM to inspect objects.
+    pub(crate) fn native(&self) -> (ErrorKind, &str) {
+        if let Self::Error(error) = self
+            && let Failure::Native(kind, message) = &**error
+        {
+            return (*kind, message);
         }
+        panic!("expected a native error, got {self:?}")
     }
 }
 
@@ -317,9 +590,11 @@ mod tests {
             function: "f".to_owned(),
         };
         let error = PythonError {
-            kind: ErrorKind::ValueError,
+            type_name: "ValueError".to_owned(),
+            kind: Some(ErrorKind::ValueError),
             message: message.to_owned(),
             traceback: lines.iter().map(entry).collect(),
+            chain: vec![],
         };
         error.to_string()
     }

@@ -420,7 +420,7 @@ fn a_dictionary_must_not_grow_during_an_update() {
     assert!(
         result
             .as_ref()
-            .is_err_and(|raised| raised.is(ErrorKind::RuntimeError))
+            .is_err_and(|raised| vm.is_error(raised, ErrorKind::RuntimeError))
     );
     let expected = "RuntimeError: dict mutated during update";
     assert_eq!(failure(&mut vm, result), expected);

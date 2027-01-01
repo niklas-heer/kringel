@@ -200,7 +200,7 @@ fn an_error_removes_only_the_frames_from_the_entry_frame_on() {
     let functions = vec![module(1, main), function("f", 0, &[], 1, fail)];
     vm.start(&program(&[], vec![], functions)).unwrap();
     let result = vm.execute();
-    let Err(Raised::Error(error)) = result else {
+    let crate::error::RunError::Python(error) = vm.run_error(result.clone().unwrap_err()) else {
         panic!("unexpected {result:?}");
     };
     let functions: Vec<_> = error
@@ -312,7 +312,7 @@ fn a_call_does_not_see_the_registers_of_an_earlier_call() {
     let Err(RunError::Python(error)) = result else {
         panic!("unexpected {result:?}");
     };
-    assert_eq!(error.kind, ErrorKind::UnboundLocalError);
+    assert_eq!(error.kind, Some(ErrorKind::UnboundLocalError));
     assert!(error.message.contains("'z'"));
 }
 
@@ -352,7 +352,7 @@ fn site_is_thirty_two_bytes_and_direct_native_checks_receiver() {
     let Err(RunError::Python(error)) = vm.run(&program) else {
         panic!("expected TypeError for list.append(1, 2)");
     };
-    assert_eq!(error.kind, ErrorKind::TypeError);
+    assert_eq!(error.kind, Some(ErrorKind::TypeError));
     assert_eq!(
         error.message,
         "descriptor 'append' for 'list' objects doesn't apply to a 'int' object"
@@ -381,7 +381,7 @@ fn site_is_thirty_two_bytes_and_direct_native_checks_receiver() {
     let Err(RunError::Python(error)) = vm.run(&program) else {
         panic!("expected TypeError for list.append()");
     };
-    assert_eq!(error.kind, ErrorKind::TypeError);
+    assert_eq!(error.kind, Some(ErrorKind::TypeError));
     assert!(error.message.contains("needs an argument"), "{error:?}");
 }
 

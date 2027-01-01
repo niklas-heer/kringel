@@ -328,7 +328,7 @@ mod tests {
             heap.alloc_tuple(&[Value::NONE]),
             heap.alloc_tuple_subclass(&[Value::NONE], TypeId(300), ShapeId(400)),
         ] {
-            assert_eq!(result.unwrap_err().kind, ErrorKind::MemoryError);
+            assert_eq!(result.unwrap_err().native().0, ErrorKind::MemoryError);
         }
         assert_eq!((heap.live_objects(), heap.bytes()), (1, bytes));
         heap.fails_to_allocate.set(false);

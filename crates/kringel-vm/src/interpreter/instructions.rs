@@ -307,7 +307,7 @@ impl Vm {
                     "{function} got multiple values for keyword argument '{key}'"
                 )))
             }),
-            Err(raised) if raised.is(ErrorKind::AttributeError) => {
+            Err(raised) if self.is_error(&raised, ErrorKind::AttributeError) => {
                 let function = self.callee_name(callee)?;
                 let name = self.type_name(mapping);
                 Err(Raised::type_error(format!(
@@ -334,7 +334,7 @@ impl Vm {
 
     /// Whether `iter` raised this error because the object has no way to iterate.
     fn is_not_iterable(&self, raised: &Raised, value: Value) -> bool {
-        raised.is(ErrorKind::TypeError)
+        self.is_error(raised, ErrorKind::TypeError)
             && !self.has_special(value, Special::Iter)
             && !self.has_special(value, Special::GetItem)
     }
@@ -530,23 +530,16 @@ impl Vm {
     }
 
     /// `RaiseAssertion`
-    fn assertion(&mut self, instruction: Instruction) -> Raised {
-        let mut message = String::new();
-        if instruction.b == 1 {
-            let text = self
-                .set_value(instruction.a)
-                .and_then(|value| self.str(value));
-            match text {
-                Ok(text) => {
-                    let text = self.heap.str(text);
-                    text.map_or("", |text| text.as_str())
-                        .clone_into(&mut message);
-                }
-                Err(Raised::Stopped) => return Raised::Stopped,
-                Err(_) => "<exception str() failed>".clone_into(&mut message),
+    fn assertion(&self, instruction: Instruction) -> Raised {
+        let argument = if instruction.b == 1 {
+            match self.set_value(instruction.a) {
+                Ok(value) => Some(value),
+                Err(error) => return error,
             }
-        }
-        Raised::new(ErrorKind::AssertionError, message)
+        } else {
+            None
+        };
+        self.structured_error(ErrorKind::AssertionError, argument.as_slice(), |_| {})
     }
 }
 
@@ -554,10 +547,7 @@ impl Vm {
 impl Vm {
     fn name_error(&self, name: Symbol) -> Raised {
         let name = self.symbol_name(name);
-        Raised::new(
-            ErrorKind::NameError,
-            format!("name '{name}' is not defined"),
-        )
+        self.lookup_error(name, None, &format!("name '{name}' is not defined"))
     }
 
     /// `DeleteGlobal`. A built-in value of the same name comes back.
@@ -609,9 +599,10 @@ impl Vm {
         if let Some(index) = register.checked_sub(code.first_free) {
             let name = code.free.get(usize::from(index));
             let name = name.map_or("", String::as_str);
-            return Raised::new(
-                ErrorKind::NameError,
-                format!(
+            return self.lookup_error(
+                name,
+                None,
+                &format!(
                     "cannot access free variable '{name}' where it is not associated with a \
                      value in enclosing scope"
                 ),
@@ -639,7 +630,7 @@ impl Vm {
             return Ok(found.map_or(Value::UNSET, |(_, value)| value));
         }
         match self.without_collection(|vm| vm.get_item(namespace, key)) {
-            Err(raised) if raised.is(ErrorKind::KeyError) => Ok(Value::UNSET),
+            Err(raised) if self.is_error(&raised, ErrorKind::KeyError) => Ok(Value::UNSET),
             result => result,
         }
     }
@@ -668,7 +659,7 @@ impl Vm {
         if !is_dict {
             let deleted = self.without_collection(|vm| vm.delete_item(namespace, key));
             return deleted.map_err(|raised| {
-                if raised.is(ErrorKind::KeyError) {
+                if self.is_error(&raised, ErrorKind::KeyError) {
                     return self.name_error(name);
                 }
                 raised

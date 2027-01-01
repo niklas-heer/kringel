@@ -124,7 +124,7 @@ fn kringel(source: &str) -> String {
         for entry in &error.traceback {
             writeln!(text, "{} {}", entry.line, entry.function).unwrap();
         }
-        write!(text, "{}: {}", error.kind.class_name(), error.message).unwrap();
+        write!(text, "{}: {}", error.type_name, error.message).unwrap();
     }
     text
 }

@@ -240,7 +240,7 @@ fn print_with_options(vm: &mut Vm, args: Args) -> Result<Value, Raised> {
         }
         None if is_flushing => {
             let result = vm.output().flush();
-            result.map_err(|error| write_error(&error))?;
+            result.map_err(|error| write_error(vm, &error))?;
         }
         _ => {}
     }
@@ -322,7 +322,7 @@ impl Target {
         }
         let result = vm.output().write_all(self.line.as_bytes());
         self.line.clear();
-        result.map_err(|error| write_error(&error))
+        result.map_err(|error| write_error(vm, &error))
     }
 }
 
@@ -336,18 +336,26 @@ const fn is_simple(id: TypeId) -> bool {
 
 /// Describes a failed write like `CPython`.
 #[cold]
-fn write_error(error: &io::Error) -> Raised {
+fn write_error(vm: &Vm, error: &io::Error) -> Raised {
     let kind = if error.kind() == io::ErrorKind::BrokenPipe {
         ErrorKind::BrokenPipeError
     } else {
         ErrorKind::OSError
     };
-    let mut message = error.to_string();
+    let message = error.to_string();
     if let Some(code) = error.raw_os_error() {
         // Rust puts the number at the end, and under Miri it does so twice.
         let suffix = format!(" (os error {code})");
         let text = message.trim_end_matches(&suffix);
-        message = format!("[Errno {code}] {text}");
+        let detail = match vm.heap.alloc_str(text) {
+            Ok(detail) => detail,
+            Err(error) => return error,
+        };
+        let errno = vm.int(code);
+        return vm.structured_error(kind, &[errno, detail], |exc| {
+            exc.errno = errno;
+            exc.strerror = detail;
+        });
     }
     Raised::new(kind, message)
 }

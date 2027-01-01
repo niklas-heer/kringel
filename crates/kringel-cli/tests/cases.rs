@@ -233,16 +233,16 @@ fn run_kringel(case: &Case, collect_always: bool) -> Run {
     let error = match result {
         Ok(()) => String::new(),
         Err(RunError::Python(error))
-            if error.kind == ErrorKind::NotImplementedError
+            if error.kind == Some(ErrorKind::NotImplementedError)
                 && error.message.ends_with(UNSUPPORTED) =>
         {
             let error = error.message;
             return Run::Unsupported(Outcome { output, error });
         }
         Err(RunError::Python(error)) => {
-            let name = error.kind.class_name();
+            let name = error.type_name;
             if error.message.is_empty() {
-                name.to_owned()
+                name
             } else {
                 format!("{name}: {}", error.message)
             }

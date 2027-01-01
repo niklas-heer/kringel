@@ -676,7 +676,7 @@ fn type_id_raises_memory_error_at_65536() {
         Ok(TypeId(u16::MAX))
     );
     let error = TypeId::from_index(usize::from(u16::MAX) + 1).unwrap_err();
-    assert_eq!(error.kind, ErrorKind::MemoryError);
+    assert_eq!(error.native().0, ErrorKind::MemoryError);
 }
 
 #[test]
@@ -734,13 +734,15 @@ fn exact_accessors_match_only_exact_built_in_types() {
     assert_eq!(
         heap.alloc_str_subclass("x", TypeId::LIST, CLASS.1)
             .unwrap_err()
-            .kind,
+            .native()
+            .0,
         ErrorKind::TypeError
     );
     assert_eq!(
         heap.alloc_tuple_subclass(&[], TypeId::LIST, CLASS.1)
             .unwrap_err()
-            .kind,
+            .native()
+            .0,
         ErrorKind::TypeError
     );
 }
@@ -791,13 +793,15 @@ fn mismatched_built_in_type_id_panics_and_leaves_heap_unchanged() {
     assert_eq!(
         heap.alloc_str_subclass("x", TypeId::LIST, CLASS.1)
             .unwrap_err()
-            .kind,
+            .native()
+            .0,
         ErrorKind::TypeError
     );
     assert_eq!(
         heap.alloc_tuple_subclass(&[], TypeId::LIST, CLASS.1)
             .unwrap_err()
-            .kind,
+            .native()
+            .0,
         ErrorKind::TypeError
     );
     assert_eq!((heap.live_objects(), heap.bytes()), before);
@@ -842,7 +846,8 @@ fn failed_push_cached_slot_leaves_shape_and_bytes_unchanged() {
     assert_eq!(
         heap.push_cached_slot(cached, chain[4], chain[5], Value::from_i32(4))
             .unwrap_err()
-            .kind,
+            .native()
+            .0,
         ErrorKind::MemoryError
     );
     assert_eq!(heap.shape(cached), chain[4]);
@@ -867,7 +872,8 @@ fn failed_push_cached_slot_leaves_shape_and_bytes_unchanged() {
     assert_eq!(
         heap.push_cached_slot(cached, chain[8], chain[9], Value::from_i32(8))
             .unwrap_err()
-            .kind,
+            .native()
+            .0,
         ErrorKind::MemoryError
     );
     assert_eq!(heap.shape(cached), chain[8]);
@@ -900,7 +906,8 @@ fn failed_set_attr_and_table_push_leave_state_unchanged() {
     assert_eq!(
         heap.set_attr(instance, &mut shapes, Symbol(4), Value::from_i32(4))
             .unwrap_err()
-            .kind,
+            .native()
+            .0,
         ErrorKind::MemoryError
     );
     assert_eq!((heap.shape(instance), heap.bytes()), before_5);
@@ -925,7 +932,8 @@ fn failed_set_attr_and_table_push_leave_state_unchanged() {
     assert_eq!(
         heap.set_attr(instance, &mut shapes, Symbol(128), Value::from_i32(128))
             .unwrap_err()
-            .kind,
+            .native()
+            .0,
         ErrorKind::MemoryError
     );
     assert_eq!((heap.shape(instance), heap.bytes()), before_table);
@@ -952,7 +960,8 @@ fn failed_set_attr_and_table_push_leave_state_unchanged() {
     assert_eq!(
         heap.set_attr(instance, &mut shapes, Symbol(129), Value::from_i32(129))
             .unwrap_err()
-            .kind,
+            .native()
+            .0,
         ErrorKind::MemoryError
     );
     assert_eq!(heap.get_attr(instance, &shapes, Symbol(129)), None);
@@ -984,7 +993,7 @@ fn push_rejects_table_backed_attributes_and_handles_shrunk_slots() {
     let (_, attrs) = heap.attributes_mut(instance).unwrap();
     let owned_before = attrs.owned_bytes();
     assert_eq!(
-        attrs.push(Value::TRUE).unwrap_err().kind,
+        attrs.push(Value::TRUE).unwrap_err().native().0,
         ErrorKind::RuntimeError
     );
     assert_eq!(attrs.owned_bytes(), owned_before);

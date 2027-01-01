@@ -75,6 +75,6 @@ fn deep_calls_on_a_stack_of_2_mb_raise_an_error() {
         let Err(RunError::Python(error)) = result else {
             panic!("{end}: {result:?}");
         };
-        assert_eq!(error.kind, ErrorKind::RecursionError, "{end}");
+        assert_eq!(error.kind, Some(ErrorKind::RecursionError), "{end}");
     }
 }

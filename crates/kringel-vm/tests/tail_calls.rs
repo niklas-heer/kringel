@@ -1076,7 +1076,7 @@ fn init_returning_non_none_raises_type_error() {
     let mut engine = Engine::builder().output(StackProbe::default()).build();
     match engine.run(&program) {
         Err(RunError::Python(err)) => {
-            assert_eq!(err.kind, ErrorKind::TypeError);
+            assert_eq!(err.kind, Some(ErrorKind::TypeError));
             assert_eq!(err.message, "__init__() should return None, not 'int'");
         }
         other => panic!("expected TypeError for non-None __init__, got {other:?}"),
@@ -1765,7 +1765,7 @@ fn check_single_op(op: Op, N: i32) {
             ]);
             let mut engine = Engine::builder().output(StackProbe::default()).build();
             match engine.run(&program) {
-                Err(RunError::Python(err)) => assert_eq!(err.kind, ErrorKind::AssertionError),
+                Err(RunError::Python(err)) => assert_eq!(err.kind, Some(ErrorKind::AssertionError)),
                 other => panic!("expected AssertionError, got {other:?}"),
             }
         }
@@ -2335,7 +2335,7 @@ fn list_append_fast_and_fallback_paths() {
         abc(Op::Return, R0, 0, 0),
     ]);
     match engine.run(&non_list) {
-        Err(RunError::Python(err)) => assert_eq!(err.kind, ErrorKind::TypeError),
+        Err(RunError::Python(err)) => assert_eq!(err.kind, Some(ErrorKind::TypeError)),
         other => panic!("expected TypeError for ListAppend on int, got {other:?}"),
     }
 
@@ -2347,7 +2347,7 @@ fn list_append_fast_and_fallback_paths() {
     ]);
     match engine.run(&unset_item) {
         Err(RunError::Python(err)) => {
-            assert_eq!(err.kind, ErrorKind::TypeError);
+            assert_eq!(err.kind, Some(ErrorKind::TypeError));
             assert!(err.message.contains("unset"), "{err:?}");
         }
         other => panic!("expected TypeError for ListAppend with unset item, got {other:?}"),
@@ -2524,7 +2524,7 @@ fn property_direct_frame_tracebacks_recursion_and_stop() {
     let mut engine = Engine::builder().build();
     match engine.run(&build_program(getter_err)) {
         Err(RunError::Python(err)) => {
-            assert_eq!(err.kind, ErrorKind::ZeroDivisionError);
+            assert_eq!(err.kind, Some(ErrorKind::ZeroDivisionError));
             let frames: Vec<_> = err
                 .traceback
                 .iter()
@@ -2546,7 +2546,7 @@ fn property_direct_frame_tracebacks_recursion_and_stop() {
     ]);
     match engine.run(&build_program(setter_err)) {
         Err(RunError::Python(err)) => {
-            assert_eq!(err.kind, ErrorKind::ZeroDivisionError);
+            assert_eq!(err.kind, Some(ErrorKind::ZeroDivisionError));
             let frames: Vec<_> = err
                 .traceback
                 .iter()
@@ -2567,7 +2567,7 @@ fn property_direct_frame_tracebacks_recursion_and_stop() {
         abc(Op::Return, R0, 0, 0),
     ]);
     match rec_engine.run(&build_program(rec_get)) {
-        Err(RunError::Python(err)) => assert_eq!(err.kind, ErrorKind::RecursionError),
+        Err(RunError::Python(err)) => assert_eq!(err.kind, Some(ErrorKind::RecursionError)),
         other => panic!("expected RecursionError from recursive getter, got {other:?}"),
     }
     let mut rec_set = make_class(R1, FN_CLASS_WITH_PROPERTY, R4);
@@ -2578,7 +2578,7 @@ fn property_direct_frame_tracebacks_recursion_and_stop() {
         abc(Op::Return, R2, 0, 0),
     ]);
     match rec_engine.run(&build_program(rec_set)) {
-        Err(RunError::Python(err)) => assert_eq!(err.kind, ErrorKind::RecursionError),
+        Err(RunError::Python(err)) => assert_eq!(err.kind, Some(ErrorKind::RecursionError)),
         other => panic!("expected RecursionError from recursive setter, got {other:?}"),
     }
 

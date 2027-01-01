@@ -152,9 +152,14 @@ fn show(vm: &mut Vm, result: Result<Value, Raised>) -> String {
     });
     match text {
         Ok(text) => text,
-        Err(Raised::Stopped) => "stopped".to_owned(),
-        Err(Raised::Error(error)) if error.message.is_empty() => error.kind.class_name().to_owned(),
-        Err(Raised::Error(error)) => format!("{}: {}", error.kind.class_name(), error.message),
+        // Like vm.str above, show must leave the caller's other fixtures alive.
+        Err(raised) => match vm.without_collection(|vm| vm.run_error(raised)) {
+            crate::error::RunError::Stopped => "stopped".to_owned(),
+            crate::error::RunError::Python(error) if error.message.is_empty() => error.type_name,
+            crate::error::RunError::Python(error) => {
+                format!("{}: {}", error.type_name, error.message)
+            }
+        },
     }
 }
 

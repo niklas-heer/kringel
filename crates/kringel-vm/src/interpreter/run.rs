@@ -69,7 +69,7 @@ use super::instructions::unknown_instruction;
 use super::items::check_set;
 use super::{Code, Frame, FrameKind, Site, numbers};
 use crate::builtins::BUILT_INS;
-use crate::error::{ErrorKind, Raised, RunError, TraceEntry};
+use crate::error::{ErrorKind, Raised, RunError};
 use crate::heap::{
     BoundMethod, CellObject, Dict, Function, Instance, IteratorObject, IteratorState, List,
     NativeFunction, NativeKind, Type, TypeId,
@@ -89,8 +89,9 @@ impl Vm {
             return Err(RunError::Stopped);
         }
         let result = self.start(program).and_then(|()| self.execute());
+        let result = self.finish(result);
         self.interpreter.reset();
-        self.finish(result)
+        result
     }
 
     /// Loads a program and adds a frame for its module body.
@@ -104,12 +105,12 @@ impl Vm {
 
     /// Ends a run: uses up a stop request so it cannot stop the next program. An exception
     /// wins over the request, because its details would be lost.
-    pub(super) fn finish(&self, result: Result<Value, Raised>) -> Result<(), RunError> {
+    pub(super) fn finish(&mut self, result: Result<Value, Raised>) -> Result<(), RunError> {
         let must_stop = self.take_stop_request();
         match result {
             Ok(_) if must_stop => Err(RunError::Stopped),
             Ok(_) => Ok(()),
-            Err(raised) => Err(raised.into()),
+            Err(raised) => Err(self.run_error(raised)),
         }
     }
 
@@ -1662,33 +1663,39 @@ impl Vm {
     /// `next` is the position after the instruction that failed.
     #[cold]
     #[inline(never)]
-    fn unwind(&mut self, mut raised: Raised, next: *const Instruction) -> Raised {
-        let Raised::Error(error) = &mut raised else {
+    fn unwind(&mut self, raised: Raised, next: *const Instruction) -> Raised {
+        if raised == Raised::Stopped {
             return raised;
-        };
+        }
+        // Materialize before popping a frame, while the active context is still
+        // visible. No Python code or collection runs until the value is rooted.
+        let result = self.materialize(raised);
         let mut next = Some(next);
-        let mut places = Vec::new();
         while let Some(frame) = self.interpreter.pop_frame() {
-            let code = frame.code();
-            places.push(TraceEntry {
-                file: code.file.as_ref().to_owned(),
-                // Only the innermost frame has an outdated position.
-                line: code.line_before(next.take().unwrap_or(frame.next)),
-                function: code.name.clone(),
-            });
-            // `try` (step 3) belongs here: if this frame catches the exception, keep it on
-            // `frames` instead of popping it. `fail_unwind` will need `st: &mut State` (and
-            // `State::fail` will take `&mut self`) so it can update `st.next`, `st.registers`,
-            // and `st.sites` in place from the surviving frame and resume via `st.next(vm)`
-            // instead of returning `dispatch::done_error()`. Direct native calls do not update
-            // `frame.next`, so `st.next` holds the failed instruction's position.
+            if let Ok(exc) = result {
+                let code = frame.code();
+                let instruction = code.index_before(next.take().unwrap_or(frame.next));
+                let traceback = self
+                    .heap
+                    .get::<crate::heap::ExceptionObject>(exc)
+                    .map_or(Value::NONE, |object| object.traceback);
+                let head = self.heap.alloc(crate::heap::Traceback {
+                    code: code.id,
+                    instruction,
+                    next: traceback,
+                });
+                if let Some(object) = self.heap.get_mut::<crate::heap::ExceptionObject>(exc) {
+                    object.traceback = head;
+                }
+            }
             if frame.kind == FrameKind::Entry {
                 break;
             }
         }
-        // The error may come from another main loop, which has added its own places.
-        error.traceback.splice(..0, places.into_iter().rev());
-        raised
+        match result {
+            Ok(exc) => self.raise_object(exc),
+            Err(error) => error,
+        }
     }
 
     /// Evaluates an operator with two operands that has no short way for these.
@@ -1921,10 +1928,7 @@ impl Vm {
                 format!("the built-in name '{name}' is not supported yet"),
             );
         }
-        Raised::new(
-            ErrorKind::NameError,
-            format!("name '{name}' is not defined"),
-        )
+        self.lookup_error(name, None, &format!("name '{name}' is not defined"))
     }
 
     #[cold]

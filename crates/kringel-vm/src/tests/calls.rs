@@ -451,7 +451,7 @@ fn rust_code_calls_python_functions() {
         "TypeError: f() missing 1 required positional argument: 'b'"
     );
     let result = vm.call(subtract, &[int(5), Value::NONE]);
-    let Err(Raised::Error(error)) = result else {
+    let crate::error::RunError::Python(error) = vm.run_error(result.clone().unwrap_err()) else {
         panic!("unexpected {result:?}");
     };
     assert_eq!(error.traceback.len(), 1);
@@ -473,7 +473,7 @@ fn endless_recursion_through_rust_raises_an_error_in_a_small_thread() {
         });
         vm.reset();
         let result = recurse(&mut vm);
-        assert!(result.unwrap_err().is(ErrorKind::RecursionError));
+        assert!(vm.is_error(&result.unwrap_err(), ErrorKind::RecursionError));
         assert_at_rest(&vm);
         // Everything still works afterwards.
         assert_eq!(vm.repr(int(5)).map(|_| ()), Ok(()));
@@ -507,7 +507,7 @@ fn recurse(vm: &mut Vm) -> Result<Value, Raised> {
 fn endless_recursion_through_rust_raises_an_error() {
     let (mut vm, _) = new_vm(false);
     let result = recurse(&mut vm);
-    assert!(result.unwrap_err().is(ErrorKind::RecursionError));
+    assert!(vm.is_error(&result.unwrap_err(), ErrorKind::RecursionError));
     assert_at_rest(&vm);
 }
 

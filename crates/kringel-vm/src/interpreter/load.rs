@@ -19,7 +19,7 @@ use crate::vm::Vm;
 
 /// The position of a function in the engine.
 ///
-/// Only `Op::MakeFunction` creates one, so by rule 1 the position exists.
+/// The linker assigns one to each function. Tracebacks retain it after the frame is gone.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CodeId(pub(super) u32);
 
@@ -221,6 +221,9 @@ impl Vm {
         let instructions = function.instructions.iter();
         let sites = function.sites.iter();
         Ok(Code {
+            id: CodeId(
+                u32::try_from(self.interpreter.codes.len()).map_err(|_| Raised::memory_error())?,
+            ),
             name: function.name.clone(),
             qualified_name: function.qualified_name.clone(),
             doc,

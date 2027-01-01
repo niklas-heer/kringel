@@ -567,7 +567,7 @@ pub fn join(vm: &mut Vm, args: Args) -> Result<Value, Raised> {
         return join_items(vm, args.receiver(vm), iterable);
     }
     let iterator = vm.iter(iterable).map_err(|raised| {
-        if raised.is(ErrorKind::TypeError) {
+        if vm.is_error(&raised, ErrorKind::TypeError) {
             Raised::type_error("can only join an iterable")
         } else {
             raised

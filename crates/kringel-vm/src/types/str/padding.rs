@@ -89,7 +89,7 @@ pub fn expand_tabs(vm: &mut Vm, args: Args) -> Result<Value, Raised> {
         None => 8,
         Some(size) => {
             let size = index_argument(vm, size).map_err(|raised| {
-                if raised.is(ErrorKind::OverflowError) {
+                if vm.is_error(&raised, ErrorKind::OverflowError) {
                     too_large("int")
                 } else {
                     raised

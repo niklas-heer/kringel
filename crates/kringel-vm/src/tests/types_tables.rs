@@ -136,7 +136,8 @@ fn mapping_of_a_view_is_not_supported() {
     let name = vm.intern("mapping");
     for view in ["keys", "values", "items"] {
         let view = call_method(&mut vm, table, view, &[]);
-        let Err(Raised::Error(error)) = vm.get_attr(view, name) else {
+        let raised = vm.get_attr(view, name).unwrap_err();
+        let crate::error::RunError::Python(error) = vm.run_error(raised) else {
             panic!("no error");
         };
         assert!(

@@ -295,7 +295,7 @@ fn init_property(vm: &mut Vm, args: Args) -> Result<Value, Raised> {
         let name = vm.intern("__doc__");
         match vm.set_attr(property, name, doc) {
             // With `__slots__`, there is no place for the docstring of a function.
-            Err(raised) if !has_doc && raised.is(ErrorKind::AttributeError) => {}
+            Err(raised) if !has_doc && vm.is_error(&raised, ErrorKind::AttributeError) => {}
             done => done?,
         }
     }

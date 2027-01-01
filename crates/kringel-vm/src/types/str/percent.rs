@@ -126,7 +126,7 @@ fn push_value(
         Some(PercentSize::Number(precision)) => Some(precision),
         Some(PercentSize::Argument) => {
             let precision = arguments.take_size(vm).map_err(|raised| {
-                if raised.is(ErrorKind::OverflowError) {
+                if vm.is_error(&raised, ErrorKind::OverflowError) {
                     too_large("int")
                 } else {
                     raised
@@ -236,7 +236,7 @@ fn push_character(
         return push_padded(vm, result, text.as_str(), width, left);
     }
     let number = vm.index(value).map_err(|raised| {
-        if raised.is(ErrorKind::TypeError) {
+        if vm.is_error(&raised, ErrorKind::TypeError) {
             wrong()
         } else {
             raised
@@ -270,7 +270,7 @@ fn integer(vm: &mut Vm, value: Value, kind: char) -> Result<BigInt, Raised> {
         vm.to_int(value)
     };
     let number = number.map_err(|raised| {
-        if !raised.is(ErrorKind::TypeError) {
+        if !vm.is_error(&raised, ErrorKind::TypeError) {
             return raised;
         }
         let name = vm.type_name(value);

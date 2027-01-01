@@ -216,7 +216,7 @@ fn print_writes_long_lines_in_parts() {
 fn print_reports_a_failed_write_and_a_failed_flush() {
     let mut vm = vm_with_output(Broken { can_write: false });
     let error = print(&mut vm, &[int(1)], &[]).unwrap_err();
-    assert!(error.is(ErrorKind::BrokenPipeError));
+    assert!(vm.is_error(&error, ErrorKind::BrokenPipeError));
     let mut vm = vm_with_output(Broken { can_write: true });
     print(&mut vm, &[int(1)], &[]).unwrap();
     let result = print(&mut vm, &[int(1)], &[("flush", Value::TRUE)]);

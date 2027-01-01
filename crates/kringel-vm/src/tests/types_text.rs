@@ -317,7 +317,7 @@ fn surrogates_are_not_supported() {
     let (mut vm, _) = new_vm(false);
     let format = text(&vm, "%c");
     let error = vm.binary(Operator::Mod, format, int(0xD800)).unwrap_err();
-    assert!(error.is(ErrorKind::NotImplementedError));
+    assert!(vm.is_error(&error, ErrorKind::NotImplementedError));
 }
 
 thread_local! {
