@@ -444,3 +444,19 @@ def parse(data):
 for choice in (True, False):
     g = parse({"name": "day", "items": [3, 5, 7]})
     print(next(g), g.send(choice), list(g))
+# ---
+# A throw before entry reports the first decorator line, even with multiple decorators.
+def decorate(f):
+    return f
+@decorate
+@decorate
+def gen():
+    yield 1
+@decorate
+async def job():
+    return 2
+for task in (gen(), job()):
+    try:
+        task.throw(ValueError())
+    except ValueError as error:
+        print(error.__traceback__.tb_next.tb_lineno)

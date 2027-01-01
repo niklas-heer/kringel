@@ -32,7 +32,18 @@ impl Lowering<'_> {
         let additions = self.additions(position, &function.parameters, returns)?;
 
         let scope = self.scope_of(function)?;
-        self.enter_scope(position, scope)?;
+        // An exception thrown before the first resume points to the first
+        // decorator. Errors while defining the function still point to def.
+        let info = self.module.scopes.get(scope);
+        let entry = if info.generator || info.coroutine {
+            function
+                .decorator_list
+                .first()
+                .map_or(position, Ranged::start)
+        } else {
+            position
+        };
+        self.enter_scope(entry, scope)?;
         self.body.doc = doc_string(&function.body).map(|doc| doc.value.to_str().to_owned());
         self.statements(&function.body)?;
         // Check the body first so an illegal yield from gets its syntax error.
