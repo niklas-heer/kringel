@@ -8,7 +8,7 @@ use crate::heap::{
 };
 use crate::native::{Args, NativeSpec, Parameters};
 use crate::protocol::avoid_minus_one;
-use crate::table::{Search, Table};
+use crate::table::{ProbeMatch, ProbeOutcome, Search, Table};
 use crate::types::iterators::{SIZE_CHANGED, to_u32, to_usize};
 use crate::types::str::{TextBuilder, repr_with};
 use crate::types::{
@@ -243,7 +243,11 @@ pub enum Found {
     Unknown,
 }
 
-/// Searches for an exact string or a small integer without running any Python code.
+/// Longest tuple handled by [`find_simple`]. Longer tuples go through `tuple::hash` and
+/// `vm.equal`, which check for stop requests.
+const MAX_SIMPLE_TUPLE: usize = 32;
+
+/// Searches for a small integer, exact string or simple tuple without running any Python code.
 ///
 /// The search for an integer calls no other function, which makes it faster.
 pub fn find_simple<V: Copy>(heap: &Heap, table: &Table<V>, key: Value) -> Found {
@@ -252,38 +256,146 @@ pub fn find_simple<V: Copy>(heap: &Heap, table: &Table<V>, key: Value) -> Found 
     };
     // A small integer is its own hash.
     let hash = avoid_minus_one(number);
-    let mut search = Search::new();
-    while let Some((index, candidate)) = table.candidate(hash, &mut search) {
+    match table.probe_by_hash(hash, |candidate| {
         if candidate == key {
-            return Found::Entry(index);
+            ProbeMatch::Equal
+        } else if is_simple(heap, candidate) {
+            ProbeMatch::Different
+        } else {
+            ProbeMatch::Unknown
         }
-        if !is_simple(heap, candidate) {
-            return Found::Unknown;
-        }
+    }) {
+        ProbeOutcome::Entry(index) => Found::Entry(index),
+        ProbeOutcome::Missing => Found::Missing(hash),
+        ProbeOutcome::Unknown => Found::Unknown,
     }
-    Found::Missing(hash)
 }
 
 #[inline(never)]
 fn find_text<V: Copy>(heap: &Heap, table: &Table<V>, key: Value) -> Found {
     let Some(text) = heap.str_exact(key) else {
-        return Found::Unknown;
+        return find_tuple(heap, table, key);
     };
     let hash = text.hash();
-    let mut search = Search::new();
-    while let Some((index, candidate)) = table.candidate(hash, &mut search) {
+    match table.probe_by_hash(hash, |candidate| {
         if candidate == key {
-            return Found::Entry(index);
-        }
-        if let Some(other) = heap.str_exact(candidate) {
+            ProbeMatch::Equal
+        } else if let Some(other) = heap.str_exact(candidate) {
             if text.as_str() == other.as_str() {
-                return Found::Entry(index);
+                ProbeMatch::Equal
+            } else {
+                ProbeMatch::Different
             }
-        } else if !is_simple(heap, candidate) {
-            return Found::Unknown;
+        } else if candidate.as_small_int().is_some() {
+            ProbeMatch::Different
+        } else {
+            ProbeMatch::Unknown
+        }
+    }) {
+        ProbeOutcome::Entry(index) => Found::Entry(index),
+        ProbeOutcome::Missing => Found::Missing(hash),
+        ProbeOutcome::Unknown => Found::Unknown,
+    }
+}
+
+/// Computes the hash of a tuple whose elements are all small integers or exact strings,
+/// matching `tuple::hash`.
+#[inline(never)]
+fn simple_tuple_hash(heap: &Heap, items: &[Value]) -> Option<i64> {
+    const PRIME_1: u64 = 0x9E37_79B1_85EB_CA87;
+    const PRIME_2: u64 = 0xC2B2_AE3D_27D4_EB4F;
+    const PRIME_5: u64 = 0x27D4_EB2F_1656_67C5;
+    const LENGTH_TAG: u64 = 0x0035_D373;
+
+    if items.len() > MAX_SIMPLE_TUPLE {
+        return None;
+    }
+    let mut acc = PRIME_5;
+    for &item in items {
+        let hash = if let Some(number) = item.as_small_int() {
+            avoid_minus_one(number)
+        } else {
+            heap.str_exact(item)?.hash()
+        };
+        acc = acc
+            .wrapping_add(hash.cast_unsigned().wrapping_mul(PRIME_2))
+            .rotate_left(31)
+            .wrapping_mul(PRIME_1);
+    }
+    let length = u64::try_from(items.len()).ok()?;
+    acc = acc.wrapping_add(length ^ PRIME_5 ^ LENGTH_TAG);
+    Some(if acc == u64::MAX {
+        1_546_275_796
+    } else {
+        acc.cast_signed()
+    })
+}
+
+/// Compares two exact tuples without running Python code when every differing pair consists
+/// of small integers or exact strings.
+///
+/// Elements are compared in index order before lengths so side effects on non-simple elements
+/// before a length mismatch still fall back to full equality, matching `CPython`.
+#[inline(never)]
+fn tuples_equal_simple(heap: &Heap, left: &[Value], right: &[Value]) -> Option<bool> {
+    if left.len().min(right.len()) > MAX_SIMPLE_TUPLE {
+        return None;
+    }
+    for (&a, &b) in left.iter().zip(right.iter()) {
+        if a == b {
+            continue;
+        }
+        if a.as_small_int().is_some() {
+            if b.as_small_int().is_some() || heap.str_exact(b).is_some() {
+                return Some(false);
+            }
+            return None;
+        }
+        let a = heap.str_exact(a)?;
+        if let Some(b) = heap.str_exact(b) {
+            if a.as_str() != b.as_str() {
+                return Some(false);
+            }
+        } else if b.as_small_int().is_some() {
+            return Some(false);
+        } else {
+            return None;
         }
     }
-    Found::Missing(hash)
+    Some(left.len() == right.len())
+}
+
+#[inline(never)]
+fn find_tuple<V: Copy>(heap: &Heap, table: &Table<V>, key: Value) -> Found {
+    let Some(items) = heap.tuple_exact(key) else {
+        return Found::Unknown;
+    };
+    let Some(hash) = simple_tuple_hash(heap, items) else {
+        return Found::Unknown;
+    };
+    match table.probe_by_hash(hash, |candidate| {
+        if candidate == key {
+            ProbeMatch::Equal
+        } else if let Some(other) = heap.tuple_exact(candidate) {
+            if items == other {
+                ProbeMatch::Equal
+            } else {
+                match tuples_equal_simple(heap, items, other) {
+                    Some(true) => ProbeMatch::Equal,
+                    Some(false) => ProbeMatch::Different,
+                    None => ProbeMatch::Unknown,
+                }
+            }
+        } else if is_simple(heap, candidate) {
+            ProbeMatch::Different
+        } else {
+            ProbeMatch::Unknown
+        }
+    }) {
+        ProbeOutcome::Entry(index) => Found::Entry(index),
+        ProbeOutcome::Missing => Found::Missing(hash),
+        ProbeOutcome::Unknown => Found::Unknown,
+    }
 }
 
 /// Whether this is an exact string or a small integer. Others can equal one of these, such as
@@ -345,6 +457,15 @@ fn search<T: Hashed>(
         }
         if candidate.as_small_int().is_some() && key.as_small_int().is_some() {
             // -1 and -2 have the same hash.
+            continue;
+        }
+        if let (Some(candidate), Some(key)) =
+            (vm.heap.tuple_exact(candidate), vm.heap.tuple_exact(key))
+            && let Some(is_equal) = tuples_equal_simple(&vm.heap, candidate, key)
+        {
+            if is_equal {
+                return Ok(Some(index));
+            }
             continue;
         }
         let version = table.version();
@@ -1215,6 +1336,19 @@ pub fn contains(vm: &mut Vm, dict: Value, key: Value) -> Result<bool, Raised> {
     Ok(find_key(vm, dict, key)?.is_some())
 }
 
+/// Slow path of `dict[key]` for an exact `dict` when [`find_simple`] returned [`Found::Unknown`].
+#[cold]
+#[inline(never)]
+pub fn get_item_slow(vm: &mut Vm, dict: Value, key: Value) -> Result<Value, Raised> {
+    let hash = vm.hash(key)?;
+    let index = find::<Dict>(vm, dict, hash, key)?;
+    let table = &vm.object::<Dict>(dict)?.table;
+    if let Some((_, _, value)) = index.and_then(|index| table.entry(index)) {
+        return Ok(value);
+    }
+    Err(Raised::key_error(vm, key))
+}
+
 /// **A collection can happen inside**, in `__missing__`. This function keeps both values
 /// alive as long as it needs them.
 pub fn get_item(vm: &mut Vm, dict: Value, key: Value) -> Result<Value, Raised> {
@@ -1422,4 +1556,125 @@ fn part_of(vm: &Vm, part: DictPart, key: Value, value: Value) -> Result<Value, R
 #[cold]
 fn changed(message: &str) -> Raised {
     Raised::new(ErrorKind::RuntimeError, message)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io;
+
+    use super::*;
+    use crate::vm::Options;
+
+    fn test_vm() -> Vm {
+        Vm::new(Options {
+            output: Box::new(io::sink()),
+            recursion_limit: 100,
+            collect_always: false,
+        })
+    }
+
+    #[test]
+    fn simple_tuple_hash_matches_tuple_hash() {
+        let mut vm = test_vm();
+        let a = vm.heap.alloc_str("alpha").unwrap();
+        let b = vm.heap.alloc_str("").unwrap();
+        let c = vm.heap.alloc_str("héllo").unwrap();
+        let min_small = Value::small_int(-(1_i64 << 47)).unwrap();
+        let max_small = Value::small_int((1_i64 << 47) - 1).unwrap();
+        let long_ok: Vec<Value> = (0..32_i32).map(Value::from_i32).collect();
+        let samples: Vec<Vec<Value>> = vec![
+            vec![],
+            vec![Value::from_i32(0)],
+            vec![Value::from_i32(-1)],
+            vec![Value::from_i32(-2)],
+            vec![Value::from_i32(1), Value::from_i32(2)],
+            vec![Value::from_i32(-1), a, Value::from_i32(2), b, c],
+            vec![min_small, max_small],
+            long_ok,
+        ];
+        let table = Table::<Value>::new();
+        for items in samples {
+            let key = vm.heap.alloc_tuple(&items).unwrap();
+            let expected = vm.hash(key).unwrap();
+            assert_eq!(find_simple(&vm.heap, &table, key), Found::Missing(expected));
+        }
+    }
+
+    #[test]
+    fn find_simple_handles_simple_tuples_and_bails_out_on_non_simple() {
+        let mut vm = test_vm();
+        let s1 = vm.heap.alloc_str("same").unwrap();
+        let s2 = vm.heap.alloc_str("same").unwrap();
+        let other_s = vm.heap.alloc_str("diff").unwrap();
+        let t_stored = vm.heap.alloc_tuple(&[Value::from_i32(1), s1]).unwrap();
+        let t_equal = vm.heap.alloc_tuple(&[Value::from_i32(1), s2]).unwrap();
+        let t_diff = vm.heap.alloc_tuple(&[Value::from_i32(1), other_s]).unwrap();
+        let t_hash = vm.hash(t_stored).unwrap();
+
+        for extra in [0_i32, 20_i32] {
+            let dict = new(&vm);
+            for i in 0..extra {
+                set_item(&mut vm, dict, Value::from_i32(i), Value::from_i32(i)).unwrap();
+            }
+            set_item(&mut vm, dict, t_stored, Value::from_i32(99)).unwrap();
+            let index = usize::try_from(extra).unwrap();
+            let table = &vm.object::<Dict>(dict).unwrap().table;
+            assert_eq!(find_simple(&vm.heap, table, t_stored), Found::Entry(index));
+            assert_eq!(find_simple(&vm.heap, table, t_equal), Found::Entry(index));
+            assert_eq!(
+                find_simple(&vm.heap, table, t_diff),
+                Found::Missing(vm.hash(t_diff).unwrap())
+            );
+        }
+
+        // Non-simple keys must leave the fast path.
+        let table = Table::<Value>::new();
+        let too_long: Vec<Value> = (0..33_i32).map(Value::from_i32).collect();
+        let nested = vm.heap.alloc_tuple(&[t_stored]).unwrap();
+        for key in [
+            vm.heap.alloc_tuple(&[Value::TRUE, s1]).unwrap(),
+            vm.heap.alloc_tuple(&[Value::float(1.0), s1]).unwrap(),
+            vm.heap.alloc_tuple(&[Value::NONE]).unwrap(),
+            vm.heap.alloc_tuple(&too_long).unwrap(),
+            nested,
+        ] {
+            assert_eq!(find_simple(&vm.heap, &table, key), Found::Unknown);
+        }
+
+        // Present non-simple tuple colliding on hash must bail out, including before a length
+        // mismatch (CPython compares elements before checking tuple lengths).
+        for present in [
+            vm.heap.alloc_tuple(&[Value::TRUE, s1]).unwrap(),
+            vm.heap.alloc_tuple(&[Value::float(1.0), s1]).unwrap(),
+            vm.heap.alloc_tuple(&[Value::TRUE]).unwrap(),
+        ] {
+            let mut table = Table::<Value>::new();
+            table
+                .insert_new(t_hash, present, Value::from_i32(7))
+                .unwrap();
+            assert_eq!(find_simple(&vm.heap, &table, t_stored), Found::Unknown);
+        }
+
+        // Present simple candidate with the same hash (int, str, or shorter simple tuple) is
+        // skipped without bailing out.
+        let mut table = Table::<Value>::new();
+        let shorter = vm.heap.alloc_tuple(&[Value::from_i32(1)]).unwrap();
+        table
+            .insert_new(t_hash, Value::from_i32(42), Value::from_i32(1))
+            .unwrap();
+        table
+            .insert_new(t_hash, other_s, Value::from_i32(2))
+            .unwrap();
+        table
+            .insert_new(t_hash, shorter, Value::from_i32(3))
+            .unwrap();
+        assert_eq!(
+            find_simple(&vm.heap, &table, t_stored),
+            Found::Missing(t_hash)
+        );
+        table
+            .insert_new(t_hash, t_stored, Value::from_i32(4))
+            .unwrap();
+        assert_eq!(find_simple(&vm.heap, &table, t_equal), Found::Entry(3));
+    }
 }

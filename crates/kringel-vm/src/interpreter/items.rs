@@ -10,7 +10,7 @@
 
 use crate::error::Raised;
 use crate::heap::{Dict, IteratorObject, IteratorState, List};
-use crate::types::dict::{Found, find_simple};
+use crate::types::dict::{self, Found, find_simple};
 use crate::value::Value;
 use crate::vm::Vm;
 
@@ -85,11 +85,19 @@ impl Vm {
         {
             return Ok(item);
         }
-        if let Some(dict) = self.heap.get_exact::<Dict>(object)
-            && let Found::Entry(index) = find_simple(&self.heap, &dict.table, key)
-            && let Some((_, _, value)) = dict.table.entry(index)
-        {
-            return Ok(value);
+        if let Some(dict) = self.heap.get_exact::<Dict>(object) {
+            match find_simple(&self.heap, &dict.table, key) {
+                Found::Entry(index) => {
+                    if let Some((_, _, value)) = dict.table.entry(index) {
+                        return Ok(value);
+                    }
+                }
+                Found::Missing(_) => return Err(Raised::key_error(self, key)),
+                Found::Unknown => {
+                    check_set(key)?;
+                    return dict::get_item_slow(self, object, key);
+                }
+            }
         }
         check_set(object)?;
         check_set(key)?;

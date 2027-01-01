@@ -112,6 +112,28 @@ impl History {
     }
 }
 
+/// Result of comparing one candidate key during [`Table::probe_by_hash`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProbeMatch {
+    /// The candidate equals the key being searched.
+    Equal,
+    /// The candidate is known to differ from the key; keep probing.
+    Different,
+    /// Only full Python equality can decide; stop probing.
+    Unknown,
+}
+
+/// Outcome of [`Table::probe_by_hash`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProbeOutcome {
+    /// Found an equal key at this entry index.
+    Entry(usize),
+    /// No entry matches the key.
+    Missing,
+    /// Probing stopped because a candidate needed full Python equality.
+    Unknown,
+}
+
 /// Remembers how far a search for one hash has come.
 ///
 /// It is only valid while [`Table::version`] stays the same.
@@ -245,33 +267,62 @@ impl<V: Copy> Table<V> {
         }
     }
 
-    /// Probes the table directly for an entry with `hash` matching `matches`.
-    /// Avoids `Search` state when the caller does not mutate the table during comparison.
+    /// Probes the table directly for an entry with `hash` without `Search` state.
+    /// The caller must not mutate the table inside `compare`.
     #[inline]
-    pub fn find_by_hash(&self, hash: i64, mut matches: impl FnMut(Value) -> bool) -> Option<usize> {
+    pub fn probe_by_hash(
+        &self,
+        hash: i64,
+        mut compare: impl FnMut(Value) -> ProbeMatch,
+    ) -> ProbeOutcome {
         let Some(positions) = &self.positions else {
             for (index, entry) in self.entries.iter().enumerate() {
-                if entry.hash == hash && entry.is_live() && matches(entry.key) {
-                    return Some(index);
+                if entry.hash == hash && entry.is_live() {
+                    match compare(entry.key) {
+                        ProbeMatch::Equal => return ProbeOutcome::Entry(index),
+                        ProbeMatch::Different => {}
+                        ProbeMatch::Unknown => return ProbeOutcome::Unknown,
+                    }
                 }
             }
-            return None;
+            return ProbeOutcome::Missing;
         };
         let mask = positions.len() - 1;
         let mut probe = Probe::new(hash, mask);
         loop {
-            let position = *positions.get(probe.slot)?;
+            let Some(&position) = positions.get(probe.slot) else {
+                return ProbeOutcome::Missing;
+            };
             if position == EMPTY {
-                return None;
+                return ProbeOutcome::Missing;
             }
             let index = position as usize;
             if let Some(entry) = self.entries.get(index)
                 && entry.hash == hash
-                && matches(entry.key)
             {
-                return Some(index);
+                match compare(entry.key) {
+                    ProbeMatch::Equal => return ProbeOutcome::Entry(index),
+                    ProbeMatch::Different => {}
+                    ProbeMatch::Unknown => return ProbeOutcome::Unknown,
+                }
             }
             probe.advance(mask);
+        }
+    }
+
+    /// Probes the table directly for an entry with `hash` matching `matches`.
+    /// Avoids `Search` state when the caller does not mutate the table during comparison.
+    #[inline]
+    pub fn find_by_hash(&self, hash: i64, mut matches: impl FnMut(Value) -> bool) -> Option<usize> {
+        match self.probe_by_hash(hash, |key| {
+            if matches(key) {
+                ProbeMatch::Equal
+            } else {
+                ProbeMatch::Different
+            }
+        }) {
+            ProbeOutcome::Entry(index) => Some(index),
+            ProbeOutcome::Missing | ProbeOutcome::Unknown => None,
         }
     }
 
@@ -1558,6 +1609,48 @@ mod tests {
             .map(|i| (i, i * 10))
             .collect();
         assert_eq!(pairs, expected);
+    }
+
+    #[test]
+    fn probe_by_hash_reports_entry_missing_and_unknown() {
+        for count in [4_i64, 20_i64] {
+            let mut table = Table::new();
+            for key in 0..count {
+                // Force several keys onto hash 7 to test probe chains and stops.
+                let hash = if key < 3 { 7 } else { key + 100 };
+                table.insert_new(hash, int(key), key).unwrap();
+            }
+            if count > 8 {
+                table.remove(0);
+            }
+            assert_eq!(
+                table.probe_by_hash(7, |k| {
+                    if k == int(2) {
+                        ProbeMatch::Equal
+                    } else {
+                        ProbeMatch::Different
+                    }
+                }),
+                ProbeOutcome::Entry(2)
+            );
+            assert_eq!(
+                table.probe_by_hash(7, |_| ProbeMatch::Different),
+                ProbeOutcome::Missing
+            );
+            let mut seen = Vec::new();
+            assert_eq!(
+                table.probe_by_hash(7, |k| {
+                    seen.push(k);
+                    if k == int(1) {
+                        ProbeMatch::Unknown
+                    } else {
+                        ProbeMatch::Different
+                    }
+                }),
+                ProbeOutcome::Unknown
+            );
+            assert_eq!(seen.last(), Some(&int(1)));
+        }
     }
 
     #[test]
