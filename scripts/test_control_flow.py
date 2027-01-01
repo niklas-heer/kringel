@@ -1,6 +1,9 @@
 """Checks of the control flow comparison that do not need a Kringel build."""
+import json
+import os
 import subprocess
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -104,3 +107,55 @@ print(next(pending))
         python = Comparison(SimpleNamespace(runner="unused"), 2).isolated
         self.assertEqual(python.run([source, "print('next program')"]),
                          [Result("ready\n", ""), Result("next program\n", "")])
+
+    def test_keep_each_failure_even_if_the_group_is_the_same(self):
+        with tempfile.TemporaryDirectory() as folder:
+            runner = Path(folder, "runner")
+            # Speak the same protocol as run_many, but change one middle event.
+            runner.write_text(f"""#!{sys.executable} -I
+import sys
+sys.path.insert(0, {str(SCRIPT.parent)!r})
+from random_programs import cpython
+assert sys.argv.pop(1) == '--always'
+run = cpython.run
+def changed(source, seconds):
+    output, error = run(source, seconds)
+    return output.replace('call start ', 'call wrong '), error
+cpython.run = changed
+cpython.main()
+""")
+            runner.chmod(0o755)
+            completed = subprocess.run([
+                sys.executable, SCRIPT, "--kinds", "control_flow", "--seed", "3", "--programs", "2",
+                "--runner", runner, "--always", "--shrink-seconds", "1", "--jobs", "2",
+            ], cwd=folder, env={**os.environ, "CARGO_TARGET_DIR": folder},
+                capture_output=True, text=True, timeout=20)
+            self.assertEqual(completed.returncode, 1, completed.stderr)
+            self.assertIn("2 wrong in 1 groups", completed.stdout, completed.stderr)
+            files = list(Path(folder).glob("*.jsonl"))
+            self.assertEqual(len(files), 1)
+            records = [json.loads(line) for line in files[0].read_text().splitlines()]
+            self.assertEqual(sorted(case["program"] for case in records), [0, 1])
+            for case in records:
+                self.assertEqual(case["seed"], 3)
+                self.assertEqual(case["kinds"], ["control_flow"])
+                self.assertTrue(case["always"])
+                self.assertTrue(case["reproduced"])
+                self.assertIn("call start ", case["expected"]["output"])
+                self.assertIn("call wrong ", case["actual"]["output"])
+                original = control_programs(case["program"])[0].source
+                self.assertLess(len(case["source"]), len(original))
+                replay = compare_random.Engine(runner, "--always", 2).run([case["source"]])[0]
+                self.assertEqual(replay, Result(**case["actual"]))
+
+    def test_reduce_cleanup_without_losing_the_divergent_event(self):
+        from random_programs.shrink import shrink
+
+        source = """try:
+    pass
+finally:
+    print('unrelated')
+    print('cleanup')
+"""
+        reduced = shrink(source, lambda candidates: ["print('cleanup')" in text for text in candidates], 1)
+        self.assertEqual(reduced, "try:\n    pass\nfinally:\n    print('cleanup')\n")

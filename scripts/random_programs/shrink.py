@@ -40,9 +40,10 @@ def text_of(tree):
 def bodies(tree):
     """All lists of statements, the outer ones first."""
     for node in ast.walk(tree):
-        for name in ["body", "orelse"]:
-            if isinstance(getattr(node, name, None), list):
-                yield getattr(node, name), name == "orelse"
+        for name in ["body", "orelse", "finalbody"]:
+            body = getattr(node, name, None)
+            if isinstance(body, list) and body:
+                yield body, name == "orelse"
 
 
 def pieces(tree):

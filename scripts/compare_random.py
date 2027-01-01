@@ -29,20 +29,24 @@ In the default mix these programs do not count as different:
 Nothing compares these: source lines and `^^^^` marks in tracebacks, suggestions, the text of
 a SyntaxError, warnings, and what random_programs/errors.py leaves out on purpose.
 
-For each group of similar differences, the script prints the shortest program that it can
-make. The exit status is 1 if a program differs, or if fewer than 80% of all programs give a
-result that says something.
+Each mismatch gets a line of JSON in a new file under the Cargo target directory.
+It includes the seed, program number, kinds, collection mode and the shortest source
+that still reproduced the difference within the time budget. The script prints one
+example from each of the largest groups. It exits with status 1 if a program differs,
+or if fewer than 80% of all programs give a result that says something.
 """
 import argparse
 import collections
 import concurrent.futures
 import dataclasses
 import itertools
+import json
 import os
 import random
 import re
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import warnings
@@ -54,7 +58,8 @@ from random_programs import (
 )
 from random_programs.shrink import shrink
 
-RUNNER = Path(os.environ.get("CARGO_TARGET_DIR", "target"), "release/examples/run_many")
+TARGET = Path(os.environ.get("CARGO_TARGET_DIR", "target"))
+RUNNER = TARGET / "release/examples/run_many"
 CPYTHON = Path(__file__).parent / "random_programs/cpython.py"
 PYTHON = [sys.executable, "-P", "-s", "-S", "-W", "ignore", CPYTHON]
 DEFAULT_KINDS = {
@@ -242,7 +247,7 @@ class Comparison:
         def is_still_wrong(sources):
             candidates = [dataclasses.replace(program, source=source) for source in sources]
             answers = self.answers(candidates, program.always)
-            return [group_of(*answer) == group for answer in answers]
+            return [group_of(*answer, program.kind) == group for answer in answers]
 
         try:
             return shrink(program.source, is_still_wrong, seconds)
@@ -250,17 +255,71 @@ class Comparison:
             return program.source
 
 
-def group_of(expected, actual, kind):
+def group_of(expected, actual, kind, program_kind):
     """Differences with the same text probably have the same reason."""
     if kind == "crash":
         lines = actual.error.splitlines()
         return kind, re.sub(r"\d+|<.*?>", "", " ".join(lines[:4]))[:200]
     if kind not in WRONG:
         return (kind,)
+    if program_kind == "control_flow":
+        if actual.error.endswith(" is not supported yet"):
+            return kind, actual.last_line
+        # Keep the first divergent event when reducing. Removing statements
+        # can move a traceback to different lines.
+        events = itertools.zip_longest(expected.output.splitlines(), actual.output.splitlines(), fillvalue="")
+        for left, right in events:
+            if left != right:
+                return kind, "event", *(re.sub(r"\[\d+(?:, \d+)*\]", "[]", line) for line in (left, right))
     if expected.last_line == actual.last_line:
         is_same = expected.output == actual.output
         return kind, "traceback" if is_same else "output", expected.last_line.split(":")[0]
     return kind, *(re.sub(r"\d+|'.*?'", "_", result.last_line)[:80] for result in (expected, actual))
+
+
+def report(groups, options, pool, comparison, quick):
+    """Reduce and replay every failure, including those omitted from the console."""
+    failures = [(group, *item) for group, found in groups.items() for item in found]
+    if not failures:
+        return
+    seconds = options.shrink_seconds * min(options.jobs, len(failures)) / len(failures)
+
+    def reduce_failure(failure):
+        group, number, program, original = failure
+        source = quick.shorten(program, group, seconds) if seconds > 0 else program.source
+        if len(source) >= len(program.source):
+            source = program.source
+        # Check the result on its own with the original time limit. A quick
+        # run can time out or depend on an earlier shrink candidate.
+        replay = comparison.answers([dataclasses.replace(program, source=source)], program.always)[0]
+        reproduced = group_of(*replay, program.kind) == group
+        if not reproduced and source != program.source:
+            source = program.source
+            replay = comparison.answers([program], program.always)[0]
+            reproduced = group_of(*replay, program.kind) == group
+        expected, actual, outcome = replay if reproduced else original
+        return dict(seed=options.seed, program=number, kinds=options.kinds, kind=program.kind,
+                    always=program.always, source=source, reproduced=reproduced, outcome=outcome,
+                    expected=dataclasses.asdict(expected), actual=dataclasses.asdict(actual))
+
+    TARGET.mkdir(parents=True, exist_ok=True)
+    examples = {}
+    with tempfile.NamedTemporaryFile("w", dir=TARGET, prefix="differences-", suffix=".jsonl", delete=False) as file:
+        print(f"Saving differences to {file.name}", flush=True)
+        for (group, *_), case in zip(failures, pool.map(reduce_failure, failures), strict=True):
+            print(json.dumps(case), file=file, flush=True)
+            if group not in examples or len(case["source"]) < len(examples[group]["source"]):
+                examples[group] = case
+            if not case["reproduced"]:
+                print(f"program {case['program']} did not reproduce, saved the original run")
+
+    order = sorted(groups, key=lambda group: (group[0] != "crash", -len(groups[group])))
+    for group in order[:MAX_GROUPS]:
+        case = examples[group]
+        expected, actual = Result(**case["expected"]), Result(**case["actual"])
+        print(f"{'=' * 20} {len(groups[group])} times {group[0]}, seed {options.seed}, "
+              f"program {case['program']} ({case['kind']})")
+        print(f"{case['source']}--- CPython:\n{str(expected)[-1500:]}\n--- Kringel:\n{str(actual)[-1500:]}", flush=True)
 
 
 def in_turns(kinds):
@@ -361,19 +420,10 @@ def main():
             if kind == "unsupported":
                 missing[actual.last_line.removeprefix("NotImplementedError: ")] += 1
             if kind in WRONG:
-                groups.setdefault(group_of(*answer), []).append((number, program))
+                groups.setdefault(group_of(*answer, program.kind), []).append((number, program, answer))
         options.programs = len(results)
         print(f"{time.monotonic() - start:.0f} seconds for {len(results)} programs", flush=True)
-        order = sorted(groups.items(), key=lambda item: (item[0][0] != "crash", -len(item[1])))[:MAX_GROUPS]
-        smallest = [min(found, key=lambda item: len(item[1].source)) for _, found in order]
-        shortened = pool.map(
-            quick.shorten, [program for _, program in smallest], [group for group, _ in order],
-            [options.shrink_seconds * options.jobs / max(len(order), 1)] * len(order),
-        )
-        for (group, found), (number, program), source in zip(order, smallest, shortened):
-            expected, actual, _ = comparison.answers([dataclasses.replace(program, source=source)], program.always)[0]
-            print(f"{'=' * 20} {len(found)} times {group[0]}, seed {options.seed}, program {number} ({program.kind})")
-            print(f"{source}--- CPython:\n{str(expected)[-1500:]}\n--- Kringel:\n{str(actual)[-1500:]}", flush=True)
+        report(groups, options, pool, comparison, quick)
 
     total = collections.Counter()
     for kind, count in counts.items():
