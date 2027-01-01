@@ -53,9 +53,9 @@ impl Reason {
 }
 
 pub(super) struct Cleanup {
-    entry: Label,
+    pub(super) entry: Label,
     reason: u16,
-    result: u16,
+    pub(super) result: u16,
     paths: Vec<Reason>,
 }
 
@@ -150,10 +150,35 @@ impl Lowering<'_> {
             .ok_or_else(|| self.module.source.syntax(pos, "missing cleanup block"))
     }
 
-    fn reraise(&mut self, pos: TextSize) -> Lowered {
+    pub(super) fn reraise(&mut self, pos: TextSize) -> Lowered {
         self.emit(pos, Instruction::abc(Op::Reraise, 0, 0, 0))?;
         self.body.state = None;
         Ok(())
+    }
+
+    pub(super) fn begin_cleanup(&mut self, pos: TextSize) -> Lowered {
+        let reason = self.push_register(pos)?;
+        let result = self.push_register(pos)?;
+        let region = self.body.region(result);
+        let cleanup = Cleanup {
+            entry: Label::default(),
+            reason,
+            result,
+            paths: Vec::new(),
+        };
+        self.body.actions.push(Action::Finally(region, cleanup));
+        Ok(())
+    }
+
+    /// Stop protecting the body before emitting any cleanup code. Normal
+    /// exits jump to the shared entry. The exception handler starts here.
+    pub(super) fn take_cleanup(&mut self, pos: TextSize) -> Result<Cleanup, CompileError> {
+        let Action::Finally(region, mut cleanup) = self.pop_action(pos)? else {
+            return Err(self.module.source.syntax(pos, "missing cleanup block"));
+        };
+        self.enter_cleanup(pos, &mut cleanup, Reason::Normal)?;
+        self.handler(pos, region)?;
+        Ok(cleanup)
     }
 
     pub(super) fn try_statement(&mut self, node: &StmtTry) -> Lowered {
@@ -161,16 +186,7 @@ impl Lowering<'_> {
         let mark = self.body.next_register;
         self.check_block_depth(node)?;
         if !node.finalbody.is_empty() {
-            let reason = self.push_register(pos)?;
-            let result = self.push_register(pos)?;
-            let region = self.body.region(result);
-            let cleanup = Cleanup {
-                entry: Label::default(),
-                reason,
-                result,
-                paths: Vec::new(),
-            };
-            self.body.actions.push(Action::Finally(region, cleanup));
+            self.begin_cleanup(pos)?;
         }
         if node.handlers.is_empty() {
             self.statements(&node.body)?;
@@ -178,11 +194,7 @@ impl Lowering<'_> {
             self.try_except(node)?;
         }
         if !node.finalbody.is_empty() {
-            let Action::Finally(region, mut cleanup) = self.pop_action(pos)? else {
-                return Err(self.syntax(node, "missing finally block"));
-            };
-            self.enter_cleanup(pos, &mut cleanup, Reason::Normal)?;
-            self.handler(pos, region)?;
+            let mut cleanup = self.take_cleanup(pos)?;
             self.enter_cleanup(pos, &mut cleanup, Reason::Exception)?;
             self.bind(pos, &mut cleanup.entry)?;
             self.body.actions.push(Action::Slot(None));
@@ -277,7 +289,7 @@ impl Lowering<'_> {
         Ok(())
     }
 
-    fn pop_slot(&mut self, pos: TextSize) -> Lowered {
+    pub(super) fn pop_slot(&mut self, pos: TextSize) -> Lowered {
         self.emit(pos, Instruction::abc(Op::PopExc, 0, 0, 0))
     }
 
@@ -355,7 +367,7 @@ impl Lowering<'_> {
         Ok(())
     }
 
-    fn finish_cleanup(&mut self, pos: TextSize, cleanup: &Cleanup) -> Lowered {
+    pub(super) fn finish_cleanup(&mut self, pos: TextSize, cleanup: &Cleanup) -> Lowered {
         let mut end = Label::default();
         let mut paths = cleanup.paths.iter().peekable();
         while let Some(&path) = paths.next() {

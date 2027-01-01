@@ -13,6 +13,7 @@ mod generators;
 mod statements;
 #[cfg(test)]
 mod tests;
+mod with;
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};

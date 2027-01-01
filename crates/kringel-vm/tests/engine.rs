@@ -404,6 +404,16 @@ fn unset_registers_raise_errors() {
         (body(Op::Raise, 0, 1, 0), unset),
         (body(Op::Raise, 0, 2, 0), unset),
         (body(Op::CheckExc, 0, 0, 1), unset),
+        (body(Op::BindSpecial, 0, 0, 0), unset),
+        (body(Op::ExcInfo, 0, 2, 0), unset),
+        (
+            vec![
+                wide(Op::LoadInt, 1, 0),
+                abc(Op::ExcInfo, 0, 1, 0),
+                abc(Op::Return, 0, 0, 0),
+            ],
+            "expected an exception",
+        ),
         (body(Op::Not, 0, 1, 0), unset),
         (
             vec![wide(Op::JumpIfTrue, 0, 0), abc(Op::Return, 0, 0, 0)],
@@ -465,7 +475,7 @@ fn unset_registers_raise_errors() {
     }
     for (instructions, message) in cases {
         let name = format!("{instructions:?}");
-        let functions = vec![module(2, instructions), take_one()];
+        let functions = vec![module(3, instructions), take_one()];
         let error = python_error(run(&program(&["print", "x"], vec![], functions)).0);
         assert_eq!(error.kind, Some(ErrorKind::TypeError), "{name}");
         assert_eq!(error.message, message, "{name}");

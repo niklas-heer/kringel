@@ -887,3 +887,20 @@ fn shared_cleanup_grows_linearly_and_limits_nesting() {
     let actual = cases.map(|source| describe(&error(source)));
     assert_eq!(actual.as_slice(), python(common::ERRORS, &cases));
 }
+
+#[test]
+fn each_context_manager_counts_as_one_block() {
+    let source = |count| format!("with {}: pass", vec!["m"; count].join(", "));
+    let compiled = program(&source(21));
+    let bindings = compiled.functions[0]
+        .instructions
+        .iter()
+        .filter(|ins| ins.op == Op::BindSpecial)
+        .count();
+    assert_eq!(bindings, 42);
+    let too_deep = source(22);
+    assert_eq!(
+        [describe(&error(&too_deep))].as_slice(),
+        python(common::ERRORS, &[&too_deep])
+    );
+}

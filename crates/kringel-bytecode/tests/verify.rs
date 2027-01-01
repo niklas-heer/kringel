@@ -193,6 +193,9 @@ fn object_instructions() -> Vec<Instruction> {
         Instruction::abc(Op::CallSpread, 8, 8, 1),
         Instruction::abc(Op::SetClosure, 8, 7, 1),
         Instruction::abc(Op::MakeClass, 8, 8, 1),
+        Instruction::abc(Op::BindSpecial, 8, 8, 0),
+        Instruction::abc(Op::BindSpecial, 8, 8, 1),
+        Instruction::abc(Op::ExcInfo, 9, 11, 0),
         Instruction::abc(Op::PushNoExc, 0, 0, 0),
         Instruction::abc(Op::PopExc, 0, 0, 0),
         Instruction::abc(Op::RaiseAssertion, 8, 1, 0),
@@ -388,9 +391,7 @@ fn valid_program_uses_every_supported_instruction() {
     for op in Op::ALL {
         let pending = matches!(
             op,
-            Op::BindSpecial
-                | Op::ExcInfo
-                | Op::Delegate
+            Op::Delegate
                 | Op::Send
                 | Op::GetLen
                 | Op::MatchSequence

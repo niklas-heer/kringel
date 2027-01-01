@@ -71,7 +71,7 @@ impl Lowering<'_> {
             Stmt::TypeAlias(_) => "a type alias",
             Stmt::For(_) => "async for",
             Stmt::With(node) if node.is_async => "async with",
-            Stmt::With(_) => "with",
+            Stmt::With(node) => return self.with_statement(node),
             Stmt::Match(_) => "match",
             Stmt::Raise(node) => return self.raise_statement(node),
             Stmt::Try(node) if node.is_star => "except*",

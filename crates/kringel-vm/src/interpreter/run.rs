@@ -1649,6 +1649,14 @@ outlined_handlers! {
                 check!(vm.interpreter.push_exception(Value::NONE));
                 return st.step_next(vm);
             }
+            Op::BindSpecial => vm.bind_context_method(st.get(ins.b), ins.c),
+            Op::ExcInfo => {
+                let info = check!(vm.exception_info(st.get(ins.b)));
+                for (offset, value) in info.into_iter().enumerate() {
+                    st.set_at(usize::from(ins.a) + offset, value);
+                }
+                return st.step_next(vm);
+            }
             Op::CheckExc => vm.check_exception(st.get(ins.b), st.get(ins.c)),
             Op::TrueDiv | Op::InPlaceTrueDiv
             | Op::Pow | Op::InPlacePow | Op::MatMul | Op::LShift | Op::RShift | Op::And | Op::Or
@@ -1724,7 +1732,7 @@ outlined_handlers! {
             | Op::LoadMethod | Op::BuildList | Op::BuildTuple | Op::BuildSlice
             | Op::KeywordNames
             // The verifier also rejects operations whose handlers are not ready.
-            | Op::BindSpecial | Op::ExcInfo | Op::Yield | Op::Delegate | Op::Send | Op::GetLen
+            | Op::Yield | Op::Delegate | Op::Send | Op::GetLen
             | Op::MatchSequence | Op::MatchMapping | Op::MatchKeys | Op::MatchClass
             | Op::Import | Op::ImportFrom => Err(unknown_instruction()),
         };

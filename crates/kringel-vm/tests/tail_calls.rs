@@ -123,6 +123,7 @@ const N_MRO: u32 = 28;
 const N_PROP_CL: u32 = 29;
 const N_PROP_ERR: u32 = 30;
 const N_PROP_REC: u32 = 31;
+const N_ENTER: u32 = 32;
 
 const NAMES: &[&str] = &[
     "x",
@@ -157,6 +158,7 @@ const NAMES: &[&str] = &[
     "prop_cl",
     "prop_err",
     "prop_rec",
+    "__enter__",
 ];
 
 // `Function::sites` in the module maps site `i` directly to `NAMES[i]`.
@@ -424,6 +426,7 @@ fn helper_functions() -> Vec<Function> {
             wide(Op::StoreNamespace, 1, N_NEXT as i32),
             wide(Op::MakeFunction, 1, FN_RET_SELF),
             wide(Op::StoreNamespace, 1, N_ITER as i32),
+            wide(Op::StoreNamespace, 1, N_ENTER as i32),
             wide(Op::MakeFunction, 1, FN_GETITEM),
             wide(Op::StoreNamespace, 1, N_GETITEM as i32),
             wide(Op::MakeFunction, 1, FN_SETITEM),
@@ -1755,7 +1758,12 @@ fn check_single_op(op: Op, N: i32) {
             let program = build_program(code);
             assert_program_constant_stack(&label, &program, false);
         }
-        Op::Raise | Op::Reraise | Op::CheckExc | Op::PopExc | Op::PushNoExc => {
+        Op::BindSpecial => {
+            let mut setup = make_class(R1, FN_CLASS_RICH, R3);
+            setup.extend([wide(Op::LoadInt, R2, 9), abc(Op::Call, R1, R1, 1)]);
+            assert_constant_stack(&label, setup, vec![abc(op, R0, R1, 0)], N, false);
+        }
+        Op::Raise | Op::Reraise | Op::CheckExc | Op::PopExc | Op::PushNoExc | Op::ExcInfo => {
             // Exercise both an explicit raise and the ordinary failure path.
             let mut code = print_marker(1).to_vec();
             code.push(wide(Op::LoadGlobal, R0, 1));
@@ -1769,12 +1777,13 @@ fn check_single_op(op: Op, N: i32) {
                     abc(Op::RaiseAssertion, 0, 0, 0)
                 },
                 abc(Op::Reraise, 0, 0, 0),
-                abc(Op::CheckExc, R1, R1, R0),
+                abc(Op::ExcInfo, R1, R1, 0),
+                abc(Op::CheckExc, R1, R2, R0),
                 abc(Op::PopExc, 0, 0, 0),
                 abc(Op::PushNoExc, 0, 0, 0),
                 abc(Op::PopExc, 0, 0, 0),
                 abc(Op::Sub, R_I, R_I, R_ONE),
-                wide(Op::JumpIfTrue, R_I, -8),
+                wide(Op::JumpIfTrue, R_I, -9),
             ]);
             code.extend(print_marker(2));
             code.push(abc(Op::Return, R0, 0, 0));
@@ -1822,9 +1831,7 @@ fn check_single_op(op: Op, N: i32) {
             assert_program_constant_stack(&label, &program, false);
         }
         // These opcodes have no handler yet. Ensure they never reach dispatch.
-        Op::BindSpecial
-        | Op::ExcInfo
-        | Op::Delegate
+        Op::Delegate
         | Op::Send
         | Op::GetLen
         | Op::MatchSequence

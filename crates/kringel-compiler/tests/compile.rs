@@ -680,7 +680,7 @@ fn unsupported_features_are_named() {
         ("import os", 1, "import"),
         ("\nfrom os import path", 2, "import"),
         ("try: pass\nexcept* Exception: pass", 1, "except*"),
-        ("with x: pass", 1, "with"),
+        ("async with x: pass", 1, "async with"),
         ("match x:\n case 1: pass", 1, "match"),
         ("type X = 1", 1, "a type alias"),
         ("async def f(): pass", 1, "async def"),

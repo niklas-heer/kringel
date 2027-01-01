@@ -342,7 +342,16 @@ fn delegation_has_two_successors_and_an_exact_resume_loop() {
 
 #[test]
 fn the_production_gate_also_covers_well_formed_unreachable_instructions() {
-    for &op in &Op::ALL[usize::from(Op::BindSpecial.to_byte())..] {
+    for mode in 2..=3 {
+        let p = program(vec![
+            RETURN,
+            Instruction::abc(Op::BindSpecial, 0, 0, mode),
+            RETURN,
+        ]);
+        check_program(&p).unwrap();
+        assert!(crate::load(&p.to_bytes()).is_err());
+    }
+    for &op in &Op::ALL[usize::from(Op::Yield.to_byte())..] {
         let mut p = program(vec![RETURN, Instruction::abc(op, 0, 0, 0), RETURN]);
         match op {
             Op::Yield | Op::Delegate => p.functions[1].kind = FunctionKind::Generator,

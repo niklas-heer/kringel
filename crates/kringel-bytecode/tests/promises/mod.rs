@@ -312,9 +312,15 @@ fn check_instruction(
             uses(&[a, b]);
             is_right = function.kind == FunctionKind::Generator && c == 0;
         }
-        Op::BindSpecial
-        | Op::ExcInfo
-        | Op::Delegate
+        Op::BindSpecial => {
+            uses(&[a, b]);
+            is_right = c <= 1;
+        }
+        Op::ExcInfo => {
+            uses(&[a + 2, b]);
+            is_right = c == 0;
+        }
+        Op::Delegate
         | Op::Send
         | Op::GetLen
         | Op::MatchSequence
