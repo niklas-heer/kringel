@@ -20,6 +20,7 @@ def show(x, depth=0):
     if type(x) is tuple: return tuple([show(y, depth + 1) for y in x])
     if type(x) is dict: return {show(k, depth + 1): show(v, depth + 1) for k, v in x.items()}
     if type(x) in (set, frozenset): return type(x).__name__, sorted([repr(show(y, depth + 1)) for y in x])
+    if type(x) in (str, bytes) and len(x) > 200: return len(x), x[:150], x[-50:]
     if type(x) in (int, float, str, bytes, bool, range, slice, type(None)): return x
     if isinstance(x, (int, float, str, bytes, list, tuple, dict, set, frozenset)): return type(x).__name__, len(vars(x))
     if isinstance(x, Box): return type(x).__name__, show(x.a, depth + 1), show(x.b, depth + 1)
