@@ -752,3 +752,46 @@ x += b"b"
 # ---
 # raises: TypeError
 1 + "a"
+# ---
+# `str(number)` has a short way for small integers.
+print(str(0), str(7), str(-7), str(10), str(-10), str(99), str(100), str(1234567890), str(-1234567890))
+for number in (2 ** 46, 2 ** 47 - 1, 2 ** 47, 2 ** 48, 2 ** 63, 2 ** 64, 2 ** 100):
+    print(str(number), str(-number), str(number - 1), str(-number - 1), len(str(number)))
+print(str(True), str(False), str(None), str(1.0), str(-0.0), str(), repr(str("a")), str([1]))
+# ---
+class N(int): pass
+class M(int):
+    def __str__(self): return "text"
+class P(int):
+    def __repr__(self): return "own"
+print(str(N(5)), str(M(5)), str(P(5)), type(str(N(5))).__name__)
+# ---
+class S(str): pass
+class T(str):
+    def __new__(cls, value): return "new" + str(value)
+class V(str):
+    def __init__(self, value): self.value = value
+print(S(5), type(S(5)).__name__, T(5), V(5), V(5).value, type(V(5)).__name__)
+# ---
+class Meta(type):
+    def __call__(cls, *a): return ("called", *a)
+class C(metaclass=Meta): pass
+text = str
+print(text(5), C(5), [str(i) for i in range(12)], str(*[5]), str(object=5))
+def str(x): return ["own", x]
+print(str(5), text(5))
+# ---
+# raises: TypeError
+str(5, "utf-8")
+# ---
+# raises: UnboundLocalError
+def f():
+    str(x)
+    x = 5
+f()
+# ---
+# raises: UnboundLocalError
+def f():
+    s = "a" + x
+    x = "b"
+f()

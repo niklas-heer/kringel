@@ -24,7 +24,7 @@ use crate::error::{ErrorKind, Raised, RunError, TraceEntry};
 use crate::heap::{CellObject, Function, Instance, NativeFunction, NativeKind, Type, TypeId};
 use crate::int::small;
 use crate::native::{Args, Keywords};
-use crate::types::{Comparison, Operator, Special, UnaryOperator, dict, list};
+use crate::types::{Comparison, Operator, Special, UnaryOperator, dict, is_built_in, list, str};
 use crate::value::{Truth, Value};
 use crate::vm::Vm;
 
@@ -534,8 +534,13 @@ impl Vm {
                         handle_interrupts!();
                         continue;
                     } else {
-                        let (object, init_code) = self.new_instance(callee, count);
+                        let (object, init_code) = self.new_instance(callee, first, count);
                         if init_code.is_null() {
+                            if object != Value::UNSET {
+                                step!();
+                                set!(a, object);
+                                continue;
+                            }
                             begin!(a, 1, self.begin_local_call(callee, first, count, a))
                         }
                         // The object takes the place of the class, but only when nothing can
@@ -957,15 +962,26 @@ impl Vm {
     }
 
     /// Creates an object if `callee` is a class that needs only that and a frame for its
-    /// `__init__`. Returns it together with the code of `__init__` (or null otherwise, in two
-    /// registers). The object must get the place of the class, before the arguments.
+    /// `__init__`. Returns it together with the code of `__init__`, in two registers. The
+    /// object must get the place of the class, before the arguments.
+    ///
+    /// For `str(number)`, this returns the finished text without any code. In all other cases,
+    /// and for all errors, it returns no object either.
     #[inline(never)]
-    fn new_instance(&self, callee: Value, count: usize) -> (Value, *const Code) {
+    fn new_instance(&self, callee: Value, first: usize, count: usize) -> (Value, *const Code) {
         let Some(id) = self.heap.get_exact::<Type>(callee).map(|class| class.id) else {
             return (Value::UNSET, ptr::null());
         };
+        if is_built_in(id) {
+            let is_text = id == TypeId::STR && count == 1;
+            let argument =
+                is_text.then(|| self.interpreter.register(self.interpreter.base() + first));
+            let number = argument.and_then(Value::as_small_int);
+            let text = number.and_then(|number| str::from_small_int(self, number).ok());
+            return (text.unwrap_or(Value::UNSET), ptr::null());
+        }
         let class = self.type_object(id);
-        if crate::types::is_built_in(id) || !class.flags.has_default_new() {
+        if !class.flags.has_default_new() {
             return (Value::UNSET, ptr::null());
         }
         let init = class.special(Special::Init);
