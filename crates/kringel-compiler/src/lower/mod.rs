@@ -22,7 +22,7 @@ use ruff_python_ast::visitor::{Visitor, walk_expr};
 use ruff_python_ast::{Expr, ExprContext, Stmt};
 use ruff_text_size::{Ranged, TextRange, TextSize};
 
-use crate::literals::{Literal, NONE, special_constant};
+use crate::literals::{Literal, NONE, TRUE, special_constant};
 use crate::scope::{Place, Preparation, ScopeId, ScopeKind, Scopes, too_many_registers};
 use crate::{CompileError, CompileErrorKind, Source};
 use statements::Loop;
@@ -411,12 +411,23 @@ impl<'source> Lowering<'source> {
     ///
     /// Call this after the first iterable, which belongs to the scope outside.
     fn enter_comprehension(&mut self, position: TextSize, scope: ScopeId) -> Lowered {
+        self.mark_comprehension(position, TRUE)?;
         self.body.scope = scope;
         self.prepare(position, scope)
     }
 
-    fn leave_comprehension(&mut self) {
+    fn leave_comprehension(&mut self, position: TextSize) -> Lowered {
         self.body.scope = self.module.scopes.get(self.body.scope).parent;
+        self.mark_comprehension(position, NONE)
+    }
+
+    /// Tells `vars()` and `dir()` whether a comprehension of this class body runs. In other
+    /// scopes, also inside a comprehension, there is nothing to do.
+    fn mark_comprehension(&mut self, position: TextSize, value: i32) -> Lowered {
+        let Some(marker) = self.module.scopes.get(self.body.scope).marker else {
+            return Ok(());
+        };
+        self.emit(position, Instruction::wide(Op::LoadSpecial, marker, value))
     }
 
     /// Prepares the registers of the variables that need it.

@@ -79,7 +79,7 @@ fn read(lowering: &mut Lowering<'_>, expression: &Expr) -> Lowered {
             read(lowering, &node.generators[0].iter)?;
             lowering.enter_comprehension(position, lowering.scope_of(node)?)?;
             read(lowering, &node.elt)?;
-            lowering.leave_comprehension();
+            lowering.leave_comprehension(position)?;
         }
         Expr::Lambda(node) => {
             let scope = lowering.scope_of(node)?;
@@ -251,17 +251,22 @@ fn a_comprehension_in_a_class_body_skips_the_namespace() {
         "def f(x):\n class C:\n  x = 1\n  y = 1\n  [x for y in y]\n  [y for x in y]",
         "C",
         &[
-            "StoreNamespace 4 0",
-            "StoreNamespace 4 1",
+            "StoreNamespace 5 0",
+            "StoreNamespace 5 1",
             // The first iterable.
-            "LoadNamespace 4 1",
-            "JumpIfSet 4 1",
-            "LoadGlobal 4 0",
-            "LoadCell 5 3",
-            "LoadNamespace 4 1",
-            "JumpIfSet 4 1",
-            "LoadGlobal 4 0",
+            "LoadNamespace 5 1",
+            "JumpIfSet 5 1",
             "LoadGlobal 5 0",
+            // `.comprehension` is true while the comprehension runs.
+            "LoadSpecial 2 2",
+            "LoadCell 6 4",
+            "LoadSpecial 2 0",
+            "LoadNamespace 5 1",
+            "JumpIfSet 5 1",
+            "LoadGlobal 5 0",
+            "LoadSpecial 2 2",
+            "LoadGlobal 6 0",
+            "LoadSpecial 2 0",
         ],
     );
 }

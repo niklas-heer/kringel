@@ -20,6 +20,9 @@ use collect::collect;
 
 /// The parameter of a class body.
 const NAMESPACE: &str = ".namespace";
+/// What a class body sets to `True` while one of its comprehensions runs. `vars()` and
+/// `dir()` see from this that the namespace does not have all variables.
+const COMPREHENSION: &str = ".comprehension";
 /// The parameter of a generator expression.
 const FIRST_ITERATOR: &str = ".0";
 /// The variable through which `super()` finds the class around a method.
@@ -164,6 +167,8 @@ pub struct Scope<'ast> {
     /// its cell.
     pub closure: Vec<u16>,
     pub preparations: Vec<Preparation>,
+    /// In a class body with comprehensions, the register of [`COMPREHENSION`].
+    pub marker: Option<u16>,
     /// What `del` and the end of `except E as x` unset, and where. Sorted by position.
     pub deletions: Vec<(TextSize, Cow<'ast, str>)>,
 
@@ -195,6 +200,7 @@ impl<'ast> Scope<'ast> {
             free: BTreeSet::new(),
             closure: Vec::new(),
             preparations: Vec::new(),
+            marker: None,
             deletions: Vec::new(),
             position,
             class: None,
@@ -450,6 +456,7 @@ impl<'ast> Scopes<'ast> {
         for id in self.ids() {
             let scope = self.get(id);
             let function = scope.function;
+            let is_comprehension = scope.kind == ScopeKind::Comprehension;
             let variables = scope.variables();
             let first = self.get(function).locals.len();
             let registers = registers(source, scope, first, &variables)?;
@@ -461,6 +468,14 @@ impl<'ast> Scopes<'ast> {
             scope.registers = registers;
             scope.preparations = preparations;
             self.get_mut(function).locals.extend(variables);
+            let owner = self.get(function);
+            if is_comprehension && owner.kind == ScopeKind::Class && owner.marker.is_none() {
+                let register = u16::try_from(owner.locals.len())
+                    .map_err(|_| too_many_registers(source, owner.position))?;
+                let owner = self.get_mut(function);
+                owner.marker = Some(register);
+                owner.locals.push(Cow::Borrowed(COMPREHENSION));
+            }
         }
         for id in self.ids() {
             let scope = self.get(id);

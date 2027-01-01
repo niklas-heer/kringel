@@ -328,8 +328,8 @@ fn a_comprehension_in_a_class_body_does_not_see_the_names_of_the_class() {
         "def f(x):\n class C:\n  x = 1\n  y = 2\n  [x + y + z for z in x]",
         &[
             "f [x C]: x=Cell(0) C=Local(1)",
-            "C [.namespace z] free [x] from [0]: x=ClassLocal y=ClassLocal",
-            "<listcomp>: z=Local(1) x=Cell(2) y=Global",
+            "C [.namespace z .comprehension] free [x] from [0]: x=ClassLocal y=ClassLocal",
+            "<listcomp>: z=Local(1) x=Cell(3) y=Global",
         ],
     );
 }
@@ -341,14 +341,14 @@ fn a_comprehension_in_a_class_body_does_not_know_the_class() {
     assert_names(
         "class C:\n [__class__ for x in y]",
         &[
-            "C [.namespace x]: y=ClassLocal",
+            "C [.namespace x .comprehension]: y=ClassLocal",
             "<listcomp>: x=Local(1) __class__=Global",
         ],
     );
     assert_names(
         "class C:\n [lambda: __class__ for x in y]",
         &[
-            "C [.namespace __class__ x]: y=ClassLocal",
+            "C [.namespace __class__ x .comprehension]: y=ClassLocal",
             "<listcomp>: x=Local(2)",
             "<lambda> free [__class__] from [1]: __class__=Cell(0)",
         ],

@@ -51,7 +51,7 @@ impl Lowering<'_> {
             self.jump(position, Op::Jump, 0, &mut round.start)?;
             self.bind(position, &mut round.end)?;
         }
-        self.leave_comprehension();
+        self.leave_comprehension(position)?;
 
         self.body.next_register = mark;
         if result == target {

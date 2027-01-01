@@ -104,12 +104,18 @@ impl Interpreter {
     }
 
     /// The variables of the class body that runs at the moment. Returns `None` in a function
-    /// and in a module.
+    /// and in a module. Also in a comprehension, whose own variables are not in the
+    /// namespace.
     pub fn running_namespace(&self) -> Option<Value> {
         let frame = self.frames.last()?;
-        let first = frame.code().locals.first();
-        let is_class = first.is_some_and(|name| name == ".namespace");
-        is_class.then(|| self.register(frame.base))
+        let locals = &frame.code().locals;
+        let is_class = locals.first().is_some_and(|name| name == ".namespace");
+        // The compiler sets this one while a comprehension runs. After an error in the
+        // comprehension it stays set, which can only refuse too much.
+        let marker = locals.iter().position(|name| name == ".comprehension");
+        let is_outside =
+            marker.is_none_or(|index| self.register(frame.base + index) != Value::TRUE);
+        (is_class && is_outside).then(|| self.register(frame.base))
     }
 
     /// The number of running functions.
