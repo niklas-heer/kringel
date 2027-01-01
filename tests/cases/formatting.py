@@ -262,7 +262,6 @@ print("{ok} {}".format(1))
 # ---
 # `format` takes only text as a specification.
 # raises: TypeError
-# waits for: the built-in name 'format'
 print(format("a", 1))
 # ---
 # The width of a field is limited by the memory.
@@ -299,7 +298,6 @@ print("%(a)s %(b)5s|%(a)r %%" % {"a": "é", "b": 2}, "%(a(b))s %()s" % {"a(b)": 
 print("%(x)s %(y)s" % Items(), "%s %(a)s" % {"a": 1})
 # ---
 # `%` asks a mapping for a key that it does not have.
-# waits for: '__missing__'
 class Default(dict):
     def __missing__(self, key):
         return key + "!"
@@ -359,7 +357,6 @@ print("%d %x %c %d" % (Index(), Index(), Index(), Int()), "%s %r %a" % (Float(),
 print("%s %r" % (Word("a"), Word("a")), Word("%s") % 1)
 # ---
 # `%` with a subclass of `int`.
-# waits for: converting a value to 'int'
 class Number(int):
     def __str__(self):
         return "own"

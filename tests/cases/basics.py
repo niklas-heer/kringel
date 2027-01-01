@@ -298,7 +298,6 @@ len("a", "b")
 iter(5)
 # ---
 # `iter` with a function calls it until a value is equal.
-# waits for: this iterator
 print(next(iter(print, 5)))
 # ---
 # `next` needs an iterator, and a string is none.
@@ -422,7 +421,6 @@ x = Items([1])
 x *= (1,)
 # ---
 # Without `__imul__`, a class with only `__rmul__` creates a new list.
-# waits for: calculating with a 'list'
 class Items(list):
     def __rmul__(self, other):
         return "not called"
@@ -433,7 +431,6 @@ x *= 2
 print(x, type(x))
 # ---
 # The left sequence is repeated, even if both are also integers.
-# waits for: calculating with a 'str'
 class Text(str):
     def __index__(self):
         print("Text.__index__")

@@ -788,7 +788,6 @@ print("a" in x, "é" in x, "e" in x, "" in x, "ab" in x, b"a" in x, None in x, [
 print("a" in ["b", "a"], "a" in ("b", "c"), 5 in (1, 2, 5), 5 in list(range(5)), 4 in list(range(5)))
 # ---
 # Subclasses of `int` and `str` compare with their own method.
-# waits for: converting a value to 'int'
 class Number(int):
     def __eq__(self, other):
         print("number", other)
@@ -1147,7 +1146,6 @@ class Item:
 [Item()].index(5)
 # ---
 # A list with `nan`, which is neither smaller nor larger.
-# waits for: calculating with a 'float'
 nan = 1e400 - 1e400
 print(sorted([3, nan, 1, 2.5, nan, 0]), sorted([nan, 2, 1]), sorted([2, 1, nan], reverse=True))
 x = [nan, 5.5, 1.5] * 100

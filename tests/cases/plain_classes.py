@@ -30,7 +30,6 @@ class C:
 print(C, C.__name__, C.__module__)
 # ---
 # Order in a class statement: decorators, bases, keywords, body.
-# waits for: a metaclass
 def show(name, result):
     print(name)
     return result
@@ -45,7 +44,6 @@ class C(show("base", Base), metaclass=show("metaclass", Meta), x=show("x", 1)):
     print("body")
 # ---
 # Bases come before keywords, also if they are written later.
-# waits for: keywords in a class statement
 def show(name, result):
     print(name)
     return result
@@ -96,7 +94,6 @@ def f():
 print(f())
 # ---
 # nonlocal in a class body.
-# waits for: the built-in name 'hasattr'
 def f():
     x = 1
     class C:
@@ -125,14 +122,12 @@ print(A.B().f())
 # ---
 # __class__ in a class body is not the class.
 # raises: NameError
-# waits for: the built-in name 'vars'
 class A:
     def f(self): return __class__
     print("__classcell__" in vars())
     __class__
 # ---
 # super() in a method, in a lambda and in a comprehension.
-# waits for: creating a 'super' object
 class A:
     def f(self): return "A.f"
 class B(A):
@@ -144,7 +139,6 @@ b = B()
 print(b.f(), b.g(), b.h(), b.i())
 # ---
 # A class without a name for its cell in the namespace.
-# waits for: the attribute '__dict__' of 'type'
 class A:
     def f(self): return __class__
 print("__classcell__" in A.__dict__, A().f() is A)
@@ -164,7 +158,6 @@ class C:
 print(C.__annotations__)
 # ---
 # Keywords in a class statement are not mangled.
-# waits for: keywords in a class statement
 class A:
     def __init_subclass__(cls, **keywords): print(keywords)
 class B:
@@ -189,7 +182,6 @@ Counter.start = 0
 print(c.start, Counter().value)
 # ---
 # A subclass finds the methods of its bases.
-# waits for: calculating with a 'tuple'
 class A:
     def __init__(self, x):
         self.x = x
@@ -409,7 +401,6 @@ class A: pass
 A().f(1)
 # ---
 # __getattr__ answers for missing attributes only.
-# waits for: calculating with a 'str'
 class A:
     x = 1
     def __getattr__(self, name): return name + "?"
@@ -560,7 +551,6 @@ print(n == 1, n != 1, n < 1, n <= 1, n > 1, n >= 1)
 print(1 == n, 1 != n, 1 < n, 1 <= n, 1 > n, 1 >= n)
 # ---
 # Two names share an object with __iadd__.
-# waits for: changing a 'list' with an operator
 class Total:
     def __init__(self): self.items = []
     def __iadd__(self, value):
@@ -691,7 +681,6 @@ for i in range(3):
 print([c().get() for c in classes], classes[0] is classes[1])
 # ---
 # isinstance is what the bases say.
-# waits for: changing a 'list' with an operator
 class A(list): pass
 a = A()
 a.append(1)

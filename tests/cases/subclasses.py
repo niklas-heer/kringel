@@ -1,4 +1,3 @@
-# waits for: converting a value to 'int'
 # A subclass of each built-in type.
 class I(int): pass
 class F(float): pass
@@ -35,7 +34,6 @@ s = Stack([1])
 s.push(2).push(3)
 print(s, len(s), s[0], list.__len__(s), s == [1, 2, 3])
 # ---
-# waits for: '__missing__'
 class Counter(dict):
     def __missing__(self, key): return 0
     def add(self, key): self[key] += 1
@@ -43,7 +41,6 @@ c = Counter()
 for letter in "banana": c.add(letter)
 print(c, c["z"], len(c), "a" in c)
 # ---
-# waits for: calculating with a 'str'
 class Name(str):
     def __new__(cls, text, number):
         self = super().__new__(cls, text + "!")
@@ -53,7 +50,6 @@ class Name(str):
 n = Name("abc", 5)
 print(n, n.number, len(n), n == "abc!", n.upper(), type(n.upper()))
 # ---
-# waits for: converting a value to 'float'
 class Celsius(float):
     @property
     def fahrenheit(self): return self * 1.8 + 32
@@ -88,7 +84,6 @@ class T(tuple):
 print(T((1, 2)))
 T(1, 2)
 # ---
-# waits for: converting a value to 'int'
 class I(int):
     def __init__(self, *args): print("init", args)
 print(I("12"), I("ff", 16), I())
@@ -141,7 +136,6 @@ class B(int): pass
 list.__new__(B)
 # ---
 # raises: TypeError
-# waits for: converting a value to 'int'
 print(list.__new__(list), int.__new__(int, 5), type(object.__new__(object)))
 int.__new__(str)
 # ---
@@ -224,14 +218,12 @@ class A(type(lambda: 1)): pass
 # raises: TypeError
 class A(type(len)): pass
 # ---
-# waits for: converting a value to 'int'
 # Subclasses of `int` calculate as `int`.
 class I(int):
     def __add__(self, other): return I(int(self) + other)
 i = I(5)
 print(i + 1, type(i + 1), 1 + i, type(1 + i), i * 2, -i, i == 5, hash(i) == hash(5), i < 6, [1, 2, 3, 4, 5, 6][i])
 # ---
-# waits for: converting a value to 'int'
 class R(int):
     def __radd__(self, other): return "radd"
 print(1 + R(2), R(1) + R(2), R(1) + 2)
@@ -317,13 +309,12 @@ class T(tuple): __slots__ = ("a",)
 # raises: TypeError
 class A(int): __slots__ = "x"
 # ---
-# waits for: the attribute 'fromkeys' of 'dict'
 # Built-in class methods on a subclass.
 class D(dict): pass
 d = D.fromkeys("ab", 1)
 print(d, type(d))
 # ---
-# waits for: converting a value to 'int'
+# waits for: the attribute 'real' of 'int'
 # Exact types stay exact.
 class I(int): pass
 class S(str): pass
@@ -335,7 +326,6 @@ class S(str):
 s = S("abc")
 print(s, [s], str(s), repr(s), f"{s}")
 # ---
-# waits for: converting a value to 'float'
 class F(float):
     def __format__(self, spec): return "<" + spec + ">"
 print(f"{F(1)}", f"{F(1):abc}")

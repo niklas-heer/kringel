@@ -10,12 +10,9 @@
 //! - `# raises: TypeError`: the program ends with this error. Without the line, an error in
 //!   `CPython` counts as a mistake in the program, such as a misspelled name.
 //! - `# type only`: the message of the error can be different.
-//! - `# waits for: name`: Kringel does not support something yet. The program can stop with
-//!   the message `name is not supported yet`, if its output until then is right.
-//!
-//! Several tasks add features at the same time, so a program with `# waits for:` can also
-//! stop at another missing feature, or work already. With `KRINGEL_STRICT_WAITS=1`, the test
-//! fails for each of these lines that is outdated, and shows what to change.
+//! - `# waits for: name`: Kringel does not support `name` yet. The program must stop with the
+//!   message `name is not supported yet`, and its output until then must be right. Once it
+//!   works or stops at something else, the line is outdated and the test fails.
 //!
 //! A program must print something or end with an error. Otherwise it checks nothing.
 //!
@@ -51,10 +48,6 @@ static TIME_LIMIT: LazyLock<Duration> = LazyLock::new(|| {
     let seconds = env::var("KRINGEL_CASE_SECONDS").map_or(30, |text| text.parse().unwrap());
     Duration::from_secs(seconds)
 });
-
-/// Whether a `# waits for:` line must name exactly what is missing.
-static STRICT_WAITS: LazyLock<bool> =
-    LazyLock::new(|| env::var("KRINGEL_STRICT_WAITS").is_ok_and(|value| value == "1"));
 
 /// The end of every message about something that Kringel does not support yet.
 const UNSUPPORTED: &str = " is not supported yet";
@@ -314,7 +307,7 @@ fn check_unsupported(case: &Case, expected: &Outcome, actual: &Outcome) -> Resul
             show_both(expected, actual)
         ));
     }
-    if *STRICT_WAITS && waits_for != name {
+    if waits_for != name {
         return Err(format!(
             "The line `# waits for: {waits_for}` is outdated. Kringel stops because of `{name}`."
         ));
@@ -348,10 +341,10 @@ fn compare(case: &Case, expected: &Outcome, collect_always: bool) -> Result<(), 
         return Err(show_both(expected, &actual));
     }
     match &case.waits_for {
-        Some(feature) if *STRICT_WAITS => Err(format!(
+        Some(feature) => Err(format!(
             "The line `# waits for: {feature}` is outdated. The program works, so remove the line."
         )),
-        _ => Ok(()),
+        None => Ok(()),
     }
 }
 

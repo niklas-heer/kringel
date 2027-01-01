@@ -47,7 +47,6 @@ def f():
 f()
 # ---
 # An augmented assignment evaluates the parts of its target once.
-# waits for: changing a 'list' with an operator
 def show(name, value=None):
     print(name)
     return value
@@ -60,7 +59,6 @@ show("dictionary", d)[show("key", 1)] += show("list", [5])
 print(b.x, d)
 # ---
 # An augmented assignment changes a list itself.
-# waits for: changing a 'list' with an operator
 a = b = [1]
 a += (2,)
 print(a, b, a is b)
@@ -75,7 +73,6 @@ f(1)
 # ---
 # An augmented assignment in a tuple changes the list and then fails.
 # raises: TypeError
-# waits for: changing a 'list' with an operator
 t = ([1],)
 def f():
     t[0] += [2]
@@ -137,7 +134,6 @@ for x in 5: pass
 # ---
 # `del` removes names, attributes, items and nested targets.
 # raises: UnboundLocalError
-# waits for: the built-in name 'hasattr'
 class Box: pass
 def f():
     b, d, x, y = Box(), {1: 2, 3: 4}, 5, 6
@@ -241,7 +237,6 @@ for x in range(4):
         break
 # ---
 # A comprehension with captured variables inside of a loop.
-# waits for: changing a 'list' with an operator
 functions = []
 for i in range(2):
     functions += [lambda: (i, j) for j in range(2)]
@@ -298,7 +293,6 @@ y, x = y
 print(x, y)
 # ---
 # An augmented assignment on a closure variable and an item.
-# waits for: changing a 'list' with an operator
 def f():
     x = [1]
     def g():

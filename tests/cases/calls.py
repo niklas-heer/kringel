@@ -626,7 +626,6 @@ def outer():
 outer()
 # ---
 # Stars take any iterable, and two stars any mapping.
-# waits for: calculating with a 'str'
 class Mapping:
     def keys(self):
         return ["a", "b"]

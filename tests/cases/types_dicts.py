@@ -1,12 +1,10 @@
 # A `set` in a set stands for the frozenset with the same items.
-# waits for: the hash of a 'frozenset'
 class Tags(set):
     pass
 
 
 print({1} in {frozenset([1])}, Tags([1]) in {frozenset([1])}, {2} in {frozenset([1])})
 # ---
-# waits for: the hash of a 'frozenset'
 class Tags(set):
     pass
 

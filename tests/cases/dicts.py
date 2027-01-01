@@ -557,7 +557,6 @@ a[1], b[1] = [b], [a]
 a.items() == b.items()
 # ---
 # Identical values are equal without `==`.
-# waits for: converting a value to 'float'
 n = float("nan")
 d = {n: n}
 print(d == {n: n}, d[n], d.items() == {n: n}.items())

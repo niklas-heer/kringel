@@ -93,7 +93,6 @@ del s[0], s[1:]
 s[None] = s["x"] = 1
 # ---
 # Negative indexes count from the end.
-# waits for: a slice of a sequence
 x = [1, 2, 3, 4]
 print(x[-1], x[-3:-1], x[::-1], "abc"[-2], (1, 2)[-2])
 x[1:3] = [7, 8, 9]
@@ -118,7 +117,6 @@ class A:
 show("a", A()).f(show("b", 1)).f(x=show("c", 2)).f(*show("d", [3]), **show("e", {"y": 4}))
 # ---
 # An attribute can hold any callable object.
-# waits for: the attribute 'split' of 'str'
 class A: pass
 a = A()
 a.f = lambda *args: args
@@ -161,7 +159,6 @@ def f(**kwargs): pass
 f(**5)
 # ---
 # An f-string converts and formats its values.
-# waits for: formatting a 'float'
 x, name, width = 3.14159, "Kringel", 10
 print(f"{x:.2f} {name!r} {name:>{width}}|{name!s:-<{width}}|{x:{width}.{3}}")
 print(f"{{{name}}}" "{plain}" f'{"nested" + f"{1 + 1}"}')
@@ -169,7 +166,6 @@ print(f"{x = } {name=!s} {name = :>9} {x=:.1f} { 1+1 = }")
 print(f"{'a' 'b'}{None}{True}{1, 2}{[1][0]}{ {1: 2}[1] }")
 # ---
 # An f-string calls `__format__`, `__str__` and `__repr__`.
-# waits for: formatting a 'str'
 class A:
     def __format__(self, spec): return f"<format {spec!r}>"
     def __str__(self): return "<str>"
@@ -184,7 +180,6 @@ class A:
 print(f"{A()}")
 # ---
 # An assignment in an expression stores the value and gives it.
-# waits for: the attribute 'pop' of 'list'
 def f(items):
     if (n := len(items)) > 1: print("long", n)
     while (item := items.pop()) != 1: print(item)
@@ -205,14 +200,12 @@ print(0.0, -0.0, 0, True, 1, 1.0, -1, 1e999, -1e999, 5e-324, 0x1_0, b"\x00a" b"'
 print((1, 1.0, True), (0.0, -0.0), -5000000000, "a" 'b', 'it\'s', 1_000.5)
 # ---
 # Operators on integers, floats and strings.
-# waits for: the operator '&'
 print(7 / 2, 7 // 2, -7 // 2, -7 % 3, 2 ** 10, 7.5 // 2, 1 / 3)
 print(6 & 3, 6 | 3, 6 ^ 3, 1 << 5, 40 >> 3, ~5, +5, -(-5), not 5)
 print("ab" * 2, [1] * 2 + [2], (1,) + (2,), "a" + "b")
 # ---
 # Division by zero.
 # raises: ZeroDivisionError
-# waits for: the operator '/'
 print(1 / 0)
 # ---
 # An operator without a method fails.
@@ -238,7 +231,6 @@ print("a" if show(0) else "b" if show(1) else "c")
 # ---
 # The error in a call over several lines has the line of the method name.
 # raises: AttributeError
-# waits for: the attribute 'upper' of 'str'
 x = "a"
 print(x
       .upper()
@@ -263,13 +255,11 @@ print(1, 1.5, "a", b"b", None, True, ..., (1, (2.0, "x", b"y", None, ...)), ())
 print(1e400, -1e400, 10**30, -0.0)
 # ---
 # Numbers of different kinds.
-# waits for: calculating with a 'float'
 print(1 + 2.5, 2.5 + 1, 1.5 - 1, 3 * 1.5, 7 // 2.0, 7 % 2.5, 1 / 4, 2.0 ** 3)
 print(True + 1, True * 2.5, 10**20 + 1.5, -7 // 2, -7 % 3, -7.5 // 2, -7.5 % 2)
 print(1 == 1.0, 1 < 1.5, 2.5 >= 2, 10**20 == 1e20, True == 1.0, 1.0 != 1)
 # ---
 # Integers around the borders of their short form.
-# waits for: the operator '~'
 for x in (2**31, 2**47, 2**48, 2**62, 2**63, 2**64):
     print(x - 1 + 1, -x - 1 + 1, x * x, x - -x, -(-x), x // 3, -x % 7, ~x)
 # ---
@@ -279,17 +269,14 @@ print(n, n == n, n != n, n < 1, n > 1, n <= n, n in [n])
 # ---
 # A float division by zero.
 # raises: ZeroDivisionError
-# waits for: calculating with a 'float'
 1.5 / 0
 # ---
 # A float floor division by zero.
 # raises: ZeroDivisionError
-# waits for: calculating with a 'float'
 1.5 // 0
 # ---
 # A float remainder by zero.
 # raises: ZeroDivisionError
-# waits for: calculating with a 'float'
 1.5 % 0.0
 # ---
 # An integer remainder by zero.
@@ -304,16 +291,13 @@ print(n, n == n, n != n, n < 1, n > 1, n <= n, n in [n])
 print(1 / 3, 2 / 3, 1e16, 1e15, 123456789.125, 1e-5, 0.0001, 5e-324)
 # ---
 # Shifts and bits.
-# waits for: the operator '<<'
 print(1 << 70, 1 << 70 >> 69, -1 >> 5, 6 & 3, 6 | 3, 6 ^ 3, True & False, True | 2, ~5)
 # ---
 # A negative shift.
 # raises: ValueError
-# waits for: the operator '<<'
 1 << -1
 # ---
 # Text and lists with operators.
-# waits for: calculating with a 'str'
 print("a" + "b", "ab" * 2, 2 * [1], [1] + [2], (1,) + (2,), "a" < "b", [1] < [1, 0], (2,) > (1, 5))
 # ---
 # Text and an integer.
@@ -348,7 +332,6 @@ print(f(1) < f(2) < f(3), f(1) < f(0) < f(5), f(1) == f(1) in [f(1)])
 print(0 or [] or "", 1 and 2 and 3, 1 and 0 and 3, not 0, not [1], None or 5)
 # ---
 # Slices of everything.
-# waits for: a slice of a sequence
 x = [0, 1, 2, 3, 4]
 print(x[1:3], x[::-1], x[-2:], x[:0], "abcd"[1::2], (1, 2, 3)[:2], b"abc"[1:], range(9)[2:5])
 x[1:3] = ["a"]
@@ -376,18 +359,15 @@ print([*range(3), *"ab"], (*[1], 2), {*[1, 1], 2}, {**{1: 2}, 1: 3, **{4: 5}})
 {1: 2}["x"]
 # ---
 # Text with parts.
-# waits for: formatting an 'int'
 x = 5
 print(f"{x}{x!r}{x:3}|{x:<3}|{'a'!r}{x + 1}{{}}{x=}")
 # ---
 # Text with a format that comes from a part.
-# waits for: formatting a 'float'
 width = 6
 print(f"{3.14159:{width}.2f}|{'ab':>{width}}|{255:x}|{255:#b}")
 # ---
 # A format that an integer does not know.
 # raises: ValueError
-# waits for: formatting an 'int'
 f"{5:q}"
 # ---
 # A format for an object without one.

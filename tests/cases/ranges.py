@@ -45,7 +45,6 @@ class Four:
 print(range(3, 6).count(Four()), range(3, 6).index(Four()), Four() in range(3, 6))
 # ---
 # A subclass of `int` can compare in its own way.
-# waits for: converting a value to 'int'
 class Own(int):
     def __eq__(self, other):
         return other == 2
