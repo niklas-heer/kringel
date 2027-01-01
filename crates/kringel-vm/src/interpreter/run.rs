@@ -225,7 +225,10 @@ impl Vm {
                     set!(dst, value);
                     continue;
                 }
-                or_slow!($float(left, right), self.slow_operator(instruction!()))
+                or_slow!(
+                    $float(left, right),
+                    self.slow_operator(operand!(op), left, right)
+                )
             }};
         }
         macro_rules! comparison {
@@ -372,7 +375,7 @@ impl Vm {
                     let (left, right) = (get!(operand!(b)), get!(operand!(c)));
                     or_slow!(
                         numbers::true_div(left, right),
-                        self.slow_operator(instruction!())
+                        self.slow_operator(op, left, right)
                     )
                 }
                 Op::FloorDiv | Op::InPlaceFloorDiv => {
@@ -394,7 +397,7 @@ impl Vm {
                 | Op::InPlaceRShift
                 | Op::InPlaceAnd
                 | Op::InPlaceOr
-                | Op::InPlaceXor => self.slow_operator(instruction!()),
+                | Op::InPlaceXor => self.slow_operator(op, get!(operand!(b)), get!(operand!(c))),
                 Op::Eq => comparison!(i64::eq, f64::eq),
                 Op::Ne => comparison!(i64::ne, f64::ne),
                 Op::Lt => comparison!(i64::lt, f64::lt),
@@ -833,10 +836,23 @@ impl Vm {
 
     /// Evaluates an operator with two operands that has no short way for these.
     #[inline(never)]
-    fn slow_operator(&mut self, instruction: Instruction) -> Result<Value, Raised> {
-        let (left, right) = self.operands(instruction)?;
-        let op = match instruction.op {
-            Op::Add | Op::InPlaceAdd => Operator::Add,
+    fn slow_operator(&mut self, op: Op, left: Value, right: Value) -> Result<Value, Raised> {
+        check_set(left)?;
+        check_set(right)?;
+        let operator = match op {
+            Op::Add | Op::InPlaceAdd => {
+                // Programs often build text like this.
+                if let Some(first) = self.heap.str_exact(left)
+                    && let Some(second) = self.heap.str_exact(right)
+                {
+                    return match (first.as_str(), second.as_str()) {
+                        ("", _) => Ok(right),
+                        (_, "") => Ok(left),
+                        _ => self.heap.alloc_str_concat(first, second),
+                    };
+                }
+                Operator::Add
+            }
             Op::Sub | Op::InPlaceSub => Operator::Sub,
             Op::Mul | Op::InPlaceMul => Operator::Mul,
             Op::TrueDiv | Op::InPlaceTrueDiv => Operator::TrueDiv,
@@ -857,7 +873,7 @@ impl Vm {
             _ => return Err(unknown_instruction()),
         };
         let is_in_place = matches!(
-            instruction.op,
+            op,
             Op::InPlaceAdd
                 | Op::InPlaceSub
                 | Op::InPlaceMul
@@ -873,9 +889,9 @@ impl Vm {
                 | Op::InPlaceXor
         );
         if is_in_place {
-            return self.in_place_in_registers(op, left, right);
+            return self.in_place_in_registers(operator, left, right);
         }
-        self.binary_in_registers(op, left, right)
+        self.binary_in_registers(operator, left, right)
     }
 
     #[inline(never)]

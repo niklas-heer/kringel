@@ -710,3 +710,45 @@ for text in ("", "a", "aé", "中\U0001f600b", "\x80\xff\u0100"):
 print(len(("\U0001f600" * 5000).encode("ascii", "backslashreplace")))
 for data in (b"", b"a", b"a\xffb", b"\xe4\xb8", b"\xe4\xb8\xadz\xc3", b"\xf0\x9f\x98\x80\x80"):
     print("%a" % (str(data, "utf-8", "backslashreplace")), "%a" % (str(data, "ascii", "backslashreplace")), "%a" % (str(data, "latin-1", "backslashreplace")))
+# ---
+# `+` for two strings, and everything next to it that is not two plain strings.
+s, e, u = "ab", "", "é中"
+print(s + s, s + e, e + s, e + e, u + s, s + u, u + u, len(u + s), (u + s)[1], len(s + u))
+print((s + e) is s, (e + s) is s)
+t = s
+t += s
+t += u
+print(t, s, len(t), hash(t) == hash("ababé中"), t == "ababé中", {t: 1}["abab" + "é中"])
+# ---
+class T(str):
+    def __add__(self, other): return "add"
+    def __radd__(self, other): return "radd"
+class U(str): pass
+class I(str):
+    def __iadd__(self, other): return "iadd"
+a = "x"
+print(a + T("y"), T("y") + a, T("y") + T("z"), a + U("y"), U("y") + a, type(U("y") + "").__name__, type("" + U("y")).__name__)
+b = a
+b += T("y")
+c = I("y")
+c += a
+d = U("q")
+d += a
+print(b, c, d, type(d).__name__)
+# ---
+class R:
+    def __radd__(self, other): return ("radd", other)
+print("a" + R())
+x = "a"
+x += R()
+print(x)
+# ---
+# raises: TypeError
+"a" + 1
+# ---
+# raises: TypeError
+x = "a"
+x += b"b"
+# ---
+# raises: TypeError
+1 + "a"
