@@ -13,7 +13,9 @@ use kringel_bytecode::{Instruction, Op};
 use super::items::check_set;
 use super::{CodeId, Frame, Interpreter};
 use crate::error::{ErrorKind, Raised};
-use crate::heap::{CellObject, Dict, Function, List, NativeFunction, Set, Slice, Type, TypeId};
+use crate::heap::{
+    BoundMethod, CellObject, Dict, Function, List, NativeFunction, Set, Slice, Type, TypeId,
+};
 use crate::types::shape::Symbol;
 use crate::types::{Special, dict, function, is_built_in, list, set, tuple};
 use crate::value::Value;
@@ -279,14 +281,14 @@ impl Vm {
             .map_or(Value::UNSET, |callee| self.interpreter.local(callee));
         match dict::merge_unique(self, keywords, mapping) {
             Ok(None) => Ok(()),
-            Ok(Some(key)) => {
-                let function = self.callee_name(callee)?;
-                let key = self.str(key)?;
-                let key = self.heap.str(key).map_or("", |key| key.as_str());
+            Ok(Some(key)) => self.with_roots(&[key], |vm| {
+                let function = vm.callee_name(callee)?;
+                let key = vm.str(key)?;
+                let key = vm.heap.str(key).map_or("", |key| key.as_str());
                 Err(Raised::type_error(format!(
                     "{function} got multiple values for keyword argument '{key}'"
                 )))
-            }
+            }),
             Err(raised) if raised.is(ErrorKind::AttributeError) => {
                 let function = self.callee_name(callee)?;
                 let name = self.type_name(mapping);
@@ -744,44 +746,137 @@ impl Vm {
         let Instruction { a, b, c, .. } = instruction;
         let callee = self.set_value(b)?;
         let iterable = self.set_value(b + 1)?;
-        let arguments = if list::exact_items(self, iterable).is_some() {
-            // The registers get the items before anything can change a list.
-            Ok(iterable)
+        if c == 0 {
+            let arguments = self.spread_arguments(callee, iterable)?;
+            return self.begin_spread_call(callee, arguments, Value::UNSET, a);
+        }
+        let raw_keywords = self.set_value(b + 2)?;
+        if self.heap.get_exact::<Dict>(raw_keywords).is_some()
+            && list::exact_items(self, iterable).is_some()
+        {
+            return self.finish_spread_with_dict(callee, iterable, raw_keywords, false, a);
+        }
+        self.begin_spread_slow(callee, iterable, raw_keywords, b, a)
+    }
+
+    /// Handles `CallSpread` when the mapping is not an exact dictionary or the positional
+    /// iterable is not an exact list or tuple.
+    #[cold]
+    #[inline(never)]
+    fn begin_spread_slow(
+        &mut self,
+        callee: Value,
+        iterable: Value,
+        raw_keywords: Value,
+        b: u16,
+        result: u16,
+    ) -> Result<Value, Raised> {
+        let is_exact_dict = self.heap.get_exact::<Dict>(raw_keywords).is_some();
+        // When `raw_keywords` is an exact dict and `iterable` is custom, snapshot it before
+        // converting `*` so `__iter__` cannot mutate the caller's dict seen by the call.
+        // Non-dict mappings are validated and merged before `*` to match CPython's error order.
+        let copy = if is_exact_dict {
+            self.clone_exact_dict(raw_keywords)?
         } else {
-            tuple::from_iterable(self, iterable, TypeId::TUPLE)
+            dict::new(self)
         };
-        let arguments = match arguments {
-            Ok(arguments) => arguments,
+        self.with_roots(&[copy], |vm| {
+            if !is_exact_dict {
+                vm.add_keywords(copy, raw_keywords, b + 2)?;
+            }
+            let arguments = vm.spread_arguments(callee, iterable)?;
+            vm.finish_spread_with_dict(callee, arguments, copy, true, result)
+        })
+    }
+
+    fn spread_arguments(&mut self, callee: Value, iterable: Value) -> Result<Value, Raised> {
+        if list::exact_items(self, iterable).is_some() {
+            // The registers get the items before anything can change a list.
+            return Ok(iterable);
+        }
+        match tuple::from_iterable(self, iterable, TypeId::TUPLE) {
+            Ok(arguments) => Ok(arguments),
             // Finding the name can run code of the callee, so it must not happen for an error
             // that stays.
             Err(raised) if self.is_not_iterable(&raised, iterable) => {
                 let function = self.callee_name(callee)?;
                 let name = self.type_name(iterable);
-                return Err(Raised::type_error(format!(
+                Err(Raised::type_error(format!(
                     "{function} argument after * must be an iterable, not {name}"
-                )));
+                )))
             }
-            Err(raised) => return Err(raised),
-        };
-        let keywords = if c == 0 {
-            Value::UNSET
-        } else {
-            let keywords = self.interpreter.local(b + 2);
-            self.expect::<Dict>(keywords, "dictionary")?;
-            if !self.are_strings(keywords)? {
-                return Err(self.wrong_keywords(callee)?);
-            }
-            keywords
-        };
-        self.begin_spread_call(callee, arguments, keywords, a)
+            Err(raised) => Err(raised),
+        }
     }
 
-    /// Whether all keys of a dictionary are strings.
-    fn are_strings(&self, keywords: Value) -> Result<bool, Raised> {
+    fn finish_spread_with_dict(
+        &mut self,
+        callee: Value,
+        arguments: Value,
+        keywords: Value,
+        is_owned: bool,
+        result: u16,
+    ) -> Result<Value, Raised> {
         let table = &self.object::<Dict>(keywords)?.table;
-        let mut are_strings = true;
-        table.for_each_live(|key, _| are_strings &= self.heap.str(key).is_some());
-        Ok(are_strings)
+        if table.len() == 0 {
+            return self.begin_spread_call(callee, arguments, Value::UNSET, result);
+        }
+        let mut all_exact_str = true;
+        let mut all_str = true;
+        table.for_each_live(|key, _| {
+            if self.heap.str_exact(key).is_none() {
+                all_exact_str = false;
+                if self.heap.str(key).is_none() {
+                    all_str = false;
+                }
+            }
+        });
+        if !all_str {
+            return Err(self.wrong_keywords(callee)?);
+        }
+        if !is_owned && (!all_exact_str || !self.reads_keywords_immediately(callee)) {
+            let snapshot = self.clone_exact_dict(keywords)?;
+            return self.with_roots(&[snapshot], |vm| {
+                vm.begin_spread_call(callee, arguments, snapshot, result)
+            });
+        }
+        self.begin_spread_call(callee, arguments, keywords, result)
+    }
+
+    fn clone_exact_dict(&self, dict: Value) -> Result<Value, Raised> {
+        let table = self
+            .object::<Dict>(dict)?
+            .table
+            .try_compact_clone()
+            .map_err(|_| Raised::memory_error())?;
+        Ok(self.heap.alloc(Dict { table }))
+    }
+
+    /// Whether calling `callee` reads exact-string keyword arguments before any Python code
+    /// can run and mutate the caller's dictionary.
+    fn reads_keywords_immediately(&self, callee: Value) -> bool {
+        if self.heap.get_exact::<Function>(callee).is_some()
+            || self.heap.get::<NativeFunction>(callee).is_some()
+        {
+            return true;
+        }
+        if let Some(method) = self.heap.get::<BoundMethod>(callee) {
+            return self.heap.get_exact::<Function>(method.function).is_some()
+                || self.heap.get::<NativeFunction>(method.function).is_some();
+        }
+        if let Some(class) = self.heap.get_exact::<Type>(callee) {
+            let info = self.type_object(class.id);
+            if info.flags.has_default_new() {
+                return info.flags.has_default_init()
+                    || self
+                        .heap
+                        .get_exact::<Function>(info.special(Special::Init))
+                        .is_some();
+            }
+            return is_built_in(class.id)
+                && (info.flags.has_default_init() || class.id == TypeId::TYPE);
+        }
+        false
     }
 
     /// The error for a call with a keyword that is no string. `CPython` finds it when it

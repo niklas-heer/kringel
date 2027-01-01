@@ -362,7 +362,7 @@ ops! {
     /// Belongs to the [`Op::CallKeywords`] before it and does nothing on its own.
     /// `constants[value]` is a tuple with the names of the last arguments.
     KeywordNames = 87,
-    /// Calls `r[b]` with the items of the iterable `r[b + 1]`, and with the dictionary
+    /// Calls `r[b]` with the items of the iterable `r[b + 1]`, and with the mapping
     /// `r[b + 2]` as keywords if `c = 1`. Stores the result in `r[a]`.
     CallSpread = 88,
     /// Gives the function `r[a]` the tuple `r[b]` as default values.

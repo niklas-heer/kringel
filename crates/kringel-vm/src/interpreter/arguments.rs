@@ -84,32 +84,68 @@ impl Vm {
             self.interpreter.set_register(base + named, rest);
         }
         let mut dict = Value::UNSET;
+        let mut keywords_bound = false;
         if code.has_keywords {
-            let table = Table::new();
-            dict = self.heap.alloc(Dict { table });
+            if usize::from(code.positional_only) == named
+                && !keywords.is_empty(self)
+                && let Some(cloned) = self.clone_exact_str_dict(keywords)?
+            {
+                dict = cloned;
+                keywords_bound = true;
+            } else {
+                let table = Table::new();
+                dict = self.heap.alloc(Dict { table });
+            }
             let position = base + named + usize::from(code.has_rest);
             self.interpreter.set_register(position, dict);
         }
-        self.copy_cells(function, code, base)?;
-        if !keywords.is_empty(self) {
+        if !code.free.is_empty() {
+            self.copy_cells(function, code, base)?;
+        }
+        let (filled_positional, filled_kwonly) = if !keywords_bound && !keywords.is_empty(self) {
             // A keyword can have an `__eq__` and a `__hash__` of its own. The frame is not
             // there yet, so without this they would use the same registers.
             let outer = self.interpreter.reserved_end;
             self.interpreter.reserved_end = outer.max(end);
             let bound = self.bind_keywords(function, code, keywords, base, dict);
             self.interpreter.reserved_end = outer;
-            bound?;
-        }
+            bound?
+        } else {
+            (0, 0)
+        };
         if count > positional && !code.has_rest {
             return Err(self.too_many_arguments(function, code, count, base));
         }
-        if taken < positional {
+        if taken + filled_positional < positional {
             self.fill_defaults(function, code, taken, base)?;
         }
-        if code.keyword_only > 0 {
+        if filled_kwonly < usize::from(code.keyword_only) {
             self.fill_keyword_defaults(function, code, base)?;
         }
         Ok(())
+    }
+
+    /// If `keywords` is an exact dictionary whose keys are all exact strings, returns a fresh
+    /// copy of it so a `**kwargs`-only function avoids re-hashing every key.
+    fn clone_exact_str_dict(&self, keywords: Keywords) -> Result<Option<Value>, Raised> {
+        let Keywords::Dict(source) = keywords else {
+            return Ok(None);
+        };
+        let Some(source) = self.heap.get_exact::<Dict>(source) else {
+            return Ok(None);
+        };
+        let mut all_exact_str = true;
+        source
+            .table
+            .for_each_live(|key, _| all_exact_str &= self.heap.str_exact(key).is_some());
+        if !all_exact_str {
+            return Ok(None);
+        }
+        let table = source
+            .table
+            .try_compact_clone()
+            .map_err(|_| Raised::memory_error())?;
+        Ok(Some(self.heap.alloc(Dict { table })))
     }
 
     /// Copies the cells of the closure to their registers.
@@ -140,10 +176,44 @@ impl Vm {
         keywords: Keywords,
         base: usize,
         dict: Value,
-    ) -> Result<(), Raised> {
+    ) -> Result<(usize, usize), Raised> {
+        let positional = usize::from(code.positional);
         let only = usize::from(code.positional_only);
         let by_name = code.locals.get(only..code.named()).unwrap_or_default();
-        let mut index = 0;
+        let mut filled_positional = 0_usize;
+        let mut filled_kwonly = 0_usize;
+        let mut index = 0_usize;
+        if dict == Value::UNSET
+            && let Keywords::Dict(source) = keywords
+            && let Some(source_dict) = self.heap.get_exact::<Dict>(source)
+        {
+            while let Some((at, _, name, value)) = source_dict.table.next_entry(index) {
+                let Some(text) = self.heap.str_exact(name) else {
+                    index = at;
+                    break;
+                };
+                let Some(parameter) = by_name.iter().position(|known| known == text.as_str())
+                else {
+                    index = at;
+                    break;
+                };
+                let position = base + only + parameter;
+                if self.interpreter.register(position) != Value::UNSET {
+                    index = at;
+                    break;
+                }
+                self.interpreter.set_register(position, value);
+                if only + parameter < positional {
+                    filled_positional += 1;
+                } else {
+                    filled_kwonly += 1;
+                }
+                index = at + 1;
+            }
+            if source_dict.table.next_entry(index).is_none() {
+                return Ok((filled_positional, filled_kwonly));
+            }
+        }
         while let Some((name, value, next)) = keywords.next(self, index) {
             index = next;
             let Some(text) = self.heap.str(name) else {
@@ -170,8 +240,13 @@ impl Vm {
                 )));
             }
             self.interpreter.set_register(position, value);
+            if only + parameter < positional {
+                filled_positional += 1;
+            } else {
+                filled_kwonly += 1;
+            }
         }
-        Ok(())
+        Ok((filled_positional, filled_kwonly))
     }
 
     /// Finds the parameter that a keyword of a subclass of `str` is equal to.

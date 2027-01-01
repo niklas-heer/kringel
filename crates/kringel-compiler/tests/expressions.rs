@@ -483,16 +483,30 @@ fn a_call_with_stars_collects_its_arguments() {
             "Return 2",
         ],
     );
+    // A single `**mapping` goes straight to `CallSpread` without an intermediate dictionary.
     assert_instructions(
         "def f(a, b):\n return a(**b)",
         "f",
         &[
             "Move 2 0",
-            "BuildTuple 3 3 0",
-            "BuildDict 4 4 0",
-            "KeywordsUpdate 4 1",
+            "LoadConst 3 ()",
+            "Move 4 1",
             "CallSpread 2 2 1",
             "Return 2",
+        ],
+    );
+    // Two `**mapping` groups still merge into an intermediate dictionary.
+    assert_instructions(
+        "def f(a, b, c):\n return a(**b, **c)",
+        "f",
+        &[
+            "Move 3 0",
+            "LoadConst 4 ()",
+            "BuildDict 5 5 0",
+            "KeywordsUpdate 5 1",
+            "KeywordsUpdate 5 2",
+            "CallSpread 3 3 1",
+            "Return 3",
         ],
     );
     // Each group of keywords is checked before the next value is evaluated.

@@ -776,8 +776,9 @@ impl Vm {
             None => self.heap.tuple_exact(arguments).unwrap_or_default(),
         };
         let count = items.len();
-        // The register before the arguments must be there for `begin_call`.
-        let first = self.interpreter.frames.last().map_or(0, Frame::end);
+        // The register before the arguments must be there for `begin_call`. Start above any
+        // `with_roots` registers (such as a snapshot kwargs dict) so they stay rooted.
+        let first = self.interpreter.stack_end();
         let start = first + 1;
         let end = start + count;
         self.interpreter.make_room(end);

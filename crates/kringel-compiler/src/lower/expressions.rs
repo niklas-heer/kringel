@@ -578,32 +578,50 @@ impl Lowering<'_> {
         let position = call.start();
         let mark = self.body.next_register;
         let callee = self.push(&call.func)?;
-        if let [Expr::Starred(only)] = &*call.arguments.args {
-            // The call itself turns this into a tuple. In CPython, that also happens
-            // after the keywords, and the message for a wrong value names the function.
-            self.push(&only.value)?;
-        } else {
-            let positional = self.register(self.body.next_register, position)?;
-            let arguments = &call.arguments.args;
-            self.sequence(position, Sequence::Tuple, arguments, positional)?;
-            self.push_register(position)?;
+        match &*call.arguments.args {
+            [] => {
+                let positional = self.register(self.body.next_register, position)?;
+                self.load_literal(position, Literal::Tuple(Vec::new()), positional)?;
+                self.push_register(position)?;
+            }
+            [Expr::Starred(only)] => {
+                // The call itself turns this into a tuple. In CPython, that also happens
+                // after the keywords, and the message for a wrong value names the function.
+                self.push(&only.value)?;
+            }
+            arguments => {
+                let positional = self.register(self.body.next_register, position)?;
+                self.sequence(position, Sequence::Tuple, arguments, positional)?;
+                self.push_register(position)?;
+            }
         }
-        let entries: Vec<_> = call
-            .arguments
-            .keywords
-            .iter()
-            .map(|keyword| Entry {
-                key: keyword.arg.as_deref().map_or(Key::Spread, Key::Name),
-                value: &keyword.value,
-            })
-            .collect();
-        if !entries.is_empty() {
-            let named = self.register(self.body.next_register, position)?;
-            self.mapping(position, &entries, Op::KeywordsUpdate, named)?;
-            self.push_register(position)?;
-        }
+        let has_keywords = match &*call.arguments.keywords {
+            [] => 0,
+            [
+                Keyword {
+                    arg: None, value, ..
+                },
+            ] => {
+                // A single `**mapping` goes straight to `CallSpread`, which avoids copying an
+                // exact dictionary into an intermediate one.
+                self.push(value)?;
+                1
+            }
+            keywords => {
+                let entries: Vec<_> = keywords
+                    .iter()
+                    .map(|keyword| Entry {
+                        key: keyword.arg.as_deref().map_or(Key::Spread, Key::Name),
+                        value: &keyword.value,
+                    })
+                    .collect();
+                let named = self.register(self.body.next_register, position)?;
+                self.mapping(position, &entries, Op::KeywordsUpdate, named)?;
+                self.push_register(position)?;
+                1
+            }
+        };
         self.body.next_register = mark;
-        let has_keywords = (!entries.is_empty()).into();
         let instruction = Instruction::abc(Op::CallSpread, target, callee, has_keywords);
         self.emit(position, instruction)
     }
