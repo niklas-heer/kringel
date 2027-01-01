@@ -9,6 +9,7 @@ use ruff_python_ast::{
 };
 use ruff_text_size::{Ranged, TextRange, TextSize};
 
+use super::exceptions::Exit;
 use super::expressions::{MAX_OPERANDS, in_place};
 use super::{Label, Lowered, Lowering};
 use crate::CompileError;
@@ -16,7 +17,7 @@ use crate::literals::{Literal, NONE, is_always_true, literal};
 use crate::scope::ScopeKind;
 
 /// The limit of `CPython`.
-const MAX_NESTED_LOOPS: usize = 21;
+const MAX_NESTED_BLOCKS: usize = 21;
 /// How many targets can be before or after one with a star. Both counts share an
 /// operand of [`Op::UnpackRest`].
 const MAX_TARGETS_BESIDE_STAR: usize = 255;
@@ -26,8 +27,9 @@ const ANNOTATIONS: &str = "__annotations__";
 /// Where `break` and `continue` go.
 #[derive(Default)]
 pub struct Loop {
-    end: Label,
-    next_round: Label,
+    pub(super) action_depth: usize,
+    pub(super) end: Label,
+    pub(super) next_round: Label,
 }
 
 impl Lowering<'_> {
@@ -59,12 +61,10 @@ impl Lowering<'_> {
                 return self.return_value(node.start(), node.value.as_deref());
             }
             Stmt::Break(node) => {
-                return self.leave_round(node, "'break' outside loop", |inner| &mut inner.end);
+                return self.leave_round(node, "'break' outside loop", Exit::Break);
             }
             Stmt::Continue(node) => {
-                return self.leave_round(node, "'continue' not properly in loop", |inner| {
-                    &mut inner.next_round
-                });
+                return self.leave_round(node, "'continue' not properly in loop", Exit::Continue);
             }
             // `scope` has already used these.
             Stmt::Global(_) | Stmt::Nonlocal(_) | Stmt::Pass(_) => return Ok(()),
@@ -73,8 +73,9 @@ impl Lowering<'_> {
             Stmt::With(node) if node.is_async => "async with",
             Stmt::With(_) => "with",
             Stmt::Match(_) => "match",
-            Stmt::Raise(_) => "raise",
-            Stmt::Try(_) => "try",
+            Stmt::Raise(node) => return self.raise_statement(node),
+            Stmt::Try(node) if node.is_star => "except*",
+            Stmt::Try(node) => return self.try_statement(node),
             Stmt::Import(_) | Stmt::ImportFrom(_) => "import",
             Stmt::IpyEscapeCommand(_) => "an IPython command",
         };
@@ -465,6 +466,11 @@ impl Lowering<'_> {
             if let Some(test) = test {
                 // The test itself can jump to where `break` and `continue` go.
                 if let Some(label) = only_leaves_round(body)
+                    && self
+                        .body
+                        .loops
+                        .last()
+                        .is_some_and(|inner| inner.action_depth == self.body.actions.len())
                     && let Some(mut inner) = self.body.loops.pop()
                 {
                     self.jump_if(test, true, label(&mut inner))?;
@@ -484,7 +490,7 @@ impl Lowering<'_> {
 
     fn while_statement(&mut self, repeat: &StmtWhile) -> Lowered {
         let position = repeat.start();
-        self.check_loop_depth(repeat)?;
+        self.check_block_depth(repeat)?;
         let mut body = Label::default();
         let mut otherwise = Label::default();
         let mut inner = if is_always_true(&repeat.test) {
@@ -510,7 +516,7 @@ impl Lowering<'_> {
     }
 
     fn for_statement(&mut self, repeat: &StmtFor) -> Lowered {
-        self.check_loop_depth(repeat)?;
+        self.check_block_depth(repeat)?;
         let position = repeat.iter.start();
         let mark = self.body.next_register;
         // The iterator keeps its register until the loop ends.
@@ -561,9 +567,15 @@ impl Lowering<'_> {
         Ok(())
     }
 
-    fn check_loop_depth(&self, repeat: &impl Ranged) -> Lowered {
-        if self.body.loops.len() >= MAX_NESTED_LOOPS {
-            return Err(self.syntax(repeat, "too many statically nested blocks"));
+    pub(super) fn check_block_depth(&self, block: &impl Ranged) -> Lowered {
+        if self
+            .body
+            .loops
+            .len()
+            .saturating_add(self.body.actions.len())
+            >= MAX_NESTED_BLOCKS
+        {
+            return Err(self.syntax(block, "too many statically nested blocks"));
         }
         Ok(())
     }
@@ -571,6 +583,7 @@ impl Lowering<'_> {
     /// Compiles the body of a loop and returns the labels that it used.
     fn loop_body(&mut self, body: &[Stmt], next_round: Label) -> Result<Loop, CompileError> {
         self.body.loops.push(Loop {
+            action_depth: self.body.actions.len(),
             end: Label::default(),
             next_round,
         });
@@ -579,18 +592,11 @@ impl Lowering<'_> {
     }
 
     /// Jumps to a label of the innermost loop.
-    fn leave_round(
-        &mut self,
-        node: &impl Ranged,
-        message: &str,
-        label: impl FnOnce(&mut Loop) -> &mut Label,
-    ) -> Lowered {
-        let Some(mut inner) = self.body.loops.pop() else {
+    fn leave_round(&mut self, node: &impl Ranged, message: &str, exit: Exit) -> Lowered {
+        if self.body.loops.is_empty() {
             return Err(self.syntax(node, message));
-        };
-        self.jump(node.start(), Op::Jump, 0, label(&mut inner))?;
-        self.body.loops.push(inner);
-        Ok(())
+        }
+        self.exit(node.start(), exit)
     }
 
     pub fn return_value(&mut self, position: TextSize, value: Option<&Expr>) -> Lowered {
@@ -604,15 +610,19 @@ impl Lowering<'_> {
         }
         let mark = self.body.next_register;
         let register = if let Some(value) = value {
-            self.operand(value)?
+            if self.body.actions.is_empty() {
+                self.operand(value)?
+            } else {
+                // Cleanup can delete a local used as the result.
+                self.push(value)?
+            }
         } else {
             let none = self.push_register(position)?;
             self.emit(position, Instruction::wide(Op::LoadSpecial, none, NONE))?;
             none
         };
+        self.exit(position, Exit::Return(register))?;
         self.body.next_register = mark;
-        self.emit(position, Instruction::abc(Op::Return, register, 0, 0))?;
-        self.body.state = None;
         Ok(())
     }
 }

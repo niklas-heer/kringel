@@ -832,3 +832,34 @@ fn each_part_of_a_statement_has_the_line_of_cpython() {
         assert_eq!(lines, expected, "{source}");
     }
 }
+
+#[test]
+fn shared_cleanup_grows_linearly_and_limits_nesting() {
+    fn nested(depth: usize) -> String {
+        let mut source = String::from("def f(x):\n");
+        for level in 1..=depth {
+            writeln!(source, "{:level$}try:", "").unwrap();
+        }
+        writeln!(source, "{:depth$} return x()", "").unwrap();
+        for level in (1..=depth).rev() {
+            writeln!(source, "{:level$}finally: cleanup()", "").unwrap();
+        }
+        source
+    }
+    for depth in [1, 10, 20] {
+        let compiled = program(&nested(depth));
+        let code = function(&compiled, "f");
+        let calls = code
+            .instructions
+            .iter()
+            .filter(|ins| ins.op == Op::Call)
+            .count();
+        assert_eq!(calls, depth + 1);
+        assert!(code.instructions.len() < 20 * depth + 5);
+    }
+    let too_deep = nested(22);
+    let bare = "try: pass\nexcept: pass\nexcept ValueError: pass";
+    let cases = [too_deep.as_str(), bare];
+    let actual = cases.map(|source| describe(&error(source)));
+    assert_eq!(actual.as_slice(), python(common::ERRORS, &cases));
+}

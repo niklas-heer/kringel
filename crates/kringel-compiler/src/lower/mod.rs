@@ -5,6 +5,7 @@
 
 mod classes;
 mod comprehensions;
+mod exceptions;
 mod expressions;
 mod f_strings;
 mod functions;
@@ -273,6 +274,8 @@ struct Body {
     state: State,
     /// The innermost loop comes last.
     loops: Vec<Loop>,
+    actions: Vec<exceptions::Action>,
+    handlers: Vec<kringel_bytecode::ExceptionHandler>,
     /// If [`Lowering::create_annotations`] has made sure that `__annotations__` exists.
     has_annotations: bool,
 }
@@ -378,6 +381,17 @@ impl<'source> Lowering<'source> {
     }
 
     fn finish_scope(&mut self, position: TextSize) -> Result<Function, CompileError> {
+        // A raise or reraise terminates its path, but the file format requires
+        // a final return or jump even when no path can reach it.
+        if self.body.state.is_none()
+            && !self
+                .body
+                .instructions
+                .last()
+                .is_some_and(|ins| matches!(ins.op, Op::Return | Op::Jump))
+        {
+            self.body.state = Some(Locals(Vec::new()));
+        }
         if self.body.state.is_some() {
             let none = self.push_register(position)?;
             self.emit(position, Instruction::wide(Op::LoadSpecial, none, NONE))?;
@@ -392,7 +406,7 @@ impl<'source> Lowering<'source> {
             qualified_name: body.qualified_name,
             doc: body.doc,
             kind: kringel_bytecode::FunctionKind::Plain,
-            handlers: Vec::new(),
+            handlers: body.handlers,
             positional_only: self.register(signature.positional_only, position)?,
             positional: self.register(signature.positional, position)?,
             keyword_only: self.register(signature.keyword_only, position)?,
@@ -542,6 +556,10 @@ impl Lowering<'_> {
                 start: start.unsigned_abs(),
                 line,
             });
+        }
+        if !self.body.actions.is_empty() {
+            let index = self.operand_value(self.body.instructions.len(), position)?;
+            self.body.protect(index.unsigned_abs());
         }
         self.body.instructions.push(instruction);
         Ok(())

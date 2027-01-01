@@ -1,6 +1,6 @@
-# Line 3: try
+# Line 3: except*
 print("this must not run")
 try:
     pass
-finally:
+except* Exception:
     pass

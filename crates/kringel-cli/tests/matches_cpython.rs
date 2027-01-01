@@ -174,7 +174,9 @@ fn programs_match_cpython() {
     let mut files = python_files("tests/python");
     let benchmarks = Path::new(REPOSITORY).join("evidence/benchmarks");
     let benchmarks = benchmarks.canonicalize().unwrap();
-    files.extend(["hello.py", "fib.py", "loop.py"].map(|name| benchmarks.join(name)));
+    files.extend(
+        ["hello.py", "fib.py", "loop.py", "exceptions.py"].map(|name| benchmarks.join(name)),
+    );
     let compiled = folder("compiled_programs");
     check_all(&files, |file| compare(file, &compiled));
 }

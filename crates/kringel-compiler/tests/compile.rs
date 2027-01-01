@@ -679,10 +679,9 @@ fn unsupported_features_are_named() {
     for (source, line, feature) in [
         ("import os", 1, "import"),
         ("\nfrom os import path", 2, "import"),
-        ("try: pass\nexcept: pass", 1, "try"),
+        ("try: pass\nexcept* Exception: pass", 1, "except*"),
         ("with x: pass", 1, "with"),
         ("match x:\n case 1: pass", 1, "match"),
-        ("raise x", 1, "raise"),
         ("type X = 1", 1, "a type alias"),
         ("async def f(): pass", 1, "async def"),
         ("def f[T](): pass", 1, "a type parameter"),

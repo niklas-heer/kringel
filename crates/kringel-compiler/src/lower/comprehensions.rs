@@ -34,6 +34,7 @@ impl Lowering<'_> {
         let mark = self.body.next_register;
         // The target can be a local that the comprehension still reads.
         let result = self.push_register(position)?;
+        let marker = self.module.scopes.get(self.body.scope).marker;
 
         // This is not recursive, because there can be hundreds of `for`.
         let mut rounds: Vec<Round> = Vec::new();
@@ -41,6 +42,9 @@ impl Lowering<'_> {
             let iterator = self.iterator(&generator.iter)?;
             if rounds.is_empty() {
                 // Only the first iterable belongs to the scope outside.
+                if let Some(marker) = marker {
+                    self.protect_marker(marker);
+                }
                 self.enter_comprehension(position, self.scope_of(expression)?)?;
                 self.emit(position, Instruction::abc(build, result, result, 0))?;
             }
@@ -52,6 +56,9 @@ impl Lowering<'_> {
             self.bind(position, &mut round.end)?;
         }
         self.leave_comprehension(position)?;
+        if marker.is_some() {
+            self.restore_marker(position)?;
+        }
 
         self.body.next_register = mark;
         if result == target {

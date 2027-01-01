@@ -43,7 +43,6 @@ for value in Bad():
     print(value)
 # ---
 # An object with `__iter__` and `__next__`.
-# waits for: raise
 class Countdown:
     def __init__(self, start):
         self.now = start

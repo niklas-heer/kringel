@@ -132,14 +132,18 @@ fn unusable_files() {
 #[test]
 fn a_compile_error_keeps_the_old_output() {
     let folder = folder("a_compile_error_keeps_the_old_output");
-    fs::write(folder.join("app.py"), "x = 1\ntry: x\nfinally: x\n").unwrap();
+    fs::write(
+        folder.join("app.py"),
+        "x = 1\ntry: x\nexcept* Exception: x\n",
+    )
+    .unwrap();
     fs::write(folder.join("app.kringel"), "old").unwrap();
     let output = kringel()
         .current_dir(&folder)
         .args(["compile", "app.py", "app.kringel"])
         .output()
         .unwrap();
-    let error = "  File \"app.py\", line 2\nUnsupported: try is not supported yet\n";
+    let error = "  File \"app.py\", line 2\nUnsupported: except* is not supported yet\n";
     assert_result(&output, 1, "", error);
     assert_eq!(fs::read(folder.join("app.kringel")).unwrap(), b"old");
 }

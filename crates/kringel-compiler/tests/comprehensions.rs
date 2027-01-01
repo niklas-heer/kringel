@@ -300,6 +300,10 @@ fn it_works_in_a_module_and_in_a_class_body() {
             "ListAppend 3 5",
             "Jump -7",
             "LoadSpecial 2 0",
+            "Jump 2",
+            // Reset the marker on an exceptional exit too.
+            "LoadSpecial 2 0",
+            "Reraise",
             "StoreNamespace 3 x",
         ],
     );
