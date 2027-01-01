@@ -10,12 +10,15 @@ the same programs, except on a machine that is so slow that CPython needs more t
 for one of them. Then the script says so. `--show 12` prints program 12 of a seed and does not run anything.
 `--only 12 --shrink-seconds 60` runs only this one and takes more time to make it shorter.
 
-Every second process collects garbage at every possible place, and with `--always` all do. With a
-runner that has AddressSanitizer, this finds uses of freed memory.
+Every other block of 25 programs collects garbage at every possible place. With `--always`
+all do. With a runner that has AddressSanitizer, this finds uses of freed memory.
 
-Half of the programs are of the kind `errors`. Each one is tiny and ends with one mistake.
+Use --kinds control_flow to compare every event, including caught exceptions and cleanup.
+This kind also counts unsupported features as differences. It is separate from the default mix.
 
-These programs do not count as different:
+By default, half of the programs are of the kind `errors`. Each one is tiny and ends with one mistake.
+
+In the default mix these programs do not count as different:
 
 - Kringel ends with "is not supported yet", and its output until then is right.
 - The program takes too long in both engines or only in CPython.
@@ -46,14 +49,15 @@ import warnings
 from pathlib import Path
 
 from random_programs import (
-    Program, attributes, callbacks, calls, class_changes, errors, found_methods, sets, statements, subclasses, values,
+    Program, attributes, callbacks, calls, class_changes, control_flow, errors, found_methods,
+    sets, statements, subclasses, values,
 )
 from random_programs.shrink import shrink
 
 RUNNER = Path(os.environ.get("CARGO_TARGET_DIR", "target"), "release/examples/run_many")
 CPYTHON = Path(__file__).parent / "random_programs/cpython.py"
 PYTHON = [sys.executable, "-P", "-s", "-S", "-W", "ignore", CPYTHON]
-KINDS = {
+DEFAULT_KINDS = {
     "statements": statements.create,
     "values": values.create,
     "callbacks": callbacks.create,
@@ -65,6 +69,7 @@ KINDS = {
     "errors": errors.create,
     "found_methods": found_methods.create,
 }
+KINDS = {**DEFAULT_KINDS, "control_flow": control_flow.create}
 # Each of these programs checks one error and is tiny, so there are more of them.
 SHARES = {"errors": 9}
 MIN_USEFUL = 0.8
@@ -183,7 +188,7 @@ def without_addresses(result):
     return Result(*clean)
 
 
-def compare(expected, actual, only_memory):
+def compare(expected, actual, only_memory, control_flow=False):
     """Returns how the results compare. Only `different`, `crash` and `slow` are mistakes."""
     if actual.error.startswith("Crash: "):
         return "crash"
@@ -195,6 +200,8 @@ def compare(expected, actual, only_memory):
         return "slow in CPython"
     if expected.error.startswith("SyntaxError"):
         return "invalid"
+    if control_flow:
+        return "equal" if actual == expected else "different"
     if only_memory:
         return "only memory"
     expected, actual = without_addresses(expected), without_addresses(actual)
@@ -215,18 +222,26 @@ WRONG = ["different", "crash", "slow"]
 class Comparison:
     def __init__(self, options, seconds):
         self.cpython = Engine(*PYTHON, seconds)
+        # The default mix needs PYTHONHASHSEED. Control flow has no unordered
+        # values and can ignore all Python environment settings.
+        self.isolated = Engine(sys.executable, "-I", "-S", "-W", "ignore", CPYTHON, seconds)
         runner = Path(options.runner).resolve()
         self.kringel = {False: Engine(runner, seconds), True: Engine(runner, "--always", ALWAYS_IS_SLOWER * seconds)}
 
-    def answers(self, sources, only_memory, always):
+    def answers(self, programs, always):
         """The results of CPython, of Kringel, and how they compare."""
-        expected, actual = self.cpython.run(sources), self.kringel[always].run(sources)
-        kinds = map(compare, expected, actual, only_memory)
-        return list(zip(expected, actual, kinds))
+        sources = [program.source for program in programs]
+        python = self.isolated if programs[0].kind == "control_flow" else self.cpython
+        expected, actual = python.run(sources), self.kringel[always].run(sources)
+        return [
+            (left, right, compare(left, right, p.only_memory, p.kind == "control_flow"))
+            for left, right, p in zip(expected, actual, programs, strict=True)
+        ]
 
     def shorten(self, program, group, seconds):
         def is_still_wrong(sources):
-            answers = self.answers(sources, [program.only_memory] * len(sources), program.always)
+            candidates = [dataclasses.replace(program, source=source) for source in sources]
+            answers = self.answers(candidates, program.always)
             return [group_of(*answer) == group for answer in answers]
 
         try:
@@ -266,8 +281,8 @@ def create(seed, numbers, kinds):
         else:
             made = KINDS[kind](source)
         programs.append(Program(kind, made) if isinstance(made, str) else Program(kind, *made))
-    # An error at the end is what the kind `errors` is for.
-    repairable = [program for program in programs if program.kind != "errors"]
+    # These two kinds deliberately let errors reach the runner.
+    repairable = [program for program in programs if program.kind not in ("errors", "control_flow")]
     repaired = Engine(*PYTHON, "--repair", 2).run([program.source for program in repairable])
     for program, result in zip(repairable, repaired):
         # Nothing comes back if CPython crashes. The comparison counts that.
@@ -279,7 +294,7 @@ def parse_arguments():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--seed", type=int, default=1)
     parser.add_argument("--programs", type=int, default=5000)
-    parser.add_argument("--kinds", default=",".join(KINDS), help="some of: %(default)s")
+    parser.add_argument("--kinds", default=",".join(DEFAULT_KINDS), help="some of: %(default)s,control_flow")
     parser.add_argument("--always", action="store_true", help="collect garbage at every place")
     parser.add_argument("--seconds", type=int, default=5, help="limit for each program")
     parser.add_argument("--stop-after", type=int, default=3600, metavar="SECONDS", help="start no more programs then")
@@ -293,6 +308,8 @@ def parse_arguments():
     options.kinds = options.kinds.split(",")
     if unknown := set(options.kinds) - set(KINDS):
         parser.error(f"unknown kinds: {', '.join(sorted(unknown))}")
+    if "control_flow" in options.kinds and (sys.implementation.name != "cpython" or sys.version_info[:2] != (3, 12)):
+        parser.error("control_flow needs CPython 3.12")
     if options.programs < 1:
         parser.error("--programs must be at least 1")
     return options
@@ -312,7 +329,10 @@ def main():
     threading.Thread(target=watch_memory, args=[limit], daemon=True).start()
     counts = {kind: collections.Counter() for kind in options.kinds}
     missing, errors, groups = collections.Counter(), collections.Counter(), {}
-    starts, end = range(0, options.programs, PROGRAMS_PER_PROCESS), options.programs
+    # Give each control flow program its own pair of processes. Only the
+    # shrinker batches variants of the same program for faster feedback.
+    batch = 1 if "control_flow" in options.kinds else PROGRAMS_PER_PROCESS
+    starts, end = range(0, options.programs, batch), options.programs
     if options.only is not None:
         starts, end, options.programs = [options.only], options.only + 1, 1
     with concurrent.futures.ThreadPoolExecutor(options.jobs) as pool:
@@ -320,12 +340,12 @@ def main():
         def compare_part(first):
             if time.monotonic() - start > options.stop_after:
                 return []
-            numbers = range(first, min(first + PROGRAMS_PER_PROCESS, end))
+            numbers = range(first, min(first + batch, end))
             part = create(options.seed, numbers, options.kinds)
             always = options.always or first // PROGRAMS_PER_PROCESS % 2 == 1
             for program in part:
                 program.always = always
-            answers = comparison.answers([p.source for p in part], [p.only_memory for p in part], always)
+            answers = comparison.answers(part, always)
             return zip(part, answers)
 
         parts = pool.map(compare_part, starts)
@@ -351,7 +371,7 @@ def main():
             [options.shrink_seconds * options.jobs / max(len(order), 1)] * len(order),
         )
         for (group, found), (number, program), source in zip(order, smallest, shortened):
-            expected, actual, _ = comparison.answers([source], [program.only_memory], program.always)[0]
+            expected, actual, _ = comparison.answers([dataclasses.replace(program, source=source)], program.always)[0]
             print(f"{'=' * 20} {len(found)} times {group[0]}, seed {options.seed}, program {number} ({program.kind})")
             print(f"{source}--- CPython:\n{str(expected)[-1500:]}\n--- Kringel:\n{str(actual)[-1500:]}", flush=True)
 
@@ -366,6 +386,9 @@ def main():
     mode = "with a collection at every place, " if options.always else ""
     print(f"seed {options.seed}: {options.programs} programs, {mode}{wrong} wrong in {len(groups)} groups, "
           f"{time.monotonic() - start:.0f} seconds")
+    if any(counts.get("control_flow", {}).get(name) for name in RARE):
+        print("CPython could not run every control flow program")
+        return 1
     if total["equal"] + total["only memory"] < MIN_USEFUL * options.programs:
         print(f"fewer than {MIN_USEFUL:.0%} of the programs say something")
         return 1

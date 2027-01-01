@@ -56,9 +56,9 @@ class Errors(unittest.TestCase):
 
 class Comparison(unittest.TestCase):
     def test_half_of_the_programs_are_errors(self):
-        turns = compare_random.in_turns(list(compare_random.KINDS))
+        turns = compare_random.in_turns(list(compare_random.DEFAULT_KINDS))
         self.assertEqual(turns.count("errors") * 2, len(turns))
-        self.assertEqual(set(turns), set(compare_random.KINDS))
+        self.assertEqual(set(turns), set(compare_random.DEFAULT_KINDS))
         self.assertEqual(compare_random.in_turns(["sets"]), ["sets"])
         self.assertEqual(set(compare_random.in_turns(["errors"])), {"errors"})
 
