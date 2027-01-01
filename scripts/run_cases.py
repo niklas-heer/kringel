@@ -17,6 +17,7 @@ import faulthandler
 import io
 import signal
 import sys
+import threading
 import types
 
 SEPARATOR = "# ---"
@@ -105,4 +106,11 @@ def main(names):
 
 
 if __name__ == "__main__":
-    main(sys.argv[1:])
+    if HAS_TIMER:
+        main(sys.argv[1:])
+    else:
+        # The main thread has so little stack on Windows that deep calls end CPython.
+        threading.stack_size(64 << 20)
+        thread = threading.Thread(target=main, args=(sys.argv[1:],))
+        thread.start()
+        thread.join()
