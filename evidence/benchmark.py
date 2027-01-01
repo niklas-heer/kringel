@@ -38,7 +38,7 @@ PROGRAMS = {
     "hello": 31, "fib": 9, "loop": 9, "containers": 9, "methods": 9, "strings": 9, "churn": 9,
 }
 # These programs only run when named explicitly. They have no PocketPy limits.
-OPTIONAL = {"exceptions": 7}
+OPTIONAL = {"exceptions": 7, "generators": 7, "with": 7}
 # The slowest program needs 0.13 seconds in PocketPy on a busy Mac. A correct
 # engine is far below this limit, and an endless loop still ends.
 MAX_SECONDS = 10

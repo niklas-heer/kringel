@@ -28,13 +28,17 @@ mise run measure
 
 The first command needs a C compiler, but only for PocketPy. The second measures all seven programs on a quiet machine and waits up to nine minutes for one. A run that ends on a busy machine does not count. The same build must pass three runs in a row within five.
 
-The optional `exceptions` program raises and catches 50,000 instances of `ValueError`. It checks the sum of their arguments against CPython. It needs a build that supports `try` and `raise`. Each engine runs once to warm up, then the engines alternate for seven timed runs. These results do not affect the seven required programs.
+Three optional programs measure control flow. They run only when named. Each engine runs once to warm up, then the engines alternate for seven timed runs. The benchmark checks each result against CPython. These times do not affect the seven required programs.
+
+- `exceptions` raises and catches 50,000 instances of `ValueError` and sums their arguments.
+- `generators` sums 100,000 integers from a generator.
+- `with` enters a context manager 50,000 times and counts its exits. The exit method has default arguments because PocketPy calls it without the three values that CPython passes.
 
 ```sh
-python3.12 evidence/benchmark.py --require-idle --programs exceptions \
+python3.12 evidence/benchmark.py --require-idle --programs exceptions,generators,with \
   pocketpy=evidence/build/pocketpy \
   'kringel=target/release/kringel-run|target/release/kringel compile {source} {output}'
-mise run measure -- --instructions --programs exceptions
+mise run measure -- --instructions --programs exceptions,generators,with
 ```
 
 | | Limit |
