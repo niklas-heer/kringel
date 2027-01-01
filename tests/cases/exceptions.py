@@ -98,3 +98,35 @@ class BrokenKey:
     def __repr__(self):
         return 1 / 0
 {}[BrokenKey()]
+# ---
+# Only the exact OSError constructor chooses a subclass from errno.
+class Custom(OSError):
+    pass
+for kind in (OSError, ConnectionError, Custom):
+    try:
+        raise kind(32, "oops", "file")
+    except BrokenPipeError as error:
+        print("pipe", error.errno, error.args, error.filename)
+    except OSError as error:
+        print(type(error).__name__)
+print(type(OSError(32)).__name__)
+# ---
+# Failing descriptors and hooks keep their exception and gain lookup details.
+class A:
+    @property
+    def x(self):
+        raise failure
+class B:
+    def __getattr__(self, name):
+        raise failure
+for a in (A(), B()):
+    for failure in (AttributeError("gone"), AttributeError("gone", name="custom"), AttributeError(obj=2), AttributeError(name=None)):
+        try:
+            a.x
+        except AttributeError as error:
+            print(error is failure, error.name, error.obj is a, error.obj == 2)
+    failure = AttributeError("gone")
+    try:
+        getattr(a, "x")
+    except AttributeError as error:
+        print(error is failure, error.name, error.obj is a)

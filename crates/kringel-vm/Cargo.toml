@@ -11,5 +11,8 @@ publish.workspace = true
 kringel-bytecode = { path = "../kringel-bytecode" }
 num-bigint = { version = "0.5", default-features = false }
 
+# Platform errno constants for Python's OSError subclasses.
+libc = { version = "0.2", default-features = false }
+
 [lints]
 workspace = true

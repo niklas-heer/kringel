@@ -330,6 +330,15 @@ fn add_note(vm: &mut Vm, args: Args) -> Result<Value, Raised> {
 }
 
 impl ExceptionObject {
+    /// Only the innermost failed lookup supplies the name and receiver.
+    pub fn fill_lookup_details(&mut self, object: Value, name: Value) {
+        if !self.has_lookup_details && self.name == Value::NONE && self.obj == Value::NONE {
+            self.name = name;
+            self.obj = object;
+            self.has_lookup_details = true;
+        }
+    }
+
     pub const fn new(args: Value) -> Self {
         Self {
             args,
@@ -338,6 +347,7 @@ impl ExceptionObject {
             traceback: Value::NONE,
             suppress_context: false,
             has_winerror: false,
+            has_lookup_details: false,
             value: Value::NONE,
             name: Value::NONE,
             obj: Value::NONE,
@@ -367,8 +377,24 @@ fn arguments(vm: &Vm, args: Args) -> Result<Value, Raised> {
 }
 
 fn new(vm: &mut Vm, args: Args) -> Result<Value, Raised> {
-    let class = args.class(vm, TypeId::BASE_EXCEPTION)?;
+    let mut class = args.class(vm, TypeId::BASE_EXCEPTION)?;
+    if class == TypeId::OS_ERROR
+        && (2..=5).contains(&args.rest_len())
+        && let Some(number) = args.rest(vm, 0)
+        && let Some(super::int::IntRef::Small(errno)) = super::int::IntRef::read(&vm.heap, number)
+        && is_broken_pipe(errno)
+    {
+        class = TypeId::BROKEN_PIPE_ERROR;
+    }
     Ok(vm.alloc_as(ExceptionObject::new(arguments(vm, args)?), class))
+}
+
+fn is_broken_pipe(errno: i64) -> bool {
+    #[cfg(unix)]
+    if errno == i64::from(libc::ESHUTDOWN) {
+        return true;
+    }
+    errno == i64::from(libc::EPIPE)
 }
 
 fn init(vm: &mut Vm, args: Args) -> Result<Value, Raised> {
@@ -420,6 +446,7 @@ fn init(vm: &mut Vm, args: Args) -> Result<Value, Raised> {
         let extra = args.get(vm, 2).unwrap_or(Value::NONE);
         let name_from = args.get(vm, 3).unwrap_or(Value::NONE);
         let import = vm.is_subclass(id, TypeId::IMPORT_ERROR);
+        let supplied = args.get(vm, 1).is_some() || args.get(vm, 2).is_some();
         let exc = vm.object_mut::<ExceptionObject>(object)?;
         exc.name = name;
         if import {
@@ -430,6 +457,7 @@ fn init(vm: &mut Vm, args: Args) -> Result<Value, Raised> {
             }
         } else {
             exc.obj = extra;
+            exc.has_lookup_details = supplied;
         }
     }
     Ok(Value::NONE)

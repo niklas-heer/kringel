@@ -479,6 +479,7 @@ impl Vm {
         self.structured_error(kind, &[message], |exc| {
             exc.name = name;
             exc.obj = object.unwrap_or(Value::NONE);
+            exc.has_lookup_details = true;
         })
     }
 

@@ -283,6 +283,7 @@ name = "kringel-vm"
 version = "0.1.0"
 dependencies = [
  "kringel-bytecode",
+ "libc",
  "num-bigint",
 ]
 

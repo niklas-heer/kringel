@@ -5,8 +5,8 @@
 
 use crate::error::{ErrorKind, Raised};
 use crate::heap::{
-    BoundMethod, ClassMethod, Dict, Member, MemberDescriptor, Module, NativeFunction, NativeKind,
-    StaticMethod, Str, Super, Type, TypeId,
+    BoundMethod, ClassMethod, Dict, ExceptionObject, Member, MemberDescriptor, Module,
+    NativeFunction, NativeKind, StaticMethod, Str, Super, Type, TypeId,
 };
 use crate::interpreter::CacheKind;
 use crate::native::{Args, Keywords, NativeSpec, Parameters};
@@ -1399,6 +1399,20 @@ impl Vm {
         self.without_collection(|vm| {
             let symbol = vm.find_or_fill_attr_name(object, name)?;
             vm.read_value_in_registers(object, name, symbol)
+        })
+        .map_err(|error| {
+            if !self.is_error(&error, ErrorKind::AttributeError) {
+                return error;
+            }
+            match self.materialize(error) {
+                Ok(exc) => {
+                    if let Some(error) = self.heap.get_mut::<ExceptionObject>(exc) {
+                        error.fill_lookup_details(object, name);
+                    }
+                    self.raise_object(exc)
+                }
+                Err(failure) => failure,
+            }
         })
     }
 

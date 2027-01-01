@@ -383,6 +383,8 @@ heap_type! {
         pub suppress_context: bool,
         /// On Windows, an explicit fourth argument of `None` still selects `WinError`.
         pub has_winerror: bool,
+        /// Even explicit None prevents an enclosing lookup from replacing the details.
+        pub has_lookup_details: bool,
         /// `StopIteration.value`, `SystemExit.code`, `ImportError.msg` or `OSError.winerror`.
         pub value: Value,
         pub name: Value,

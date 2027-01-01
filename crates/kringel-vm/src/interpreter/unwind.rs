@@ -198,6 +198,22 @@ impl Vm {
         while let Some(frame) = self.interpreter.frames.last() {
             let code = frame.code();
             let instruction = code.failure_index(after.take().unwrap_or(frame.next));
+            // The fast property path pushes a Python frame directly. On
+            // failure its caller still holds the original receiver and site.
+            if self.is_instance(exc, TypeId::ATTRIBUTE_ERROR)
+                && let Ok(index) = usize::try_from(instruction)
+                && let Some(ins) = code.instructions.get(index).map(|op| op.instruction())
+                && matches!(ins.op, Op::GetAttr | Op::LoadMethod)
+                && let Some(site) = code.sites.get(usize::from(ins.c))
+            {
+                let object = self
+                    .interpreter
+                    .register(frame.base.saturating_add(usize::from(ins.b)));
+                let name = self.symbol_value(site.name);
+                if let Some(error) = self.heap.get_mut::<ExceptionObject>(exc) {
+                    error.fill_lookup_details(object, name);
+                }
+            }
             if frame.kind.is_generator()
                 && let Some(&owner) = self.interpreter.running.last()
                 && let Some(g) = self.heap.get_mut::<Generator>(owner)
