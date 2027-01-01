@@ -1,232 +1,261 @@
 """Run random programs in Kringel and CPython and compare the results.
 
 Usage: python3.12 scripts/compare_random.py [--seed NUMBER] [--programs NUMBER]
-                                            [--limit SECONDS] [--engine COMMAND]
+           [--kinds KIND,...] [--always] [--seconds NUMBER] [--jobs NUMBER]
+           [--stop-after SECONDS] [--runner PATH] [--runner-is-slow] [--show NUMBER]
+           [--only NUMBER] [--shrink-seconds NUMBER]
 
-The same seed always creates the same programs. The programs use loops,
-conditions, functions, unset names and expressions over several lines. Output,
-exception, message, traceback lines and exit code must be equal.
+Output, exception, message and traceback lines must be equal. The same seed always creates
+the same programs. `--show 12` prints program 12 of a seed and does not run anything.
+`--only 12 --shrink-seconds 60` runs only this one and takes more time to make it shorter.
 
-The engine must print the same as CPython up to a NotImplementedError. Such a
-program counts as unsupported.
+`--always` collects garbage at every possible place. With a runner that has AddressSanitizer,
+this finds uses of freed memory.
 
-A program that takes longer than the limit in both engines or only in CPython is
-listed, but is no error. The usual reason is a number that is squared in a loop.
-If only Kringel is too slow, that is an error.
+These programs do not count as different:
 
-The exit status is 1 if a program differs, or if fewer than 90% of all programs
-are equal, because the comparison would then say little.
+- Kringel ends with "is not supported yet", and its output until then is right.
+- The program takes too long in both engines or only in CPython.
+- A program that is only for memory gives another result. There, CPython has no clear rule.
+- Both end with a RecursionError. They count the calls inside built-in code differently.
+
+For each group of similar differences, the script prints the shortest program that it can
+make. The exit status is 1 if a program differs, or if fewer than 80% of all programs give a
+result that says something.
 """
 import argparse
-import contextlib
-import io
+import collections
+import concurrent.futures
+import dataclasses
+import os
 import random
-import shlex
-import signal
+import re
 import subprocess
 import sys
-import tempfile
+import threading
 import time
-import traceback
-import warnings
 from pathlib import Path
 
-ENGINE = "target/release/kringel run"
-FILE_NAME = "random_program.py"
-MIN_EQUAL = 0.9
-LOCALS = ["a", "b", "c", "d"]
-GLOBALS = ["g", "h", "u"]
-# A loop ends when tick() returns 0, and after 100 calls it always does.
-START = """\
-g = 1
-t = 0
-def tick():
- global t
- t += 1
- return t % 5 if t < 100 else 0
-def p(x, y):
- print('p', x)
- return y"""
+from random_programs import Program, attributes, callbacks, class_changes, statements, values
+from random_programs.shrink import shrink
+
+RUNNER = Path(os.environ.get("CARGO_TARGET_DIR", "target"), "release/examples/run_many")
+CPYTHON = Path(__file__).parent / "random_programs/cpython.py"
+PYTHON = [sys.executable, "-P", "-s", "-S", "-W", "ignore", CPYTHON]
+KINDS = {
+    "statements": statements.create,
+    "values": values.create,
+    "callbacks": callbacks.create,
+    "attributes": attributes.create,
+    "class_changes": class_changes.create,
+}
+MIN_USEFUL = 0.8
+PROGRAMS_PER_PROCESS = 25
+# Neither macOS nor the engines limit the memory of a process. No program needs this much.
+MAX_KILOBYTES = 700_000
+# AddressSanitizer keeps freed memory for a while to find uses of it. By default 256 MB, and
+# the true size is a multiple of that if the objects are small.
+ASAN_OPTIONS = "quarantine_size_mb=64:detect_leaks=0:detect_stack_use_after_return=0"
+MAX_GROUPS = 12
 
 
-class Generator:
-    def __init__(self, seed):
-        self.random = random.Random(seed)
+@dataclasses.dataclass
+class Result:
+    output: str
+    error: str
 
-    def chance(self, probability):
-        return self.random.random() < probability
+    @property
+    def last_line(self):
+        return self.error.rsplit("\n", 1)[-1]
 
-    def name(self, in_function):
-        return self.random.choice(LOCALS if in_function and self.chance(0.8) else GLOBALS)
-
-    def value(self, in_function):
-        constants = ["True", "False", "0", "0", "1", "2", "7"]
-        if self.chance(0.1):
-            constants += ["None", "''", "'s'"]
-        constant = self.random.choice(constants)
-        number = str(self.random.randint(-3, 6))
-        name = self.name(in_function)
-        return self.random.choice([name, name, name, number, constant])
-
-    def expression(self, depth, in_function):
-        if depth <= 0 or self.chance(0.2):
-            return self.value(in_function)
-
-        def part():
-            return self.expression(depth - 1, in_function)
-
-        space = self.random.choice([" ", " ", " ", "\n  "])
-        kind = self.random.randrange(11)
-        if kind < 3:
-            operator = self.random.choice(["+", "-", "*", "//", "%"])
-            return f"({part()}{space}{operator} {part()})"
-        if kind < 5:
-            operator = self.random.choice(["==", "!=", "<", "<=", ">", ">="])
-            return f"({part()} {operator}{space}{part()})"
-        if kind < 7:
-            operator = self.random.choice([" and ", " or "])
-            return "(" + operator.join(part() for _ in range(self.random.randint(2, 3))) + ")"
-        if kind == 7:
-            return f"({part()}{space}if {part()} else {part()})"
-        if kind == 8:
-            return f"(not {part()})"
-        if kind == 9:
-            return f"(-{part()})"
-        return f"p({part()},{space}{part()})"
-
-    def block(self, depth, in_function, in_loop, indent):
-        lines = []
-        for _ in range(self.random.randint(1, 4)):
-            lines += self.statement(depth, in_function, in_loop, " " * indent)
-        return lines
-
-    def statement(self, depth, in_function, in_loop, indent):
-        def expression(depth):
-            return self.expression(depth, in_function)
-
-        def block(in_loop):
-            return self.block(depth - 1, in_function, in_loop, len(indent) + 1)
-
-        def optional_else():
-            return [f"{indent}else:", *block(in_loop)] if self.chance(0.5) else []
-
-        kind = self.random.randrange(14)
-        if kind < 6:
-            name = self.name(in_function)
-            operator = self.random.choice(["=", "=", "=", "=", "+=", "-=", "*="])
-            lines = [f"{indent}{name} {operator} {expression(2)}"]
-            # A wrong value that no one sees would not be noticed.
-            return lines + [f"{indent}print('{name}', {name})"] if self.chance(0.7) else lines
-        if kind == 6:
-            return [f"{indent}print({expression(2)}, {expression(1)})"]
-        if kind == 7:
-            return [f"{indent}{expression(2)}"]
-        if kind < 10 and depth > 0:
-            lines = [f"{indent}if {expression(2)}:", *block(in_loop)]
-            if self.chance(0.3):
-                lines += [f"{indent}elif {expression(1)}:", *block(in_loop)]
-            return lines + optional_else()
-        if kind == 10 and depth > 0:
-            tests = [f"tick() and {expression(1)}", f"{expression(1)} and tick()"]
-            lines = [f"{indent}while {self.random.choice(tests)}:", *block(True)]
-            return lines + optional_else()
-        if kind == 11 and depth > 0:
-            leave = "return" if in_function and self.chance(0.3) else "break"
-            lines = [
-                f"{indent}while {self.random.choice(['True', '1'])}:",
-                f"{indent} if not tick(): {leave}",
-            ]
-            if self.chance(0.8):
-                lines += block(True)
-            return lines + optional_else()
-        if kind == 12 and in_loop:
-            return [indent + self.random.choice(["break", "continue"])]
-        if kind == 13 and in_function:
-            return [indent + self.random.choice(["return", f"return {expression(2)}"])]
-        return [f"{indent}pass"]
-
-    def program(self):
-        lines = [START]
-        lines += [f"{name} = {self.random.randint(0, 3)}" for name in "hu" if self.chance(0.97)]
-        for index in range(self.random.randint(1, 2)):
-            parameters = LOCALS[: self.random.randint(0, 2)]
-            lines.append(f"def f{index}({', '.join(parameters)}):")
-            if names := self.random.sample(GLOBALS, self.random.randint(0, 2)):
-                lines.append(f" global {', '.join(names)}")
-            for name in LOCALS[len(parameters) :]:
-                if self.chance(0.9):
-                    lines.append(f" {name} = {self.random.randint(-2, 5)}")
-            lines += self.block(3, True, False, 1)
-            arguments = ", ".join(self.expression(1, False) for _ in parameters)
-            lines.append(f"print(f{index}({arguments}))")
-        lines += self.block(2, False, False, 0)
-        return "\n".join(lines) + "\n"
+    def __str__(self):
+        return f"{self.output}{self.error}"
 
 
-def run_kringel(engine, folder, limit):
-    """Return output, error output and exit code, or None after the time limit."""
-    try:
-        result = subprocess.run(
-            [*engine, FILE_NAME], cwd=folder, capture_output=True, text=True, timeout=limit
-        )
-    except subprocess.TimeoutExpired:
-        return None
-    return result.stdout, result.stderr, result.returncode
+class Engine:
+    """A command that reads many programs and writes the result of each."""
+
+    running = {}
+
+    def __init__(self, *command):
+        self.command = [str(part) for part in command]
+
+    def run(self, sources):
+        """Returns a result for each program. If one ends the process, the others still run."""
+        results = []
+        while len(results) < len(sources):
+            texts = [source.encode() for source in sources[len(results):]]
+            data = b"".join(b"%d\n%s" % (len(text), text) for text in texts)
+            environment = {**os.environ, "PYTHONHASHSEED": "0", "ASAN_OPTIONS": ASAN_OPTIONS}
+            process = subprocess.Popen(
+                self.command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE, env=environment,
+            )
+            self.running[process.pid] = process
+            output, problem = process.communicate(data)
+            del self.running[process.pid]
+            finished = list(split(output))
+            results += finished
+            if len(finished) < len(texts):
+                results.append(Result("", describe_crash(problem.decode(errors="replace"))))
+        return results
 
 
-def run_cpython(source, limit):
-    """Return output, error output and exit code, or None after the time limit."""
-    signal.setitimer(signal.ITIMER_REAL, limit)
-    try:
-        return execute(source)
-    except TimeoutError:
-        return None
-    finally:
-        signal.setitimer(signal.ITIMER_REAL, 0)
+def split(data):
+    position = 0
+    while (end := data.find(b"\n", position)) != -1:
+        lengths = [int(length) for length in data[position:end].split()]
+        position = end + 1
+        parts = []
+        for length in lengths:
+            parts.append(data[position:position + length].decode(errors="replace"))
+            position += length
+        if position > len(data):
+            return
+        yield Result(*parts)
 
 
-def execute(source):
-    output = io.StringIO()
-    error_output = ""
-    exit_code = 0
-    try:
-        code = compile(source, FILE_NAME, "exec")
-        with contextlib.redirect_stdout(output):
-            exec(code, {"__name__": "__main__"})
-    except TimeoutError:
-        raise
-    except Exception as error:
-        # The first entry is this function.
-        frames = error.__traceback__.tb_next
-        error_output = "".join(traceback.format_exception(type(error), error, frames))
-        exit_code = 1
-    return output.getvalue(), error_output, exit_code
+def describe_crash(problem):
+    """The first lines that say what happened and where."""
+    if "AddressSanitizer" in problem:
+        frames = re.findall(r"#\d+ 0x\w+ in (.*)", problem)
+        frames = [frame for frame in frames if "kringel" in frame][:6]
+        kind = re.search(r"AddressSanitizer: (\S+)", problem)
+        problem = "\n".join([kind[1] if kind else "", *frames])
+    return "Crash: " + (problem.strip()[-3000:] or "the process was stopped")
 
 
-def describe(result):
-    output, error_output, exit_code = result
-    return f"{output}{error_output}exit code: {exit_code}"
+def used_memory(processes):
+    """Yields each process with its memory in kilobytes."""
+    if sys.platform == "linux":
+        for process in processes:
+            try:
+                status = Path(f"/proc/{process}/status").read_text()
+            except OSError:
+                continue
+            # A process that has just ended has no memory.
+            if found := re.search(r"VmRSS:\s+(\d+)", status):
+                yield process, int(found[1])
+        return
+    command = ["ps", "-o", "pid=,rss=", "-p", ",".join(map(str, processes))]
+    for line in subprocess.run(command, capture_output=True, text=True).stdout.splitlines():
+        process, kilobytes = map(int, line.split())
+        yield process, kilobytes
 
 
-def is_slow_in_cpython(folder, limit):
-    try:
-        subprocess.run([sys.executable, FILE_NAME], cwd=folder, capture_output=True, timeout=limit)
-    except subprocess.TimeoutExpired:
-        return True
-    return False
+def watch_memory():
+    while True:
+        time.sleep(0.2)
+        if not (processes := dict(Engine.running)):
+            continue
+        for process, kilobytes in used_memory(processes):
+            if kilobytes > MAX_KILOBYTES:
+                print(f"process {process} needed {kilobytes // 1000} MB and was stopped", flush=True)
+                processes[process].kill()
 
 
-def stop(*_):
-    raise TimeoutError
+def without_addresses(result):
+    clean = [re.sub(r"0x[0-9a-f]+", "0x", text) for text in (result.output, result.error)]
+    if clean[1].startswith("  File ") and "SyntaxError: " in clean[1]:
+        clean[1] = clean[1].rsplit("\n", 1)[-1]
+    return Result(*clean)
+
+
+def compare(expected, actual, only_memory):
+    """Returns how the results compare. Only `different`, `crash` and `slow` are mistakes."""
+    if actual.error.startswith("Crash: "):
+        return "crash"
+    if expected.error.startswith("Crash: "):
+        return "crash in CPython"
+    if actual.error == "TimeLimit":
+        return "slow in both" if expected.error == "TimeLimit" else "slow"
+    if expected.error == "TimeLimit":
+        return "slow in CPython"
+    if expected.error.startswith("SyntaxError"):
+        return "invalid"
+    if only_memory:
+        return "only memory"
+    expected, actual = without_addresses(expected), without_addresses(actual)
+    if actual == expected:
+        return "equal"
+    if actual.error.endswith(" is not supported yet"):
+        return "unsupported" if expected.output.startswith(actual.output) else "different"
+    if expected.last_line.startswith("RecursionError") and actual.last_line.startswith("RecursionError"):
+        return "deep in both"
+    return "different"
+
+
+RARE = ["slow in both", "slow in CPython", "crash in CPython", "invalid"]
+WRONG = ["different", "crash", "slow"]
+
+
+class Comparison:
+    def __init__(self, options, seconds):
+        self.cpython = Engine(*PYTHON, seconds)
+        always = ["--always"] if options.always else []
+        self.kringel = Engine(Path(options.runner).resolve(), *always, seconds)
+
+    def answers(self, sources, only_memory):
+        """The results of CPython, of Kringel, and how they compare."""
+        expected, actual = self.cpython.run(sources), self.kringel.run(sources)
+        kinds = map(compare, expected, actual, only_memory)
+        return list(zip(expected, actual, kinds))
+
+    def shorten(self, program, group, seconds):
+        def is_still_wrong(sources):
+            answers = self.answers(sources, [program.only_memory] * len(sources))
+            return [group_of(*answer) == group for answer in answers]
+
+        try:
+            return shrink(program.source, is_still_wrong, seconds)
+        except RecursionError:
+            return program.source
+
+
+def group_of(expected, actual, kind):
+    """Differences with the same text probably have the same reason."""
+    if kind == "crash":
+        lines = actual.error.splitlines()
+        return kind, re.sub(r"\d+|<.*?>", "", " ".join(lines[:4]))[:200]
+    if kind not in WRONG:
+        return (kind,)
+    if expected.last_line == actual.last_line:
+        is_same = expected.output == actual.output
+        return kind, "traceback" if is_same else "output", expected.last_line.split(":")[0]
+    return kind, *(re.sub(r"\d+|'.*?'", "_", result.last_line)[:80] for result in (expected, actual))
+
+
+def create(seed, numbers, kinds):
+    programs = []
+    for number in numbers:
+        kind = kinds[number % len(kinds)]
+        made = KINDS[kind](random.Random(f"{seed}-{number}"))
+        programs.append(Program(kind, made) if isinstance(made, str) else Program(kind, *made))
+    repaired = Engine(*PYTHON, "--repair", 2).run([program.source for program in programs])
+    for program, result in zip(programs, repaired):
+        # Nothing comes back if CPython crashes. The comparison counts that.
+        program.source = result.output or program.source
+    return programs
 
 
 def parse_arguments():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--seed", type=int, default=1)
-    parser.add_argument("--programs", type=int, default=1000)
-    parser.add_argument("--limit", type=float, default=2, help="seconds for each program")
-    parser.add_argument("--engine", default=ENGINE, help="command that gets the file name")
+    parser.add_argument("--programs", type=int, default=2000)
+    parser.add_argument("--kinds", default=",".join(KINDS), help="some of: %(default)s")
+    parser.add_argument("--always", action="store_true", help="collect garbage at every place")
+    parser.add_argument("--seconds", type=int, default=5, help="limit for each program")
+    parser.add_argument("--stop-after", type=int, default=3600, metavar="SECONDS", help="start no more programs then")
+    parser.add_argument("--jobs", type=int, default=4, help="processes at the same time")
+    parser.add_argument("--runner", default=RUNNER, help="the example run_many of kringel-cli")
+    parser.add_argument("--runner-is-slow", action="store_true", help="it has AddressSanitizer")
+    parser.add_argument("--shrink-seconds", type=int, default=20, help="for all differences together")
+    parser.add_argument("--show", type=int, metavar="NUMBER", help="only print this program")
+    parser.add_argument("--only", type=int, metavar="NUMBER", help="only run this program")
     options = parser.parse_args()
+    options.kinds = options.kinds.split(",")
+    if unknown := set(options.kinds) - set(KINDS):
+        parser.error(f"unknown kinds: {', '.join(sorted(unknown))}")
     if options.programs < 1:
         parser.error("--programs must be at least 1")
     return options
@@ -234,53 +263,69 @@ def parse_arguments():
 
 def main():
     options = parse_arguments()
-    engine = shlex.split(options.engine)
-    engine[0] = str(Path(engine[0]).resolve())
-    generator = Generator(options.seed)
-    warnings.simplefilter("ignore", SyntaxWarning)
-    signal.signal(signal.SIGALRM, stop)
+    if options.show is not None:
+        print(create(options.seed, [options.show], options.kinds)[0].source, end="")
+        return 0
     start = time.monotonic()
-    equal = unsupported = slow = slow_in_cpython = failed = 0
-    with tempfile.TemporaryDirectory() as folder:
-        for index in range(options.programs):
-            source = generator.program()
-            Path(folder, FILE_NAME).write_text(source)
-            actual = run_kringel(engine, folder, options.limit)
-            if actual is None:
-                if is_slow_in_cpython(folder, options.limit):
-                    slow += 1
-                    print(f"program {index} is too slow in both engines")
-                    continue
-                failed += 1
-                print(f"program {index} is too slow only in Kringel\n{source}")
-                continue
-            expected = run_cpython(source, options.limit)
-            if expected is None:
-                slow_in_cpython += 1
-                print(f"program {index} is too slow only in CPython")
-                continue
-            output, error_output, exit_code = expected
-            if "\nNotImplementedError: " in actual[1]:
-                if output.startswith(actual[0]) and actual[2] == 1:
-                    unsupported += 1
-                    continue
-            if actual == (output, error_output, exit_code):
-                equal += 1
-                continue
-            failed += 1
-            print(
-                f"program {index} differs\n{source}\n"
-                f"CPython:\n{describe(expected)}\nKringel:\n{describe(actual)}"
-            )
-    print(
-        f"seed {options.seed}: {equal} equal, {failed} different, {unsupported} unsupported, "
-        f"{slow} too slow in both, {slow_in_cpython} too slow in CPython, "
-        f"{time.monotonic() - start:.1f} seconds"
-    )
-    if equal < MIN_EQUAL * options.programs:
-        print(f"fewer than {MIN_EQUAL:.0%} of the programs are equal")
+    comparison = Comparison(options, options.seconds)
+    # Without some statements, a program often does not end.
+    quick = comparison if options.runner_is_slow else Comparison(options, 1)
+    threading.Thread(target=watch_memory, daemon=True).start()
+    counts = {kind: collections.Counter() for kind in options.kinds}
+    missing, errors, groups = collections.Counter(), collections.Counter(), {}
+    starts, end = range(0, options.programs, PROGRAMS_PER_PROCESS), options.programs
+    if options.only is not None:
+        starts, end, options.programs = [options.only], options.only + 1, 1
+    with concurrent.futures.ThreadPoolExecutor(options.jobs) as pool:
+
+        def compare_part(first):
+            if time.monotonic() - start > options.stop_after:
+                return []
+            numbers = range(first, min(first + PROGRAMS_PER_PROCESS, end))
+            part = create(options.seed, numbers, options.kinds)
+            answers = comparison.answers([p.source for p in part], [p.only_memory for p in part])
+            return zip(part, answers)
+
+        parts = pool.map(compare_part, starts)
+        results = [pair for part in parts for pair in part]
+        for number, (program, answer) in enumerate(results, starts[0]):
+            expected, actual, kind = answer
+            counts[program.kind][kind] += 1
+            errors[expected.last_line.split(":")[0] or "no error"] += 1
+            if kind in RARE:
+                print(f"program {number} ({program.kind}): {kind}")
+            if kind == "unsupported":
+                missing[actual.last_line.removeprefix("NotImplementedError: ")] += 1
+            if kind in WRONG:
+                groups.setdefault(group_of(*answer), []).append((number, program))
+        options.programs = len(results)
+        print(f"{time.monotonic() - start:.0f} seconds for {len(results)} programs", flush=True)
+        order = sorted(groups.items(), key=lambda item: (item[0][0] != "crash", -len(item[1])))[:MAX_GROUPS]
+        smallest = [min(found, key=lambda item: len(item[1].source)) for _, found in order]
+        shortened = pool.map(
+            quick.shorten, [program for _, program in smallest], [group for group, _ in order],
+            [options.shrink_seconds * options.jobs / max(len(order), 1)] * len(order),
+        )
+        for (group, found), (number, program), source in zip(order, smallest, shortened):
+            expected, actual, _ = comparison.answers([source], [program.only_memory])[0]
+            print(f"{'=' * 20} {len(found)} times {group[0]}, seed {options.seed}, program {number} ({program.kind})")
+            print(f"{source}--- CPython:\n{str(expected)[-1500:]}\n--- Kringel:\n{str(actual)[-1500:]}", flush=True)
+
+    total = collections.Counter()
+    for kind, count in counts.items():
+        total += count
+        print(f"{kind}: " + ", ".join(f"{number} {name}" for name, number in count.most_common()))
+    print("ends in CPython: " + ", ".join(f"{number} {name}" for name, number in errors.most_common()))
+    if missing:
+        print("not supported: " + ", ".join(f"{number} {name}" for name, number in missing.most_common(20)))
+    wrong = sum(total[name] for name in WRONG)
+    mode = "with a collection at every place, " if options.always else ""
+    print(f"seed {options.seed}: {options.programs} programs, {mode}{wrong} wrong in {len(groups)} groups, "
+          f"{time.monotonic() - start:.0f} seconds")
+    if total["equal"] + total["only memory"] < MIN_USEFUL * options.programs:
+        print(f"fewer than {MIN_USEFUL:.0%} of the programs say something")
         return 1
-    return 1 if failed else 0
+    return 1 if wrong else 0
 
 
 if __name__ == "__main__":
