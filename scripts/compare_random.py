@@ -46,7 +46,7 @@ import warnings
 from pathlib import Path
 
 from random_programs import (
-    Program, attributes, callbacks, calls, class_changes, errors, sets, statements, subclasses, values,
+    Program, attributes, callbacks, calls, class_changes, errors, found_methods, sets, statements, subclasses, values,
 )
 from random_programs.shrink import shrink
 
@@ -63,9 +63,10 @@ KINDS = {
     "sets": sets.create,
     "subclasses": subclasses.create,
     "errors": errors.create,
+    "found_methods": found_methods.create,
 }
 # Each of these programs checks one error and is tiny, so there are more of them.
-SHARES = {"errors": 8}
+SHARES = {"errors": 9}
 MIN_USEFUL = 0.8
 PROGRAMS_PER_PROCESS = 25
 # Neither macOS nor the engines limit the memory of a process. No program needs this much. A

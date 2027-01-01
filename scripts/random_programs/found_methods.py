@@ -120,8 +120,7 @@ for name, operator in {"eq": "==", "ne": "!=", "lt": "<", "gt": ">", "le": "<=",
 STATEMENTS = """
 p(first(reversed(A)))
 p(next(reversed(A)))
-for value in reversed(A):
-    p(value); break
+for value in reversed(A): p(value); break
 p(first(A))
 p(list(A))
 p(A[N], A[N])
@@ -213,7 +212,7 @@ V, *W = A; p(V, W)
 p(tuple(A), F(*A))
 p([N + number(y) for y in first(A)], {N: y for y in first(B)})
 p(isinstance(A, K), isinstance(N, (int, K)), callable(A))
-""".strip().replace("\n    ", "\1").split("\n")
+""".strip().split("\n")
 
 
 class Generator:
@@ -283,7 +282,7 @@ class Generator:
             lines.append(f"{name} = {self.random.choice('YYZ')}({number})")
         statements = STATEMENTS if self.chance(0.1) else [text for text in STATEMENTS if "S = {" not in text]
         for statement in self.random.choices(statements, k=self.random.randint(12, 24)):
-            lines += self.fill(statement).replace("\1", "\n    ").split("\n")
+            lines.append(self.fill(statement))
         return "\n".join(lines) + "\n"
 
 
