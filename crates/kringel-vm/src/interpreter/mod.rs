@@ -22,8 +22,8 @@
 //!    keeps. A collection happens only in [`Vm::maybe_collect`], when nothing uses other
 //!    values.
 //! 5. The `next` pointer of a frame points to an instruction of its function. A failed
-//!    instruction can be the last one, so [`Vm::unwind`] removes its frame before
-//!    anything can continue it.
+//!    instruction can be the last one. Unwinding either removes its frame or sets
+//!    the pointer to a verified handler before execution continues.
 //!
 //! Everything that built-in code can reach here is safe to call. The fields are private,
 //! so only the files in this folder can break a rule.
@@ -39,6 +39,7 @@ mod numbers;
 mod run;
 #[cfg(test)]
 mod tests;
+mod unwind;
 
 #[cfg(test)]
 #[path = "../../tests/programs/mod.rs"]
@@ -223,6 +224,8 @@ struct Frame {
     code: *const Code,
     /// The position of the first register in the stack.
     base: usize,
+    /// Entries below this depth belong to callers, including Rust entries.
+    exc_base: u32,
     /// The register of the caller that gets the result. An entry frame does not use it.
     result: u16,
     kind: FrameKind,
@@ -233,6 +236,7 @@ const _: () = assert!(size_of::<Frame>() == 32);
 struct PausedFrame {
     frame: Frame,
     registers: Vec<Value>,
+    handled: Vec<Value>,
 }
 
 /// Stands for a frame that [`Interpreter::save_frame`] took off the stack.
@@ -375,7 +379,7 @@ impl Interpreter {
         self.stack
             .iter()
             .take(self.stack_end())
-            .chain(paused.flat_map(|paused| &paused.registers))
+            .chain(paused.flat_map(|p| p.registers.iter().chain(&p.handled)))
             .chain(&self.new_objects)
             .chain(&self.handled)
             .chain(&self.constants)

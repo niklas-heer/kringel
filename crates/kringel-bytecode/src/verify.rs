@@ -81,12 +81,7 @@ impl Program {
             if let Some(ins) = function.instructions.iter().find(|ins| {
                 matches!(
                     ins.op,
-                    Op::Raise
-                        | Op::PushNoExc
-                        | Op::Reraise
-                        | Op::PopExc
-                        | Op::CheckExc
-                        | Op::BindSpecial
+                    Op::BindSpecial
                         | Op::ExcInfo
                         | Op::Yield
                         | Op::Delegate
@@ -105,11 +100,6 @@ impl Program {
             if function.kind != FunctionKind::Plain {
                 return Err(LoadError::Invalid(
                     "resumable functions are not supported".into(),
-                ));
-            }
-            if !function.handlers.is_empty() {
-                return Err(LoadError::Invalid(
-                    "exception handlers are not supported".into(),
                 ));
             }
         }

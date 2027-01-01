@@ -214,8 +214,8 @@ impl fmt::Display for TraceEntry {
 // The box makes a `Result<Value, Raised>` fit into two processor registers.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Raised {
-    /// A Python exception on its way to the code that handles it. The traceback has
-    /// only the functions that the exception has left already.
+    /// A Python exception on its way to the code that handles it. The traceback includes
+    /// the frame that caught it.
     Error(Box<Failure>),
     /// Somebody wants to stop the program. Never treat this like an exception that the
     /// program can handle.
@@ -384,7 +384,7 @@ impl Vm {
         Raised::Error(Box::new(Failure::Object(root)))
     }
 
-    fn active_error(&self) -> Value {
+    pub(crate) fn active_error(&self) -> Value {
         self.interpreter
             .handled
             .iter()

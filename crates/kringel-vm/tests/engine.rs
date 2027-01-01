@@ -401,6 +401,9 @@ fn unset_registers_raise_errors() {
     let mut cases = vec![
         (vec![abc(Op::Return, 0, 0, 0)], unset),
         (body(Op::Move, 0, 1, 0), unset),
+        (body(Op::Raise, 0, 1, 0), unset),
+        (body(Op::Raise, 0, 2, 0), unset),
+        (body(Op::CheckExc, 0, 0, 1), unset),
         (body(Op::Not, 0, 1, 0), unset),
         (
             vec![wide(Op::JumpIfTrue, 0, 0), abc(Op::Return, 0, 0, 0)],
@@ -1200,5 +1203,106 @@ fn parameters_with_the_same_name_do_no_harm() {
         &program(&[], names, vec![module(3, main), twice]),
         ErrorKind::TypeError,
         "f() got multiple values for argument 'a'",
+    );
+}
+
+/// A stop during a handler must bypass cleanup. A later run keeps the
+/// global, but a bare raise cannot see the earlier exception.
+#[test]
+fn a_stop_or_host_panic_in_a_handler_allows_a_fresh_run() {
+    let mut body = module(
+        2,
+        vec![
+            wide(Op::LoadInt, 0, 17),
+            wide(Op::StoreGlobal, 0, 0),
+            abc(Op::RaiseAssertion, 0, 0, 0),
+            wide(Op::LoadGlobal, 0, 1),
+            abc(Op::Call, 0, 0, 0),
+            abc(Op::Return, 0, 0, 0),
+            wide(Op::LoadInt, 0, 0),
+            wide(Op::StoreGlobal, 0, 0),
+            abc(Op::Return, 0, 0, 0),
+        ],
+    );
+    body.handlers = vec![
+        kringel_bytecode::ExceptionHandler {
+            start: 2,
+            end: 3,
+            target: 3,
+            exc: 1,
+            keep: 0,
+        },
+        kringel_bytecode::ExceptionHandler {
+            start: 3,
+            end: 5,
+            target: 6,
+            exc: 1,
+            keep: 0,
+        },
+    ];
+    let interrupted = program(&["x", "print"], vec![], vec![body]);
+    let again = program(
+        &["x"],
+        vec![],
+        vec![module(
+            2,
+            vec![
+                wide(Op::LoadGlobal, 0, 0),
+                wide(Op::LoadInt, 1, 17),
+                abc(Op::Eq, 0, 0, 1),
+                wide(Op::JumpIfTrue, 0, 1),
+                abc(Op::RaiseAssertion, 0, 0, 0),
+                abc(Op::Raise, 0, 0, 0),
+                abc(Op::Return, 0, 0, 0),
+            ],
+        )],
+    );
+    let handle = Arc::new(OnceLock::new());
+    let mut stopped = Engine::builder()
+        .output(StoppingWriter {
+            handle: Arc::clone(&handle),
+            error: || None,
+        })
+        .build();
+    handle.set(stopped.stop_handle()).unwrap();
+    assert_eq!(stopped.run(&interrupted), Err(RunError::Stopped));
+    let mut panicked = Engine::builder()
+        .output(Writer {
+            writes: Arc::default(),
+            error: || panic!("output failed"),
+        })
+        .build();
+    assert!(panic::catch_unwind(AssertUnwindSafe(|| panicked.run(&interrupted))).is_err());
+    for engine in [&mut stopped, &mut panicked] {
+        let error = python_error(engine.run(&again));
+        assert_eq!(error.kind, Some(ErrorKind::RuntimeError));
+        assert_eq!(error.chain, []);
+    }
+}
+
+#[test]
+fn an_empty_cleanup_slot_cannot_reraise() {
+    // The verified join admits either slot value. This path pushes None.
+    let mut body = module(
+        1,
+        vec![
+            wide(Op::LoadInt, 0, 1),
+            abc(Op::PushNoExc, 0, 0, 0),
+            abc(Op::Reraise, 0, 0, 0),
+            abc(Op::Return, 0, 0, 0),
+        ],
+    );
+    body.handlers.push(kringel_bytecode::ExceptionHandler {
+        start: 0,
+        end: 1,
+        target: 2,
+        exc: 0,
+        keep: 0,
+    });
+    let code = program(&[], vec![], vec![body]);
+    assert_raises(
+        &code,
+        ErrorKind::RuntimeError,
+        "No active exception to reraise",
     );
 }

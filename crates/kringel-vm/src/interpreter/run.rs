@@ -36,9 +36,6 @@
 //!   running. After writing `*st.error = Some(...)`, return `dispatch::done_error()`.
 //! - Keep `st.tail` transitions acyclic: without tail calls, `st.tail` is a real Rust call,
 //!   not a jump. Only `st.next(vm)` returns to [`run_switch`].
-//! - For `try` (step 3), pass `st: &mut State` into `fail_unwind` (and make `State::fail` take
-//!   `&mut self`) so a catching frame updates `st.next`, `st.registers`, and `st.sites` in place
-//!   and resumes with `st.next(vm)` instead of `dispatch::done_error()`.
 //! - For `yield` (step 3), store `frame.next` before pausing the frame, then leave through
 //!   `dispatch::done` with a non-`UNSET` `Value` (or `dispatch::done_error()` on failure).
 
@@ -67,6 +64,7 @@ use kringel_bytecode::{Instruction, Op, VerifiedProgram, is_missing_built_in};
 use super::arguments::Given;
 use super::instructions::unknown_instruction;
 use super::items::check_set;
+use super::unwind::Transfer;
 use super::{Code, Frame, FrameKind, LinkedInstruction, Site, numbers};
 use crate::builtins::BUILT_INS;
 use crate::error::{ErrorKind, Raised, RunError};
@@ -289,8 +287,13 @@ impl State {
     }
 
     #[inline(always)]
-    fn fail(&self, vm: &mut Vm, raised: Raised) -> dispatch::Step {
-        fail_unwind(vm, self.next, self.error, raised)
+    fn fail(&mut self, vm: &mut Vm, raised: Raised) -> dispatch::Step {
+        fail_unwind(vm, self, raised)
+    }
+
+    #[inline(always)]
+    fn save_continuation(&self, vm: &mut Vm) {
+        vm.set_next(self.next.wrapping_add(1));
     }
 
     #[inline(always)]
@@ -336,15 +339,15 @@ impl State {
 
     #[inline(always)]
     fn resume_caller(&mut self, vm: &mut Vm, result: u16, value: Value) -> dispatch::Step {
-        self.leave_frame(vm);
+        self.reload_frame(vm);
         self.set(result, value);
         self.next(vm)
     }
 
-    /// Continues in the caller of the frame that was just removed.
+    /// Reloads the caller after return or the frame that caught an exception.
     #[inline(always)]
-    fn leave_frame(&mut self, vm: &mut Vm) {
-        // SAFETY: A non-`Entry` frame always has a caller below it on `frames`.
+    fn reload_frame(&mut self, vm: &mut Vm) {
+        // SAFETY: A non-entry return or a caught exception leaves an active frame.
         let caller = unsafe { vm.interpreter.frames.last().unwrap_unchecked() };
         self.next = caller.next;
         self.sites = caller.code().sites.as_ptr();
@@ -397,6 +400,7 @@ impl State {
         unsafe {
             vm.interpreter.frames.as_mut_ptr().add(depth).write(Frame {
                 next: self.next,
+                exc_base: vm.interpreter.exception_depth(),
                 code,
                 base,
                 result: result_reg,
@@ -457,6 +461,7 @@ impl State {
             };
             vm.interpreter.frames.push(Frame {
                 next: self.next,
+                exc_base: vm.interpreter.exception_depth(),
                 code,
                 base,
                 result: result_reg,
@@ -939,20 +944,29 @@ macro_rules! define_cmp_op {
     };
 }
 
-#[cold]
-#[inline(never)]
-fn fail_unwind(
-    vm: &mut Vm,
-    next: *const LinkedInstruction,
-    error: *mut Option<Raised>,
-    raised: Raised,
-) -> dispatch::Step {
-    // SAFETY: `next` points to the failed instruction, so `next.add(1)` is at most one past
-    // the end of its function by rule 1.
-    let unwound = vm.unwind(raised, unsafe { next.add(1) });
-    // SAFETY: `error` points to `Vm::execute`'s local slot.
-    unsafe { *error = Some(unwound) };
-    dispatch::done_error()
+#[inline(always)]
+fn fail_unwind(vm: &mut Vm, st: &mut State, error: Raised) -> dispatch::Step {
+    let transfer = vm.unwind(error, st.next.wrapping_add(1), false);
+    st.resume_unwind(vm, transfer)
+}
+
+impl State {
+    // The cold search must return before dispatch. Otherwise each catch can leave
+    // a Rust frame on the stack, even in a loop with no Python calls.
+    #[inline(always)]
+    fn resume_unwind(&mut self, vm: &mut Vm, transfer: Transfer) -> dispatch::Step {
+        match transfer {
+            Transfer::Caught => {
+                self.reload_frame(vm);
+                self.check_interrupts_next(vm)
+            }
+            Transfer::Escaped(error) => {
+                // SAFETY: `error` points to `Vm::execute`'s local slot.
+                unsafe { *self.error = Some(error) };
+                dispatch::done_error()
+            }
+        }
+    }
 }
 
 #[inline]
@@ -994,6 +1008,7 @@ macro_rules! result_handlers {
         $group! {
             $($(#[$meta])* fn $name($vm, $st) {
                 let $ins = $st.ins();
+                $st.save_continuation($vm);
                 let res = $expr;
                 $st.finish_result($vm, res, $ins.a)
             })*
@@ -1021,6 +1036,7 @@ outlined_handlers! {
             if value != Value::UNSET {
                 return st.set_next(vm, ins.a, value);
             }
+            st.save_continuation(vm);
             match vm.load_attribute(object, site) {
                 Ok(Value::UNSET) => site.value.get(),
                 result => return st.finish_result(vm, result, ins.a),
@@ -1041,6 +1057,7 @@ outlined_handlers! {
             vm.cached_property(object, site)
         };
         let setter = if setter == Value::UNSET {
+            st.save_continuation(vm);
             match vm.store_attribute(object, value, site) {
                 Ok(Value::UNSET) => site.value.get(),
                 result => return st.finish_result(vm, result, ins.a),
@@ -1081,15 +1098,11 @@ outlined_handlers! {
     #[cold]
     fn fail_wrong_init(vm, st) {
         let value = st.get(st.ins().a);
-        // SAFETY: Caller verified `frames.last()` is an `Init` frame with a caller below it.
-        let _ = unsafe { vm.interpreter.frames.pop().unwrap_unchecked() };
-        // SAFETY: An `Init` frame always has a caller below it.
-        let caller_next = unsafe { vm.interpreter.frames.last().unwrap_unchecked().next };
-        let _ = vm.interpreter.new_objects.pop();
-        let unwound = vm.unwind(vm.wrong_init_result(value), caller_next);
-        // SAFETY: `error` points to `Vm::execute`'s local slot.
-        unsafe { *st.error = Some(unwound) };
-        dispatch::done_error()
+        let error = vm.wrong_init_result(value);
+        vm.interpreter.pop_frame();
+        st.reload_frame(vm);
+        let transfer = vm.unwind(error, st.next, false);
+        st.resume_unwind(vm, transfer)
     }
 
     #[cold]
@@ -1278,15 +1291,14 @@ split_handlers! {
         let kind = unsafe { vm.interpreter.frames.last().unwrap_unchecked().kind };
         if kind == FrameKind::Init {
             if value != Value::NONE { return st.tail(vm, fail_wrong_init); }
-            // SAFETY: Checked `frames` is non-empty above.
-            let frame = unsafe { vm.interpreter.frames.pop().unwrap_unchecked() };
-            let object = vm.interpreter.new_objects.pop().unwrap_or(Value::NONE);
+            let object = vm.interpreter.new_objects.last().copied().unwrap_or(Value::NONE);
+            // SAFETY: An Init frame is active.
+            let frame = unsafe { vm.interpreter.pop_frame().unwrap_unchecked() };
             return st.resume_caller(vm, frame.result, object);
         }
-        // SAFETY: Checked `frames` is non-empty above.
-        let _ = unsafe { vm.interpreter.frames.pop().unwrap_unchecked() };
+        vm.interpreter.pop_frame();
         if kind == FrameKind::Discard {
-            st.leave_frame(vm);
+            st.reload_frame(vm);
             return st.next(vm);
         }
         dispatch::done(value)
@@ -1299,6 +1311,7 @@ split_handlers! {
             st.set(ins.a, item);
             return st.next(vm);
         }
+        st.save_continuation(vm);
         let item = match vm.next_other(iter) {
             Ok(item) => item,
             Err(raised) => return st.fail(vm, raised),
@@ -1342,6 +1355,7 @@ outlined_handlers! {
                 && receiver_ok
                 && count >= usize::from(parameters.required)
                 && (count <= named || parameters.rest);
+            st.save_continuation(vm);
             let result = if fits {
                 vm.can_collect(&[]);
                 // SAFETY: An active frame is running.
@@ -1362,6 +1376,9 @@ outlined_handlers! {
         if let Some((function, receiver)) = vm.local_function_target(callee) {
             if (0..count).any(|index| st.at(first + index) == Value::UNSET) {
                 return st.fail(vm, Raised::unset());
+            }
+            if vm.interpreter.frames.len() >= vm.recursion_limit() {
+                return st.fail(vm, Raised::recursion_error());
             }
             if receiver != Value::UNSET {
                 first -= 1;
@@ -1388,11 +1405,8 @@ outlined_handlers! {
             let result = vm.begin_local_call(callee, first, count, a);
             return st.finish_call(vm, after, result, a);
         }
-        first -= 1;
-        // After `LoadMethod`, this register is unset instead of the class. The check for
-        // unset arguments below includes it.
-        st.set_at(first, callee);
-        count += 1;
+        // A method call can leave the receiver slot unset. Only validate the
+        // actual arguments before taking that slot for the new instance.
         // SAFETY: The code lives as long as the engine by rule 2.
         let code = unsafe { &*init_code };
         if (0..count).any(|index| st.at(first + index) == Value::UNSET) {
@@ -1401,6 +1415,8 @@ outlined_handlers! {
         if vm.interpreter.frames.len() >= vm.recursion_limit() {
             return st.fail(vm, Raised::recursion_error());
         }
+        first -= 1;
+        count += 1;
         // SAFETY: An active frame is running.
         let current = unsafe { vm.interpreter.frames.last_mut().unwrap_unchecked() };
         // SAFETY: Rule 1 keeps the instruction after a call inside the function.
@@ -1418,7 +1434,7 @@ outlined_handlers! {
         st.sites = code.sites.as_ptr();
         st.set_at(0, new_object);
         vm.interpreter.new_objects.push(new_object);
-        vm.interpreter.frames.push(Frame { next: st.next, code, base, result: a, kind: FrameKind::Init });
+        vm.interpreter.frames.push(Frame { next: st.next, code, base, exc_base: vm.interpreter.exception_depth(), result: a, kind: FrameKind::Init });
         st.check_interrupts_next(vm)
     }
 }
@@ -1432,6 +1448,7 @@ handlers! {
         if kind != FrameKind::Call { return st.tail(vm, op_return_other); }
         // SAFETY: Checked `frames` is non-empty above.
         let frame = unsafe { vm.interpreter.frames.pop().unwrap_unchecked() };
+        vm.interpreter.handled.truncate(frame.exc_base as usize);
         st.resume_caller(vm, frame.result, value)
     }
     fn op_for_iter(vm, st) {
@@ -1490,6 +1507,7 @@ outlined_handlers! {
             st.set_at(dst + 1, receiver);
             return st.next(vm);
         }
+        st.save_continuation(vm);
         if let Err(raised) = vm.load_method(object, site, ins.a) {
             return st.fail(vm, raised);
         }
@@ -1556,15 +1574,37 @@ outlined_handlers! {
         }
 
         let ins = st.ins();
+        if matches!(ins.op, Op::TrueDiv | Op::InPlaceTrueDiv)
+            && let Some(value) = numbers::true_div(st.get(ins.b), st.get(ins.c)) {
+            return st.set_next(vm, ins.a, value);
+        }
+        if ins.op != Op::CallKeywords {
+            st.save_continuation(vm);
+        }
         let result = match ins.op {
-            Op::TrueDiv | Op::InPlaceTrueDiv => {
-                let (left, right) = (st.get(ins.b), st.get(ins.c));
-                if let Some(value) = numbers::true_div(left, right) {
-                    return st.set_next(vm, ins.a, value);
-                }
-                vm.slow_operator(ins.op, left, right)
+            Op::Raise | Op::Reraise => {
+                let reraised = ins.b == 0;
+                let exc = if reraised {
+                    check!(vm.reraise(ins.op == Op::Reraise))
+                } else {
+                    let cause = (ins.b == 2).then(|| st.at(usize::from(ins.a) + 1));
+                    check!(vm.explicit_raise(st.get(ins.a), cause))
+                };
+                let error = vm.raise_object(exc);
+                let transfer = vm.unwind(error, st.next.wrapping_add(1), reraised);
+                return st.resume_unwind(vm, transfer);
             }
-            Op::Pow | Op::InPlacePow | Op::MatMul | Op::LShift | Op::RShift | Op::And | Op::Or
+            Op::PopExc => {
+                check!(vm.interpreter.pop_exception());
+                return st.step_next(vm);
+            }
+            Op::PushNoExc => {
+                check!(vm.interpreter.push_exception(Value::NONE));
+                return st.step_next(vm);
+            }
+            Op::CheckExc => vm.check_exception(st.get(ins.b), st.get(ins.c)),
+            Op::TrueDiv | Op::InPlaceTrueDiv
+            | Op::Pow | Op::InPlacePow | Op::MatMul | Op::LShift | Op::RShift | Op::And | Op::Or
             | Op::Xor | Op::InPlaceMatMul | Op::InPlaceLShift | Op::InPlaceRShift
             | Op::InPlaceAnd | Op::InPlaceOr | Op::InPlaceXor => {
                 vm.slow_operator(ins.op, st.get(ins.b), st.get(ins.c))
@@ -1637,7 +1677,6 @@ outlined_handlers! {
             | Op::LoadMethod | Op::BuildList | Op::BuildTuple | Op::BuildSlice
             | Op::KeywordNames
             // The verifier also rejects operations whose handlers are not ready.
-            | Op::Raise | Op::PushNoExc | Op::Reraise | Op::PopExc | Op::CheckExc
             | Op::BindSpecial | Op::ExcInfo | Op::Yield | Op::Delegate | Op::Send | Op::GetLen
             | Op::MatchSequence | Op::MatchMapping | Op::MatchKeys | Op::MatchClass
             | Op::Import | Op::ImportFrom => Err(unknown_instruction()),
@@ -1677,47 +1716,6 @@ impl Vm {
             return Err(raised);
         }
         Ok(value)
-    }
-
-    /// Removes the frames that an exception ends, up to the innermost entry frame, and
-    /// adds them to its traceback. A request to stop leaves the frames there.
-    ///
-    /// `next` is the position after the instruction that failed.
-    #[cold]
-    #[inline(never)]
-    fn unwind(&mut self, raised: Raised, next: *const LinkedInstruction) -> Raised {
-        if raised == Raised::Stopped {
-            return raised;
-        }
-        // Materialize before popping a frame, while the active context is still
-        // visible. No Python code or collection runs until the value is rooted.
-        let result = self.materialize(raised);
-        let mut next = Some(next);
-        while let Some(frame) = self.interpreter.pop_frame() {
-            if let Ok(exc) = result {
-                let code = frame.code();
-                let instruction = code.index_before(next.take().unwrap_or(frame.next));
-                let traceback = self
-                    .heap
-                    .get::<crate::heap::ExceptionObject>(exc)
-                    .map_or(Value::NONE, |object| object.traceback);
-                let head = self.heap.alloc(crate::heap::Traceback {
-                    code: code.id,
-                    instruction,
-                    next: traceback,
-                });
-                if let Some(object) = self.heap.get_mut::<crate::heap::ExceptionObject>(exc) {
-                    object.traceback = head;
-                }
-            }
-            if frame.kind == FrameKind::Entry {
-                break;
-            }
-        }
-        match result {
-            Ok(exc) => self.raise_object(exc),
-            Err(error) => error,
-        }
     }
 
     /// Evaluates an operator with two operands that has no short way for these.
@@ -2167,6 +2165,7 @@ fn check_tail_calls() -> bool {
     vm.interpreter.frames.push(Frame {
         next,
         code: main_ptr,
+        exc_base: 0,
         base: 0,
         result: 0,
         kind: FrameKind::Entry,

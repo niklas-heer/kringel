@@ -482,3 +482,125 @@ fn fast_call_paths_are_taken() {
         }
     );
 }
+
+#[test]
+fn handler_cycle_checks_interrupts_and_saved_slots_stay_rooted() {
+    // No calls or backward jumps. Both transfers replace the top slot.
+    let mut body = module(
+        1,
+        vec![
+            abc(Op::RaiseAssertion, 0, 0, 0),
+            abc(Op::RaiseAssertion, 0, 0, 0),
+            abc(Op::RaiseAssertion, 0, 0, 0),
+            abc(Op::Return, 0, 0, 0),
+        ],
+    );
+    for (start, target) in [(0, 1), (1, 2), (2, 1)] {
+        body.handlers.push(ExceptionHandler {
+            start,
+            end: start + 1,
+            target,
+            keep: 0,
+            exc: 0,
+        });
+    }
+    let (mut vm, _) = new_vm(true);
+    vm.start(&program(&[], vec![], vec![body])).unwrap();
+    vm.interrupt().request_stop();
+    assert_eq!(vm.execute(), Err(Raised::Stopped));
+    let old = vm.active_error();
+    assert_ne!(old, Value::NONE);
+    vm.interpreter.set_register(0, Value::NONE);
+    let saved = vm.interpreter.save_frame().unwrap();
+    assert_eq!(vm.active_error(), Value::NONE);
+    vm.collect();
+    assert!(vm.interpreter.restore_frame(saved));
+    assert_eq!(vm.active_error(), old);
+    vm.interrupt().request_stop();
+    assert_eq!(vm.execute(), Err(Raised::Stopped));
+    assert_eq!(
+        vm.object::<crate::heap::ExceptionObject>(vm.active_error())
+            .unwrap()
+            .context,
+        old
+    );
+    assert_eq!(vm.interpreter.handled.len(), 1);
+    assert_eq!(vm.run(&fib(3)), Ok(()));
+    assert_eq!(vm.active_error(), Value::NONE);
+}
+
+#[test]
+fn catch_after_a_callback_grows_the_stack_preserves_both_contexts() {
+    // An IndexError handler runs list(map(callback, [1])). The callback
+    // catches KeyError and raises ValueError. Its frame exceeds the initial stack.
+    let mut callback = function(
+        "callback",
+        1,
+        &["x"],
+        256,
+        vec![
+            wide(Op::LoadGlobal, 1, 1),
+            abc(Op::Raise, 1, 1, 0),
+            wide(Op::LoadGlobal, 1, 2),
+            abc(Op::Raise, 1, 1, 0),
+            abc(Op::Return, 0, 0, 0),
+        ],
+    );
+    callback.handlers.push(ExceptionHandler {
+        start: 1,
+        end: 2,
+        target: 2,
+        exc: 1,
+        keep: 0,
+    });
+    let mut main = module(
+        5,
+        vec![
+            wide(Op::LoadGlobal, 0, 0),
+            abc(Op::Raise, 0, 1, 0),
+            wide(Op::LoadGlobal, 0, 3),
+            wide(Op::LoadGlobal, 1, 4),
+            wide(Op::MakeFunction, 2, 1),
+            wide(Op::LoadInt, 3, 1),
+            abc(Op::BuildList, 3, 3, 1),
+            abc(Op::Call, 1, 1, 2),
+            abc(Op::Call, 0, 0, 1),
+            abc(Op::Return, 0, 0, 0),
+            wide(Op::LoadGlobal, 0, 2),
+            abc(Op::CheckExc, 1, 1, 0),
+            abc(Op::Reraise, 0, 0, 0),
+            abc(Op::Return, 0, 0, 0),
+        ],
+    );
+    main.handlers = vec![
+        ExceptionHandler {
+            start: 1,
+            end: 2,
+            target: 2,
+            exc: 0,
+            keep: 0,
+        },
+        ExceptionHandler {
+            start: 8,
+            end: 9,
+            target: 10,
+            exc: 1,
+            keep: 1,
+        },
+    ];
+    let code = program(
+        &["IndexError", "KeyError", "ValueError", "list", "map"],
+        vec![],
+        vec![main, callback],
+    );
+    let (mut vm, _) = new_vm(true);
+    let Err(RunError::Python(error)) = vm.run(&code) else {
+        panic!("expected ValueError")
+    };
+    assert_eq!(error.kind, Some(ErrorKind::ValueError));
+    assert_eq!(error.traceback.len(), 2);
+    assert_eq!(
+        error.chain.iter().map(|link| link.kind).collect::<Vec<_>>(),
+        [Some(ErrorKind::KeyError), Some(ErrorKind::IndexError)]
+    );
+}

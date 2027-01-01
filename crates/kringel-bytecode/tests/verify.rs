@@ -193,7 +193,11 @@ fn object_instructions() -> Vec<Instruction> {
         Instruction::abc(Op::CallSpread, 8, 8, 1),
         Instruction::abc(Op::SetClosure, 8, 7, 1),
         Instruction::abc(Op::MakeClass, 8, 8, 1),
+        Instruction::abc(Op::PushNoExc, 0, 0, 0),
+        Instruction::abc(Op::PopExc, 0, 0, 0),
         Instruction::abc(Op::RaiseAssertion, 8, 1, 0),
+        Instruction::abc(Op::Raise, 8, 2, 0),
+        Instruction::abc(Op::Reraise, 0, 0, 0),
     ];
     instructions.extend(
         TWO_REGISTERS
@@ -233,7 +237,8 @@ const TWO_REGISTERS: [Op; 20] = [
 ];
 
 /// Instructions that use the registers `a`, `b` and `c`.
-const THREE_REGISTERS: [Op; 39] = [
+const THREE_REGISTERS: [Op; 40] = [
+    Op::CheckExc,
     Op::Add,
     Op::Sub,
     Op::Mul,
@@ -371,12 +376,7 @@ fn valid_program_uses_every_supported_instruction() {
     for op in Op::ALL {
         let pending = matches!(
             op,
-            Op::Raise
-                | Op::PushNoExc
-                | Op::Reraise
-                | Op::PopExc
-                | Op::CheckExc
-                | Op::BindSpecial
+            Op::BindSpecial
                 | Op::ExcInfo
                 | Op::Yield
                 | Op::Delegate
@@ -1308,7 +1308,7 @@ fn unsupported_function_metadata_cannot_reach_the_vm() {
         exc: 0,
         keep: 0,
     });
-    assert_rejected(&program, "exception handlers are not supported");
+    assert_accepted(&program);
     program.functions[1].handlers[0].target = 0;
     let error = load(&program.to_bytes()).unwrap_err();
     assert!(error.to_string().contains("handler targets its own range"));

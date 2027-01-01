@@ -54,7 +54,7 @@ fn parameters(function: &Function) -> i64 {
 
 fn check_function(program: &Program, function: &Function) -> Result<(), String> {
     ensure(
-        function.kind == FunctionKind::Plain && function.handlers.is_empty(),
+        function.kind == FunctionKind::Plain,
         "unsupported function metadata",
     )?;
     let locals = int(function.locals.len());
@@ -84,6 +84,7 @@ fn check_function(program: &Program, function: &Function) -> Result<(), String> 
             }),
         "lines",
     )?;
+    check_handlers(function)?;
     let mut used_sites = HashSet::new();
     (0..length).try_for_each(|index| check_instruction(program, function, index, &mut used_sites))
 }
@@ -164,7 +165,8 @@ fn check_instruction(
         | Op::SetDefaults
         | Op::SetKeywordDefaults
         | Op::SetAnnotations => uses(&[a, b]),
-        Op::Add
+        Op::CheckExc
+        | Op::Add
         | Op::Sub
         | Op::Mul
         | Op::FloorDiv
@@ -289,12 +291,20 @@ fn check_instruction(
             uses(&[0]);
             is_right = is_class_body && is_index(program.names.len());
         }
-        Op::Raise
-        | Op::PushNoExc
-        | Op::Reraise
-        | Op::PopExc
-        | Op::CheckExc
-        | Op::BindSpecial
+        Op::Raise => {
+            is_right = c == 0 && b <= 2 && (b != 0 || a == 0);
+            if b > 0 {
+                uses(&[a + b - 1]);
+            }
+            next = [None, None];
+        }
+        Op::PushNoExc | Op::Reraise | Op::PopExc => {
+            is_right = a == 0 && b == 0 && c == 0;
+            if instruction.op == Op::Reraise {
+                next = [None, None];
+            }
+        }
+        Op::BindSpecial
         | Op::ExcInfo
         | Op::Yield
         | Op::Delegate
@@ -344,4 +354,76 @@ fn keyword_names(program: &Program, index: i64) -> Option<usize> {
             matches!(name, Some(Constant::Str(_)))
         })
         .then_some(names.len())
+}
+
+/// Walk paths from the entry and each handler. An instruction can have
+/// two incoming states at the same depth (empty or occupied top slot).
+fn check_handlers(function: &Function) -> Result<(), String> {
+    let code = &function.instructions;
+    let at = |i: i64| code.get(usize::try_from(i).ok()?);
+    let mut paths = vec![(0_i64, 0_i64, false)];
+    let mut previous = 0;
+    for h in &function.handlers {
+        let target = i64::from(h.target);
+        let boundary = |i: u32| at(i.into()).is_none_or(|x| x.op != Op::KeywordNames);
+        ensure(
+            previous <= h.start
+                && h.start < h.end
+                && i64::from(h.end) <= int(code.len())
+                && !(h.start..h.end).contains(&h.target)
+                && h.exc < function.registers
+                && boundary(h.start)
+                && boundary(h.end)
+                && boundary(h.target),
+            "handler",
+        )?;
+        previous = h.end;
+        paths.push((target, i64::from(h.keep) + 1, true));
+    }
+    let mut seen = std::collections::HashMap::new();
+    while let Some((i, depth, full)) = paths.pop() {
+        let ins = at(i).ok_or("invalid path")?;
+        ensure(
+            (0..=int(code.len())).contains(&depth),
+            "unbounded handler stack",
+        )?;
+        let (old, occupied) = seen.entry(i).or_insert((depth, None));
+        ensure(*old == depth, "unequal handler depths")?;
+        if *occupied == Some(true) || *occupied == Some(full) {
+            continue;
+        }
+        *occupied = Some(full);
+        let jump = i + 1 + i64::from(ins.value());
+        match ins.op {
+            Op::Raise | Op::RaiseAssertion | Op::Return | Op::Reraise => {}
+            Op::PopExc => {
+                paths.push((i + 1, depth - 1, depth > 1 && !function.handlers.is_empty()));
+            }
+            Op::PushNoExc => paths.push((i + 1, depth + 1, false)),
+            Op::Jump => paths.push((jump, depth, full)),
+            Op::CallKeywords => paths.push((i + 2, depth, full)),
+            op => {
+                if op == Op::ForIter {
+                    paths.push((i + 2, depth, full));
+                }
+                if matches!(op, Op::JumpIfTrue | Op::JumpIfFalse | Op::JumpIfSet) {
+                    paths.push((jump, depth, full));
+                }
+                paths.push((i + 1, depth, full));
+            }
+        }
+    }
+    for (i, (depth, full)) in seen {
+        let pops = at(i).is_some_and(|x| x.op == Op::Reraise);
+        ensure(!pops || full == Some(true), "empty reraise")?;
+        for h in &function.handlers {
+            if (i64::from(h.start)..i64::from(h.end)).contains(&i) {
+                ensure(
+                    i64::from(h.keep) <= depth - i64::from(pops),
+                    "handler underflow",
+                )?;
+            }
+        }
+    }
+    Ok(())
 }

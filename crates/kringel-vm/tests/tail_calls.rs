@@ -1755,13 +1755,44 @@ fn check_single_op(op: Op, N: i32) {
             let program = build_program(code);
             assert_program_constant_stack(&label, &program, false);
         }
+        Op::Raise | Op::Reraise | Op::CheckExc | Op::PopExc | Op::PushNoExc => {
+            // Exercise both an explicit raise and the ordinary failure path.
+            let mut code = print_marker(1).to_vec();
+            code.push(wide(Op::LoadGlobal, R0, 1));
+            code.push(wide(Op::LoadInt, R_I, N));
+            code.push(wide(Op::LoadInt, R_ONE, 1));
+            let start = code.len() as u32;
+            code.extend([
+                if op == Op::Raise {
+                    abc(Op::Raise, R0, 1, 0)
+                } else {
+                    abc(Op::RaiseAssertion, 0, 0, 0)
+                },
+                abc(Op::Reraise, 0, 0, 0),
+                abc(Op::CheckExc, R1, R1, R0),
+                abc(Op::PopExc, 0, 0, 0),
+                abc(Op::PushNoExc, 0, 0, 0),
+                abc(Op::PopExc, 0, 0, 0),
+                abc(Op::Sub, R_I, R_I, R_ONE),
+                wide(Op::JumpIfTrue, R_I, -8),
+            ]);
+            code.extend(print_marker(2));
+            code.push(abc(Op::Return, R0, 0, 0));
+            let mut main = module(MODULE_REGS, code);
+            for index in start..start + 2 {
+                main.handlers.push(kringel_bytecode::ExceptionHandler {
+                    start: index,
+                    end: index + 1,
+                    target: index + 1,
+                    exc: R1,
+                    keep: 0,
+                });
+            }
+            let program = programs::program(&["print", "Exception"], vec![], vec![main]);
+            assert_program_constant_stack(&label, &program, false);
+        }
         // These opcodes have no handler yet. Ensure they never reach dispatch.
-        Op::Raise
-        | Op::PushNoExc
-        | Op::Reraise
-        | Op::PopExc
-        | Op::CheckExc
-        | Op::BindSpecial
+        Op::BindSpecial
         | Op::ExcInfo
         | Op::Yield
         | Op::Delegate
@@ -1787,8 +1818,7 @@ fn check_single_op(op: Op, N: i32) {
             );
         }
         Op::RaiseAssertion => {
-            // `RaiseAssertion` always exits via `fail_unwind` -> `done`, never tail-calling
-            // back to dispatch; verify it raises cleanly.
+            // With no handler the assertion escapes the program.
             let program = build_program(vec![
                 wide(Op::LoadConst, R0, C_HI),
                 abc(Op::RaiseAssertion, R0, 1, 0),

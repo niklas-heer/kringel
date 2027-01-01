@@ -33,6 +33,10 @@ impl Frame {
         unsafe { &*self.code }
     }
 
+    pub(super) fn exception_base(&self) -> usize {
+        usize::try_from(self.exc_base).unwrap_or(usize::MAX)
+    }
+
     /// The position after the last register.
     pub(super) fn end(&self) -> usize {
         self.base + usize::from(self.code().registers)
@@ -120,8 +124,7 @@ impl Interpreter {
         if !code.is_class_body {
             return None;
         }
-        // The compiler sets this one while a comprehension runs. After an error in the
-        // comprehension it stays set, which can only refuse too much.
+        // The compiler clears the marker on normal and exceptional exits.
         let marker = code.locals.iter().position(|name| name == ".comprehension");
         let is_outside =
             marker.is_none_or(|index| self.register(frame.base + index) != Value::TRUE);
@@ -152,6 +155,7 @@ impl Interpreter {
             next,
             code,
             base,
+            exc_base: self.exception_depth(),
             result: 0,
             kind: FrameKind::Entry,
         };
@@ -178,6 +182,7 @@ impl Interpreter {
     /// Removes the innermost frame.
     pub(super) fn pop_frame(&mut self) -> Option<Frame> {
         let frame = self.frames.pop()?;
+        self.handled.truncate(frame.exception_base());
         if frame.kind == FrameKind::Init {
             self.new_objects.pop();
         }
@@ -190,9 +195,14 @@ impl Interpreter {
     /// not running.
     #[cfg_attr(not(test), expect(dead_code, reason = "generators will use this"))]
     pub fn save_frame(&mut self) -> Option<SavedFrame> {
+        let handled = self.handled.split_off(self.frames.last()?.exception_base());
         let frame = self.pop_frame()?;
         let registers = self.stack.get(frame.base..frame.end())?.to_vec();
-        let paused = Some(PausedFrame { frame, registers });
+        let paused = Some(PausedFrame {
+            frame,
+            registers,
+            handled,
+        });
         let free = self.paused_frames.iter().position(Option::is_none);
         let index = free.unwrap_or(self.paused_frames.len());
         match self.paused_frames.get_mut(index) {
@@ -216,7 +226,12 @@ impl Interpreter {
     pub fn restore_frame(&mut self, saved: SavedFrame) -> bool {
         let SavedFrame(index) = saved;
         let paused = self.paused_frames.get_mut(index).and_then(Option::take);
-        let Some(PausedFrame { frame, registers }) = paused else {
+        let Some(PausedFrame {
+            frame,
+            registers,
+            handled,
+        }) = paused
+        else {
             return false;
         };
         let base = self.stack_end();
@@ -224,8 +239,11 @@ impl Interpreter {
         for (target, value) in self.stack.iter_mut().skip(base).zip(registers) {
             *target = value;
         }
+        let exc_base = self.exception_depth();
+        self.handled.extend(handled);
         self.frames.push(Frame {
             base,
+            exc_base,
             kind: FrameKind::Entry,
             ..frame
         });
@@ -626,6 +644,7 @@ impl Vm {
             next,
             code: code_ptr,
             base,
+            exc_base: self.interpreter.exception_depth(),
             result,
             kind,
         });
@@ -654,6 +673,7 @@ impl Vm {
             next: known.instructions.as_ptr(),
             code,
             base,
+            exc_base: self.interpreter.exception_depth(),
             result,
             kind,
         });

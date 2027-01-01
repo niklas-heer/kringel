@@ -64,7 +64,7 @@ fn handler_ranges_are_sorted_disjoint_and_half_open() {
     p.functions[1].handlers = vec![HANDLER, adjacent, last];
     let decoded = Program::from_bytes(&p.to_bytes()).unwrap();
     assert_eq!(decoded, p);
-    check_program(&decoded).unwrap();
+    crate::load(&p.to_bytes()).unwrap();
     for invalid in [
         vec![ExceptionHandler { end: 0, ..HANDLER }],
         vec![ExceptionHandler {
@@ -342,7 +342,7 @@ fn delegation_has_two_successors_and_an_exact_resume_loop() {
 
 #[test]
 fn the_production_gate_also_covers_well_formed_unreachable_instructions() {
-    for &op in &Op::ALL[99..] {
+    for &op in &Op::ALL[usize::from(Op::BindSpecial.to_byte())..] {
         let mut p = program(vec![RETURN, Instruction::abc(op, 0, 0, 0), RETURN]);
         match op {
             Op::Yield | Op::Delegate => p.functions[1].kind = FunctionKind::Generator,
