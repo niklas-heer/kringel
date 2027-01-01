@@ -69,7 +69,7 @@ fn show(program: &Program, function: &Function, instruction: Instruction) -> Str
         Op::LoadGlobal | Op::StoreGlobal => format!("{op:?} {a} {}", program.globals[index]),
         Op::DeleteGlobal => format!("{op:?} {}", program.globals[index]),
         Op::GetAttr | Op::SetAttr | Op::LoadMethod => format!("{op:?} {a} {b} {}", attribute(c)),
-        Op::DeleteAttr | Op::LoadNamespace | Op::StoreNamespace => {
+        Op::Import | Op::DeleteAttr | Op::LoadNamespace | Op::StoreNamespace => {
             format!("{op:?} {a} {}", program.names[index])
         }
         Op::MakeFunction => format!("{op:?} {a} {}", program.functions[index].name),
@@ -77,8 +77,15 @@ fn show(program: &Program, function: &Function, instruction: Instruction) -> Str
             format!("{op:?} {a} {value}")
         }
         Op::Jump => format!("{op:?} {value}"),
+        Op::PushNoExc | Op::PopExc | Op::Reraise => format!("{op:?}"),
         Op::Return | Op::CheckLocal | Op::DeleteLocal => format!("{op:?} {a}"),
-        Op::Move
+        Op::Raise
+        | Op::ExcInfo
+        | Op::Yield
+        | Op::GetLen
+        | Op::MatchSequence
+        | Op::MatchMapping
+        | Op::Move
         | Op::MakeCell
         | Op::LoadCell
         | Op::StoreCell

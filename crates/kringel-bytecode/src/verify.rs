@@ -3,6 +3,7 @@
 //! The engine reads registers, tables and instructions without checking them
 //! again. A rule that is missing here becomes invalid memory access there.
 
+mod depth;
 #[cfg(test)]
 mod tests;
 
@@ -19,7 +20,11 @@ use crate::{Constant, Function, FunctionKind, Instruction, LineEntry, LoadError,
 ///   list, a function or the namespace of a class body if the instruction needs that.
 /// - An operand that an instruction does not use can have any value. Do not
 ///   turn it into a register or an index. An optional operand is unused if its bit
-///   is not set. The one exception is [`Op::KeywordNames`], whose `a` is 0.
+///   is not set. [`Op::KeywordNames`] and operations added in format 3 require
+///   zero for unused fields.
+/// - The engine checks dynamic values, including unset inputs, exception slot
+///   contents and the type of every element of a tuple of names. Read inputs
+///   before writing any overlapping destination.
 /// - A range without registers can start at `registers`. There is no register to
 ///   read at that position. This holds for the arguments of a call too.
 /// - The arguments of a call are not compared with the parameters of the called
@@ -73,6 +78,30 @@ impl Program {
         // The format is ahead of the interpreter. Never pass an unsupported
         // feature to either dispatch loop, even in unreachable code.
         for function in &self.functions {
+            if let Some(ins) = function.instructions.iter().find(|ins| {
+                matches!(
+                    ins.op,
+                    Op::Raise
+                        | Op::PushNoExc
+                        | Op::Reraise
+                        | Op::PopExc
+                        | Op::CheckExc
+                        | Op::BindSpecial
+                        | Op::ExcInfo
+                        | Op::Yield
+                        | Op::Delegate
+                        | Op::Send
+                        | Op::GetLen
+                        | Op::MatchSequence
+                        | Op::MatchMapping
+                        | Op::MatchKeys
+                        | Op::MatchClass
+                        | Op::Import
+                        | Op::ImportFrom
+                )
+            }) {
+                return Err(LoadError::Invalid(format!("{:?} is not supported", ins.op)));
+            }
             if function.kind != FunctionKind::Plain {
                 return Err(LoadError::Invalid(
                     "resumable functions are not supported".into(),
@@ -161,13 +190,18 @@ fn check_function(program: &Program, are_names: &[bool], function: &Function) ->
         are_names,
         function,
         used_sites: vec![false; function.sites.len()],
+        check_depth: !function.handlers.is_empty(),
     };
     for (index, instruction) in function.instructions.iter().enumerate() {
         checker
             .check(index, *instruction)
             .map_err(|reason| format!(", instruction {index} {:?}: {reason}", instruction.op))?;
     }
-    check_lines(&function.lines, &function.instructions).map_err(|reason| format!(": {reason}"))
+    check_lines(&function.lines, &function.instructions).map_err(|reason| format!(": {reason}"))?;
+    if checker.check_depth {
+        depth::check(function).map_err(|reason| format!(": {reason}"))?;
+    }
+    Ok(())
 }
 
 /// The number of all parameters. The sum may not fit in 16 bits.
@@ -269,6 +303,11 @@ fn check_handlers(function: &Function) -> Check {
             "handler targets its own range",
         )?;
         ensure_index("handler target", handler.target, instructions.len())?;
+        let target = usize::try_from(handler.target).map_err(|_| "invalid handler target")?;
+        ensure(
+            !inside_send(instructions, target),
+            "handler targets the middle of Send",
+        )?;
         ensure(
             !is_metadata(instructions, handler.target),
             "handler targets KeywordNames",
@@ -283,6 +322,20 @@ fn check_handlers(function: &Function) -> Check {
     Ok(())
 }
 
+/// Only Send itself may be entered from outside its four-instruction loop.
+fn inside_send(instructions: &[Instruction], target: usize) -> bool {
+    instructions
+        .get(target.saturating_sub(3)..target)
+        .is_some_and(|before| before.iter().any(|ins| ins.op == Op::Send))
+}
+
+fn jump_target(index: usize, value: i32) -> Result<usize, String> {
+    index
+        .checked_add(1)
+        .and_then(|next| next.checked_add_signed(isize::try_from(value).ok()?))
+        .ok_or_else(|| "the jump leaves the function".to_owned())
+}
+
 /// Checks the instructions of one function.
 struct InstructionChecker<'program> {
     program: &'program Program,
@@ -292,6 +345,7 @@ struct InstructionChecker<'program> {
     function: &'program Function,
     /// For each site, if an earlier instruction uses it.
     used_sites: Vec<bool>,
+    check_depth: bool,
 }
 
 impl InstructionChecker<'_> {
@@ -380,7 +434,10 @@ impl InstructionChecker<'_> {
             | Op::NotIn
             | Op::DictSet
             | Op::GetItem
-            | Op::SetItem => self.registers([a, b, c]),
+            | Op::SetItem
+            | Op::CheckExc
+            | Op::MatchKeys
+            | Op::ImportFrom => self.registers([a, b, c]),
             Op::Jump => self.jump(index, value),
             Op::JumpIfFalse | Op::JumpIfTrue | Op::JumpIfSet => {
                 self.registers([a])?;
@@ -422,7 +479,7 @@ impl InstructionChecker<'_> {
                 let has_specification = c & 0b100 != 0;
                 self.register_after(b, has_specification.into())
             }
-            Op::BuildSlice => {
+            Op::BuildSlice | Op::MatchClass => {
                 self.registers([a])?;
                 self.register_after(b, 2)
             }
@@ -430,7 +487,7 @@ impl InstructionChecker<'_> {
                 self.registers([a, b])?;
                 self.site(c)
             }
-            Op::DeleteAttr => {
+            Op::DeleteAttr | Op::Import => {
                 self.registers([a])?;
                 self.name(value)
             }
@@ -478,6 +535,60 @@ impl InstructionChecker<'_> {
             Op::RaiseAssertion => {
                 ensure_flag(b)?;
                 if b == 0 { Ok(()) } else { self.registers([a]) }
+            }
+            Op::Raise => {
+                ensure(c == 0, "unused raise operand")?;
+                match b {
+                    0 => ensure(a == 0, "unused bare raise operand"),
+                    1 => self.registers([a]),
+                    2 => self.register_after(a, 1),
+                    _ => Err("invalid raise mode".into()),
+                }
+            }
+            Op::PushNoExc | Op::Reraise | Op::PopExc => {
+                self.check_depth = true;
+                ensure(a == 0 && b == 0 && c == 0, "unused exception operands")
+            }
+            Op::BindSpecial => {
+                self.registers([a, b])?;
+                ensure_index("context manager method", c, 4)
+            }
+            Op::ExcInfo => {
+                self.registers([b])?;
+                self.register_after(a, 2)?;
+                ensure(c == 0, "unused ExcInfo operand")
+            }
+            Op::Yield => {
+                self.registers([a, b])?;
+                ensure(c == 0, "unused Yield operand")?;
+                let delegated = index
+                    .checked_sub(2)
+                    .and_then(|at| self.function.instructions.get(at))
+                    .is_some_and(|ins| ins.op == Op::Send);
+                ensure(
+                    self.function.kind == FunctionKind::Generator
+                        || (self.function.kind == FunctionKind::Coroutine && delegated),
+                    "invalid yield in this function",
+                )?;
+                ensure(
+                    !matches!(self.op_after(index, 1), None | Some(Op::KeywordNames)),
+                    "invalid yield continuation",
+                )
+            }
+            Op::Delegate => {
+                self.registers([a, b])?;
+                ensure(
+                    matches!(
+                        (self.function.kind, c),
+                        (FunctionKind::Generator, 0) | (FunctionKind::Coroutine, 1)
+                    ),
+                    "invalid delegation mode for this function",
+                )
+            }
+            Op::Send => self.send(index, a, b, c),
+            Op::GetLen | Op::MatchSequence | Op::MatchMapping => {
+                self.registers([a, b])?;
+                ensure(c == 0, "unused pattern operand")
             }
         }
     }
@@ -555,16 +666,35 @@ impl InstructionChecker<'_> {
 
     /// Checks that `index + 1 + value` is an instruction that can run on its own.
     fn jump(&self, index: usize, value: i32) -> Check {
-        let target = i64::try_from(index)
-            .ok()
-            .and_then(|index| index.checked_add(1))
-            .and_then(|next| next.checked_add(value.into()))
-            .and_then(|target| usize::try_from(target).ok())
-            .and_then(|target| self.function.instructions.get(target))
+        let instructions = &self.function.instructions;
+        let target = jump_target(index, value)?;
+        let ins = instructions
+            .get(target)
             .ok_or("the jump leaves the function")?;
+        ensure(ins.op != Op::KeywordNames, "the jump goes to KeywordNames")?;
         ensure(
-            target.op != Op::KeywordNames,
-            "the jump goes to KeywordNames",
+            !inside_send(instructions, target),
+            "jump into the middle of Send",
+        )
+    }
+
+    fn send(&self, index: usize, a: u16, b: u16, c: u16) -> Check {
+        self.registers([a, b, c])?;
+        ensure(
+            self.function.kind != FunctionKind::Plain,
+            "Send in a plain function",
+        )?;
+        ensure(a != b && b != c && a != c, "Send needs distinct registers")?;
+        let Some([_, done, suspend, back, ..]) = self.function.instructions.get(index..) else {
+            return Err("incomplete Send loop".into());
+        };
+        // Both jumps also go through the ordinary jump target check.
+        ensure(
+            done.op == Op::Jump
+                && *suspend == Instruction::abc(Op::Yield, a, c, 0)
+                && back.op == Op::Jump
+                && back.value() == -4,
+            "invalid Send loop",
         )
     }
 

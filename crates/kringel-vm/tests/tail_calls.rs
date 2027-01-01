@@ -1755,6 +1755,37 @@ fn check_single_op(op: Op, N: i32) {
             let program = build_program(code);
             assert_program_constant_stack(&label, &program, false);
         }
+        // These opcodes have no handler yet. Ensure they never reach dispatch.
+        Op::Raise
+        | Op::PushNoExc
+        | Op::Reraise
+        | Op::PopExc
+        | Op::CheckExc
+        | Op::BindSpecial
+        | Op::ExcInfo
+        | Op::Yield
+        | Op::Delegate
+        | Op::Send
+        | Op::GetLen
+        | Op::MatchSequence
+        | Op::MatchMapping
+        | Op::MatchKeys
+        | Op::MatchClass
+        | Op::Import
+        | Op::ImportFrom => {
+            let code = module(3, vec![abc(op, 0, 0, 0), abc(Op::Return, 0, 0, 0)]);
+            let program = Program {
+                file_name: String::new(),
+                globals: vec![],
+                names: vec!["module".into()],
+                constants: vec![],
+                functions: vec![code],
+            };
+            assert!(
+                kringel_bytecode::load(&program.to_bytes()).is_err(),
+                "{op:?}"
+            );
+        }
         Op::RaiseAssertion => {
             // `RaiseAssertion` always exits via `fail_unwind` -> `done`, never tail-calling
             // back to dispatch; verify it raises cleanly.

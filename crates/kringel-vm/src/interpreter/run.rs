@@ -572,6 +572,24 @@ macro_rules! dispatch_ops {
             | Op::StoreNamespace
             | Op::DeleteNamespace
             | Op::RaiseAssertion => $emit!(op_other),
+            // Rejected by the verifier until each handler is implemented.
+            Op::Raise
+            | Op::PushNoExc
+            | Op::Reraise
+            | Op::PopExc
+            | Op::CheckExc
+            | Op::BindSpecial
+            | Op::ExcInfo
+            | Op::Yield
+            | Op::Delegate
+            | Op::Send
+            | Op::GetLen
+            | Op::MatchSequence
+            | Op::MatchMapping
+            | Op::MatchKeys
+            | Op::MatchClass
+            | Op::Import
+            | Op::ImportFrom => $emit!(op_other),
         }
     };
 }
@@ -1617,7 +1635,12 @@ outlined_handlers! {
             | Op::Is | Op::IsNot | Op::Jump | Op::JumpIfSet | Op::Call | Op::CallMethod
             | Op::Return | Op::ForIter | Op::GetItem | Op::SetItem | Op::GetAttr | Op::SetAttr
             | Op::LoadMethod | Op::BuildList | Op::BuildTuple | Op::BuildSlice
-            | Op::KeywordNames => Err(unknown_instruction()),
+            | Op::KeywordNames
+            // The verifier also rejects operations whose handlers are not ready.
+            | Op::Raise | Op::PushNoExc | Op::Reraise | Op::PopExc | Op::CheckExc
+            | Op::BindSpecial | Op::ExcInfo | Op::Yield | Op::Delegate | Op::Send | Op::GetLen
+            | Op::MatchSequence | Op::MatchMapping | Op::MatchKeys | Op::MatchClass
+            | Op::Import | Op::ImportFrom => Err(unknown_instruction()),
         };
         st.finish_result(vm, result, ins.a)
     }

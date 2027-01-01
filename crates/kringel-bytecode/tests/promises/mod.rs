@@ -289,6 +289,23 @@ fn check_instruction(
             uses(&[0]);
             is_right = is_class_body && is_index(program.names.len());
         }
+        Op::Raise
+        | Op::PushNoExc
+        | Op::Reraise
+        | Op::PopExc
+        | Op::CheckExc
+        | Op::BindSpecial
+        | Op::ExcInfo
+        | Op::Yield
+        | Op::Delegate
+        | Op::Send
+        | Op::GetLen
+        | Op::MatchSequence
+        | Op::MatchMapping
+        | Op::MatchKeys
+        | Op::MatchClass
+        | Op::Import
+        | Op::ImportFrom => return Err("unsupported instruction".into()),
         Op::RaiseAssertion => {
             if b == 1 {
                 uses(&[a]);

@@ -149,8 +149,7 @@ impl Vm {
         let file: Arc<str> = program.file_name.as_str().into();
         for function in &program.functions {
             let code = self.load_function(function, &tables, &file)?;
-            // The verifier rejects handlers until the interpreter can unwind to them.
-            debug_assert_eq!(code.handlers, []);
+            debug_assert!(code.handlers.is_sorted_by_key(|handler| handler.start));
             self.interpreter.codes.push(Box::new(code));
         }
         let doc = program
@@ -279,7 +278,7 @@ struct Tables {
     first_constant: usize,
     first_code: usize,
     globals: Vec<usize>,
-    /// The numbers of the names of attributes and of variables in class bodies.
+    /// The numbers of the names of attributes, registered modules and variables in class bodies.
     names: Vec<Symbol>,
 }
 
@@ -392,12 +391,30 @@ impl Tables {
             | Op::SetClosure
             | Op::MakeClass
             | Op::JumpIfSet
-            | Op::RaiseAssertion => return Ok(LinkedInstruction(instruction)),
-            Op::DeleteAttr | Op::LoadNamespace | Op::StoreNamespace | Op::DeleteNamespace => {
-                index()
-                    .and_then(|index| self.names.get(index))
-                    .and_then(|name| usize::try_from(name.0).ok())
-            }
+            | Op::RaiseAssertion
+            | Op::Raise
+            | Op::PushNoExc
+            | Op::Reraise
+            | Op::PopExc
+            | Op::CheckExc
+            | Op::BindSpecial
+            | Op::ExcInfo
+            | Op::Yield
+            | Op::Delegate
+            | Op::Send
+            | Op::GetLen
+            | Op::MatchSequence
+            | Op::MatchMapping
+            | Op::MatchKeys
+            | Op::MatchClass
+            | Op::ImportFrom => return Ok(LinkedInstruction(instruction)),
+            Op::Import
+            | Op::DeleteAttr
+            | Op::LoadNamespace
+            | Op::StoreNamespace
+            | Op::DeleteNamespace => index()
+                .and_then(|index| self.names.get(index))
+                .and_then(|name| usize::try_from(name.0).ok()),
         };
         index
             .and_then(|index| i32::try_from(index).ok())
@@ -412,4 +429,22 @@ pub(super) fn too_many_programs() -> Raised {
         ErrorKind::NotImplementedError,
         "the engine has loaded too many programs",
     )
+}
+
+#[test]
+fn only_import_links_its_name_to_a_wide_symbol() {
+    let tables = Tables {
+        first_constant: 0,
+        first_code: 0,
+        globals: vec![],
+        names: vec![Symbol(70_000)],
+    };
+    let import = tables.link(Instruction::wide(Op::Import, 1, 0)).unwrap();
+    assert_eq!(
+        import.instruction(),
+        Instruction::wide(Op::Import, 1, 70_000)
+    );
+    assert!(tables.link(Instruction::wide(Op::Import, 1, 1)).is_err());
+    let from = Instruction::abc(Op::ImportFrom, 0, 1, 2);
+    assert_eq!(tables.link(from).unwrap().instruction(), from);
 }

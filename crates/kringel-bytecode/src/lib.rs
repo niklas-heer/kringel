@@ -420,6 +420,43 @@ ops! {
     JumpIfSet = 97,
     /// Raises `AssertionError`, with the message `r[a]` if `b = 1`.
     RaiseAssertion = 98,
+    /// Raise again for mode `b = 0`, raise `r[a]` for 1, or raise it from `r[a + 1]` for 2.
+    Raise = 99,
+    /// Push an empty handled slot on a normal path into cleanup.
+    PushNoExc = 100,
+    /// Pop and propagate the top exception without another traceback entry. An empty slot is invalid.
+    Reraise = 101,
+    /// Discard the top handled slot of this frame.
+    PopExc = 102,
+    /// `r[a] =` whether exception `r[b]` matches the type or tuple in `r[c]`.
+    CheckExc = 103,
+    /// Bind a method of the type of `r[b]` into `r[a]`. Modes 0..=3 in `c` select
+    /// `__enter__`, `__exit__`, `__aenter__` and `__aexit__`, respectively.
+    BindSpecial = 104,
+    /// Store the type, exception `r[b]` and traceback in three registers starting at `a`.
+    ExcInfo = 105,
+    /// Yield `r[a]` and receive the next sent value in `r[b]`.
+    Yield = 106,
+    /// Prepare the iterator of `r[b]` for `yield from` (0) or `await` (1) in `r[a]`. Mode in `c`.
+    Delegate = 107,
+    /// Send `r[c]` to delegate `r[b]`. Store the yield or return in `r[a]`. On completion
+    /// take the following jump. On yield skip it, run `Yield a c`, then jump back here.
+    Send = 108,
+    /// `r[a] = len(r[b])` using the length protocol regardless of the global `len`.
+    GetLen = 109,
+    /// `r[a] =` whether `r[b]` qualifies for a sequence pattern.
+    MatchSequence = 110,
+    /// `r[a] =` whether `r[b]` qualifies for a mapping pattern.
+    MatchMapping = 111,
+    /// Store the tuple of values for keys `r[c]` in subject `r[b]` in `r[a]`, or `None` on a miss.
+    MatchKeys = 112,
+    /// Read subject, class and keyword names from three registers starting at `b`.
+    /// Match `c` positional attributes and the named ones. Write a tuple or `None` to `r[a]`.
+    MatchClass = 113,
+    /// `r[a] =` the registered module named by `names[value]`.
+    Import = 114,
+    /// Import the name in `r[c]` from module `r[b]` into `r[a]`.
+    ImportFrom = 115,
 }
 
 /// Why a compiled file cannot be used.
