@@ -26,10 +26,15 @@ description = "Run the case programs and the tests of the engine with AddressSan
 # deep its calls are. `ASAN_OPTIONS` turns that off.
 env = { RUSTFLAGS = "-Zsanitizer=address --cfg kringel_plain_allocation", ASAN_OPTIONS = "detect_stack_use_after_return=0", KRINGEL_CASE_SECONDS = "60" }
 run = """
+set -e
 host=$(rustc +nightly-2026-09-06 -vV | sed -n 's/^host: //p')
 # Two tests compare all letters with CPython. This compiler has older Unicode tables.
 cargo +nightly-2026-09-06 test --locked --target "$host" -p kringel-vm --lib -p kringel-cli --test cases -- \\
   --skip upper_and_lower_match_cpython --skip other_changes_of_case_match_cpython
+# The engine takes small objects from slabs. The run above does without them, because they hide
+# uses of freed objects. This one tests the slabs.
+RUSTFLAGS="-Zsanitizer=address --cfg kringel_force_slabs" \\
+  cargo +nightly-2026-09-06 test --locked --target "$host" -p kringel-vm --lib -- heap::
 """
 
 [tasks.ci]
