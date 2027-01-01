@@ -108,3 +108,17 @@ class Bad:
 
 
 print([Bad()])
+# ---
+# An item empties its collection while it is shown. Only a list then looks empty.
+x = []
+class A:
+    def __init__(self, inside): self.inside = inside
+    def __repr__(self): self.inside.clear(); return repr(self.inside)
+class L(list): pass
+for x in ([], L()): x.append(A(x)); print(x, x)
+d = {}
+d[1] = A(d)
+print(d, d)
+s = set()
+s.add(A(s))
+print(s, s)

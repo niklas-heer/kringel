@@ -22,6 +22,7 @@ Kringel follows CPython 3.12. If it does not support something yet, it stops wit
 | `[a] < [b]`, if `a < b` returns something other than a boolean | returns that object | returns `True` or `False` | Only few programs need the object, and the code is smaller. This also applies to tuples. |
 | Hash of a string | changes with every start | always the same | Programs start faster and give the same result each time. Do not use it against attackers who can choose the keys. |
 | A key with a negative hash | can call `__eq__` up to 13 times for one other key | calls it once | The tables search in another order. |
+| Copying a `dict` that once had more keys, with `{**d}` or `dict(d)` | can call `__eq__` of the keys again | never does | The keys are known to be different. |
 | `__eq__` as a descriptor whose `__get__` raises an `AttributeError` | ignores the error and compares by identity | raises the error | An error should not get lost. |
 | Sorting lists of 64 or more items | | sometimes asks for other comparisons | The result is the same if the comparisons make sense. With `nan`, it can have another order. |
 

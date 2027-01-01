@@ -1175,6 +1175,10 @@ pub fn repr(vm: &mut Vm, value: Value) -> Result<Value, Raised> {
 }
 
 pub fn write_repr(vm: &mut Vm, text: &mut TextBuilder, list: Value) -> Result<(), Raised> {
+    // An item can empty the list while it is shown. This is not so for other collections.
+    if items(vm, list).is_empty() {
+        return text.push(vm, "[]");
+    }
     if !vm.enter_repr(list) {
         return text.push(vm, "[...]");
     }
