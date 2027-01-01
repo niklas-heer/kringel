@@ -4,8 +4,8 @@ use std::ops::ControlFlow;
 
 use crate::error::{ErrorKind, Raised};
 use crate::heap::{
-    Dict, DictPart, DictView, Heap, HeapType, IteratorObject, IteratorState, MappingProxy, Set,
-    TypeId,
+    Dict, DictPart, DictView, Heap, HeapType, IteratorObject, IteratorState, List, MappingProxy,
+    Set, TypeId,
 };
 use crate::native::{Args, NativeSpec, Parameters};
 use crate::protocol::avoid_minus_one;
@@ -664,12 +664,16 @@ fn merge_entries<const UNIQUE: bool>(
     Ok((result != both).then_some(result))
 }
 
-/// A list with everything that `mapping.keys()` gives. A collection can happen inside, and
-/// the mapping must be a root.
+/// A list with everything that `mapping.keys()` gives. If this is a list already, it is no
+/// copy, so its later changes matter. A collection can happen inside, and the mapping must be
+/// a root.
 fn keys_of(vm: &mut Vm, mapping: Value) -> Result<Value, Raised> {
     let name = vm.intern("keys");
     let method = vm.get_attr(mapping, name)?;
     let keys = vm.call(method, &[])?;
+    if vm.heap.get_exact::<List>(keys).is_some() {
+        return Ok(keys);
+    }
     let iterator = vm.iter(keys).map_err(|raised| {
         if !raised.is(ErrorKind::TypeError) {
             return raised;

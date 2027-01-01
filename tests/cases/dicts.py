@@ -233,6 +233,22 @@ class Mapping:
 
 dict(Mapping())
 # ---
+# A list from `keys` is read directly, so the loop sees its changes. Others become a list first.
+class Mapping:
+    def __init__(self, keys): self.names = keys
+    def keys(self): return self.names
+    def __getitem__(self, key):
+        if "last" not in self.names: self.names.append("last")
+        elif key == "a": self.names.remove("b")
+        return key * 2
+
+print(dict(Mapping(["a", "b"])), {**Mapping(["a", "last", "b", "c"])})
+class L(list): pass
+print(dict(Mapping(L(["a", "b"]))), (lambda **named: named)(**Mapping(["x"])))
+d = {}
+d.update(Mapping(["a", "b", "last"]))
+print(d)
+# ---
 # A subclass with its own `__iter__` is read through `keys` and `__getitem__`.
 class D(dict):
     def __iter__(self):
