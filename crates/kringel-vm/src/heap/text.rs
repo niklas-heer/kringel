@@ -14,7 +14,7 @@
 
 use std::alloc::Layout;
 use std::cell::Cell;
-use std::mem::{self, MaybeUninit};
+use std::mem::{self, MaybeUninit, offset_of};
 use std::ptr;
 use std::slice;
 
@@ -52,6 +52,16 @@ struct Prefix {
 }
 
 const _: () = assert!(size_of::<Prefix>() == 32);
+// `Str` is the part after the header. Creating a string writes a `Prefix`, and reading it uses
+// a `Str`.
+const _: () = {
+    let start = size_of::<Header>();
+    assert!(offset_of!(Prefix, lengths) == start + offset_of!(Str, lengths));
+    assert!(offset_of!(Prefix, hash) == start + offset_of!(Str, hash));
+    // The bytes need no alignment, so they begin right after `hash`.
+    let text = offset_of!(Str, hash) + size_of::<Cell<i64>>();
+    assert!(size_of::<Prefix>() == start + text);
+};
 const _: () = assert!(align_of::<Prefix>() == MIN_ALIGNMENT);
 const _: () = assert!(align_of::<Attributes>() == MIN_ALIGNMENT);
 
