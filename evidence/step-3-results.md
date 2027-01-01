@@ -1,6 +1,6 @@
 # Step 3 measurements
 
-Build `28a1033` passed the size, speed and memory limits and 24 of 25 feature checks. The runner is 1,250,256 bytes. The [combined results](#imports-delegation-and-coroutines) cover tasks 1 to 10 of the [plan](../docs/superpowers/plans/2027-01-01-step-3-control-flow.md). Final review is in progress.
+Build `1fb1044` passed the [checks after review](#checks-after-review). The [last measured build](#imports-delegation-and-coroutines), `28a1033`, passed the size, speed and memory limits and 24 of 25 feature checks. Its runner was 1,250,256 bytes. We still need to measure the review fixes before starting step 4. The [plan](../docs/superpowers/plans/2027-01-01-step-3-control-flow.md) lists the limits.
 
 ## Exception objects and bytecode format 3
 
@@ -87,3 +87,15 @@ The Linux checks passed in both release dispatch modes. The suite includes 2,811
 The [comparison tool](../scripts/compare_random.py) ran 5,000 control-flow programs at seed 3 with collection at every opportunity. All 5,000 matched CPython 3.12, including caught exceptions, cleanup order, output and final errors.
 
 The first run of the ordinary mix at seed 1 produced one invalid program. Case 182 tried to call a method on a bare integer literal. We fixed the generator in `c92cfe9` and repeated all 5,000 programs. Of these, 4,414 matched CPython, 449 reached explicitly unsupported features and 137 checked memory only. There were no unexpected differences.
+
+## Checks after review
+
+Two independent reviews found ten distinct issues. We reproduced them before changing the code. The regression tests cover which generator receives an exception, when `throw` constructs it, and which value completes `yield from`. They also check exception types, attribute lookup details and the first traceback line of a decorated generator.
+
+The [host tests](../crates/kringel-cli/tests/memory.rs) check that a stop during an output failure preserves the error without running Python to print it. Closing a chain of generators now starts with the outer generator so it can catch errors from the child. The [VM tests](../crates/kringel-vm/src/interpreter/tests.rs) check that cleanup waits for space on the stack and that a stop during cleanup cannot interrupt the next run.
+
+Build `1fb1044` passed 2,821 Python cases in both release dispatch modes. AddressSanitizer passed 453 test results and 500 generated programs with forced collection. Miri passed all 544 tests in the main suite and 61 heap tests with slab allocation.
+
+The [control-flow generator](../scripts/random_programs/control_flow.py) now varies which generator handles the error. It also passes exception classes to custom iterators and closes children independently of their parents. All 5,000 programs at seed 3 matched CPython 3.12 with forced collection. At seed 1 the ordinary mix gave 4,414 matches, 449 expected unsupported cases and 137 memory-only checks. Neither run found an unexpected difference.
+
+Build `1fb1044` has 49,294 lines of Rust under `crates/*/src` excluding tests. Removing blank lines and lines that start with a comment leaves 40,651 lines.
