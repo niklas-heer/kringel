@@ -934,7 +934,9 @@ fn print_writes_a_line_at_once() {
     assert_eq!(*writes.lock().unwrap(), [b"1 2\n"]);
 }
 
+/// Other systems have other numbers for these errors.
 #[test]
+#[cfg(unix)]
 fn failed_writes_raise_errors() {
     let cases: [(MakeError, _, _); 3] = [
         (

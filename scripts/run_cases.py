@@ -24,6 +24,9 @@ SEPARATOR = "# ---"
 # In seconds. crates/kringel-cli/tests/cases.rs has the same limit.
 TIME_LIMIT = 30
 
+# Windows has no such signal. There, only the end of the whole script is left.
+HAS_TIMER = hasattr(signal, "setitimer")
+
 
 class TimeLimit(BaseException):
     pass
@@ -62,11 +65,13 @@ def run(source, name):
     faulthandler.dump_traceback_later(2 * TIME_LIMIT, exit=True)
     try:
         # A program can catch the first one, so the signal comes again.
-        signal.setitimer(signal.ITIMER_REAL, TIME_LIMIT, 1)
+        if HAS_TIMER:
+            signal.setitimer(signal.ITIMER_REAL, TIME_LIMIT, 1)
         try:
             exec(compile(source, name, "exec", dont_inherit=True), module.__dict__)
         finally:
-            signal.setitimer(signal.ITIMER_REAL, 0)
+            if HAS_TIMER:
+                signal.setitimer(signal.ITIMER_REAL, 0)
     except BaseException as caught:
         error = describe(caught)
     finally:
@@ -76,7 +81,8 @@ def run(source, name):
 
 
 def main(names):
-    signal.signal(signal.SIGALRM, end_program)
+    if HAS_TIMER:
+        signal.signal(signal.SIGALRM, end_program)
     frames = 0
     frame = sys._getframe()
     while frame:

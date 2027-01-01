@@ -796,7 +796,7 @@ for line in sys.stdin.read().splitlines():
         print(f'{type(error).__name__}: {error}')
 ";
         let mut python = Command::new("python3.12")
-            .args(["-I", "-W", "ignore", "-c", SCRIPT])
+            .args(["-I", "-X", "utf8", "-W", "ignore", "-c", SCRIPT])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()
