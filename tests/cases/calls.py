@@ -347,8 +347,7 @@ def f(n):
     return n
 print(f(5))
 # ---
-# A generator expression is not a part of this step.
-# waits for: a generator expression
+# A generator expression as the only argument.
 print(sum(x for x in range(3)))
 # ---
 # Every kind of parameter, filled in every way.

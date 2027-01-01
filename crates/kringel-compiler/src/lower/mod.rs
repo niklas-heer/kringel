@@ -9,6 +9,7 @@ mod exceptions;
 mod expressions;
 mod f_strings;
 mod functions;
+mod generators;
 mod statements;
 #[cfg(test)]
 mod tests;
@@ -366,7 +367,13 @@ impl<'source> Lowering<'source> {
         let name = self.qualified_name(scope);
         let body = Body::new(self.module.scopes, scope, name);
         self.outer.push(std::mem::replace(&mut self.body, body));
-        self.prepare(position, scope)
+        self.prepare(position, scope)?;
+        if self.module.scopes.get(scope).generator && self.body.instructions.is_empty() {
+            // A throw before first resume needs the definition line. Initial
+            // MakeCell instructions already carry it and must stay first for super().
+            self.emit(position, Instruction::wide(Op::Jump, 0, 0))?;
+        }
+        Ok(())
     }
 
     /// Ends the function and returns its index for [`Op::MakeFunction`].
@@ -405,7 +412,11 @@ impl<'source> Lowering<'source> {
             name: scope.name.to_owned(),
             qualified_name: body.qualified_name,
             doc: body.doc,
-            kind: kringel_bytecode::FunctionKind::Plain,
+            kind: if scope.generator {
+                kringel_bytecode::FunctionKind::Generator
+            } else {
+                kringel_bytecode::FunctionKind::Plain
+            },
             handlers: body.handlers,
             positional_only: self.register(signature.positional_only, position)?,
             positional: self.register(signature.positional, position)?,

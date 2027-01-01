@@ -366,7 +366,19 @@ fn module_body_must_exist() {
 
 #[test]
 fn valid_program_uses_every_supported_instruction() {
-    let program = valid();
+    let mut program = valid();
+    program.functions.push(Function {
+        kind: FunctionKind::Generator,
+        ..function(
+            "g",
+            1,
+            vec![
+                Instruction::abc(Op::Yield, 0, 0, 0),
+                Instruction::abc(Op::Return, 0, 0, 0),
+            ],
+        )
+    });
+    assert_accepted(&program);
     let used: Vec<Op> = program
         .functions
         .iter()
@@ -378,7 +390,6 @@ fn valid_program_uses_every_supported_instruction() {
             op,
             Op::BindSpecial
                 | Op::ExcInfo
-                | Op::Yield
                 | Op::Delegate
                 | Op::Send
                 | Op::GetLen
@@ -1297,7 +1308,11 @@ fn unsupported_function_metadata_cannot_reach_the_vm() {
         assert_rejected(&program, "class body cannot resume");
         let mut program = valid();
         program.functions[1].kind = kind;
-        assert_rejected(&program, "resumable functions are not supported");
+        if kind == FunctionKind::Coroutine {
+            assert_rejected(&program, "coroutines are not supported");
+        } else {
+            assert_accepted(&program);
+        }
     }
     let ret = Instruction::abc(Op::Return, 0, 0, 0);
     let mut program = with_instructions(vec![Instruction::wide(Op::LoadInt, 0, 0), ret, ret]);

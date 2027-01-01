@@ -17,6 +17,7 @@ found = {name: getattr(__builtins__, name) for name in named.split()}
 found.update((name, cls) for name, cls in vars(__builtins__).items()
              if isinstance(cls, type) and issubclass(cls, BaseException))
 found["traceback"] = types.TracebackType
+found["generator"] = types.GeneratorType
 values = [
     None, C.__getitem__, len, ..., NotImplemented, {}.keys(), {}.values(), {}.items(),
     iter([]), reversed([]), iter(()), iter(range(1)), iter(range(1 << 70)), iter(b""),

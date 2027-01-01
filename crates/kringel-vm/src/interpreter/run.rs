@@ -84,6 +84,7 @@ impl Vm {
         self.reset();
         // The program may not contain a call or a loop, which check this too.
         if self.take_stop_request() {
+            self.heap.abandon_generators();
             return Err(RunError::Stopped);
         }
         let result = self.start(program).and_then(|()| self.execute());
@@ -104,12 +105,17 @@ impl Vm {
     /// Ends a run: uses up a stop request so it cannot stop the next program. An exception
     /// wins over the request, because its details would be lost.
     pub(super) fn finish(&mut self, result: Result<Value, Raised>) -> Result<(), RunError> {
-        let must_stop = self.take_stop_request();
-        match result {
-            Ok(_) if must_stop => Err(RunError::Stopped),
-            Ok(_) => Ok(()),
-            Err(raised) => Err(self.run_error(raised)),
+        let stopped = self.take_stop_request() || matches!(result, Err(Raised::Stopped));
+        if stopped {
+            self.heap.abandon_generators();
         }
+        let result = result.map(|_| ()).map_err(|error| self.run_error(error));
+        if self.take_stop_request() || stopped || matches!(result, Err(RunError::Stopped)) {
+            self.heap.abandon_generators();
+            return result.and(Err(RunError::Stopped));
+        }
+        let cleanup = self.drain_finalizers(false);
+        result.and(cleanup)
     }
 
     /// Handles all requests, and returns whether the program must stop.
@@ -118,7 +124,10 @@ impl Vm {
     fn handle_interrupts(&mut self, next: *const LinkedInstruction) -> bool {
         self.set_next(next);
         self.maybe_collect();
-        self.take_stop_request()
+        if self.take_stop_request() {
+            return true;
+        }
+        self.drain_finalizers(false).is_err() || self.take_stop_request()
     }
 
     fn set_next(&mut self, next: *const LinkedInstruction) {
@@ -473,6 +482,11 @@ impl State {
         let after = unsafe { self.next.add(1) };
         vm.set_next(after);
         let result = vm.begin_property_call(accessor, object, value, result_reg);
+        if value.is_some() && matches!(result, Ok(v) if v != Value::UNSET) {
+            // A generator setter returns immediately. No caller register is its destination.
+            self.reload_frame(vm);
+            return self.check_interrupts_next(vm);
+        }
         self.finish_call(vm, after, result, result_reg)
     }
 }
@@ -512,6 +526,7 @@ macro_rules! dispatch_ops {
             Op::CallMethod => $emit!(op_call_method),
             Op::Return => $emit!(op_return),
             Op::ForIter => $emit!(op_for_iter),
+            Op::Yield => $emit!(op_yield),
             Op::GetItem => $emit!(op_get_item),
             Op::SetItem => $emit!(op_set_item),
             Op::GetAttr => $emit!(op_get_attr),
@@ -585,7 +600,6 @@ macro_rules! dispatch_ops {
             | Op::CheckExc
             | Op::BindSpecial
             | Op::ExcInfo
-            | Op::Yield
             | Op::Delegate
             | Op::Send
             | Op::GetLen
@@ -1112,6 +1126,7 @@ outlined_handlers! {
             unsafe { *st.error = Some(Raised::Stopped) };
             return dispatch::done_error();
         }
+        st.reload_frame(vm);
         st.next(vm)
     }
 }
@@ -1297,11 +1312,33 @@ split_handlers! {
             return st.resume_caller(vm, frame.result, object);
         }
         vm.interpreter.pop_frame();
+        if kind.is_generator() {
+            vm.release_running();
+            if kind == FrameKind::Generator {
+                st.reload_frame(vm);
+                return st.next(vm);
+            }
+        }
         if kind == FrameKind::Discard {
             st.reload_frame(vm);
             return st.next(vm);
         }
         dispatch::done(value)
+    }
+    fn op_yield(vm, st) {
+        let ins = st.ins();
+        let value = st.get(ins.a);
+        if value == Value::UNSET { return st.tail(vm, fail_unset); }
+        let frame = match vm.suspend_generator(st.next.wrapping_add(1), ins.b) {
+            Ok(frame) => frame,
+            Err(error) => return st.fail(vm, error),
+        };
+        if frame.kind.is_entry() {
+            return dispatch::done(value);
+        }
+        st.reload_frame(vm);
+        st.set(frame.result, value);
+        st.step_next(vm)
     }
     fn op_for_iter_other(vm, st) {
         let ins = st.ins();
@@ -1312,6 +1349,16 @@ split_handlers! {
             return st.next(vm);
         }
         st.save_continuation(vm);
+        if vm.type_of(iter) == TypeId::GENERATOR {
+            match vm.enter_generator_loop(iter, ins.a) {
+                Ok(true) => {
+                    st.reload_frame(vm);
+                    return st.check_interrupts_next(vm);
+                }
+                Ok(false) => return st.step_next(vm),
+                Err(error) => return st.fail(vm, error),
+            }
+        }
         let item = match vm.next_other(iter) {
             Ok(item) => item,
             Err(raised) => return st.fail(vm, raised),

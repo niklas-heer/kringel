@@ -463,15 +463,39 @@ fn an_annotation_that_is_not_evaluated_can_make_a_function_a_generator() {
         "def f():\n class C:\n  x: y",
     ];
     for (source, suspends) in sources.iter().zip(python(SUSPENDS, &sources)) {
-        let kind = compile(source, "app.py").map_err(|error| error.kind).err();
-        let expected = (suspends == "True").then_some(CompileErrorKind::Unsupported);
-        assert_eq!(kind, expected, "{source}");
+        match compile(source, "app.py") {
+            Ok(program) => {
+                let function = program
+                    .program()
+                    .functions
+                    .iter()
+                    .find(|f| f.name == "f")
+                    .unwrap();
+                assert_eq!(
+                    function.kind == kringel_bytecode::FunctionKind::Generator,
+                    suspends == "True",
+                    "{source}"
+                );
+            }
+            Err(error) => {
+                assert!(
+                    source.contains("yield from")
+                        || source.contains("await")
+                        || source.contains("async"),
+                    "{source}"
+                );
+                assert_eq!(error.kind, CompileErrorKind::Unsupported);
+            }
+        }
     }
-    let error = error("def f():\n x: [\n  (yield)]");
-    assert_eq!(
-        describe(&error),
-        "line 3: Unsupported: yield is not supported yet"
-    );
+    for source in [
+        "yield 1",
+        "class C: yield",
+        "def f(): [(yield) for x in y]",
+        "def f(): ((yield) for x in y)",
+    ] {
+        assert_eq!(error(source).kind, CompileErrorKind::Syntax);
+    }
 }
 
 /// Compiles each source and prints the error, or nothing.

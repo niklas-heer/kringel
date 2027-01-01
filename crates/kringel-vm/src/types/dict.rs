@@ -6,7 +6,7 @@ use crate::error::{ErrorKind, Raised};
 use crate::heap::{
     Dict, DictPart, DictView, Heap, HeapType, IteratorObject, IteratorState, List, Set, TypeId,
 };
-use crate::native::{Args, NativeSpec, Parameters};
+use crate::native::{Args, Keywords, NativeSpec, Parameters};
 use crate::protocol::avoid_minus_one;
 use crate::table::{ProbeMatch, ProbeOutcome, Search, Table};
 use crate::types::iterators::{SIZE_CHANGED, to_u32, to_usize};
@@ -749,7 +749,7 @@ pub fn each_item(
     visit: &mut dyn FnMut(&mut Vm, Value) -> Result<bool, Raised>,
 ) -> Result<(), Raised> {
     vm.can_collect(&[iterable]);
-    let iterator = vm.iter(iterable)?;
+    let iterator = vm.iter_in_registers(iterable)?;
     vm.with_roots(&[iterator], |vm| each_next(vm, iterator, visit))
 }
 
@@ -881,20 +881,22 @@ fn merge_entries<const UNIQUE: bool>(
 fn keys_of(vm: &mut Vm, mapping: Value) -> Result<Value, Raised> {
     vm.can_collect(&[mapping]);
     let name = vm.intern("keys");
-    let method = vm.get_attr(mapping, name)?;
-    let keys = vm.call(method, &[])?;
+    let method = vm.get_attr_in_registers(mapping, name)?;
+    let keys = vm.call_values(method, None, &[], Keywords::None)?;
     if vm.heap.get_exact::<List>(keys).is_some() {
         return Ok(keys);
     }
-    let iterator = vm.iter(keys).map_err(|raised| {
-        if !vm.is_error(&raised, ErrorKind::TypeError) {
-            return raised;
-        }
-        let (class, given) = (vm.type_name(mapping), vm.type_name(keys));
-        Raised::type_error(format!(
-            "{class}.keys() returned a non-iterable (type {given})"
-        ))
-    })?;
+    let iterator = vm
+        .with_roots(&[keys], |vm| vm.iter_in_registers(keys))
+        .map_err(|raised| {
+            if !vm.is_error(&raised, ErrorKind::TypeError) {
+                return raised;
+            }
+            let (class, given) = (vm.type_name(mapping), vm.type_name(keys));
+            Raised::type_error(format!(
+                "{class}.keys() returned a non-iterable (type {given})"
+            ))
+        })?;
     vm.with_roots(&[iterator], |vm| vm.list_from(iterator))
 }
 
@@ -984,7 +986,7 @@ pub fn update(vm: &mut Vm, dict: Value, other: Value) -> Result<(), Raised> {
     if is_plain(vm, other) || vm.find_attr(other, keys)?.is_some() {
         return merge(vm, dict, other);
     }
-    let iterator = vm.iter(other)?;
+    let iterator = vm.iter_in_registers(other)?;
     vm.with_roots(&[iterator], |vm| {
         let mut number = 0_usize;
         while let Some(pair) = vm.next_in_registers(iterator)?.into_option() {
@@ -999,13 +1001,15 @@ pub fn update(vm: &mut Vm, dict: Value, other: Value) -> Result<(), Raised> {
 
 /// Adds the key and the value of a pair, which can be any iterable.
 fn add_pair(vm: &mut Vm, dict: Value, pair: Value, number: usize) -> Result<(), Raised> {
-    let items = vm.without_collection(|vm| {
+    let items = vm.with_roots(&[pair], |vm| {
         if list::exact_items(vm, pair).is_some() {
             return tuple::from_iterable(vm, pair, TypeId::TUPLE);
         }
         // Like in `CPython`, nothing asks the pair for its length.
-        let iterator = vm.iter(pair)?;
-        tuple::from_iterable(vm, iterator, TypeId::TUPLE)
+        let iterator = vm.iter_in_registers(pair)?;
+        vm.with_roots(&[iterator], |vm| {
+            tuple::from_iterable(vm, iterator, TypeId::TUPLE)
+        })
     });
     let items = items.map_err(|raised| {
         if !vm.is_error(&raised, ErrorKind::TypeError) {

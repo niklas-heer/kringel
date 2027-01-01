@@ -332,13 +332,15 @@ fn new_enumerate(vm: &mut Vm, args: Args) -> Result<Value, Raised> {
         Some(start) => vm.index(start)?,
         None => Value::from_i32(0),
     };
-    let iterator = vm.iter(iterable.unwrap_or(Value::NONE))?;
+    let iterator = vm.with_roots(&[count], |vm| {
+        vm.iter_in_registers(iterable.unwrap_or(Value::NONE))
+    })?;
     let state = IteratorState::Enumerate { iterator, count };
     Ok(vm.alloc_as(IteratorObject { state }, class))
 }
 
 fn count_next(vm: &mut Vm, iterator: Value, inner: Value) -> Result<Option<Value>, Raised> {
-    let Some(item) = vm.next_in_registers(inner)?.into_option() else {
+    let Some(item) = vm.forward_next(inner)? else {
         return Ok(None);
     };
     // No collection happens from here on, so the item is safe.
@@ -389,13 +391,19 @@ fn new_map(vm: &mut Vm, args: Args) -> Result<Value, Raised> {
 
 /// An iterator for each additional argument from `first` on.
 fn iterators_from(vm: &mut Vm, args: Args, first: usize) -> Result<Box<[Value]>, Raised> {
-    let mut iterators = list::vec_for(vm, args.rest_len().saturating_sub(first))?;
-    for index in first..args.rest_len() {
-        vm.check_stop()?;
-        let iterable = args.rest(vm, index).unwrap_or(Value::NONE);
-        iterators.push(vm.iter(iterable)?);
-    }
-    Ok(iterators.into_boxed_slice())
+    let count = args.rest_len().saturating_sub(first);
+    let mut iterators = list::vec_for(vm, count)?;
+    vm.with_registers(count, &[], |vm, base| {
+        for index in first..args.rest_len() {
+            vm.check_stop()?;
+            let iterable = args.rest(vm, index).unwrap_or(Value::NONE);
+            let iterator = vm.iter_in_registers(iterable)?;
+            vm.interpreter
+                .set_register(base.saturating_add(iterators.len()), iterator);
+            iterators.push(iterator);
+        }
+        Ok(iterators.into_boxed_slice())
+    })
 }
 
 /// The iterators inside of a `zip` or a `map`.
@@ -452,12 +460,26 @@ fn next_inside(
         // This runs no other code, so nothing can collect.
         return next(vm, inner);
     }
-    let item = if before.is_empty() {
-        vm.next_in_registers(inner)?
-    } else {
-        vm.with_roots(before, |vm| vm.next_in_registers(inner))?
+    let strict = matches!(
+        state(vm, iterator)?,
+        IteratorState::Zip {
+            is_strict: true,
+            ..
+        }
+    );
+    let step = |vm: &mut Vm| {
+        if strict {
+            vm.next_in_registers(inner)
+                .map(crate::value::MaybeValue::into_option)
+        } else {
+            vm.forward_next(inner)
+        }
     };
-    Ok(item.into_option())
+    if before.is_empty() {
+        step(vm)
+    } else {
+        vm.with_roots(before, step)
+    }
 }
 
 /// With `strict=True`, all iterators inside of a `zip` must end at the same time. The one at
@@ -508,7 +530,7 @@ fn new_filter(vm: &mut Vm, args: Args) -> Result<Value, Raised> {
         let message = format!("filter expected 2 arguments, got {given}");
         return Err(Raised::type_error(message));
     };
-    let iterator = vm.iter(iterable)?;
+    let iterator = vm.iter_in_registers(iterable)?;
     let function = if function == vm.type_value(TypeId::BOOL) {
         Value::NONE
     } else {
@@ -524,17 +546,19 @@ fn next_accepted(vm: &mut Vm, function: Value, inner: Value) -> Result<Option<Va
     loop {
         vm.check_stop()?;
         vm.maybe_collect();
-        let Some(item) = vm.next_in_registers(inner)?.into_option() else {
+        let Some(item) = vm.forward_next(inner)? else {
             return Ok(None);
         };
-        let is_accepted = if function == Value::NONE {
-            vm.truth(item)?
-        } else {
-            vm.with_roots(&[item], |vm| {
-                let answer = vm.call_values(function, None, &[item], Keywords::None)?;
-                vm.truth(answer)
+        let is_accepted = vm
+            .with_roots(&[item], |vm| {
+                let answer = if function == Value::NONE {
+                    item
+                } else {
+                    vm.call_values(function, None, &[item], Keywords::None)?
+                };
+                vm.truth_in_registers(answer)
             })?
-        };
+            .as_bool();
         if is_accepted {
             return Ok(Some(item));
         }

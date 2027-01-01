@@ -3,7 +3,7 @@
 use kringel_bytecode::{ExceptionHandler, Op};
 
 use super::items::check_set;
-use super::{Code, FrameKind, Interpreter, LinkedInstruction};
+use super::{Code, Interpreter, LinkedInstruction};
 use crate::error::{ErrorKind, Raised};
 use crate::heap::{ExceptionObject, Traceback, Type, TypeId};
 use crate::value::Value;
@@ -66,7 +66,7 @@ impl Interpreter {
 }
 
 impl Code {
-    fn handler(&self, index: u32) -> Option<ExceptionHandler> {
+    pub(super) fn handler(&self, index: u32) -> Option<ExceptionHandler> {
         let end = self.handlers.partition_point(|h| h.start <= index);
         self.handlers
             .get(end.checked_sub(1)?)
@@ -190,7 +190,7 @@ impl Vm {
         if matches!(error, Raised::Stopped) {
             return Transfer::Escaped(error);
         }
-        let exc = match self.materialize(error) {
+        let mut exc = match self.materialize(error) {
             Ok(exc) => exc,
             Err(error) => return self.escape_entry(error),
         };
@@ -215,11 +215,27 @@ impl Vm {
                     Err(error) => self.escape_entry(error),
                 };
             }
-            if self
-                .interpreter
-                .pop_frame()
-                .is_some_and(|f| f.kind == FrameKind::Entry)
-            {
+            let kind = frame.kind;
+            self.interpreter.pop_frame();
+            if kind.is_generator() {
+                self.release_running();
+                if self.is_instance(exc, TypeId::STOP_ITERATION) {
+                    let failure =
+                        Raised::new(ErrorKind::RuntimeError, "generator raised StopIteration");
+                    let converted = match self.materialize(failure) {
+                        Ok(value) => value,
+                        Err(error) if kind.is_entry() => return Transfer::Escaped(error),
+                        Err(error) => return self.escape_entry(error),
+                    };
+                    if let Some(object) = self.heap.get_mut::<ExceptionObject>(converted) {
+                        object.cause = exc;
+                        object.context = exc;
+                        object.suppress_context = true;
+                    }
+                    exc = converted;
+                }
+            }
+            if kind.is_entry() {
                 break;
             }
         }
@@ -228,7 +244,10 @@ impl Vm {
 
     fn escape_entry(&mut self, error: Raised) -> Transfer {
         while let Some(frame) = self.interpreter.pop_frame() {
-            if frame.kind == FrameKind::Entry {
+            if frame.kind.is_generator() {
+                self.release_running();
+            }
+            if frame.kind.is_entry() {
                 break;
             }
         }

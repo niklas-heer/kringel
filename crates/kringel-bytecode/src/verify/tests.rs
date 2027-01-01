@@ -353,6 +353,10 @@ fn the_production_gate_also_covers_well_formed_unreachable_instructions() {
             _ => {}
         }
         check_program(&p).unwrap();
+        if op == Op::Yield {
+            crate::load(&p.to_bytes()).unwrap();
+            continue;
+        }
         let err = crate::load(&p.to_bytes()).unwrap_err();
         assert_eq!(
             err,

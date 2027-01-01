@@ -371,13 +371,10 @@ fn syntax_errors_are_the_same_as_in_cpython() {
 }
 
 #[test]
-fn a_generator_expression_is_not_supported_yet() {
+fn async_generator_expressions_are_unsupported() {
     for (source, line) in [
-        ("(x for x in y)", 1),
-        ("print(\nx for x in y)", 2),
-        ("def f():\n return [\n (x for x in y) for y in z]", 3),
+        ("(x async for x in it)", 1),
         ("class C:\n x = (\n  y async for y in z)", 2),
-        ("[x for x in (y for y in z)]", 1),
     ] {
         let error = error(source);
         assert_eq!(
@@ -385,6 +382,9 @@ fn a_generator_expression_is_not_supported_yet() {
             (CompileErrorKind::Unsupported, line),
             "{source}"
         );
-        assert_eq!(error.message, "a generator expression is not supported yet");
+        assert_eq!(
+            error.message,
+            "an asynchronous generator expression is not supported yet"
+        );
     }
 }

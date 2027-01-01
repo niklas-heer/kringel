@@ -400,30 +400,29 @@ impl Vm {
         if self.unpack_known(value, a, expected) {
             return Ok(());
         }
-        let items = self.without_collection(|vm| {
-            let iterator = vm.iter_to_unpack(value)?;
-            let mut items = Vec::new();
-            while let Some(item) = vm.next(iterator)? {
-                if items.len() == expected {
+        let iterator = self.iter_to_unpack(value)?;
+        // The source can overlap any destination. Keep the iterator and all
+        // earlier items until the length has been checked.
+        self.with_registers(expected + 1, &[iterator], |vm, start| {
+            for given in 0..expected {
+                let Some(item) = vm.next_in_registers(iterator)?.into_option() else {
                     return Err(Raised::value_error(format!(
-                        "too many values to unpack (expected {expected})"
+                        "not enough values to unpack (expected {expected}, got {given})"
                     )));
-                }
-                items.push(item);
+                };
+                vm.interpreter.set_register(start + 1 + given, item);
             }
-            Ok(items)
-        })?;
-        let given = items.len();
-        if given < expected {
-            return Err(Raised::value_error(format!(
-                "not enough values to unpack (expected {expected}, got {given})"
-            )));
-        }
-        // `a..` would overflow after the last possible register.
-        for (register, item) in (a..=u16::MAX).zip(items) {
-            self.interpreter.set_local(register, item);
-        }
-        Ok(())
+            if vm.next_in_registers(iterator)?.is_some() {
+                return Err(Raised::value_error(format!(
+                    "too many values to unpack (expected {expected})"
+                )));
+            }
+            for (index, register) in (a..=u16::MAX).take(expected).enumerate() {
+                let item = vm.interpreter.register(start + 1 + index);
+                vm.interpreter.set_local(register, item);
+            }
+            Ok(())
+        })
     }
 
     /// Unpacks an exact list or tuple. Returns `false` if it is neither, or if it does not
@@ -445,7 +444,7 @@ impl Vm {
     }
 
     fn iter_to_unpack(&mut self, value: Value) -> Result<Value, Raised> {
-        self.iter(value).map_err(|raised| {
+        self.iter_in_registers(value).map_err(|raised| {
             let name = self.type_name(value);
             self.describe_not_iterable(raised, value, || {
                 format!("cannot unpack non-iterable {name} object")
@@ -470,7 +469,7 @@ impl Vm {
                 // for a length, and only the iterator for its own.
                 for given in 0..before {
                     vm.check_stop()?;
-                    let item = vm.next(iterator)?;
+                    let item = vm.next_in_registers(iterator)?.into_option();
                     let item = item.ok_or_else(|| too_few_to_unpack(before + after, given))?;
                     list::append(vm, list, item)?;
                 }

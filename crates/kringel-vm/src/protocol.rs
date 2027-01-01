@@ -22,6 +22,7 @@ use num_bigint::BigInt;
 use crate::error::{ErrorKind, Raised};
 use crate::heap::{Float, IteratorState, Type, TypeId};
 use crate::int::big_int_to_float;
+use crate::interpreter::{ResumeInput, ResumeResult};
 use crate::types::int::IntRef;
 use crate::types::str::TextBuilder;
 use crate::types::{
@@ -275,6 +276,7 @@ impl Vm {
                 dict::view_iter(self, value)
             }
             TypeId::MAPPING_PROXY => proxy::proxy_iter(self, value),
+            TypeId::GENERATOR => Ok(value),
             _ if iterators::is_iterator(id) => Ok(value),
             _ => return Ok(MaybeValue::NONE),
         };
@@ -288,17 +290,50 @@ impl Vm {
         Raised::type_error(format!("'{name}' object is not iterable"))
     }
 
-    pub fn next_in_registers(&mut self, iterator: Value) -> Result<MaybeValue, Raised> {
+    /// Advance without consuming a Python exception or losing a return value.
+    pub fn step_in_registers(&mut self, iterator: Value) -> Result<ResumeResult, Raised> {
         self.can_collect(&[iterator]);
         let id = self.type_of(iterator);
-        if iterators::is_iterator(id) {
-            return self.built_in_next(id, iterator);
+        if id == TypeId::GENERATOR {
+            return self.resume(iterator, ResumeInput::Send(Value::NONE));
         }
-        match self.call_special_with_type(id, iterator, Special::Next, &[]) {
-            Ok(item) if item.is_some() => Ok(item),
-            Ok(_) => Err(self.not_iterator(iterator)),
-            Err(raised) if self.is_error(&raised, ErrorKind::StopIteration) => Ok(MaybeValue::NONE),
-            Err(raised) => Err(raised),
+        if iterators::is_iterator(id) {
+            let item = self.built_in_next(id, iterator)?;
+            return Ok(item
+                .into_option()
+                .map_or(ResumeResult::Returned(Value::NONE), ResumeResult::Yielded));
+        }
+        self.call_special_with_type(id, iterator, Special::Next, &[])?
+            .into_option()
+            .map(ResumeResult::Yielded)
+            .ok_or_else(|| self.not_iterator(iterator))
+    }
+
+    /// Loops consume all forms of exhaustion.
+    pub fn next_in_registers(&mut self, iterator: Value) -> Result<MaybeValue, Raised> {
+        match self.step_in_registers(iterator) {
+            Ok(ResumeResult::Yielded(item)) => Ok(MaybeValue::some(item)),
+            Ok(ResumeResult::Returned(_)) => Ok(MaybeValue::NONE),
+            Err(error) => end_of_step(self, error),
+        }
+    }
+
+    /// An iterator forwarding its input must preserve an explicit `StopIteration`.
+    pub fn forward_next(&mut self, iterator: Value) -> Result<Option<Value>, Raised> {
+        match self.step_in_registers(iterator)? {
+            ResumeResult::Yielded(item) => Ok(Some(item)),
+            ResumeResult::Returned(Value::NONE) => Ok(None),
+            ResumeResult::Returned(value) => Err(self.exhausted(value)),
+        }
+    }
+
+    pub fn exhausted(&self, value: Value) -> Raised {
+        if value == Value::NONE {
+            Raised::new(ErrorKind::StopIteration, "")
+        } else {
+            self.structured_error(ErrorKind::StopIteration, &[value], |object| {
+                object.value = value;
+            })
         }
     }
 
@@ -313,10 +348,7 @@ impl Vm {
     pub fn built_in_next(&mut self, id: TypeId, iterator: Value) -> Result<MaybeValue, Raised> {
         self.can_collect(&[iterator]);
         let item = if iterators::can_nest(id) {
-            match self.with_stack(|vm| iterators::next(vm, iterator)) {
-                Ok(item) => item,
-                Err(raised) => return end_of_step(self, raised),
-            }
+            self.with_stack(|vm| iterators::next(vm, iterator))?
         } else {
             iterators::next(self, iterator)?
         };

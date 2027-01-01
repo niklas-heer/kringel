@@ -1791,10 +1791,39 @@ fn check_single_op(op: Op, N: i32) {
             let program = programs::program(&["print", "Exception"], vec![], vec![main]);
             assert_program_constant_stack(&label, &program, false);
         }
+        Op::Yield => {
+            let mut main = print_marker(1).to_vec();
+            main.extend([
+                wide(Op::MakeFunction, R1, 1),
+                abc(Op::Call, R1, R1, 0),
+                abc(Op::ForIter, R0, R1, 0),
+                wide(Op::Jump, 0, 1),
+                wide(Op::Jump, 0, -3),
+            ]);
+            main.extend(print_marker(2));
+            main.push(abc(Op::Return, R0, 0, 0));
+            let mut g = programs::function(
+                "g",
+                0,
+                &[],
+                2,
+                vec![
+                    wide(Op::LoadInt, 0, N),
+                    wide(Op::LoadInt, 1, 1),
+                    abc(Op::Yield, 0, 1, 0),
+                    wide(Op::LoadInt, 1, 1),
+                    abc(Op::Sub, 0, 0, 1),
+                    wide(Op::JumpIfTrue, 0, -4),
+                    abc(Op::Return, 0, 0, 0),
+                ],
+            );
+            g.kind = kringel_bytecode::FunctionKind::Generator;
+            let program = programs::program(GLOBALS, vec![], vec![module(MODULE_REGS, main), g]);
+            assert_program_constant_stack(&label, &program, false);
+        }
         // These opcodes have no handler yet. Ensure they never reach dispatch.
         Op::BindSpecial
         | Op::ExcInfo
-        | Op::Yield
         | Op::Delegate
         | Op::Send
         | Op::GetLen

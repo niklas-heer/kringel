@@ -12,10 +12,10 @@ use crate::CompileError;
 
 /// A `for` of a comprehension.
 #[derive(Default)]
-struct Round {
+pub(super) struct Round {
     /// Gets the next item.
-    start: Label,
-    end: Label,
+    pub(super) start: Label,
+    pub(super) end: Label,
 }
 
 impl Lowering<'_> {
@@ -68,7 +68,7 @@ impl Lowering<'_> {
     }
 
     /// Gets the next item, assigns it and checks the conditions.
-    fn start_round(
+    pub(super) fn start_round(
         &mut self,
         comprehension: &Expr,
         generator: &Comprehension,

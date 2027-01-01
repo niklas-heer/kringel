@@ -59,6 +59,8 @@ macro_rules! plain {
 
 plain!(
     Member,
+    GeneratorState,
+    u16,
     bool,
     u32,
     i64,
@@ -291,6 +293,43 @@ macro_rules! heap_type {
             const TYPE: TypeId = TypeId::$type_id;
         }
     };
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum GeneratorState {
+    Created,
+    Running,
+    Suspended,
+    Closed,
+}
+
+heap_type! {
+    /// No pointers into the interpreter stack survive a yield.
+    pub struct Generator: GENERATOR {
+        pub function: Value,
+        pub code: CodeId,
+        pub pc: u32,
+        pub send_reg: u16,
+        pub registers: Box<[Value]>,
+        pub handled: Vec<Value>,
+        pub delegate: Value,
+        pub delegate_pc: Option<u32>,
+        pub state: GeneratorState,
+        pub needs_cleanup: bool,
+        pub finalized: bool,
+    }
+}
+
+impl Generator {
+    pub fn release(&mut self) {
+        self.state = GeneratorState::Closed;
+        self.function = Value::UNSET;
+        self.registers = Box::default();
+        self.handled = Vec::new();
+        self.delegate = Value::UNSET;
+        self.delegate_pc = None;
+        self.needs_cleanup = false;
+    }
 }
 
 heap_type! {

@@ -77,6 +77,17 @@ impl Engine {
         self.0.run(program)
     }
 
+    /// Runs pending generator cleanup, including generators still held by globals.
+    /// Dropping the engine without calling this method never executes Python.
+    /// The stack requirements of [`Self::run`] also apply here.
+    ///
+    /// # Errors
+    ///
+    /// Returns the first cleanup failure, or [`RunError::Stopped`] if interrupted.
+    pub fn close(mut self) -> Result<(), RunError> {
+        self.0.close()
+    }
+
     /// Creates a handle that can stop a running program from another thread.
     #[must_use]
     pub fn stop_handle(&self) -> StopHandle {

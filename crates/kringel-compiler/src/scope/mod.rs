@@ -151,6 +151,7 @@ struct Symbol<'ast> {
 /// All names are mangled, so `__x` in a class `C` is `_C__x`.
 pub struct Scope<'ast> {
     pub kind: ScopeKind,
+    pub generator: bool,
     pub name: &'ast str,
     pub signature: Signature,
     /// The scope around this one. The module is its own parent.
@@ -192,6 +193,7 @@ impl<'ast> Scope<'ast> {
     fn new(kind: ScopeKind, name: &'ast str, position: TextSize) -> Self {
         Self {
             kind,
+            generator: kind == ScopeKind::Generator,
             name,
             signature: Signature::default(),
             parent: ScopeId::MODULE,

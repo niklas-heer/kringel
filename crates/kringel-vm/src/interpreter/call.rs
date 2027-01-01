@@ -12,7 +12,7 @@
 use std::ptr;
 
 use super::arguments::Given;
-use super::{Code, Frame, FrameKind, Interpreter, LinkedInstruction, PausedFrame, SavedFrame};
+use super::{Code, Frame, FrameKind, Interpreter, LinkedInstruction};
 use crate::error::Raised;
 use crate::heap::{BoundMethod, Function, List, NativeFunction, NativeKind, Type, TypeId};
 use crate::native::{Keywords, NativeSpec};
@@ -188,81 +188,20 @@ impl Interpreter {
         }
         Some(frame)
     }
+}
 
-    /// Takes the innermost frame off the stack, so that it can continue later.
-    ///
-    /// Returns `None` if there is no frame. Call this only while the main loop is
-    /// not running.
-    #[cfg_attr(not(test), expect(dead_code, reason = "generators will use this"))]
-    pub fn save_frame(&mut self) -> Option<SavedFrame> {
-        let handled = self.handled.split_off(self.frames.last()?.exception_base());
-        let frame = self.pop_frame()?;
-        let registers = self.stack.get(frame.base..frame.end())?.to_vec();
-        let paused = Some(PausedFrame {
-            frame,
-            registers,
-            handled,
-        });
-        let free = self.paused_frames.iter().position(Option::is_none);
-        let index = free.unwrap_or(self.paused_frames.len());
-        match self.paused_frames.get_mut(index) {
-            Some(place) => *place = paused,
-            None => self.paused_frames.push(paused),
+enum Started {
+    Frame,
+    Immediate(Value),
+}
+
+impl Started {
+    // The existing dispatch ABI reserves UNSET for a transfer to a new frame.
+    const fn dispatch(self) -> Value {
+        match self {
+            Self::Frame => Value::UNSET,
+            Self::Immediate(value) => value,
         }
-        Some(SavedFrame(index))
-    }
-
-    /// Puts a saved frame above all others. [`Vm::execute`] continues it
-    /// and returns when it does.
-    ///
-    /// Use a saved frame only with its own engine. Returns `false` if this engine
-    /// has no such frame.
-    #[cfg_attr(not(test), expect(dead_code, reason = "generators will use this"))]
-    #[allow(
-        clippy::needless_pass_by_value,
-        reason = "a saved frame can continue only once"
-    )]
-    #[must_use]
-    pub fn restore_frame(&mut self, saved: SavedFrame) -> bool {
-        let SavedFrame(index) = saved;
-        let paused = self.paused_frames.get_mut(index).and_then(Option::take);
-        let Some(PausedFrame {
-            frame,
-            registers,
-            handled,
-        }) = paused
-        else {
-            return false;
-        };
-        let base = self.stack_end();
-        self.make_room(base + registers.len());
-        for (target, value) in self.stack.iter_mut().skip(base).zip(registers) {
-            *target = value;
-        }
-        let exc_base = self.exception_depth();
-        self.handled.extend(handled);
-        self.frames.push(Frame {
-            base,
-            exc_base,
-            kind: FrameKind::Entry,
-            ..frame
-        });
-        true
-    }
-
-    /// Drops a saved frame that will not continue, so that its values can be freed.
-    ///
-    /// Use a saved frame only with its own engine. Returns `false` if this engine
-    /// has no such frame.
-    #[cfg_attr(not(test), expect(dead_code, reason = "generators will use this"))]
-    #[allow(
-        clippy::needless_pass_by_value,
-        reason = "a discarded frame cannot continue"
-    )]
-    pub fn discard_frame(&mut self, saved: SavedFrame) -> bool {
-        let SavedFrame(index) = saved;
-        let paused = self.paused_frames.get_mut(index).and_then(Option::take);
-        paused.is_some()
     }
 }
 
@@ -520,12 +459,14 @@ impl Vm {
     ) -> Result<Value, Raised> {
         self.with_stack(|vm| {
             let depth = vm.interpreter.depth();
-            vm.push_function(function, given, base, 0, FrameKind::Entry)?;
+            if let Started::Immediate(value) =
+                vm.push_function(function, given, base, 0, FrameKind::Entry)?
+            {
+                return Ok(value);
+            }
             let result = vm.execute();
             // A request to stop leaves the frames there.
-            while vm.interpreter.depth() > depth {
-                vm.interpreter.pop_frame();
-            }
+            vm.abandon_to(depth);
             result
         })
     }
@@ -538,11 +479,11 @@ impl Vm {
         base: usize,
         result: u16,
         kind: FrameKind,
-    ) -> Result<(), Raised> {
+    ) -> Result<Started, Raised> {
         if matches!(given.keywords, Keywords::None)
             && self.try_push_simple(function, given.start, given.count, base, result, kind)?
         {
-            return Ok(());
+            return Ok(Started::Frame);
         }
         self.push_function_slow(function, given, base, result, kind)
     }
@@ -659,13 +600,18 @@ impl Vm {
         base: usize,
         result: u16,
         kind: FrameKind,
-    ) -> Result<(), Raised> {
+    ) -> Result<Started, Raised> {
         let id = self.object::<Function>(function)?.code;
         // By the rule of `CodeId`, the code is always there.
         let code = ptr::from_ref::<Code>(self.interpreter.code(id).ok_or_else(Raised::unset)?);
         // SAFETY: By rule 2 the code lives as long as the engine and does not move.
         let known = unsafe { &*code };
         self.bind_arguments(function, known, given, base)?;
+        if known.kind == kringel_bytecode::FunctionKind::Generator {
+            return self
+                .new_generator(function, known, base)
+                .map(Started::Immediate);
+        }
         if self.interpreter.depth() >= self.recursion_limit() {
             return Err(Raised::recursion_error());
         }
@@ -677,7 +623,7 @@ impl Vm {
             result,
             kind,
         });
-        Ok(())
+        Ok(Started::Frame)
     }
 }
 
@@ -723,8 +669,9 @@ impl Vm {
             self.interpreter.set_register(given.start, first);
         }
         if self.heap.get::<Function>(callee).is_some() {
-            self.begin_function(callee, given, result, FrameKind::Call)?;
-            return Ok(Value::UNSET);
+            return self
+                .begin_function(callee, given, result, FrameKind::Call)
+                .map(Started::dispatch);
         }
         self.call_with(callee, given.start, given.count, given.keywords)
     }
@@ -736,7 +683,7 @@ impl Vm {
         given: Given,
         result: u16,
         kind: FrameKind,
-    ) -> Result<(), Raised> {
+    ) -> Result<Started, Raised> {
         let base = if given.keywords.is_empty(self) {
             given.start
         } else {
@@ -769,7 +716,11 @@ impl Vm {
             count: count + 1,
             keywords,
         };
-        self.begin_function(init, given, result, FrameKind::Init)?;
+        if let Started::Immediate(value) =
+            self.begin_function(init, given, result, FrameKind::Init)?
+        {
+            return Err(self.wrong_init_result(value));
+        }
         self.interpreter.new_objects.push(object);
         Ok(Value::UNSET)
     }
@@ -833,8 +784,8 @@ impl Vm {
             count,
             keywords: Keywords::None,
         };
-        self.push_function_slow(function, given, start, result, FrameKind::Call)?;
-        Ok(Value::UNSET)
+        self.push_function_slow(function, given, start, result, FrameKind::Call)
+            .map(Started::dispatch)
     }
 
     /// Pushes a frame for a non-plain `@property` getter (`value == None`) or setter
@@ -865,8 +816,8 @@ impl Vm {
             count,
             keywords: Keywords::None,
         };
-        self.push_function(accessor, given, base, result, kind)?;
-        Ok(Value::UNSET)
+        self.push_function(accessor, given, base, result, kind)
+            .map(Started::dispatch)
     }
 
     /// Calls a built-in function with the `count` registers of the running function from

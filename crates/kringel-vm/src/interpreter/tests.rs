@@ -79,109 +79,13 @@ fn a_full_heap_is_collected() {
 }
 
 #[test]
-fn a_frame_can_be_saved_and_resumed() {
-    // The total is on the heap, so a collection must find it in the saved frame.
-    let (mut vm, output) = new_vm(true);
-    let rounds = 20;
-    vm.start(&big_loop(rounds)).unwrap();
-    vm.interrupt().request_stop();
-    assert_eq!(vm.execute(), Err(Raised::Stopped));
-    assert_eq!(vm.interpreter.frames.len(), 1);
-    let saved = vm.interpreter.save_frame().unwrap();
-    assert!(vm.interpreter.frames.is_empty());
-    assert_eq!(vm.run(&fib(5)), Ok(()));
-    assert_eq!(output.take(), "5\n");
-
-    assert!(vm.interpreter.restore_frame(saved));
-    assert_eq!(vm.execute(), Ok(Value::NONE));
-    assert_eq!(output.take(), big_loop_output(rounds));
-    assert!(vm.interpreter.frames.is_empty());
-    assert!(vm.interpreter.save_frame().is_none());
-}
-
-#[test]
-fn several_frames_can_be_saved() {
-    let (mut vm, output) = new_vm(true);
-    let mut saved = Vec::new();
-    for rounds in [3, 4, 5] {
-        vm.start(&big_loop(rounds)).unwrap();
-        vm.interrupt().request_stop();
-        assert_eq!(vm.execute(), Err(Raised::Stopped));
-        saved.push(vm.interpreter.save_frame().unwrap());
-    }
-    for rounds in [3, 4, 5] {
-        assert!(vm.interpreter.restore_frame(saved.remove(0)));
-        assert_eq!(vm.execute(), Ok(Value::NONE));
-        assert_eq!(output.take(), big_loop_output(rounds));
-    }
-    // Later frames use the free places again.
-    assert_eq!(vm.interpreter.paused_frames.len(), 3);
-    vm.start(&big_loop(1)).unwrap();
-    vm.interpreter.save_frame().unwrap();
-    assert_eq!(vm.interpreter.paused_frames.len(), 3);
-}
-
-#[test]
-fn a_frame_can_continue_at_another_place_in_the_stack() {
-    let (mut vm, output) = new_vm(true);
-    let stop_in_loop = |vm: &mut Vm, rounds| {
-        vm.start(&big_loop(rounds)).unwrap();
-        vm.interrupt().request_stop();
-        assert!(vm.execute().is_err());
-    };
-    stop_in_loop(&mut vm, 4);
-    assert_eq!(vm.interpreter.frames[0].base, 0);
-    let saved = vm.interpreter.save_frame().unwrap();
-
-    stop_in_loop(&mut vm, 5);
-    assert!(vm.interpreter.restore_frame(saved));
-    assert_eq!(vm.interpreter.frames[1].base, 3);
-    assert_eq!(vm.execute(), Ok(Value::NONE));
-    assert_eq!(output.take(), big_loop_output(4));
-    // The frame below still has its own registers.
-    assert_eq!(vm.execute(), Ok(Value::NONE));
-    assert_eq!(output.take(), big_loop_output(5));
-}
-
-#[test]
-fn a_restored_call_does_not_continue_its_caller() {
-    let body = vec![
-        wide(Op::LoadGlobal, 0, 0),
-        wide(Op::LoadInt, 1, 7),
-        abc(Op::Call, 0, 0, 1),
-        abc(Op::Return, 0, 0, 0),
-    ];
-    let main = vec![
-        wide(Op::MakeFunction, 0, 1),
-        abc(Op::Call, 0, 0, 0),
-        abc(Op::Return, 0, 0, 0),
-    ];
-    let functions = vec![module(1, main), function("f", 0, &[], 2, body)];
-    let (mut vm, output) = new_vm(true);
-    vm.start(&program(&["print"], vec![], functions)).unwrap();
-    vm.interrupt().request_stop();
-    assert_eq!(vm.execute(), Err(Raised::Stopped));
-    assert_eq!(vm.interpreter.frames.len(), 2);
-
-    let saved = vm.interpreter.save_frame().unwrap();
-    assert!(vm.interpreter.restore_frame(saved));
-    assert_eq!(vm.execute(), Ok(Value::NONE));
-    assert_eq!(output.take(), "7\n");
-    assert_eq!(vm.interpreter.frames.len(), 1);
-    assert!(vm.execute().is_ok());
-    assert_eq!(output.take(), "");
-    assert!(vm.interpreter.frames.is_empty());
-}
-
-/// The last instruction fails, so no instruction follows that could run.
-#[test]
 fn a_failed_frame_cannot_continue() {
     let main = module(1, vec![abc(Op::Return, 0, 0, 0)]);
     let (mut vm, _) = new_vm(false);
     vm.start(&program(&[], vec![], vec![main])).unwrap();
     assert!(vm.execute().is_err());
     assert_eq!(vm.execute(), Ok(Value::NONE));
-    assert!(vm.interpreter.save_frame().is_none());
+    assert!(vm.interpreter.frames.is_empty());
 }
 
 #[test]
@@ -229,33 +133,6 @@ fn a_stop_request_after_the_last_check_counts_for_the_same_program() {
 
     assert_eq!(vm.run(&fib(5)), Ok(()));
     assert_eq!(output.take(), "5\n");
-}
-
-#[test]
-fn a_discarded_frame_keeps_nothing_alive() {
-    let (mut vm, _) = new_vm(false);
-    vm.start(&big_loop(5)).unwrap();
-    vm.interrupt().request_stop();
-    assert_eq!(vm.execute(), Err(Raised::Stopped));
-    let saved = vm.interpreter.save_frame().unwrap();
-    vm.collect();
-    let live = vm.heap.live_objects();
-    assert!(vm.interpreter.discard_frame(saved));
-    vm.collect();
-    // Only the frame held the total.
-    assert_eq!(vm.heap.live_objects(), live - 1);
-}
-
-#[test]
-fn a_saved_frame_of_another_engine_is_rejected() {
-    let (mut first, _) = new_vm(false);
-    let (mut second, _) = new_vm(false);
-    first.start(&big_loop(1)).unwrap();
-    let saved = first.interpreter.save_frame().unwrap();
-    assert!(!second.interpreter.restore_frame(saved));
-    first.start(&big_loop(1)).unwrap();
-    let saved = first.interpreter.save_frame().unwrap();
-    assert!(!second.interpreter.discard_frame(saved));
 }
 
 /// The compiler never uses registers after the arguments during a call. The
@@ -484,7 +361,7 @@ fn fast_call_paths_are_taken() {
 }
 
 #[test]
-fn handler_cycle_checks_interrupts_and_saved_slots_stay_rooted() {
+fn handler_cycle_checks_interrupts_and_slots_stay_rooted() {
     // No calls or backward jumps. Both transfers replace the top slot.
     let mut body = module(
         1,
@@ -511,10 +388,7 @@ fn handler_cycle_checks_interrupts_and_saved_slots_stay_rooted() {
     let old = vm.active_error();
     assert_ne!(old, Value::NONE);
     vm.interpreter.set_register(0, Value::NONE);
-    let saved = vm.interpreter.save_frame().unwrap();
-    assert_eq!(vm.active_error(), Value::NONE);
     vm.collect();
-    assert!(vm.interpreter.restore_frame(saved));
     assert_eq!(vm.active_error(), old);
     vm.interrupt().request_stop();
     assert_eq!(vm.execute(), Err(Raised::Stopped));
@@ -603,4 +477,153 @@ fn catch_after_a_callback_grows_the_stack_preserves_both_contexts() {
         error.chain.iter().map(|link| link.kind).collect::<Vec<_>>(),
         [Some(ErrorKind::KeyError), Some(ErrorKind::IndexError)]
     );
+}
+
+/// Save a reference to the generator in its own locals. Only a protected
+/// yield can run the optional cleanup code after the last global disappears.
+fn generator_cycle(cleanup: &[kringel_bytecode::Instruction]) -> VerifiedProgram {
+    let main = module(
+        2,
+        vec![
+            wide(Op::MakeFunction, 0, 1),
+            abc(Op::Call, 0, 0, 0),
+            wide(Op::StoreGlobal, 0, 0),
+            abc(Op::ForIter, 1, 0, 0),
+            wide(Op::Jump, 0, 0),
+            abc(Op::Return, 0, 0, 0),
+        ],
+    );
+    let mut body = vec![
+        wide(Op::LoadGlobal, 0, 0),
+        wide(Op::LoadInt, 1, 7),
+        abc(Op::Yield, 1, 2, 0),
+        abc(Op::Return, 2, 0, 0),
+    ];
+    body.extend_from_slice(cleanup);
+    let mut g = function("g", 0, &[], 256, body);
+    g.kind = FunctionKind::Generator;
+    if !cleanup.is_empty() {
+        g.handlers.push(ExceptionHandler {
+            start: 2,
+            end: 3,
+            target: 4,
+            exc: 2,
+            keep: 0,
+        });
+    }
+    program(&["owner", "print", "saved", "exit"], vec![], vec![main, g])
+}
+
+#[test]
+fn generator_cycle_without_cleanup_is_swept_immediately() {
+    let (mut vm, _) = new_vm(false);
+    vm.run(&generator_cycle(&[])).unwrap();
+    let name = vm.intern("owner");
+    vm.collect();
+    let before = vm.heap.live_objects();
+    vm.interpreter.set_global(name, Value::NONE).unwrap();
+    vm.collect();
+    assert_eq!(vm.heap.pending_finalizers(), 0);
+    assert_eq!(vm.heap.live_objects(), before - 2); // function and generator
+}
+
+#[test]
+fn generator_finalizer_grows_stack_collects_and_resurrects_once() {
+    let (mut vm, output) = new_vm(true);
+    let start = generator_cycle(&[
+        wide(Op::StoreGlobal, 0, 2),
+        wide(Op::StoreGlobal, 2, 3),
+        wide(Op::LoadGlobal, 3, 1),
+        abc(Op::Move, 4, 1, 0),
+        abc(Op::Call, 3, 3, 1),
+        abc(Op::Reraise, 0, 0, 0),
+        abc(Op::Return, 1, 0, 0),
+    ]);
+    vm.run(&start).unwrap();
+    let name = vm.intern("owner");
+    let owner = vm.interpreter.global(name);
+    vm.interpreter.set_global(name, Value::NONE).unwrap();
+    vm.collect_and_check(&[], &[]);
+    vm.collect();
+    assert_eq!(vm.heap.pending_finalizers(), 1);
+    assert_eq!(output.take(), "");
+    vm.interpreter.shrink_stack();
+
+    // The interrupt happens immediately after entering this handler.
+    // The interrupted exception must survive, without becoming the context
+    // of GeneratorExit. The caller must reload its registers after cleanup.
+    let mut main = module(
+        3,
+        vec![
+            abc(Op::RaiseAssertion, 0, 0, 0),
+            wide(Op::LoadGlobal, 1, 0),
+            wide(Op::LoadInt, 2, 11),
+            abc(Op::Call, 1, 1, 1),
+            abc(Op::Reraise, 0, 0, 0),
+            abc(Op::Return, 1, 0, 0),
+        ],
+    );
+    main.handlers.push(ExceptionHandler {
+        start: 0,
+        end: 1,
+        target: 1,
+        exc: 0,
+        keep: 0,
+    });
+    vm.interrupt().request_collection();
+    let result = vm.run(&program(&["print"], vec![], vec![main]));
+    let Err(RunError::Python(error)) = result else {
+        panic!("unexpected {result:?}")
+    };
+    assert_eq!(error.kind, Some(ErrorKind::AssertionError));
+    assert_eq!(output.take(), "7\n11\n");
+    vm.collect();
+    let saved = vm.intern("saved");
+    assert_eq!(vm.interpreter.global(saved), owner);
+    let exit = vm.intern("exit");
+    let exit = vm.interpreter.global(exit);
+    assert_eq!(
+        vm.object::<crate::heap::ExceptionObject>(exit)
+            .unwrap()
+            .context,
+        Value::NONE
+    );
+    assert!(matches!(
+        vm.resume(owner, ResumeInput::Send(Value::NONE)),
+        Ok(ResumeResult::Returned(Value::NONE))
+    ));
+    vm.close().unwrap();
+    assert_eq!(output.take(), "");
+}
+
+#[test]
+fn generator_stop_discards_queued_and_reachable_cleanup() {
+    for queued in [true, false] {
+        let (mut vm, output) = new_vm(false);
+        vm.run(&generator_cycle(&[
+            wide(Op::LoadGlobal, 3, 1),
+            abc(Op::Call, 3, 3, 0),
+            wide(Op::Jump, 0, -1),
+        ]))
+        .unwrap();
+        let name = vm.intern("owner");
+        if queued {
+            vm.interpreter.set_global(name, Value::NONE).unwrap();
+            vm.collect();
+            assert_eq!(vm.heap.pending_finalizers(), 1);
+        }
+        vm.interrupt().request_stop();
+        assert_eq!(vm.run(&fib(3)), Err(RunError::Stopped));
+        assert_eq!(vm.heap.pending_finalizers(), 0);
+        if !queued {
+            let owner = vm.interpreter.global(name);
+            assert!(matches!(
+                vm.resume(owner, ResumeInput::Send(Value::NONE)),
+                Ok(ResumeResult::Returned(Value::NONE))
+            ));
+        }
+        vm.run(&fib(3)).unwrap();
+        vm.close().unwrap();
+        assert_eq!(output.take(), "2\n");
+    }
 }

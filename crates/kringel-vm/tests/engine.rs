@@ -1306,3 +1306,167 @@ fn an_empty_cleanup_slot_cannot_reraise() {
         "No active exception to reraise",
     );
 }
+
+/// Suspend in a protected region and leave the generator in a global.
+fn suspended_generator(last: Instruction) -> VerifiedProgram {
+    let mut g = function(
+        "generate",
+        0,
+        &[],
+        4,
+        vec![
+            wide(Op::LoadInt, 0, 7),
+            abc(Op::Yield, 0, 1, 0),
+            abc(Op::Yield, 0, 1, 0),
+            abc(Op::Return, 1, 0, 0),
+            wide(Op::LoadGlobal, 2, 1),
+            abc(Op::Move, 3, 0, 0),
+            abc(Op::Call, 2, 2, 1),
+            last,
+            abc(Op::Return, 2, 0, 0),
+        ],
+    );
+    g.kind = kringel_bytecode::FunctionKind::Generator;
+    g.handlers.push(kringel_bytecode::ExceptionHandler {
+        start: 1,
+        end: 3,
+        target: 4,
+        exc: 1,
+        keep: 0,
+    });
+    let main = module(
+        2,
+        vec![
+            wide(Op::MakeFunction, 1, 1),
+            abc(Op::Call, 1, 1, 0),
+            wide(Op::StoreGlobal, 1, 0),
+            wide(Op::LoadGlobal, 0, 2),
+            abc(Op::Call, 0, 0, 1),
+            abc(Op::Return, 0, 0, 0),
+        ],
+    );
+    program(&["saved", "print", "next"], vec![], vec![main, g])
+}
+
+#[test]
+fn generator_survives_another_run_and_closes_before_output_is_dropped() {
+    let (mut vm, output) = engine();
+    vm.run(&suspended_generator(abc(Op::Reraise, 0, 0, 0)))
+        .unwrap();
+    let again = program(
+        &["saved", "print", "next"],
+        vec![],
+        vec![module(
+            3,
+            vec![
+                wide(Op::LoadGlobal, 0, 1),
+                wide(Op::LoadGlobal, 1, 2),
+                wide(Op::LoadGlobal, 2, 0),
+                abc(Op::Call, 1, 1, 1),
+                abc(Op::Call, 0, 0, 1),
+                abc(Op::Return, 0, 0, 0),
+            ],
+        )],
+    );
+    vm.run(&again).unwrap();
+    assert_eq!(output.take(), "7\n");
+    vm.close().unwrap();
+    assert_eq!(output.take(), "7\n");
+
+    let (mut vm, output) = engine();
+    vm.run(&suspended_generator(abc(Op::RaiseAssertion, 0, 0, 0)))
+        .unwrap();
+    let failure = python_error(vm.close());
+    assert_eq!(failure.kind, Some(ErrorKind::AssertionError));
+    assert_eq!(output.take(), "7\n");
+}
+
+#[test]
+fn generator_shutdown_can_be_interrupted_from_another_thread() {
+    struct Signal(std::sync::mpsc::Sender<()>);
+    impl Write for Signal {
+        fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+            let _ = self.0.send(());
+            Ok(data.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    let (send, receive) = std::sync::mpsc::channel();
+    let mut vm = Engine::builder().output(Signal(send)).build();
+    vm.run(&suspended_generator(wide(Op::Jump, 0, -1))).unwrap();
+    let handle = vm.stop_handle();
+    let stopper = thread::spawn(move || {
+        receive.recv().unwrap();
+        handle.stop();
+    });
+    assert_eq!(vm.close(), Err(RunError::Stopped));
+    stopper.join().unwrap();
+}
+
+#[test]
+fn generator_stop_in_a_running_frame_releases_the_owner() {
+    let handle = Arc::new(OnceLock::new());
+    let mut vm = Engine::builder()
+        .output(StoppingWriter {
+            handle: Arc::clone(&handle),
+            error: || None,
+        })
+        .build();
+    handle.set(vm.stop_handle()).unwrap();
+    let mut g = function(
+        "g",
+        0,
+        &[],
+        2,
+        vec![
+            wide(Op::LoadGlobal, 0, 1),
+            abc(Op::Call, 0, 0, 0),
+            abc(Op::Yield, 0, 1, 0),
+            abc(Op::Return, 1, 0, 0),
+        ],
+    );
+    g.kind = kringel_bytecode::FunctionKind::Generator;
+    let main = module(
+        2,
+        vec![
+            wide(Op::MakeFunction, 0, 1),
+            abc(Op::Call, 0, 0, 0),
+            wide(Op::StoreGlobal, 0, 0),
+            abc(Op::ForIter, 1, 0, 0),
+            wide(Op::Jump, 0, 0),
+            abc(Op::Return, 0, 0, 0),
+        ],
+    );
+    assert_eq!(
+        vm.run(&program(&["saved", "print"], vec![], vec![main, g])),
+        Err(RunError::Stopped)
+    );
+    let again = program(
+        &["saved", "next"],
+        vec![],
+        vec![module(
+            2,
+            vec![
+                wide(Op::LoadGlobal, 0, 1),
+                wide(Op::LoadGlobal, 1, 0),
+                abc(Op::Call, 0, 0, 1),
+                abc(Op::Return, 0, 0, 0),
+            ],
+        )],
+    );
+    assert_eq!(
+        python_error(vm.run(&again)).kind,
+        Some(ErrorKind::StopIteration)
+    );
+    vm.close().unwrap();
+}
+
+#[test]
+fn dropping_a_generator_engine_does_not_run_cleanup() {
+    let (mut vm, output) = engine();
+    vm.run(&suspended_generator(wide(Op::Jump, 0, -1))).unwrap();
+    drop(vm);
+    assert_eq!(output.take(), "");
+}

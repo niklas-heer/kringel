@@ -1247,3 +1247,63 @@ fn extra_adversarial_gc_corners() {
     let out = run_with_prelude("extra_adversarial_gc_corners", EXTRA_GC_CORNERS);
     assert!(out.ends_with("EXTRA_OK\n"));
 }
+
+#[test]
+fn rejected_generator_resume_leaves_the_saved_frame_intact() {
+    let source = r"
+def g():
+    try:
+        raise LookupError('saved')
+    except LookupError as e:
+        yield [1]
+        yield e.args
+
+def deeper():
+    try:
+        next(it)
+    except RecursionError:
+        print('limit')
+
+it = g()
+deeper()
+print(next(it))
+deeper()
+print(next(it))
+";
+    let capture = Capture::default();
+    let mut engine = Engine::builder()
+        .collect_always(true)
+        .recursion_limit(2)
+        .output(capture.clone())
+        .build();
+    engine.run(&compile(source, "depth.py").unwrap()).unwrap();
+    engine.close().unwrap();
+    assert_eq!(
+        &*capture.0.lock().unwrap(),
+        b"limit\n[1]\nlimit\n('saved',)\n"
+    );
+}
+
+#[test]
+fn generator_shutdown_bounds_repeated_scheduling() {
+    let source = r"
+def g():
+    global saved
+    try:
+        yield
+    finally:
+        saved = g()
+        next(saved)
+
+saved = g()
+next(saved)
+";
+    let mut engine = Engine::builder().collect_always(true).build();
+    engine
+        .run(&compile(source, "shutdown.py").unwrap())
+        .unwrap();
+    let Err(RunError::Python(error)) = engine.close() else {
+        panic!("shutdown must report unfinished cleanup");
+    };
+    assert_eq!(error.message, "generator cleanup did not finish");
+}

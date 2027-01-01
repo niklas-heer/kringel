@@ -32,10 +32,13 @@ mod arguments;
 mod cache;
 mod call;
 mod collect;
+mod finalize;
 mod instructions;
 mod items;
 mod load;
 mod numbers;
+mod resume;
+pub use resume::{ResumeInput, ResumeResult};
 mod run;
 #[cfg(test)]
 mod tests;
@@ -214,6 +217,20 @@ enum FrameKind {
     Discard,
     /// [`Vm::execute`] returns.
     Entry,
+    /// A loop resumes the owner directly in dispatch.
+    Generator,
+    /// Rust resumes the owner in a nested dispatch loop.
+    GeneratorEntry,
+}
+
+impl FrameKind {
+    const fn is_entry(self) -> bool {
+        matches!(self, Self::Entry | Self::GeneratorEntry)
+    }
+
+    const fn is_generator(self) -> bool {
+        matches!(self, Self::Generator | Self::GeneratorEntry)
+    }
 }
 
 /// A function that is running.
@@ -233,21 +250,6 @@ struct Frame {
 
 const _: () = assert!(size_of::<Frame>() == 32);
 
-struct PausedFrame {
-    frame: Frame,
-    registers: Vec<Value>,
-    handled: Vec<Value>,
-}
-
-/// Stands for a frame that [`Interpreter::save_frame`] took off the stack.
-///
-/// The engine keeps the frame itself, so a collection can find its values. That
-/// ends with [`Interpreter::restore_frame`] or [`Interpreter::discard_frame`], not
-/// when this is dropped.
-#[derive(Debug)]
-#[cfg_attr(not(test), expect(dead_code, reason = "generators will use this"))]
-pub struct SavedFrame(usize);
-
 /// The registers, the frames and the loaded programs of one engine.
 pub struct Interpreter {
     stack: Vec<Value>,
@@ -262,7 +264,10 @@ pub struct Interpreter {
     /// Active exceptions, with None for a normal cleanup path.
     pub(crate) handled: Vec<Value>,
     pub(crate) error_roots: crate::error::ErrorRoots,
-    paused_frames: Vec<Option<PausedFrame>>,
+    /// One root per active generator frame, in stack order.
+    running: Vec<Value>,
+    interrupted: Vec<Value>,
+    draining: bool,
     #[allow(
         clippy::vec_box,
         reason = "frames point to a function, so it must not move when another program is loaded"
@@ -291,7 +296,9 @@ impl Interpreter {
             new_objects: Vec::new(),
             handled: Vec::new(),
             error_roots: crate::error::ErrorRoots::default(),
-            paused_frames: Vec::new(),
+            running: Vec::new(),
+            interrupted: Vec::new(),
+            draining: false,
             codes: Vec::new(),
             constants: Vec::new(),
             globals: Vec::new(),
@@ -308,10 +315,11 @@ impl Interpreter {
 
     /// Forgets all frames and reserved registers. They are left over if the output
     /// panicked and the host continued.
-    ///
-    /// The frames of paused generators stay, because their generators can still be alive.
     pub fn reset(&mut self) {
         self.frames.clear();
+        self.running.clear();
+        self.interrupted.clear();
+        self.draining = false;
         self.new_objects.clear();
         self.handled.clear();
         self.reserved_end = 0;
@@ -326,7 +334,7 @@ impl Interpreter {
         let mut end = self.reserved_end;
         for frame in self.frames.iter().rev() {
             end = end.max(frame.end());
-            if frame.kind == FrameKind::Entry {
+            if frame.kind.is_entry() {
                 break;
             }
         }
@@ -375,11 +383,11 @@ impl Interpreter {
     fn roots(&mut self) -> impl Iterator<Item = Value> {
         // The registers after this position are garbage, and some of them hold values
         // that an earlier collection has freed.
-        let paused = self.paused_frames.iter().flatten();
         self.stack
             .iter()
             .take(self.stack_end())
-            .chain(paused.flat_map(|p| p.registers.iter().chain(&p.handled)))
+            .chain(&self.running)
+            .chain(&self.interrupted)
             .chain(&self.new_objects)
             .chain(&self.handled)
             .chain(&self.constants)

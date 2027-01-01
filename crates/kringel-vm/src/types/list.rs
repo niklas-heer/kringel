@@ -5,7 +5,7 @@ use std::ops::{ControlFlow, Range};
 
 use crate::error::{ErrorKind, Raised};
 use crate::heap::{IteratorObject, IteratorState, List, Str, TypeId};
-use crate::native::{Args, NativeSpec, Parameters};
+use crate::native::{Args, Keywords, NativeSpec, Parameters};
 use crate::types::int::IntRef;
 use crate::types::slice::Sequence;
 use crate::types::str::{TextBuilder, repr_with};
@@ -218,7 +218,7 @@ fn fill(vm: &mut Vm, list: Value, iterable: Value) -> Result<Value, Raised> {
     if iterable == list && vm.heap.get_exact::<List>(list).is_none() {
         // Without a copy, a subclass that extends itself would never end. Like `CPython`, this
         // asks only the iterator for its length.
-        let iterator = vm.iter(iterable).map_err(|raised| {
+        let iterator = vm.iter_in_registers(iterable).map_err(|raised| {
             if vm.is_error(&raised, ErrorKind::TypeError) {
                 return Raised::type_error("argument must be iterable");
             }
@@ -247,8 +247,10 @@ fn fill(vm: &mut Vm, list: Value, iterable: Value) -> Result<Value, Raised> {
     if is_built_in(vm.type_of(iterable)) && object_behind(vm, iterable).is_none() {
         return vm.fold(iterable, list, step);
     }
-    let iterator = vm.iter(iterable)?;
-    vm.with_roots(&[iterator, list], |vm| {
+    vm.with_registers(2, &[list], |vm, base| {
+        let iterator = vm.iter_in_registers(iterable)?;
+        vm.interpreter
+            .set_register(base.saturating_add(1), iterator);
         ask_for_length(vm, iterable, size_of::<Value>())?;
         add_items(vm, iterator, list)
     })
@@ -511,7 +513,8 @@ fn sort_hidden(
             vm.check_stop()?;
             vm.maybe_collect();
             let item = items(vm, hidden).get(index).copied();
-            let result = vm.call(key, &[item.unwrap_or(Value::NONE)])?;
+            let result =
+                vm.call_values(key, None, &[item.unwrap_or(Value::NONE)], Keywords::None)?;
             items_mut(vm, keys)?.push(result);
         }
         sort_pairs(vm, keys, hidden, reverse)
@@ -1226,7 +1229,7 @@ fn read_new_items(vm: &mut Vm, iterable: Value) -> Result<Vec<Value>, Raised> {
     if let Some(items) = exact_items(vm, iterable) {
         return joined(vm, items, &[]);
     }
-    let iterator = vm.iter(iterable).map_err(|raised| {
+    let iterator = vm.iter_in_registers(iterable).map_err(|raised| {
         if vm.is_error(&raised, ErrorKind::TypeError) {
             return Raised::type_error("must assign iterable to extended slice");
         }

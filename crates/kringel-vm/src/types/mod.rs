@@ -26,6 +26,7 @@ pub mod dict;
 pub mod exception;
 pub mod float;
 pub mod function;
+pub mod generator;
 pub mod int;
 pub mod iterators;
 pub mod list;
@@ -1979,6 +1980,7 @@ crate::error::exceptions!(built_in_types! {
     &exception::TRACEBACK,
     &annotations::UNION,
     &annotations::GENERIC_ALIAS,
+    &generator::TYPE,
 });
 
 const _: () = assert!(BUILT_IN_TYPES.len() == TypeId::BUILT_IN_COUNT);

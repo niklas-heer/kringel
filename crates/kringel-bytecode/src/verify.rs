@@ -83,7 +83,6 @@ impl Program {
                     ins.op,
                     Op::BindSpecial
                         | Op::ExcInfo
-                        | Op::Yield
                         | Op::Delegate
                         | Op::Send
                         | Op::GetLen
@@ -97,10 +96,8 @@ impl Program {
             }) {
                 return Err(LoadError::Invalid(format!("{:?} is not supported", ins.op)));
             }
-            if function.kind != FunctionKind::Plain {
-                return Err(LoadError::Invalid(
-                    "resumable functions are not supported".into(),
-                ));
+            if function.kind == FunctionKind::Coroutine {
+                return Err(LoadError::Invalid("coroutines are not supported".into()));
             }
         }
         Ok(VerifiedProgram(self))

@@ -459,6 +459,25 @@ impl<'ast> Visitor<'ast> for Collector<'ast> {
                 }
                 ExprContext::Invalid => {}
             },
+            Expr::Yield(_) => {
+                let scope = self.scopes.get_mut(self.current);
+                match scope.kind {
+                    ScopeKind::Function => scope.generator = true,
+                    ScopeKind::Class | ScopeKind::Module => {
+                        self.fail(expression.start(), "'yield' outside function");
+                    }
+                    ScopeKind::Comprehension | ScopeKind::Generator => {
+                        let name = match scope.name {
+                            "<listcomp>" => "list comprehension",
+                            "<dictcomp>" => "dict comprehension",
+                            "<setcomp>" => "set comprehension",
+                            _ => "generator expression",
+                        };
+                        self.fail(expression.start(), format!("'yield' inside {name}"));
+                    }
+                }
+                walk_expr(self, expression);
+            }
             Expr::Named(named) => self.named_expression(named),
             Expr::Lambda(lambda) => {
                 if let Some(parameters) = &lambda.parameters {

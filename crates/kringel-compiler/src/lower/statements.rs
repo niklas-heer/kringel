@@ -696,7 +696,6 @@ impl Visitor<'_> for SuspensionFinder {
 
     fn visit_expr(&mut self, expression: &Expr) {
         let feature = match expression {
-            Expr::Yield(_) => "yield",
             Expr::YieldFrom(_) => "yield from",
             Expr::Await(_) => "await",
             // The other parts of these two belong to functions of their own.

@@ -365,7 +365,7 @@ fn write_error(vm: &Vm, error: &io::Error) -> Raised {
 fn iter(vm: &mut Vm, args: Args) -> Result<Value, Raised> {
     let object = args.required(vm, 0);
     let Some(sentinel) = args.get(vm, 1) else {
-        return vm.iter(object);
+        return vm.iter_in_registers(object);
     };
     if !is_callable(vm, object) {
         return Err(Raised::type_error("iter(v, w): v must be callable"));
@@ -376,9 +376,12 @@ fn iter(vm: &mut Vm, args: Args) -> Result<Value, Raised> {
 }
 
 fn next(vm: &mut Vm, args: Args) -> Result<Value, Raised> {
-    let item = vm.next_in_registers(args.required(vm, 0))?.into_option();
-    let item = item.or_else(|| args.get(vm, 1));
-    item.ok_or_else(|| Raised::new(ErrorKind::StopIteration, ""))
+    let iterator = args.required(vm, 0);
+    if let Some(default) = args.get(vm, 1) {
+        return Ok(vm.next_in_registers(iterator)?.unwrap_or(default));
+    }
+    vm.forward_next(iterator)?
+        .ok_or_else(|| vm.exhausted(Value::NONE))
 }
 
 /// The answer of `isinstance` if no code of the program has a say in it.
@@ -590,7 +593,7 @@ fn find_truth(vm: &mut Vm, args: Args, wanted: bool) -> Result<Value, Raised> {
 /// The items of an exact list or tuple from `index` on, or all items of anything else.
 fn iterate_from(vm: &mut Vm, iterable: Value, index: usize) -> Result<Value, Raised> {
     if index == 0 {
-        return vm.iter(iterable);
+        return vm.iter_in_registers(iterable);
     }
     let state = if vm.type_of(iterable) == TypeId::LIST {
         IteratorState::List {
@@ -705,22 +708,25 @@ fn sum(vm: &mut Vm, args: Args) -> Result<Value, Raised> {
             "sum() can't sum {name} [use {empty}.join(seq) instead]"
         )));
     }
-    vm.with_registers(2, &[start, iterator], |vm, total| {
-        dict::each_next(vm, iterator, &mut |vm, item| {
+    vm.with_registers(3, &[start, iterator], |vm, total| {
+        while let Some(item) = vm.next_in_registers(iterator)?.into_option() {
+            vm.check_stop()?;
             if let Some(next) = sum.add(vm, item) {
                 sum = next;
-                return Ok(true);
+            } else {
+                let old = sum.value(vm).unwrap_or(vm.interpreter.register(total));
+                vm.interpreter.set_register(total, old);
+                vm.interpreter.set_register(total.saturating_add(2), item);
+                let new = vm.binary_in_registers(Operator::Add, old, item)?;
+                vm.interpreter.set_register(total, new);
+                // After integers, floats can follow. Everything else stays with `+`.
+                sum = match (sum, new.as_float()) {
+                    (Sum::Int(_), Some(number)) => Sum::Float(number, 0.0),
+                    _ => Sum::Other,
+                };
             }
-            let old = sum.value(vm).unwrap_or(vm.interpreter.register(total));
-            let new = vm.binary(Operator::Add, old, item)?;
-            vm.interpreter.set_register(total, new);
-            // After integers, floats can follow. Everything else stays with `+`.
-            sum = match (sum, new.as_float()) {
-                (Sum::Int(_), Some(number)) => Sum::Float(number, 0.0),
-                _ => Sum::Other,
-            };
-            Ok(true)
-        })?;
+            vm.maybe_collect();
+        }
         Ok(sum.value(vm).unwrap_or(vm.interpreter.register(total)))
     })
 }

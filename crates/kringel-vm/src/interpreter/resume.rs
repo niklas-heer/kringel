@@ -1,0 +1,277 @@
+//! Transfer one generator between its heap object and the running stack.
+
+use std::ptr;
+
+use super::unwind::Transfer;
+use super::{Code, Frame, FrameKind, LinkedInstruction};
+use crate::error::{ErrorKind, Raised};
+use crate::heap::{ExceptionObject, Generator, GeneratorState, Traceback, TypeId};
+use crate::value::Value;
+use crate::vm::Vm;
+
+#[derive(Clone, Copy)]
+pub enum ResumeInput {
+    Send(Value),
+    Throw(Value),
+    Close,
+}
+
+pub enum ResumeResult {
+    Yielded(Value),
+    Returned(Value),
+}
+
+impl Vm {
+    pub(super) fn new_generator(
+        &mut self,
+        function: Value,
+        code: &Code,
+        base: usize,
+    ) -> Result<Value, Raised> {
+        let end = base.saturating_add(usize::from(code.registers));
+        let slots = self
+            .interpreter
+            .stack
+            .get_mut(base..end)
+            .ok_or_else(Raised::unset)?;
+        let registers = Box::from(&*slots);
+        slots.fill(Value::UNSET);
+        Ok(self.heap.alloc_generator(Generator {
+            function,
+            code: code.id,
+            pc: 0,
+            send_reg: 0,
+            registers,
+            handled: Vec::new(),
+            delegate: Value::UNSET,
+            delegate_pc: None,
+            state: GeneratorState::Created,
+            needs_cleanup: false,
+            finalized: false,
+        }))
+    }
+
+    /// Check every limit before moving values or changing the owner's state.
+    fn activate(
+        &mut self,
+        owner: Value,
+        result: u16,
+        kind: FrameKind,
+        sent: Option<Value>,
+    ) -> Result<*const LinkedInstruction, Raised> {
+        let limit = self.recursion_limit();
+        let g = self
+            .heap
+            .get_mut::<Generator>(owner)
+            .ok_or_else(Raised::unset)?;
+        if g.state == GeneratorState::Running {
+            return Err(Raised::value_error("generator already executing"));
+        }
+        let stack = &mut self.interpreter;
+        if stack.frames.len() >= limit {
+            return Err(Raised::recursion_error());
+        }
+        let exc_base = stack.exception_depth();
+        let count = u32::try_from(g.handled.len()).map_err(|_| Raised::memory_error())?;
+        exc_base
+            .checked_add(count)
+            .ok_or_else(Raised::memory_error)?;
+        let base = if kind.is_entry() {
+            stack.stack_end()
+        } else {
+            stack.end_of_running_frame()
+        };
+        let code = stack.code(g.code).ok_or_else(Raised::unset)?;
+        let pc = usize::try_from(g.pc).map_err(|_| Raised::unset())?;
+        code.instructions.get(pc).ok_or_else(Raised::unset)?;
+        let next = code.instructions.as_ptr().wrapping_add(pc);
+        let frame = Frame {
+            next,
+            code: ptr::from_ref(code),
+            base,
+            result,
+            exc_base,
+            kind,
+        };
+        let end = frame.end();
+        stack.make_room(end);
+        let slots = stack.stack.get_mut(base..end).ok_or_else(Raised::unset)?;
+        slots.copy_from_slice(&g.registers);
+        if g.state == GeneratorState::Suspended
+            && let Some(value) = sent
+        {
+            *slots
+                .get_mut(usize::from(g.send_reg))
+                .ok_or_else(Raised::unset)? = value;
+        }
+        g.registers.fill(Value::UNSET);
+        stack.handled.append(&mut g.handled);
+        stack.running.push(owner);
+        stack.frames.push(frame);
+        g.state = GeneratorState::Running;
+        Ok(next)
+    }
+
+    /// `ForIter` continues in the same dispatch loop.
+    pub(super) fn enter_generator_loop(
+        &mut self,
+        owner: Value,
+        result: u16,
+    ) -> Result<bool, Raised> {
+        if self.object::<Generator>(owner)?.state == GeneratorState::Closed {
+            return Ok(false);
+        }
+        self.activate(owner, result, FrameKind::Generator, Some(Value::NONE))?;
+        Ok(true)
+    }
+
+    pub(super) fn suspend_generator(
+        &mut self,
+        after: *const LinkedInstruction,
+        send_reg: u16,
+    ) -> Result<Frame, Raised> {
+        let stack = &mut self.interpreter;
+        let frame = stack.frames.last().ok_or_else(Raised::unset)?;
+        let owner = *stack.running.last().ok_or_else(Raised::unset)?;
+        let g = self
+            .heap
+            .get_mut::<Generator>(owner)
+            .ok_or_else(Raised::unset)?;
+        let index = frame.code().index_before(after);
+        let regs = stack
+            .stack
+            .get_mut(frame.base..frame.end())
+            .ok_or_else(Raised::unset)?;
+        g.registers.copy_from_slice(regs);
+        regs.fill(Value::UNSET);
+        let old_capacity = g.handled.capacity();
+        g.handled
+            .extend(stack.handled.drain(frame.exception_base()..));
+        g.pc = index.saturating_add(1);
+        g.send_reg = send_reg;
+        g.state = GeneratorState::Suspended;
+        g.needs_cleanup = !g.handled.is_empty() || frame.code().handler(index).is_some();
+        let extra = g.handled.capacity().saturating_sub(old_capacity);
+        self.heap.grew(extra.saturating_mul(size_of::<Value>()));
+        stack.running.pop();
+        stack.pop_frame().ok_or_else(Raised::unset)
+    }
+
+    pub(super) fn release_running(&mut self) {
+        if let Some(owner) = self.interpreter.running.pop()
+            && let Some(g) = self.heap.get_mut::<Generator>(owner)
+        {
+            g.release();
+        }
+    }
+
+    pub(crate) fn abandon_to(&mut self, depth: usize) {
+        while self.interpreter.depth() > depth {
+            if self
+                .interpreter
+                .pop_frame()
+                .is_some_and(|frame| frame.kind.is_generator())
+            {
+                self.release_running();
+            }
+        }
+    }
+
+    pub(crate) fn resume(
+        &mut self,
+        owner: Value,
+        input: ResumeInput,
+    ) -> Result<ResumeResult, Raised> {
+        let g = self.object::<Generator>(owner)?;
+        match (g.state, input) {
+            (GeneratorState::Running, _) => {
+                return Err(Raised::value_error("generator already executing"));
+            }
+            (GeneratorState::Closed, ResumeInput::Throw(exc)) => return Err(self.raise_object(exc)),
+            (GeneratorState::Closed, _) => return Ok(ResumeResult::Returned(Value::NONE)),
+            (GeneratorState::Created, ResumeInput::Send(v)) if v != Value::NONE => {
+                return Err(Raised::type_error(
+                    "can't send non-None value to a just-started generator",
+                ));
+            }
+            (GeneratorState::Created, ResumeInput::Close) => {
+                self.object_mut::<Generator>(owner)?.release();
+                return Ok(ResumeResult::Returned(Value::NONE));
+            }
+            (GeneratorState::Created, ResumeInput::Throw(exc)) => {
+                let code = g.code;
+                let next = self.object::<ExceptionObject>(exc)?.traceback;
+                let tb = self.heap.alloc(Traceback {
+                    code,
+                    instruction: 0,
+                    next,
+                });
+                self.object_mut::<ExceptionObject>(exc)?.traceback = tb;
+                self.object_mut::<Generator>(owner)?.release();
+                return Err(self.raise_object(exc));
+            }
+            _ => {}
+        }
+        self.with_stack(|vm| {
+            let depth = vm.interpreter.depth();
+            let result = vm.run_generator(owner, input);
+            vm.abandon_to(depth);
+            result
+        })
+    }
+
+    fn run_generator(&mut self, owner: Value, input: ResumeInput) -> Result<ResumeResult, Raised> {
+        let (sent, thrown) = match input {
+            ResumeInput::Send(value) => (Some(value), None),
+            ResumeInput::Throw(exc) => (None, Some(exc)),
+            ResumeInput::Close => {
+                let args = self.heap.alloc_tuple(&[])?;
+                (
+                    None,
+                    Some(self.alloc_as(ExceptionObject::new(args), TypeId::GENERATOR_EXIT)),
+                )
+            }
+        };
+        let closing = matches!(input, ResumeInput::Close);
+        let outer = self.interpreter.handled.len();
+        let after = self.activate(owner, 0, FrameKind::GeneratorEntry, sent)?;
+        let result = if let Some(exc) = thrown {
+            // throw supplies an existing exception. Only the generator's own
+            // handler chains it. close raises a new GeneratorExit here.
+            if closing
+                || self
+                    .interpreter
+                    .handled
+                    .iter()
+                    .skip(outer)
+                    .any(|&v| v != Value::NONE)
+            {
+                self.attach_context(exc);
+            }
+            let error = self.raise_object(exc);
+            match self.unwind(error, after, false) {
+                Transfer::Caught => self.execute(),
+                Transfer::Escaped(error) => Err(error),
+            }
+        } else {
+            self.execute()
+        };
+        match result {
+            Err(error) if closing && self.is_error(&error, ErrorKind::GeneratorExit) => {
+                Ok(ResumeResult::Returned(Value::NONE))
+            }
+            Err(error) => Err(error),
+            Ok(value) if self.object::<Generator>(owner)?.state == GeneratorState::Suspended => {
+                if closing {
+                    Err(Raised::new(
+                        ErrorKind::RuntimeError,
+                        "generator ignored GeneratorExit",
+                    ))
+                } else {
+                    Ok(ResumeResult::Yielded(value))
+                }
+            }
+            Ok(value) => Ok(ResumeResult::Returned(value)),
+        }
+    }
+}

@@ -55,9 +55,10 @@ use num_bigint::BigInt;
 
 pub use objects::{
     Attributes, BoundMethod, Bytes, CellObject, ClassMethod, Dict, DictPart, DictView,
-    ExceptionObject, Float, Function, FunctionDetails, GenericAlias, HeapType, Instance,
-    IteratorObject, IteratorState, List, MappingProxy, Member, MemberDescriptor, NativeFunction,
-    NativeKind, Property, Range, Set, Slice, StaticMethod, Super, Trace, Traceback, Type, Union,
+    ExceptionObject, Float, Function, FunctionDetails, Generator, GeneratorState, GenericAlias,
+    HeapType, Instance, IteratorObject, IteratorState, List, MappingProxy, Member,
+    MemberDescriptor, NativeFunction, NativeKind, Property, Range, Set, Slice, StaticMethod, Super,
+    Trace, Traceback, Type, Union,
 };
 pub use text::format_small_int;
 pub use text::{Str, StrWriter};
@@ -174,6 +175,7 @@ crate::error::exceptions!(built_in_types! {
     TRACEBACK = "traceback",
     UNION = "UnionType",
     GENERIC_ALIAS = "GenericAlias",
+    GENERATOR = "generator",
 });
 
 /// Requests to the interpreter, which another thread can make too.
@@ -257,6 +259,7 @@ macro_rules! with_all_kinds {
             Member: MemberDescriptor,
             Exception: ExceptionObject,
             Traceback: Traceback,
+            Generator: Generator,
             Union: Union,
             GenericAlias: GenericAlias,
             // Tests use it to watch and disturb the collector.
@@ -366,6 +369,7 @@ const fn type_matches_kind(type_id: TypeId, kind: Kind) -> bool {
         }
         TypeId::TYPE => Some(Kind::Type),
         TypeId::OBJECT => Some(Kind::Instance),
+        TypeId::GENERATOR => Some(Kind::Generator),
         TypeId::TRACEBACK => Some(Kind::Traceback),
         TypeId::UNION => Some(Kind::Union),
         TypeId::GENERIC_ALIAS => Some(Kind::GenericAlias),
@@ -706,6 +710,9 @@ pub struct Heap {
     plain_first: Cell<*mut Header>,
     /// Objects that need `Drop` (including `HAS_ATTRIBUTES`) or live outside slabs.
     tracked_first: Cell<*mut Header>,
+    /// Weak references, pruned after marking and before each sweep.
+    generators: Vec<Value>,
+    finalizers: Vec<Value>,
     live_objects: Cell<usize>,
     /// The size of all objects. A collection computes it again.
     bytes: Cell<usize>,
@@ -737,6 +744,8 @@ impl Heap {
         Self {
             plain_first: Cell::new(ptr::null_mut()),
             tracked_first: Cell::new(ptr::null_mut()),
+            generators: Vec::new(),
+            finalizers: Vec::new(),
             live_objects: Cell::new(0),
             bytes: Cell::new(0),
             threshold: MIN_THRESHOLD,
@@ -1407,11 +1416,69 @@ impl Heap {
         // SAFETY: Pending objects are live by rule 2, because marking frees nothing.
         // `&mut Heap` rules out other references.
         unsafe { marker.drain() };
+        // Decide which owners are unreachable before tracing any of them.
+        // Marking one queued cycle must not hide another owner in the cycle.
+        self.queue_generators(Some(&marker));
+        for &owner in &self.finalizers {
+            marker.mark(owner);
+        }
+        // SAFETY: As above. Nothing has been swept yet.
+        unsafe { marker.drain() };
+        self.generators.retain(|&owner| marker.has_marked(owner));
         let bytes = marker.bytes;
         self.bytes.set(bytes);
         self.threshold = bytes.saturating_mul(2).max(MIN_THRESHOLD);
         self.free_unmarked();
         self.is_collecting = false;
+    }
+
+    pub fn alloc_generator(&mut self, generator: Generator) -> Value {
+        let owner = self.alloc(generator);
+        self.generators.push(owner);
+        owner
+    }
+
+    fn queue_generators(&mut self, marker: Option<&Marker>) {
+        for index in 0..self.generators.len() {
+            let Some(&owner) = self.generators.get(index) else {
+                continue;
+            };
+            if marker.is_some_and(|m| m.has_marked(owner)) {
+                continue;
+            }
+            if let Some(g) = self.get_mut::<Generator>(owner)
+                && g.state == GeneratorState::Suspended
+                && !g.finalized
+                && (marker.is_none() || g.needs_cleanup || g.delegate_pc.is_some())
+            {
+                g.finalized = true;
+                self.finalizers.push(owner);
+            }
+        }
+    }
+
+    pub fn queue_shutdown(&mut self) {
+        self.queue_generators(None);
+    }
+
+    pub const fn pending_finalizers(&self) -> usize {
+        self.finalizers.len()
+    }
+
+    pub fn take_finalizer(&mut self) -> Option<Value> {
+        self.finalizers.pop()
+    }
+
+    pub fn abandon_generators(&mut self) {
+        self.finalizers.clear();
+        for index in 0..self.generators.len() {
+            if let Some(&owner) = self.generators.get(index)
+                && let Some(g) = self.get_mut::<Generator>(owner)
+                && matches!(g.state, GeneratorState::Running | GeneratorState::Suspended)
+            {
+                g.release();
+            }
+        }
     }
 
     #[cold]

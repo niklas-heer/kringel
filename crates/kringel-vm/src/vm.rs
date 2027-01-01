@@ -182,6 +182,7 @@ impl Vm {
     /// Prepares for a new run. Something can be left over from the last one if the output
     /// panicked and the host continued.
     pub fn reset(&mut self) {
+        self.abandon_to(0);
         self.interpreter.reset();
         self.symbols.clear_cache();
         self.no_collection = 0;
@@ -340,8 +341,9 @@ impl Vm {
     /// ```
     pub fn fold(&mut self, iterable: Value, state: Value, step: Step) -> Result<Value, Raised> {
         self.can_collect_but_keeps(&[iterable, state]);
-        let iterator = self.iter(iterable)?;
-        self.with_registers(3, &[iterator, state], |vm, position| {
+        self.with_registers(3, &[iterable, state], |vm, position| {
+            let iterator = vm.iter_in_registers(iterable)?;
+            vm.interpreter.set_register(position, iterator);
             let state = position.saturating_add(1);
             let item = position.saturating_add(2);
             loop {

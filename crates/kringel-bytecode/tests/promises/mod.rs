@@ -17,7 +17,7 @@ use kringel_bytecode::{Constant, Function, FunctionKind, Op, Program};
 pub fn check(program: &Program) -> Result<(), String> {
     let module = program.functions.first().ok_or("module")?;
     ensure(
-        parameters(module) == 0 && module.free.is_empty(),
+        module.kind == FunctionKind::Plain && parameters(module) == 0 && module.free.is_empty(),
         "module parameters",
     )?;
     for (index, constant) in program.constants.iter().enumerate() {
@@ -54,7 +54,9 @@ fn parameters(function: &Function) -> i64 {
 
 fn check_function(program: &Program, function: &Function) -> Result<(), String> {
     ensure(
-        function.kind == FunctionKind::Plain,
+        function.kind == FunctionKind::Plain
+            || (function.kind == FunctionKind::Generator
+                && function.locals.first().is_none_or(|s| s != ".namespace")),
         "unsupported function metadata",
     )?;
     let locals = int(function.locals.len());
@@ -109,7 +111,9 @@ fn check_instruction(
     );
     let value = i64::from(instruction.value());
     let is_index = |length: usize| (0..int(length)).contains(&value);
-    let is_class_body = parameters(function) == 1 && function.positional == 1;
+    let is_class_body = function.kind == FunctionKind::Plain
+        && parameters(function) == 1
+        && function.positional == 1;
 
     // The highest register that the engine uses for the instruction.
     let mut highest = -1;
@@ -304,9 +308,12 @@ fn check_instruction(
                 next = [None, None];
             }
         }
+        Op::Yield => {
+            uses(&[a, b]);
+            is_right = function.kind == FunctionKind::Generator && c == 0;
+        }
         Op::BindSpecial
         | Op::ExcInfo
-        | Op::Yield
         | Op::Delegate
         | Op::Send
         | Op::GetLen

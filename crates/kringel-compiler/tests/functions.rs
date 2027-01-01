@@ -446,8 +446,6 @@ fn what_is_missing_is_named() {
         ("async def f(): pass", 1, "async def"),
         ("@d\nasync def f(): pass", 2, "async def"),
         ("def f[T](): pass", 1, "a type parameter"),
-        ("def f():\n def g(): yield", 2, "yield"),
-        ("lambda: (yield)", 1, "yield"),
     ] {
         let error = error(source);
         assert_eq!(
