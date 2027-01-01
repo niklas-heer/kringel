@@ -1,6 +1,6 @@
 # Step 3 measurements
 
-Step 3 is in progress. These checks cover the first seven tasks in the [plan](../docs/superpowers/plans/2027-01-01-step-3-control-flow.md).
+Build `28a1033` passed the size, speed and memory limits and 24 of 25 feature checks. The runner is 1,250,256 bytes. The [combined results](#imports-delegation-and-coroutines) cover tasks 1 to 10 of the [plan](../docs/superpowers/plans/2027-01-01-step-3-control-flow.md). Final review is in progress.
 
 ## Exception objects and bytecode format 3
 
@@ -49,3 +49,41 @@ The three additional programs gave the same output in Kringel, PocketPy and CPyt
 | Exceptions | 16.14 ms | 18.91 ms | 16.1 MB | 3.8 MB | 160.4 | 283.5 |
 | Generators | 9.33 ms | 6.49 ms | 4.3 MB | 2.5 MB | 103.0 | 71.8 |
 | Context managers | 10.15 ms | 8.29 ms | 4.3 MB | 3.8 MB | 107.0 | 101.2 |
+
+## Imports, delegation and coroutines
+
+On 2027-01-01, build `28a1033` passed the [first three runs](step-3-row-4-runs.json) on the same Mac. The runner grew by 16,592 bytes, leaving 249,744 bytes under the limit. The compiler grew by 16,624 bytes to 2,557,760 bytes. The runner has no dependency on Ruff.
+
+Source and compiled files passed the same [24 of 25 feature checks](step-3-row-4-comparison.json). The only failure was `import threading`. The prototype has no threads or standard library. The [module tests](../crates/kringel-vm/src/tests/modules.rs) register modules directly in the VM. The public API follows in step 4.
+
+Each time below is the median of the three run medians and includes startup. Memory is the highest peak across the runs.
+
+| Program | PocketPy time | Kringel time | PocketPy peak | Kringel peak |
+|---|---:|---:|---:|---:|
+| `hello` | 3.67 ms | 3.34 ms | 4.3 MB | 2.4 MB |
+| `fib` | 33.50 ms | 11.92 ms | 4.3 MB | 2.4 MB |
+| `loop` | 50.10 ms | 13.43 ms | 4.3 MB | 2.4 MB |
+| `containers` | 56.21 ms | 15.68 ms | 15.8 MB | 5.2 MB |
+| `methods` | 24.00 ms | 8.83 ms | 4.3 MB | 2.7 MB |
+| `strings` | 23.77 ms | 12.46 ms | 18.2 MB | 16.8 MB |
+| `churn` | 44.46 ms | 16.73 ms | 31.8 MB | 3.9 MB |
+
+In [seven alternating trials](step-3-row-4-comparison.json) against the previous build, the paired median for `hello` fell by 0.012 ms. The time for `containers` rose by 0.31%. Both changes were within the estimates.
+
+The three additional programs gave the same output in CPython, PocketPy and Kringel. Each Kringel time stayed within 5% of its first baseline. The [measurement guide](README.md) explains how to time these programs and count instructions separately.
+
+| Program | PocketPy time | Kringel time | PocketPy peak | Kringel peak | PocketPy million instructions | Kringel million instructions |
+|---|---:|---:|---:|---:|---:|---:|
+| Exceptions | 16.45 ms | 19.16 ms | 16.1 MB | 3.8 MB | 160.0 | 283.9 |
+| Generators | 9.24 ms | 6.80 ms | 4.3 MB | 2.5 MB | 103.0 | 75.7 |
+| Context managers | 10.03 ms | 8.32 ms | 4.3 MB | 3.8 MB | 107.4 | 101.1 |
+
+The Rust source grew from 44,134 lines at `6ed0e98` to 49,053 lines. Excluding blank lines and lines starting with a comment gives 40,452 lines. Both counts cover `crates/*/src` and omit test files, test directories and inline test modules.
+
+### Execution checks
+
+The Linux checks passed in both release dispatch modes. The suite includes 2,811 Python cases. AddressSanitizer passed 451 test results and a separate run of 500 random programs with forced collection.
+
+The [comparison tool](../scripts/compare_random.py) ran 5,000 control-flow programs at seed 3 with collection at every opportunity. All 5,000 matched CPython 3.12, including caught exceptions, cleanup order, output and final errors.
+
+The first run of the ordinary mix at seed 1 produced one invalid program. Case 182 tried to call a method on a bare integer literal. We fixed the generator in `c92cfe9` and repeated all 5,000 programs. Of these, 4,414 matched CPython, 449 reached explicitly unsupported features and 137 checked memory only. There were no unexpected differences.
