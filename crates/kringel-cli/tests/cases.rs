@@ -82,6 +82,19 @@ impl Outcome {
         self.error.split(':').next().unwrap_or_default()
     }
 
+    /// What `CPython` shows on other systems, if this is its result on Windows.
+    ///
+    /// Two details depend on the system: how deep calls in C can go, and the size of a C
+    /// `long`, which decides the type of the iterator of a range.
+    fn without_details_of_windows(&self) -> Self {
+        let long_range = "9223372036854775805] <class 'longrange_iterator'>";
+        let range = "9223372036854775805] <class 'range_iterator'>";
+        Self {
+            output: self.output.replace(long_range, range),
+            error: self.error.replace(" while calling a Python object", ""),
+        }
+    }
+
     fn describe(&self) -> String {
         format!("{}{}", self.output, self.error)
     }
@@ -383,7 +396,11 @@ fn cases_match_cpython() {
                 loop {
                     let next = waiting.lock().unwrap().next();
                     let Some((case, expected)) = next else { break };
-                    if let Err(failure) = check(case, expected) {
+                    let mut result = check(case, expected);
+                    if cfg!(windows) && result.is_err() {
+                        result = check(case, &expected.without_details_of_windows());
+                    }
+                    if let Err(failure) = result {
                         failures.lock().unwrap().push(failure);
                     }
                 }
