@@ -103,6 +103,12 @@ impl Code {
     /// No call has this many arguments, because an operand has 16 bits.
     const NEVER_PLAIN: u32 = u32::MAX;
 
+    /// Whether the function has only positional parameters (no keyword-only, `*args`, or
+    /// `**kwargs`), so calls without keywords can skip general argument binding.
+    const fn is_simple(&self) -> bool {
+        self.keyword_only == 0 && !self.has_rest && !self.has_keywords
+    }
+
     /// Code that no program contains. The check of the tail calls runs it.
     #[cfg(kringel_tail_calls)]
     fn without_names(

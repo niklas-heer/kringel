@@ -503,6 +503,121 @@ impl Vm {
         result: u16,
         kind: FrameKind,
     ) -> Result<(), Raised> {
+        if matches!(given.keywords, Keywords::None)
+            && self.try_push_simple(function, given.start, given.count, base, result, kind)?
+        {
+            return Ok(());
+        }
+        self.push_function_slow(function, given, base, result, kind)
+    }
+
+    /// Fast frame setup for calls without keywords to functions without keyword-only,
+    /// `*args`, or `**kwargs` parameters. Handles exact arguments, trailing positional
+    /// defaults, and closure cells in one pass without general argument binding.
+    #[inline]
+    fn try_push_simple(
+        &mut self,
+        function: Value,
+        start: usize,
+        count: usize,
+        base: usize,
+        result: u16,
+        kind: FrameKind,
+    ) -> Result<bool, Raised> {
+        let Some(func) = self.heap.get_exact::<Function>(function) else {
+            return Ok(false);
+        };
+        let Some(code) = self.interpreter.code(func.code) else {
+            return Ok(false);
+        };
+        if !code.is_simple() {
+            return Ok(false);
+        }
+        let positional = usize::from(code.positional);
+        if count > positional {
+            return Ok(false);
+        }
+        let needed = positional - count;
+        let defaults: &[Value] = if needed > 0 {
+            let Some(defaults) = self.heap.tuple(func.defaults) else {
+                return Ok(false);
+            };
+            let Some(first_default) = defaults.len().checked_sub(needed) else {
+                return Ok(false);
+            };
+            let Some(tail) = defaults.get(first_default..) else {
+                return Ok(false);
+            };
+            tail
+        } else {
+            &[]
+        };
+        let closure = func.closure.as_ref();
+        if closure.len() != code.free.len() {
+            return Ok(false);
+        }
+        if self.interpreter.frames.len() >= self.recursion_limit() {
+            return Err(Raised::recursion_error());
+        }
+        let registers = usize::from(code.registers);
+        let first_free = usize::from(code.first_free);
+        let next = code.instructions.as_ptr();
+        let code_ptr = ptr::from_ref(code);
+        debug_assert!(positional <= first_free && first_free + closure.len() <= registers);
+
+        let end = base + registers;
+        if end > self.interpreter.stack.len() {
+            self.interpreter.grow_stack(end);
+        }
+        if base != start
+            && let Some(src_end) = start.checked_add(count)
+            && src_end <= self.interpreter.stack.len()
+        {
+            // SAFETY: `start + count <= stack.len()` and `base + count <= base + registers <=
+            // stack.len()`. `ptr::copy` permits overlapping ranges.
+            unsafe {
+                let ptr = self.interpreter.stack.as_mut_ptr();
+                ptr::copy(ptr.add(start), ptr.add(base), count);
+            }
+        }
+        // SAFETY: `end <= stack.len()` was ensured above, `verify.rs` guarantees
+        // `count <= positional <= first_free <= first_free + closure.len() <= registers`, and
+        // `defaults`/`closure` live in `self.heap`, disjoint from `self.interpreter.stack`.
+        // Volatile writes prevent LLVM from turning these tiny loops into `memcpy`/`bzero` calls.
+        unsafe {
+            let slots = self.interpreter.stack.as_mut_ptr().add(base);
+            for (index, &value) in defaults.iter().enumerate() {
+                slots.add(count + index).write_volatile(value);
+            }
+            for index in positional..first_free {
+                slots.add(index).write_volatile(Value::UNSET);
+            }
+            for (index, &cell) in closure.iter().enumerate() {
+                slots.add(first_free + index).write_volatile(cell);
+            }
+            for index in (first_free + closure.len())..registers {
+                slots.add(index).write_volatile(Value::UNSET);
+            }
+        }
+        self.interpreter.frames.push(Frame {
+            next,
+            code: code_ptr,
+            base,
+            result,
+            kind,
+        });
+        Ok(true)
+    }
+
+    #[inline(never)]
+    fn push_function_slow(
+        &mut self,
+        function: Value,
+        given: Given,
+        base: usize,
+        result: u16,
+        kind: FrameKind,
+    ) -> Result<(), Raised> {
         let id = self.object::<Function>(function)?.code;
         // By the rule of `CodeId`, the code is always there.
         let code = ptr::from_ref::<Code>(self.interpreter.code(id).ok_or_else(Raised::unset)?);
@@ -538,6 +653,37 @@ impl Vm {
         given: Given,
         result: u16,
     ) -> Result<Value, Raised> {
+        if matches!(given.keywords, Keywords::None) {
+            let target = if self.heap.get_exact::<Function>(callee).is_some() {
+                Some((callee, Value::UNSET))
+            } else if let Some(method) = self.heap.get::<BoundMethod>(callee)
+                && self.heap.get_exact::<Function>(method.function).is_some()
+            {
+                Some((method.function, method.receiver))
+            } else {
+                None
+            };
+            if let Some((function, receiver)) = target {
+                self.check_registers(given.start, given.start + given.count)?;
+                let (start, count) = if receiver == Value::UNSET {
+                    (given.start, given.count)
+                } else {
+                    let start = given.start - 1;
+                    self.interpreter.set_register(start, receiver);
+                    (start, given.count + 1)
+                };
+                if self.try_push_simple(function, start, count, start, result, FrameKind::Call)? {
+                    return Ok(Value::UNSET);
+                }
+                let given = Given {
+                    start,
+                    count,
+                    keywords: Keywords::None,
+                };
+                self.push_function_slow(function, given, start, result, FrameKind::Call)?;
+                return Ok(Value::UNSET);
+            }
+        }
         self.check_arguments(given)?;
         let mut callee = callee;
         let mut given = given;
