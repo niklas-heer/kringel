@@ -16,6 +16,7 @@ use ruff_python_ast::{Parameters, Stmt};
 use ruff_text_size::{Ranged, TextRange, TextSize};
 
 use crate::{CompileError, Source};
+pub use collect::capture;
 use collect::collect;
 
 /// The parameter of a class body.

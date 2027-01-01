@@ -72,7 +72,7 @@ impl Lowering<'_> {
             Stmt::For(_) => "async for",
             Stmt::With(node) if node.is_async => "async with",
             Stmt::With(node) => return self.with_statement(node),
-            Stmt::Match(_) => "match",
+            Stmt::Match(node) => return self.match_statement(node),
             Stmt::Raise(node) => return self.raise_statement(node),
             Stmt::Try(node) if node.is_star => "except*",
             Stmt::Try(node) => return self.try_statement(node),

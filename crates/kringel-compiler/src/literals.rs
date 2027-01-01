@@ -14,7 +14,7 @@ const MAX_DECIMAL_DIGITS: usize = 4300;
 
 // The operands of `Op::LoadSpecial`.
 pub const NONE: i32 = 0;
-const FALSE: i32 = 1;
+pub const FALSE: i32 = 1;
 pub const TRUE: i32 = 2;
 const ELLIPSIS: i32 = 3;
 

@@ -537,13 +537,7 @@ impl<'ast> Visitor<'ast> for Collector<'ast> {
 
     fn visit_pattern(&mut self, pattern: &'ast Pattern) {
         walk_pattern(self, pattern);
-        let name = match pattern {
-            Pattern::MatchStar(node) => &node.name,
-            Pattern::MatchAs(node) => &node.name,
-            Pattern::MatchMapping(node) => &node.rest,
-            _ => return,
-        };
-        if let Some(name) = name {
+        if let Some(name) = capture(pattern) {
             self.add(name, name.start(), ASSIGNED);
         }
     }
@@ -563,4 +557,14 @@ impl<'ast> Visitor<'ast> for Collector<'ast> {
 
     /// `lower` rejects these, so their names do not matter.
     fn visit_type_params(&mut self, _: &'ast TypeParams) {}
+}
+
+/// The name a pattern binds after its children succeed.
+pub const fn capture(pattern: &Pattern) -> Option<&Identifier> {
+    match pattern {
+        Pattern::MatchStar(node) => node.name.as_ref(),
+        Pattern::MatchAs(node) => node.name.as_ref(),
+        Pattern::MatchMapping(node) => node.rest.as_ref(),
+        _ => None,
+    }
 }

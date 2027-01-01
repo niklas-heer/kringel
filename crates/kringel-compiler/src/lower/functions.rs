@@ -233,7 +233,7 @@ impl Lowering<'_> {
     }
 
     /// Replaces the values from the register `first` on by one collection of them.
-    fn build(
+    pub(super) fn build(
         &mut self,
         position: TextSize,
         op: Op,

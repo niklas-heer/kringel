@@ -681,7 +681,6 @@ fn unsupported_features_are_named() {
         ("\nfrom os import path", 2, "import"),
         ("try: pass\nexcept* Exception: pass", 1, "except*"),
         ("async with x: pass", 1, "async with"),
-        ("match x:\n case 1: pass", 1, "match"),
         ("type X = 1", 1, "a type alias"),
         ("async def f(): pass", 1, "async def"),
         ("def f[T](): pass", 1, "a type parameter"),
@@ -786,4 +785,24 @@ fn a_function_has_a_limited_number_of_registers() {
             )
         );
     }
+}
+
+#[test]
+fn invalid_patterns_match_cpython() {
+    assert_same_as_cpython(&[
+        "match x:\n case [a, a]: pass",
+        "match x:\n case [a, *a]: pass",
+        "match x:\n case {'a': x, **x}: pass",
+        "match x:\n case C(x) as x: pass",
+        "match x:\n case [a] | [b]: pass",
+        "match x:\n case x: pass\n case _: pass",
+        "match x:\n case 1 | _: pass\n case 2: pass",
+        "match x:\n case 1 | _ | 2: pass",
+        "match x:\n case [*a, *b]: pass",
+        "match x:\n case C(x=a, x=b): pass",
+        "match x:\n case {1: _, True: _}: pass",
+        "match x:\n case {False: _, -0.0: _}: pass",
+        "match x:\n case {9007199254740992.0: _, 9007199254740992: _}: pass",
+        "match x:\n case {'a': _, 'a': _}: pass",
+    ]);
 }
