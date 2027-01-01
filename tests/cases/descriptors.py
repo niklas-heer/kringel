@@ -896,3 +896,8 @@ print(f.__get__(True)(b"a"), f.__get__(5, bool)(b"a"))
 class A: f = dict.__dict__["fromkeys"]
 print(A.__dict__["f"].__get__(None, dict)("a"))
 A.f
+# ---
+f, g = dict.__dict__["fromkeys"], int.__dict__["from_bytes"]
+print(f.__get__ == f.__get__, f.__get__ != f.__get__, f.__get__ == g.__get__, f.__get__ is f.__get__)
+print(f.__get__ in {f.__get__: 1}, g.__get__ in {f.__get__: 1}, hash(f.__get__) == hash(f.__get__))
+print(f.__get__(None, dict) == dict.fromkeys, [].append == [].append)

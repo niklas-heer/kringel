@@ -601,7 +601,8 @@ impl NameTable {
         Ok(Self(table))
     }
 
-    /// Returns where a name is. Positions stay the same until a name is removed.
+    /// Returns where a name is. Positions can change when a name is removed, and when one is
+    /// added after that. They stay the same when a name only gets another value.
     #[inline]
     pub fn position(&self, name: Symbol) -> Option<usize> {
         let (hash, key) = name_key(name);

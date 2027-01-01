@@ -1,5 +1,7 @@
 //! Functions, methods and the cells that functions share.
 
+use std::ptr;
+
 use crate::error::Raised;
 use crate::heap::{
     BoundMethod, CellObject, Dict, Function, FunctionDetails, Member, MemberDescriptor,
@@ -626,7 +628,8 @@ pub fn compare_methods(
     let (Some(left), Some(right)) = (method(left), method(right)) else {
         return Ok(MaybeBool::NONE);
     };
-    let is_equal = left.function == right.function && left.receiver == right.receiver;
+    let is_equal =
+        is_same_function(vm, left.function, right.function) && left.receiver == right.receiver;
     Ok(match op {
         Comparison::Eq => MaybeBool::some(is_equal),
         Comparison::Ne => MaybeBool::some(!is_equal),
@@ -634,9 +637,25 @@ pub fn compare_methods(
     })
 }
 
+/// Whether two functions are one. A function that is written in Rust can have several objects,
+/// because reading `__get__` of a class method creates one each time.
+fn is_same_function(vm: &Vm, left: Value, right: Value) -> bool {
+    let native = |value| vm.heap.get::<NativeFunction>(value);
+    left == right
+        || native(left)
+            .zip(native(right))
+            .is_some_and(|(left, right)| {
+                ptr::eq(left.function, right.function) && left.kind == right.kind
+            })
+}
+
 pub fn hash_method(vm: &mut Vm, value: Value) -> Result<i64, Raised> {
     let method = vm.object::<BoundMethod>(value)?;
     let (function, receiver) = (method.function, method.receiver);
-    let hash = vm.hash(function)?;
+    let hash = match vm.heap.get::<NativeFunction>(function) {
+        // The same for all objects of this function, see `is_same_function`.
+        Some(native) => i64::try_from(ptr::from_ref(native.function).addr() >> 4).unwrap_or(0),
+        None => vm.hash(function)?,
+    };
     Ok(hash ^ crate::protocol::identity_hash(receiver))
 }

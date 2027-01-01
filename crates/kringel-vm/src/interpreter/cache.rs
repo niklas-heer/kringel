@@ -26,7 +26,7 @@
 //! | A value in a class turns into a descriptor, because its own class gets `__get__` or `__set__` | epoch: that class gets an attribute |
 //! | A class gets or loses `__getattribute__` or `__setattr__` | epoch: as for all special methods |
 //! | A plain value in a class is replaced by another one | nothing: an entry only says where the value is |
-//! | The values of a class move in its table | epoch: that needs the loss of an attribute |
+//! | The values of a class move in its table | epoch: only the loss of an attribute or a new one can move them |
 //! | `__getattr__` changes | nothing: only missing attributes need it, and they have no entry |
 //! | `x.__class__` or `cls.__bases__` changes | cannot happen: Kringel does not support it |
 //!
