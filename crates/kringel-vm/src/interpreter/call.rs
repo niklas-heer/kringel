@@ -565,16 +565,21 @@ impl Vm {
         let code_ptr = ptr::from_ref(code);
         debug_assert!(positional <= first_free && first_free + closure.len() <= registers);
 
+        if base != start
+            && start
+                .checked_add(count)
+                .is_none_or(|src_end| src_end > self.interpreter.stack.len())
+        {
+            return Ok(false);
+        }
+
         let end = base + registers;
         if end > self.interpreter.stack.len() {
             self.interpreter.grow_stack(end);
         }
-        if base != start
-            && let Some(src_end) = start.checked_add(count)
-            && src_end <= self.interpreter.stack.len()
-        {
-            // SAFETY: `start + count <= stack.len()` and `base + count <= base + registers <=
-            // stack.len()`. `ptr::copy` permits overlapping ranges.
+        if base != start {
+            // SAFETY: `start + count <= stack.len()` was checked before growing `stack`, and
+            // `base + count <= base + registers <= stack.len()`. `ptr::copy` permits overlaps.
             unsafe {
                 let ptr = self.interpreter.stack.as_mut_ptr();
                 ptr::copy(ptr.add(start), ptr.add(base), count);
@@ -653,37 +658,6 @@ impl Vm {
         given: Given,
         result: u16,
     ) -> Result<Value, Raised> {
-        if matches!(given.keywords, Keywords::None) {
-            let target = if self.heap.get_exact::<Function>(callee).is_some() {
-                Some((callee, Value::UNSET))
-            } else if let Some(method) = self.heap.get::<BoundMethod>(callee)
-                && self.heap.get_exact::<Function>(method.function).is_some()
-            {
-                Some((method.function, method.receiver))
-            } else {
-                None
-            };
-            if let Some((function, receiver)) = target {
-                self.check_registers(given.start, given.start + given.count)?;
-                let (start, count) = if receiver == Value::UNSET {
-                    (given.start, given.count)
-                } else {
-                    let start = given.start - 1;
-                    self.interpreter.set_register(start, receiver);
-                    (start, given.count + 1)
-                };
-                if self.try_push_simple(function, start, count, start, result, FrameKind::Call)? {
-                    return Ok(Value::UNSET);
-                }
-                let given = Given {
-                    start,
-                    count,
-                    keywords: Keywords::None,
-                };
-                self.push_function_slow(function, given, start, result, FrameKind::Call)?;
-                return Ok(Value::UNSET);
-            }
-        }
         self.check_arguments(given)?;
         let mut callee = callee;
         let mut given = given;
