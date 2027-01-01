@@ -76,17 +76,12 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: jdx/mise-action@c2a87611a18de5b3828c5652fe268e992400cb5c # v4.3.0
-        with:
-          version: "2026.9.5"
-          install_args: rust python
-          cache: true
       - name: Give Python the name that the tests use
         run: |
-          folder=$(dirname "$(python -c 'import sys; print(sys.executable)' | tr '\\' /)")
+          for folder in "$(cygpath "$RUNNER_TOOL_CACHE")"/Python/3.12.*/x64; do :; done
           cp "$folder/python.exe" "$folder/python3.12"
-          cp "$folder/python.exe" "$folder/python3.12.exe"
-          python3.12 --version
+          echo "$(cygpath -w "$folder")" >> "$GITHUB_PATH"
+          "$folder/python3.12" --version
       # The engine uses the loop without tail calls on Windows.
       - run: cargo test --locked --release -p kringel-vm --no-fail-fast
       - run: cargo test --locked --release -p kringel-cli --no-fail-fast

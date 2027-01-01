@@ -240,8 +240,11 @@ fn closed_output() {
         .unwrap();
     assert_eq!(line, "0\n");
     let error = assert_fails(&child.wait_with_output().unwrap());
-    assert_eq!(error.matches("roken").count(), 2, "one error: {error}");
-    assert!(error.ends_with("BrokenPipeError: [Errno 32] Broken pipe\n"));
+    // The number and the text after it come from the system.
+    let errors = error.matches("BrokenPipeError: [Errno ").count();
+    assert_eq!(errors, 1, "one error: {error}");
+    let last_line = error.lines().last().unwrap_or_default();
+    assert!(last_line.starts_with("BrokenPipeError: "), "{error}");
 }
 
 /// An output that nobody can read.

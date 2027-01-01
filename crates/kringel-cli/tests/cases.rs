@@ -144,7 +144,7 @@ fn run_cpython(files: &[PathBuf], cases: &[Case]) -> Vec<Outcome> {
     let script = Path::new(REPOSITORY).join("scripts/run_cases.py");
     let output = Command::new("python3.12")
         // Without the site packages, it starts faster.
-        .args(["-I", "-S", "-W", "ignore"])
+        .args(["-I", "-S", "-X", "utf8", "-W", "ignore"])
         .arg(script)
         .args(files)
         .output()
