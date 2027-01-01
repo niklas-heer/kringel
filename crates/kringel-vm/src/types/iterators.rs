@@ -63,7 +63,7 @@ const CLASS: Parameters = Parameters::positional(&["cls"]);
 pub static REVERSED: TypeSpec = named_iterator(
     TypeId::REVERSED,
     HINT_AND_STATE,
-    Parameters::positional(&["cls", "sequence"]),
+    CLASS.rest().extra_keywords(),
     new_reversed,
 );
 pub static ENUMERATE: TypeSpec = named_iterator(
@@ -78,11 +78,11 @@ pub static ZIP: TypeSpec = named_iterator(
     CLASS.rest().keyword_only(&["strict"]),
     new_zip,
 );
-pub static MAP: TypeSpec = named_iterator(TypeId::MAP, "", CLASS.rest(), new_map);
+pub static MAP: TypeSpec = named_iterator(TypeId::MAP, "", CLASS.rest().extra_keywords(), new_map);
 pub static FILTER: TypeSpec = named_iterator(
     TypeId::FILTER,
     "",
-    Parameters::positional(&["cls", "function", "iterable"]),
+    CLASS.rest().extra_keywords(),
     new_filter,
 );
 
@@ -162,11 +162,25 @@ pub fn to_usize(number: u32) -> usize {
     usize::try_from(number).unwrap_or(usize::MAX)
 }
 
+/// Raises an error for keywords, unless an `__init__` of a subclass reads them.
+fn refuse_keywords(vm: &Vm, args: Args, class: TypeId, name: &str) -> Result<(), Raised> {
+    if args.extra_keywords(vm).is_some() && vm.types.get(class).flags.has_default_init() {
+        let message = format!("{name}() takes no keyword arguments");
+        return Err(Raised::type_error(message));
+    }
+    Ok(())
+}
+
 /// `reversed(sequence)`, which returns what `__reversed__` gives. A type without that method
 /// needs `__len__` and `__getitem__`.
 fn new_reversed(vm: &mut Vm, args: Args) -> Result<Value, Raised> {
     let class = args.class(vm, TypeId::REVERSED)?;
-    let sequence = args.required(vm, 1);
+    refuse_keywords(vm, args, class, "reversed")?;
+    let sequence = args.rest(vm, 0).filter(|_| args.rest_len() == 1);
+    let sequence = sequence.ok_or_else(|| {
+        let given = args.rest_len();
+        Raised::type_error(format!("reversed expected 1 argument, got {given}"))
+    })?;
     let not_reversible = |vm: &Vm| {
         let name = vm.type_name(sequence);
         Raised::type_error(format!("'{name}' object is not reversible"))
@@ -350,6 +364,7 @@ fn new_zip(vm: &mut Vm, args: Args) -> Result<Value, Raised> {
 /// `map(function, *iterables)`
 fn new_map(vm: &mut Vm, args: Args) -> Result<Value, Raised> {
     let class = args.class(vm, TypeId::MAP)?;
+    refuse_keywords(vm, args, class, "map")?;
     let function = args.rest(vm, 0).filter(|_| args.rest_len() > 1);
     let function =
         function.ok_or_else(|| Raised::type_error("map() must have at least two arguments."))?;
@@ -396,23 +411,42 @@ fn next_of_all(vm: &mut Vm, iterator: Value, finish: Finish) -> Result<Option<Va
     if count == 0 {
         return Ok(None);
     }
-    for (index, item) in items.iter_mut().enumerate() {
-        // `next` allows no collection, so the items before this one are safe.
-        let Some(next) = next_inside(vm, iterator, index)? else {
+    for index in 0..count {
+        let before = items.get(..index).unwrap_or_default();
+        let Some(next) = next_inside(vm, iterator, index, before)? else {
             check_lengths(vm, iterator, index)?;
             return Ok(None);
         };
-        *item = next;
+        if let Some(item) = items.get_mut(index) {
+            *item = next;
+        }
     }
     finish(vm, iterator, items).map(Some)
 }
 
-fn next_inside(vm: &mut Vm, iterator: Value, index: usize) -> Result<Option<Value>, Raised> {
+/// The next item of one of the iterators inside of a `zip` or a `map`. Collections during
+/// this step keep the items in `before`.
+fn next_inside(
+    vm: &mut Vm,
+    iterator: Value,
+    index: usize,
+    before: &[Value],
+) -> Result<Option<Value>, Raised> {
     vm.check_stop()?;
-    match inner_iterators(vm, iterator)?.get(index) {
-        Some(&inner) => vm.next(inner),
-        None => Ok(None),
+    let Some(&inner) = inner_iterators(vm, iterator)?.get(index) else {
+        return Ok(None);
+    };
+    let id = vm.type_of(inner);
+    if is_iterator(id) && !can_nest(id) {
+        // This runs no other code, so nothing can collect.
+        return next(vm, inner);
     }
+    let item = if before.is_empty() {
+        vm.next_in_registers(inner)?
+    } else {
+        vm.with_roots(before, |vm| vm.next_in_registers(inner))?
+    };
+    Ok(item.into_option())
 }
 
 /// With `strict=True`, all iterators inside of a `zip` must end at the same time. The one at
@@ -439,7 +473,7 @@ fn check_lengths(vm: &mut Vm, iterator: Value, ended: usize) -> Result<(), Raise
         return Err(wrong(ended, "shorter"));
     }
     for index in 1..inner_iterators(vm, iterator)?.len() {
-        if next_inside(vm, iterator, index)?.is_some() {
+        if next_inside(vm, iterator, index, &[])?.is_some() {
             return Err(wrong(index, "longer"));
         }
     }
@@ -457,8 +491,13 @@ fn call_for_items(vm: &mut Vm, iterator: Value, items: &[Value]) -> Result<Value
 /// `filter(function, iterable)`
 fn new_filter(vm: &mut Vm, args: Args) -> Result<Value, Raised> {
     let class = args.class(vm, TypeId::FILTER)?;
-    let iterator = vm.iter(args.required(vm, 2))?;
-    let function = args.required(vm, 1);
+    refuse_keywords(vm, args, class, "filter")?;
+    let given = args.rest_len();
+    let (Some(function), Some(iterable), 2) = (args.rest(vm, 0), args.rest(vm, 1), given) else {
+        let message = format!("filter expected 2 arguments, got {given}");
+        return Err(Raised::type_error(message));
+    };
+    let iterator = vm.iter(iterable)?;
     let function = if function == vm.type_value(TypeId::BOOL) {
         Value::NONE
     } else {

@@ -1351,3 +1351,264 @@ class Meta(type):
 
 class D(metaclass=Meta):
     print(sorted(vars()), dir())
+# ---
+# `StopIteration` from a function ends the loop around it, but not the `map` itself.
+def three():
+    return [iter([1]), iter([]), iter([2])]
+
+
+steps = map(next, three())
+print(list(steps), list(steps), list(steps))
+for item in map(next, three()):
+    print(item)
+print(sum(map(next, three())), max(map(next, three())), tuple(map(next, three())))
+steps = map(next, three())
+print(next(steps, "end"), next(steps, "end"), next(steps, "end"), next(steps, "end"))
+print(list(zip(map(next, three()), "abc")), list(zip("abc", map(next, three()))))
+print(list(enumerate(map(next, three()))), 2 in map(next, three()))
+print(list(map(str, map(next, three()))), list(filter(None, map(next, three()))))
+print(sorted(map(next, three())), set(map(next, three())), all(map(next, three())))
+first, = map(next, three())
+print(first, *map(next, three()), dict.fromkeys(map(next, three())))
+# ---
+# The same for `filter` and for `iter` with a sentinel.
+class Ends:
+    def __bool__(self):
+        return next(iter([]))
+
+    def __eq__(self, other):
+        return next(iter([]))
+
+
+items = filter(None, [1, Ends(), 2])
+print(list(items), list(items))
+items = filter(lambda item: next(item), [iter([1]), iter([]), iter([2])])
+print(len(list(items)), len(list(items)))
+print(list(iter(lambda: 1, Ends())), next(iter(lambda: 1, Ends()), "end"))
+# ---
+# raises: StopIteration
+next(map(next, [iter([])]))
+# ---
+# raises: ValueError
+list(zip(map(next, [iter([1]), iter([])]), [1, 2, 3], strict=True))
+# ---
+# Everything that reads an iterable gets new objects from a `filter` that rejects most.
+def items(start=0, count=60):
+    def is_wanted(text):
+        garbage = [text + "!", [text]]
+        return len(garbage) == 2 and text.endswith("7")
+
+    return filter(is_wanted, map(str, range(start, start + count)))
+
+
+def key(text):
+    return [text + "?"]
+
+
+print(list(items()), tuple(items()), sorted(items(), key=key, reverse=True))
+print(next(items()), next(items(count=5), str(5) * 3), max(items(), key=key), min(items()))
+print(sum(map(int, items())), sum(map(key, items()), [str(1)]), all(items()), any(items()))
+print(list(map(key, items())), list(enumerate(items())))
+print(list(zip(items(), items(10, 90), map(key, items(20)))))
+print(list(zip(*[items(number) for number in range(6)])))
+print(list(map(lambda *all: "".join(all), items(), items(100), items(200))))
+print(sorted(set(items())), sorted(frozenset(items())), dict.fromkeys(items(), str(5) + "a"))
+print("".join(items()), "57" in items(), "58" in items(), [*items()], {*items()} == set(items()))
+known = {str(number) for number in range(30)}
+print(sorted(known & set(items())), sorted(known.intersection(items(), items(5))))
+print(sorted(known.difference(items()))[:4], known.issuperset(items()), known.isdisjoint(items()))
+print(known.issubset(items()), len(known.union(items())), len(known.symmetric_difference(items())))
+known.update(items(100))
+known.difference_update(items())
+known.intersection_update(items(100))
+print(sorted(known))
+names = dict.fromkeys(["7", "8"])
+print(names.keys() & items(), names.keys().isdisjoint(items()), sorted(names.keys() | items()))
+texts = [str(1)]
+texts.extend(items())
+texts += items(100)
+texts[1:2] = items(200)
+print(texts, *items())
+a, b, c, d, e, f = items()
+print(a, b, c, d, e, f)
+print(dict(zip(items(), items(100))), dict(map(lambda text: (text, key(text)), items())))
+print(bytes(map(int, items())), dict(filter(None, map(lambda text: (text, text), items()))))
+# ---
+# With an `__init__` of its own, a subclass can have more keywords.
+class Map(map):
+    def __init__(self, *arguments, **keywords):
+        self.keywords = keywords
+
+
+class Filter(filter):
+    def __init__(self, *arguments, **keywords):
+        self.keywords = keywords
+
+
+class Reversed(reversed):
+    def __init__(self, *arguments, **keywords):
+        self.keywords = keywords
+
+
+class Pair:
+    def __len__(self):
+        return 2
+
+    def __getitem__(self, index):
+        return index
+
+
+new = Map(str, [1], more=1)
+print(new.keywords, list(new))
+new = Filter(None, [0, 1], more=2)
+print(new.keywords, list(new))
+new = Reversed(Pair(), more=3)
+print(new.keywords, list(new))
+print(type(Reversed([1], more=3)) is Reversed)
+print(list(map(str, [1], **{})), list(filter(None, [1], **{})), list(reversed([1], **{})))
+# ---
+# raises: TypeError
+class Map(map):
+    pass
+
+
+Map(str, [1], more=1)
+# ---
+# raises: TypeError
+class Filter(filter):
+    pass
+
+
+Filter(None, [1], more=1)
+# ---
+# raises: TypeError
+class Reversed(reversed):
+    pass
+
+
+Reversed([1], more=1)
+# ---
+# raises: TypeError
+class Filter(filter):
+    def __init__(self, *arguments, **keywords):
+        pass
+
+
+Filter(None, more=1)
+# ---
+# raises: TypeError
+class Reversed(reversed):
+    def __init__(self, *arguments, **keywords):
+        pass
+
+
+Reversed(sequence=[1])
+# ---
+# raises: TypeError
+filter(None, more=1)
+# ---
+# raises: TypeError
+filter(function=None, iterable=[1])
+# ---
+# raises: TypeError
+filter(None)
+# ---
+# raises: TypeError
+filter(None, [1], 2)
+# ---
+# raises: TypeError
+reversed()
+# ---
+# raises: TypeError
+reversed([1], 2)
+# ---
+# raises: TypeError
+reversed(sequence=[1])
+# ---
+# raises: TypeError
+map(more=1)
+# ---
+# With a modulus, the types of all three numbers can answer.
+class Silent(int):
+    def __pow__(self, *others):
+        print("asked", others)
+        return NotImplemented
+
+
+print(pow(Silent(5), 2, 7), pow(Silent(5), Silent(2), 7), pow(5, Silent(2), 7))
+print(pow(5, 2, Silent(7)), pow(5, Silent(2), Silent(7)), pow(Silent(5), 2, Silent(7)))
+# ---
+# raises: TypeError
+class Silent(int):
+    def __pow__(self, *others):
+        return NotImplemented
+
+
+pow(Silent(5), Silent(2), Silent(7))
+# ---
+# raises: TypeError
+class Silent(int):
+    def __pow__(self, *others):
+        return NotImplemented
+
+
+class Reflected(int):
+    def __rpow__(self, *others):
+        return "reflected"
+
+
+pow(Silent(5), Reflected(2), Reflected(7))
+# ---
+# raises: TypeError
+class Silent(int):
+    def __pow__(self, *others):
+        return NotImplemented
+
+
+pow(Silent(5), 2.0, 7)
+# ---
+# raises: TypeError
+class Silent(float):
+    def __pow__(self, *others):
+        return NotImplemented
+
+
+pow(Silent(5), 2, 7)
+# ---
+# The first iterable of a comprehension belongs to the class body, and so does the rest.
+class C:
+    a = 1
+    names = [name for name in sorted(vars())]
+    print(names, [name for name in dir()])
+    pairs = {x: [y for y in range(x)] for x in range(3)}
+    print(sorted(vars()), dir())
+    for _ in range(2):
+        [x for x in range(2)]
+        print(len(vars()))
+# ---
+# waits for: 'vars' without an argument
+class C:
+    a = 1
+    print([sorted(vars()) for x in (1,)])
+# ---
+# waits for: 'dir' without an argument
+class C:
+    a = 1
+    print([dir() for x in (1,)])
+# ---
+# waits for: 'vars' without an argument
+class C:
+    a = 1
+    print({y for x in (1,) for y in vars()} - {"x", "__static_attributes__"} == set())
+# ---
+# waits for: 'vars' without an argument
+class C:
+    a = [1]
+    print([[y for y in (1,)] and sorted(vars()) for x in (1,)])
+# ---
+# waits for: 'vars' without an argument
+read = vars
+
+
+class C:
+    print([sorted(function()) for function in [read]])

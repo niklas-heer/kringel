@@ -266,7 +266,7 @@ impl Vm {
     /// `ControlFlow::Break` with a result to end early. Without a break, the last state is
     /// the result.
     ///
-    /// **A collection can happen between two items.** After `fold`, use only its result,
+    /// **A collection can happen while it gets an item.** After `fold`, use only its result,
     /// the arguments and values from [`Vm::with_roots`]. The start of this file explains
     /// why.
     ///
@@ -295,7 +295,8 @@ impl Vm {
             loop {
                 vm.check_stop()?;
                 vm.maybe_collect();
-                let Some(next) = vm.next(iterator)? else {
+                // A `filter` can run for long inside, so this allows collections too.
+                let Some(next) = vm.next_in_registers(iterator)?.into_option() else {
                     return Ok(vm.interpreter.register(state));
                 };
                 vm.interpreter.set_register(item, next);

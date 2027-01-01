@@ -367,7 +367,7 @@ fn iter(vm: &mut Vm, args: Args) -> Result<Value, Raised> {
 }
 
 fn next(vm: &mut Vm, args: Args) -> Result<Value, Raised> {
-    let item = vm.next(args.required(vm, 0))?;
+    let item = vm.next_in_registers(args.required(vm, 0))?.into_option();
     let item = item.or_else(|| args.get(vm, 1));
     item.ok_or_else(|| Raised::new(ErrorKind::StopIteration, ""))
 }
@@ -403,7 +403,12 @@ fn belongs_to(vm: &mut Vm, value: Value, class: Value, check: Special) -> Result
     }
     if vm.type_of(class) != TypeId::TYPE {
         if vm.tuple(class).is_some() {
-            return vm.with_stack(|vm| {
+            let context = if is_instance {
+                " in __instancecheck__"
+            } else {
+                " in __subclasscheck__"
+            };
+            return vm.with_stack_in(context, |vm| {
                 let mut index = 0_usize;
                 while let Some(&entry) = vm.tuple(class).and_then(|classes| classes.get(index)) {
                     vm.check_stop()?;
@@ -812,6 +817,7 @@ fn divmod(vm: &mut Vm, args: Args) -> Result<Value, Raised> {
         (left, Special::DivMod, right),
         (right, Special::RDivMod, left),
     ];
+    // `Vm::binary_as_numbers` has the same rule.
     let is_right_first = left_type != right_type
         && vm.is_subclass(right_type, left_type)
         && vm.special_value_of(right_type, Special::RDivMod)?
@@ -855,18 +861,37 @@ fn pow(vm: &mut Vm, args: Args) -> Result<Value, Raised> {
     if let Some(answer) = answer.into_option() {
         return Ok(answer);
     }
-    // The other types get the chance to answer, but only `float` says more.
-    let of_float = vm.special_value_of(TypeId::FLOAT, Special::Pow)?;
+    // Now the other types can answer. A class with a method of its own does so only for its
+    // own objects, but `int` and `float` look at all three numbers.
     for value in [exponent, modulus] {
-        if vm.special_value_of(vm.type_of(value), Special::Pow)? == of_float {
+        if has_power_of(vm, value, TypeId::FLOAT)? {
             let message = "pow() 3rd argument not allowed unless all arguments are integers";
             return Err(Raised::type_error(message));
+        }
+        if vm.as_int(base).is_some() && has_power_of(vm, value, TypeId::INT)? {
+            let power = vm.special_value_of(TypeId::INT, Special::Pow)?;
+            let numbers = [exponent, modulus];
+            let answer = vm.call_special_entry(TypeId::INT, base, power, &numbers)?;
+            if answer != Value::NOT_IMPLEMENTED {
+                return Ok(answer);
+            }
         }
     }
     let [base, exponent, modulus] = [base, exponent, modulus].map(|value| vm.type_name(value));
     Err(Raised::type_error(format!(
         "unsupported operand type(s) for ** or pow(): '{base}', '{exponent}', '{modulus}'"
     )))
+}
+
+/// Whether a number has the methods for `**` from this built-in type.
+fn has_power_of(vm: &mut Vm, number: Value, built_in: TypeId) -> Result<bool, Raised> {
+    let class = vm.type_of(number);
+    for method in [Special::Pow, Special::RPow] {
+        if vm.special_value_of(class, method)? != vm.special_value_of(built_in, method)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// `round(number, ndigits=None)`

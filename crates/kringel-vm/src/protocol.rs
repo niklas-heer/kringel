@@ -300,7 +300,10 @@ impl Vm {
 
     pub fn built_in_next(&mut self, id: TypeId, iterator: Value) -> Result<MaybeValue, Raised> {
         let item = if iterators::can_nest(id) {
-            self.with_stack(|vm| iterators::next(vm, iterator))?
+            match self.with_stack(|vm| iterators::next(vm, iterator)) {
+                Ok(item) => item,
+                Err(raised) => return end_of_step(raised),
+            }
         } else {
             iterators::next(self, iterator)?
         };
@@ -1203,6 +1206,7 @@ impl Vm {
         let (method, reflected, _) = op.methods();
         let left_is_number = !self.is_sequence_operator(left_type, op);
         let right_is_number = left_type != right_type && !self.is_sequence_operator(right_type, op);
+        // `divmod` in `builtins.rs` has the same rule.
         let right_goes_first = right_is_number
             && self.is_subclass(right_type, left_type)
             && self.special_value_of(right_type, reflected)?
@@ -1631,4 +1635,18 @@ fn float_to_big_int(number: f64) -> BigInt {
     let shift = ((bits >> 52) & 0x7FF).saturating_sub(1075);
     let magnitude = BigInt::from(mantissa) << shift;
     if number < 0.0 { -magnitude } else { magnitude }
+}
+
+/// What an error in a step of an iterator means for the loop around it.
+///
+/// Code of the program that runs inside the step can raise `StopIteration`. This ends the
+/// loop, but the iterator stays as it is, so a `map` can go on after it.
+#[cold]
+#[inline(never)]
+fn end_of_step(raised: Raised) -> Result<MaybeValue, Raised> {
+    if raised.is(ErrorKind::StopIteration) {
+        Ok(MaybeValue::NONE)
+    } else {
+        Err(raised)
+    }
 }

@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex};
 
 use super::*;
 use crate::error::ErrorKind;
+use crate::native::Keywords;
 use crate::types::dict;
 
 /// Calls a built-in function by its name.
@@ -111,9 +112,16 @@ fn deep_tuples_of_classes_raise_an_error() {
     for _ in 0..DEPTH {
         classes = vm.heap.alloc_tuple(&[classes]).unwrap();
     }
-    let error = call(&mut vm, "isinstance", &[int(1), classes]).unwrap_err();
-    assert!(error.is(ErrorKind::RecursionError));
-    assert_at_rest(&vm);
+    let number = vm.type_value(TypeId::INT);
+    for (name, value, place) in [
+        ("isinstance", int(1), "__instancecheck__"),
+        ("issubclass", number, "__subclasscheck__"),
+    ] {
+        let result = call(&mut vm, name, &[value, classes]);
+        let expected = format!("RecursionError: maximum recursion depth exceeded in {place}");
+        assert_eq!(show(&mut vm, result), expected);
+        assert_at_rest(&vm);
+    }
 }
 
 /// Remembers each call.
@@ -263,5 +271,99 @@ fn new_objects_survive_a_collection_at_every_place() {
         };
         assert_eq!(show(&mut vm, best), expected, "{name}");
         assert_at_rest(&vm);
+    }
+}
+
+/// A `filter` that rejects item after item runs inside one step of the loop around it. The
+/// objects of its function must not pile up until this step ends.
+#[test]
+fn a_long_step_of_an_iterator_does_not_collect_garbage() {
+    // Miri is slow, and there this only looks for invalid memory use in each kind of loop.
+    const COUNT: i64 = if cfg!(miri) { 3 } else { 100 };
+    const LAST: i64 = COUNT - 1;
+    let (mut vm, _) = new_vm(true);
+    let is_last = native!("is_last", ANY, |vm, args| {
+        list(vm, vec![]);
+        list(vm, vec![]);
+        let name = vm.intern("most");
+        let most = vm.interpreter.global(name).as_small_int().unwrap();
+        let now = i64::try_from(vm.heap.live_objects()).unwrap();
+        vm.interpreter.set_global(name, int(most.max(now))).unwrap();
+        Ok(Value::bool(args.rest(vm, 0) == Some(int(LAST))))
+    });
+    let is_last = function(&vm, is_last);
+    let no_set = call(&mut vm, "set", &[]).unwrap();
+    let no_dict = dict::new(&vm);
+    let no_list = list(&vm, vec![]);
+    let nothing = text(&vm, "");
+    let kept = [is_last, no_set, no_dict, no_list, nothing];
+    for (receiver, name, expected) in [
+        (None, "next", "99"),
+        (None, "list", "[99]"),
+        (None, "tuple", "(99,)"),
+        (None, "sorted", "[99]"),
+        (None, "set", "{99}"),
+        (None, "frozenset", "frozenset({99})"),
+        (None, "sum", "99"),
+        (None, "max", "99"),
+        (None, "min", "99"),
+        (None, "any", "True"),
+        (None, "all", "True"),
+        (Some(no_dict), "fromkeys", "{99: None}"),
+        (Some(no_list), "extend", "None"),
+        (Some(no_set), "union", "{99}"),
+        (Some(no_set), "difference", "set()"),
+        (Some(no_set), "intersection", "set()"),
+        (Some(no_set), "symmetric_difference", "{99}"),
+        (Some(no_set), "issubset", "True"),
+        (Some(no_set), "issuperset", "False"),
+        (Some(no_set), "isdisjoint", "True"),
+        (
+            Some(nothing),
+            "join",
+            "TypeError: sequence item 0: expected str instance, int found",
+        ),
+    ] {
+        if cfg!(miri) && !["next", "list", "set"].contains(&name) {
+            continue;
+        }
+        let wrappers = [None, Some("zip"), Some("map"), Some("enumerate")];
+        for wrapper in wrappers.into_iter().take(if cfg!(miri) { 2 } else { 4 }) {
+            let result = vm.with_roots(&kept, |vm| {
+                let numbers = call(vm, "range", &[int(COUNT)])?;
+                let mut items = call(vm, "filter", &[is_last, numbers])?;
+                if let Some(wrapper) = wrapper {
+                    let arguments = match wrapper {
+                        "map" => vec![built_in(vm, "abs"), items],
+                        _ => vec![items],
+                    };
+                    items = call(vm, wrapper, &arguments)?;
+                }
+                let function = match receiver {
+                    Some(receiver) => {
+                        let name = vm.intern(name);
+                        vm.get_attr(receiver, name)?
+                    }
+                    None => built_in(vm, name),
+                };
+                let before = i64::try_from(vm.heap.live_objects()).unwrap();
+                // The first use of a type creates about 35 objects.
+                let limit = before.strict_add(60);
+                set_global(vm, "most", int(before));
+                // Unlike `Vm::call`, this allows collections, like a call in a program.
+                let result = vm.with_registers(2, &[function, items], |vm, position| {
+                    vm.call_registers(position, 1, Keywords::None)
+                });
+                let most = vm.intern("most");
+                let most = vm.interpreter.global(most).as_small_int().unwrap();
+                assert!(most < limit, "{name} {wrapper:?}: {before} to {most}");
+                result
+            });
+            if wrapper.is_none() || wrapper == Some("map") {
+                let expected = expected.replace("99", &LAST.to_string());
+                assert_eq!(show(&mut vm, result), expected, "{name}");
+            }
+            assert_at_rest(&vm);
+        }
     }
 }

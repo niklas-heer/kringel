@@ -549,8 +549,8 @@ pub fn each_entry_once<T: Hashed>(
 
 /// Calls `visit` with each item of an iterable, until it returns `false`.
 ///
-/// **A collection can happen between two items.** The iterable and every value that `visit`
-/// uses must be roots, except for the item.
+/// **A collection can happen while it gets an item.** The iterable and every value that
+/// `visit` uses must be roots, except for the item.
 pub fn each_item(
     vm: &mut Vm,
     iterable: Value,
@@ -558,7 +558,7 @@ pub fn each_item(
 ) -> Result<(), Raised> {
     let iterator = vm.iter(iterable)?;
     vm.with_roots(&[iterator], |vm| {
-        while let Some(item) = vm.next(iterator)? {
+        while let Some(item) = vm.next_in_registers(iterator)?.into_option() {
             vm.check_stop()?;
             if !vm.without_collection(|vm| visit(vm, item))? {
                 break;
