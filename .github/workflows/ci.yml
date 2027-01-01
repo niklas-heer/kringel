@@ -62,3 +62,32 @@ jobs:
         env:
           # mise-action hands its token to all later steps. The checks need none.
           MISE_GITHUB_TOKEN: ""
+
+  windows:
+    name: Windows
+    runs-on: windows-2025
+    timeout-minutes: 30
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: jdx/mise-action@c2a87611a18de5b3828c5652fe268e992400cb5c # v4.3.0
+        with:
+          version: "2026.9.5"
+          install_args: rust python
+          cache: true
+      - name: Give Python the name that the tests use
+        run: |
+          folder=$(dirname "$(python -c 'import sys; print(sys.executable)' | tr '\\' /)")
+          cp "$folder/python.exe" "$folder/python3.12"
+          cp "$folder/python.exe" "$folder/python3.12.exe"
+          python3.12 --version
+      # The engine uses the loop without tail calls on Windows.
+      - run: cargo test --locked --release -p kringel-vm --no-fail-fast
+      - run: cargo test --locked --release -p kringel-cli --no-fail-fast
+        if: ${{ !cancelled() }}

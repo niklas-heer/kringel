@@ -72,6 +72,20 @@ fn compile_then_run() {
     assert_result(&output, 0, "196418\n", "");
 }
 
+/// Here, calls go through Rust code. So the stack of the main thread decides whether the
+/// program gets its error or ends the process. On Windows, `build.rs` makes that stack larger.
+#[test]
+fn endless_recursion_through_built_in_code() {
+    let source = "def f(x): return sorted([x, x], key=f)\nf(1)\n";
+    let file = compiled("endless_recursion", source);
+    let small = kringel_run().arg(&file).output().unwrap();
+    let full = kringel().arg("run").arg(&file).output().unwrap();
+    for output in [small, full] {
+        let error = assert_fails(&output);
+        assert!(error.contains("\nRecursionError: "), "{error}");
+    }
+}
+
 #[test]
 fn damaged_file() {
     let file = compiled("damaged_file", FIB);
