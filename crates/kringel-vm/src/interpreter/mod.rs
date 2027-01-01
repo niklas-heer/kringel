@@ -143,7 +143,7 @@ impl Code {
 /// What kind of entry a [`Site`] has. The slot of the attribute is in [`Site::slot`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
-enum CacheKind {
+pub enum CacheKind {
     /// Nothing can be remembered for this shape, so the slow way does not try again.
     Nothing,
     /// The object is a plain instance and has the attribute inside itself.

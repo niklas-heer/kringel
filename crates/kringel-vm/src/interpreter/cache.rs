@@ -65,7 +65,7 @@ use super::items::check_set;
 use super::{CacheKind, Site};
 use crate::error::Raised;
 use crate::heap::{Function, Member, MemberDescriptor, Property, Type, TypeId};
-use crate::types::attribute::MethodCache;
+use crate::types::attribute::FoundMethod;
 use crate::types::shape::{ShapeId, Symbol};
 use crate::value::Value;
 use crate::vm::Vm;
@@ -96,6 +96,9 @@ impl Site {
 
     /// Replaces the entry as a whole, or keeps the old one as a whole. A part of an old entry
     /// together with a new part would be wrong.
+    ///
+    /// An entry for an exact `type` object has [`ShapeId::NONE`], which no object has. So
+    /// [`Site::fits`] is never true for it.
     fn remember(&self, epoch: u64, shape: ShapeId, entry: Entry) {
         let Ok(slot) = u8::try_from(entry.slot) else {
             return;
@@ -103,8 +106,16 @@ impl Site {
         if shape == ShapeId::IN_TABLE || entry.target_shape == Some(ShapeId::IN_TABLE) {
             return;
         }
-        debug_assert!(shape != ShapeId::NONE, "no object has this shape");
-        debug_assert!(entry.target_shape != Some(ShapeId::NONE), "as above");
+        let is_for_type = matches!(
+            entry.kind,
+            CacheKind::TypeMethod | CacheKind::TypeUnboundMethod | CacheKind::TypeClassValue
+        );
+        let has_no_shape = shape == ShapeId::NONE;
+        debug_assert_eq!(has_no_shape, is_for_type, "only entries for a class");
+        debug_assert!(
+            entry.target_shape != Some(ShapeId::NONE),
+            "no object has this shape"
+        );
         self.epoch.set(epoch);
         self.shape.set(shape);
         self.kind.set(entry.kind);
@@ -113,22 +124,6 @@ impl Site {
         self.value.set(entry.function);
         self.target_shape
             .set(entry.target_shape.unwrap_or(ShapeId::IN_TABLE));
-    }
-
-    /// Replaces the entry with one keyed on an exact `type` object instead of a shape.
-    /// Stores [`ShapeId::NONE`] in `shape` so [`Site::fits`] never matches any object by shape.
-    fn remember_type(&self, epoch: u64, class_value: Value, entry: Entry) {
-        let Ok(slot) = u8::try_from(entry.slot) else {
-            return;
-        };
-        debug_assert!(class_value != Value::UNSET);
-        self.epoch.set(epoch);
-        self.shape.set(ShapeId::NONE);
-        self.kind.set(entry.kind);
-        self.slot.set(slot);
-        self.class.set(entry.class);
-        self.value.set(class_value);
-        self.target_shape.set(ShapeId::IN_TABLE);
     }
 }
 
@@ -374,9 +369,10 @@ impl Vm {
                     kind: CacheKind::TypeClassValue,
                     slot,
                     class,
+                    function: object,
                     ..Entry::NOTHING
                 };
-                site.remember_type(self.class_epoch(), object, entry);
+                site.remember(self.class_epoch(), ShapeId::NONE, entry);
                 return Ok(value);
             }
         }
@@ -456,73 +452,34 @@ impl Vm {
     ) -> Result<(), Raised> {
         check_set(object)?;
         let shape = self.heap.shape(object);
-        let found = self.find_method(object, site.name)?;
+        let FoundMethod {
+            function,
+            receiver,
+            kind,
+            class,
+            slot,
+        } = self.find_method(object, site.name)?;
+        let entry = |function| Entry {
+            kind,
+            slot,
+            class,
+            function,
+            target_shape: None,
+        };
         let epoch = self.class_epoch();
-        match found.cache {
-            MethodCache::None => {}
-            MethodCache::OwnSlot(slot) => self.remember_place(object, slot, site),
-            MethodCache::Method
-            | MethodCache::UnboundMethod
-            | MethodCache::ClassMethod(_)
-            | MethodCache::ClassValue(_, _) => {
-                let entry = match found.cache {
-                    MethodCache::Method => Entry {
-                        kind: CacheKind::Method,
-                        function: found.function,
-                        ..Entry::NOTHING
-                    },
-                    MethodCache::UnboundMethod => Entry {
-                        kind: CacheKind::UnboundMethod,
-                        function: found.function,
-                        ..Entry::NOTHING
-                    },
-                    MethodCache::ClassMethod(class) => Entry {
-                        kind: CacheKind::ClassMethod,
-                        class,
-                        function: found.function,
-                        ..Entry::NOTHING
-                    },
-                    MethodCache::ClassValue(class, slot) => Entry {
-                        kind: CacheKind::ClassValue,
-                        slot,
-                        class,
-                        ..Entry::NOTHING
-                    },
-                    _ => Entry::NOTHING,
-                };
-                site.remember(epoch, shape, entry);
+        match kind {
+            CacheKind::Nothing => {}
+            CacheKind::Place => self.remember_place(object, slot, site),
+            CacheKind::TypeMethod | CacheKind::TypeUnboundMethod => {
+                site.remember(epoch, ShapeId::NONE, entry(function));
             }
-            MethodCache::TypeMethod(class) => site.remember_type(
-                epoch,
-                found.function,
-                Entry {
-                    kind: CacheKind::TypeMethod,
-                    class,
-                    ..Entry::NOTHING
-                },
-            ),
-            MethodCache::TypeUnboundMethod(class) => site.remember_type(
-                epoch,
-                found.function,
-                Entry {
-                    kind: CacheKind::TypeUnboundMethod,
-                    class,
-                    ..Entry::NOTHING
-                },
-            ),
-            MethodCache::TypeClassValue(class, slot) => site.remember_type(
-                epoch,
-                object,
-                Entry {
-                    kind: CacheKind::TypeClassValue,
-                    slot,
-                    class,
-                    ..Entry::NOTHING
-                },
-            ),
+            CacheKind::TypeClassValue => site.remember(epoch, ShapeId::NONE, entry(object)),
+            // The value can be replaced without a new epoch, so the entry must not have it.
+            CacheKind::ClassValue => site.remember(epoch, shape, entry(Value::UNSET)),
+            _ => site.remember(epoch, shape, entry(function)),
         }
-        self.interpreter.set_local(target, found.function);
-        self.interpreter.set_local(target + 1, found.receiver);
+        self.interpreter.set_local(target, function);
+        self.interpreter.set_local(target + 1, receiver);
         Ok(())
     }
 

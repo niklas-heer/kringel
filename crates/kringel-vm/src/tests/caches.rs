@@ -6,9 +6,9 @@ use kringel_bytecode::{Function, Instruction, Op, Program};
 use super::{ANY, class, function, instance, int, list, log, method, native, new_vm, show};
 use crate::error::Raised;
 use crate::heap::{List, Property, TypeId};
+use crate::interpreter::CacheKind;
 use crate::interpreter::programs::{Output, abc, function as code, module, wide};
 use crate::native::Parameters;
-use crate::types::attribute::MethodCache;
 use crate::types::shape::Symbol;
 use crate::types::testing::Random;
 use crate::types::{NameTable, NewClass};
@@ -684,7 +684,7 @@ fn attributes_that_a_static_method_gets_from_its_function() {
     assert_eq!(e.vm.heap.shape(empty), e.vm.heap.shape(full));
     for object in [empty, full] {
         let found = e.vm.find_method(object, doc).unwrap();
-        assert!(matches!(found.cache, MethodCache::None));
+        assert_eq!(found.kind, CacheKind::Nothing);
         assert_eq!(e.call(object), Ok(int(1)));
         e.expect(e.call, full, Some(("Method", 0)));
     }
