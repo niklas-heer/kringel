@@ -54,6 +54,7 @@ The random programs do not compare source lines and marks in tracebacks, suggest
 | `x.__dir__()` of a built-in type | another order | | `dir(x)` sorts the names, so it is the same. |
 | A class that nobody uses any more | goes away | stays until the engine ends | A class is small, and instructions remember where its attributes are. |
 | Traceback, if `next(x)` passes on a `StopIteration` from `__next__` or from the function of a `map` | has a line for that function | ends at `next(x)` | Inside the engine, the end of an iterator is not an error. This changes when programs can catch errors. |
+| `super.__new__(super)` | an empty `super` object, which `__init__` fills | does the same as `super()`, so it raises `RuntimeError` outside of a method | Only `super(...)` itself is useful, and it is faster in one step. |
 
 ## Error messages
 
