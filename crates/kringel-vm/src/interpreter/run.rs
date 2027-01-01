@@ -17,6 +17,19 @@
 //! optimization level and drop tail calls without `build.rs` seeing it. [`verify_tail_calls`]
 //! therefore runs a short stack-growth check once per process on the first engine creation
 //! and panics early instead of letting a later loop overflow the host stack.
+//!
+//! # How to write a handler
+//!
+//! - Keep every value with a destructor (`Drop`) out of scope before the final tail call.
+//!   Running a destructor after the call blocks sibling tail-call optimization.
+//! - Keep no borrowed or address-taken local variable live across the final tail call. If a
+//!   handler needs a stack probe or a temporary buffer, put it in a `#[inline(never)]` helper.
+//! - Mark helpers that receive [`State`] (`State` methods and `enter_plain`) `#[inline(always)]`
+//!   so LLVM never passes the 40-byte `State` on the stack.
+//! - For `try` (step 3), pass the whole `State` into the error path (`fail_unwind`) so a
+//!   catching frame can reload `next`, `registers`, and `sites` and continue with `st.next(vm)`.
+//! - For `yield` (step 3), store `frame.next` before pausing the frame, then leave through
+//!   `dispatch::done`.
 
 #![allow(
     unsafe_code,
@@ -437,8 +450,62 @@ static HANDLERS: [Handler; HANDLER_COUNT] = {
             Op::StoreCell => op_store_cell,
             Op::BuildList | Op::BuildTuple | Op::BuildSlice => op_build,
             Op::ListAppend => op_list_append,
-            Op::KeywordNames => op_keyword_names,
-            _ => op_other,
+            // Operations handled in `op_other` (plus `KeywordNames`, which `verify.rs` forbids
+            // jumping to and `CallKeywords` always skips). Listed by name so a new `Op` fails to
+            // compile here until assigned a handler.
+            Op::TrueDiv
+            | Op::InPlaceTrueDiv
+            | Op::Pow
+            | Op::InPlacePow
+            | Op::MatMul
+            | Op::InPlaceMatMul
+            | Op::LShift
+            | Op::InPlaceLShift
+            | Op::RShift
+            | Op::InPlaceRShift
+            | Op::And
+            | Op::InPlaceAnd
+            | Op::Or
+            | Op::InPlaceOr
+            | Op::Xor
+            | Op::InPlaceXor
+            | Op::In
+            | Op::NotIn
+            | Op::Pos
+            | Op::Invert
+            | Op::CallKeywords
+            | Op::KeywordNames
+            | Op::CallSpread
+            | Op::GetIter
+            | Op::Unpack
+            | Op::DeleteLocal
+            | Op::DeleteGlobal
+            | Op::MakeFunction
+            | Op::MakeCell
+            | Op::DeleteCell
+            | Op::DeleteItem
+            | Op::DeleteAttr
+            | Op::UnpackRest
+            | Op::BuildSet
+            | Op::BuildDict
+            | Op::BuildString
+            | Op::SetAdd
+            | Op::DictSet
+            | Op::ListExtend
+            | Op::SetUpdate
+            | Op::DictUpdate
+            | Op::KeywordsUpdate
+            | Op::ListToTuple
+            | Op::FormatValue
+            | Op::SetDefaults
+            | Op::SetKeywordDefaults
+            | Op::SetAnnotations
+            | Op::SetClosure
+            | Op::MakeClass
+            | Op::LoadNamespace
+            | Op::StoreNamespace
+            | Op::DeleteNamespace
+            | Op::RaiseAssertion => op_other,
         };
         index += 1;
     }
@@ -651,8 +718,21 @@ fn fast_len(vm: &Vm, value: Value) -> Option<Value> {
     Value::small_int(i64::try_from(n).ok()?)
 }
 
-define_binary_op! { op_add => small::add, op_sub => small::sub, op_mul => small::mul, op_floor_div => small::floor_div, op_mod => small::modulo }
-define_cmp_op! { op_eq => i64::eq, op_ne => i64::ne, op_lt => i64::lt, op_le => i64::le, op_gt => i64::gt, op_ge => i64::ge }
+define_binary_op! {
+    op_add => small::add,
+    op_sub => small::sub,
+    op_mul => small::mul,
+    op_floor_div => small::floor_div,
+    op_mod => small::modulo,
+}
+define_cmp_op! {
+    op_eq => i64::eq,
+    op_ne => i64::ne,
+    op_lt => i64::lt,
+    op_le => i64::le,
+    op_gt => i64::gt,
+    op_ge => i64::ge,
+}
 
 macro_rules! result_handlers {
     ($($(#[$meta:meta])* fn $name:ident($vm:ident, $st:ident, $ins:ident) => $expr:expr;)*) => {
@@ -667,20 +747,40 @@ macro_rules! result_handlers {
 }
 
 result_handlers! {
-    #[cold] #[inline(never)] fn op_slow_binary(vm, st, ins) => vm.slow_operator(ins.op, st.get(ins.b), st.get(ins.c));
-    #[cold] #[inline(never)] fn op_slow_cmp(vm, st, ins) => vm.slow_comparison(ins);
-    #[cold] #[inline(never)] fn op_get_item_other(vm, st, ins) => vm.other_item(st.get(ins.b), st.get(ins.c));
-    #[inline(never)] fn op_set_item_other(vm, st, ins) => vm.set_other_item(st.get(ins.a), st.get(ins.b), st.get(ins.c));
-    #[cold] #[inline(never)] fn op_get_attr_other(vm, st, ins) => vm.load_attribute(st.get(ins.b), st.site(ins.c));
-    #[cold] #[inline(never)] fn op_set_attr_other(vm, st, ins) => vm.store_attribute(st.get(ins.a), st.get(ins.b), st.site(ins.c));
+    #[cold] #[inline(never)]
+    fn op_slow_binary(vm, st, ins) => vm.slow_operator(ins.op, st.get(ins.b), st.get(ins.c));
+    #[cold] #[inline(never)]
+    fn op_slow_cmp(vm, st, ins) => vm.slow_comparison(ins);
+    #[cold] #[inline(never)]
+    fn op_get_item_other(vm, st, ins) => vm.other_item(st.get(ins.b), st.get(ins.c));
+    #[inline(never)]
+    fn op_set_item_other(vm, st, ins) => {
+        vm.set_other_item(st.get(ins.a), st.get(ins.b), st.get(ins.c))
+    };
+    #[cold] #[inline(never)]
+    fn op_get_attr_other(vm, st, ins) => vm.load_attribute(st.get(ins.b), st.site(ins.c));
+    #[cold] #[inline(never)]
+    fn op_set_attr_other(vm, st, ins) => {
+        vm.store_attribute(st.get(ins.a), st.get(ins.b), st.site(ins.c))
+    };
     fn op_build(vm, st, ins) => vm.build(ins);
 }
 
 handlers! {
-    #[cold] #[inline(never)] fn fail_unset(vm, st) { st.fail(vm, Raised::unset()) }
-    #[cold] #[inline(never)] fn fail_recursion(vm, st) { st.fail(vm, Raised::recursion_error()) }
-    #[cold] #[inline(never)] fn fail_missing_global(vm, st) { let r = vm.missing_global(st.ins().value() as usize); st.fail(vm, r) }
-    #[cold] #[inline(never)] fn fail_unbound_local(vm, st) { let r = vm.unbound_local(st.ins().a); st.fail(vm, r) }
+    #[cold] #[inline(never)]
+    fn fail_unset(vm, st) { st.fail(vm, Raised::unset()) }
+    #[cold] #[inline(never)]
+    fn fail_recursion(vm, st) { st.fail(vm, Raised::recursion_error()) }
+    #[cold] #[inline(never)]
+    fn fail_missing_global(vm, st) {
+        let r = vm.missing_global(st.ins().value() as usize);
+        st.fail(vm, r)
+    }
+    #[cold] #[inline(never)]
+    fn fail_unbound_local(vm, st) {
+        let r = vm.unbound_local(st.ins().a);
+        st.fail(vm, r)
+    }
 
     #[cold] #[inline(never)]
     fn fail_wrong_init(vm, st) {
@@ -713,11 +813,19 @@ handlers! {
         st.set_next(vm, ins.a, value)
     }
 
-    fn op_load_int(vm, st) { let ins = st.ins(); st.set_next(vm, ins.a, Value::from_i32(ins.value())) }
-    fn op_is(vm, st) { let ins = st.ins(); st.set_next(vm, ins.a, Value::bool(st.get(ins.b) == st.get(ins.c))) }
-    fn op_is_not(vm, st) { let ins = st.ins(); st.set_next(vm, ins.a, Value::bool(st.get(ins.b) != st.get(ins.c))) }
+    fn op_load_int(vm, st) {
+        let ins = st.ins();
+        st.set_next(vm, ins.a, Value::from_i32(ins.value()))
+    }
+    fn op_is(vm, st) {
+        let ins = st.ins();
+        st.set_next(vm, ins.a, Value::bool(st.get(ins.b) == st.get(ins.c)))
+    }
+    fn op_is_not(vm, st) {
+        let ins = st.ins();
+        st.set_next(vm, ins.a, Value::bool(st.get(ins.b) != st.get(ins.c)))
+    }
     fn op_jump(vm, st) { st.jump_next(vm, st.ins().value()) }
-    fn op_keyword_names(vm, st) { st.step_next(vm) }
 
     fn op_load_special(vm, st) {
         let ins = st.ins();
@@ -1022,12 +1130,16 @@ handlers! {
     }
     fn op_get_item(vm, st) {
         let ins = st.ins();
-        if let Some(v) = vm.list_item(st.get(ins.b), st.get(ins.c)) { return st.set_next(vm, ins.a, v); }
+        if let Some(v) = vm.list_item(st.get(ins.b), st.get(ins.c)) {
+            return st.set_next(vm, ins.a, v);
+        }
         st.tail(vm, op_get_item_other)
     }
     fn op_set_item(vm, st) {
         let ins = st.ins();
-        if vm.set_list_item(st.get(ins.a), st.get(ins.b), st.get(ins.c)) { return st.step_next(vm); }
+        if vm.set_list_item(st.get(ins.a), st.get(ins.b), st.get(ins.c)) {
+            return st.step_next(vm);
+        }
         st.tail(vm, op_set_item_other)
     }
     fn op_get_attr(vm, st) {
@@ -1038,13 +1150,17 @@ handlers! {
     }
     fn op_set_attr(vm, st) {
         let ins = st.ins();
-        if vm.set_cached_attribute(st.get(ins.a), st.get(ins.b), st.site(ins.c)) { return st.step_next(vm); }
+        if vm.set_cached_attribute(st.get(ins.a), st.get(ins.b), st.site(ins.c)) {
+            return st.step_next(vm);
+        }
         st.tail(vm, op_set_attr_other)
     }
     #[cold] #[inline(never)]
     fn op_load_method_other(vm, st) {
         let ins = st.ins();
-        if let Err(raised) = vm.load_method(st.get(ins.b), st.site(ins.c), ins.a) { return st.fail(vm, raised); }
+        if let Err(raised) = vm.load_method(st.get(ins.b), st.site(ins.c), ins.a) {
+            return st.fail(vm, raised);
+        }
         st.reload_registers(vm);
         st.step_next(vm)
     }
@@ -1094,7 +1210,11 @@ handlers! {
                 match st.get($r) {
                     Value::TRUE => true,
                     Value::FALSE | Value::NONE => false,
-                    v => { let t = check!(vm.slow_truth(v)); st.reload_registers(vm); t == Value::TRUE }
+                    v => {
+                        let t = check!(vm.slow_truth(v));
+                        st.reload_registers(vm);
+                        t == Value::TRUE
+                    }
                 }
             };
         }
@@ -1115,12 +1235,27 @@ handlers! {
             }
             Op::In | Op::NotIn => vm.membership(ins),
             Op::Neg | Op::Pos | Op::Invert => vm.slow_unary(ins),
-            Op::Not => { let t = truth!(ins.b); return st.set_next(vm, ins.a, Value::bool(!t)); }
-            Op::JumpIfFalse => if truth!(ins.a) { return st.step_next(vm); } else { return st.jump_next(vm, ins.value()); }
-            Op::JumpIfTrue => if truth!(ins.a) { return st.jump_next(vm, ins.value()); } else { return st.step_next(vm); }
+            Op::Not => {
+                let t = truth!(ins.b);
+                return st.set_next(vm, ins.a, Value::bool(!t));
+            }
+            Op::JumpIfFalse => {
+                if truth!(ins.a) {
+                    return st.step_next(vm);
+                }
+                return st.jump_next(vm, ins.value());
+            }
+            Op::JumpIfTrue => {
+                if truth!(ins.a) {
+                    return st.jump_next(vm, ins.value());
+                }
+                return st.step_next(vm);
+            }
             Op::CallKeywords => {
                 // SAFETY: `KeywordNames` follows `CallKeywords`, and is not last by rule 1.
-                let (after, names) = unsafe { (st.next.add(2), (*st.next.add(1)).value() as usize) };
+                let after = unsafe { st.next.add(2) };
+                // SAFETY: `KeywordNames` follows `CallKeywords` by rule 1.
+                let names = unsafe { (*st.next.add(1)).value() as usize };
                 vm.set_next(after);
                 let result = vm.begin_keyword_call(ins, names);
                 return st.finish_call(vm, after, result, ins.a);
@@ -1135,8 +1270,15 @@ handlers! {
             Op::GetIter => vm.get_iter(st.get(ins.b)),
             Op::LoadCell => return st.fail(vm, vm.no_cell_value(ins.b)),
             Op::StoreCell => return st.fail(vm, vm.no_store(ins)),
-            Op::Unpack => { check!(vm.unpack(ins)); st.reload_registers(vm); return st.step_next(vm); }
-            Op::ListAppend => { check!(vm.append_to_list(st.get(ins.a), st.get(ins.b))); return st.step_next(vm); }
+            Op::Unpack => {
+                check!(vm.unpack(ins));
+                st.reload_registers(vm);
+                return st.step_next(vm);
+            }
+            Op::ListAppend => {
+                check!(vm.append_to_list(st.get(ins.a), st.get(ins.b)));
+                return st.step_next(vm);
+            }
             Op::DeleteLocal | Op::DeleteGlobal | Op::MakeFunction | Op::MakeCell | Op::DeleteCell
             | Op::DeleteItem | Op::DeleteAttr | Op::UnpackRest | Op::BuildSet | Op::BuildDict
             | Op::BuildString | Op::SetAdd | Op::DictSet | Op::ListExtend | Op::SetUpdate
@@ -1148,7 +1290,16 @@ handlers! {
                 st.reload_registers(vm);
                 return st.step_next(vm);
             }
-            _ => Err(unknown_instruction()),
+            // Dedicated handlers never tail into `op_other`, and `verify.rs` forbids jumping to
+            // `KeywordNames`. Listed by name so adding a new `Op` fails to compile here too.
+            Op::LoadConst | Op::LoadInt | Op::LoadSpecial | Op::Move | Op::LoadGlobal
+            | Op::StoreGlobal | Op::CheckLocal | Op::Add | Op::InPlaceAdd | Op::Sub
+            | Op::InPlaceSub | Op::Mul | Op::InPlaceMul | Op::FloorDiv | Op::InPlaceFloorDiv
+            | Op::Mod | Op::InPlaceMod | Op::Eq | Op::Ne | Op::Lt | Op::Le | Op::Gt | Op::Ge
+            | Op::Is | Op::IsNot | Op::Jump | Op::JumpIfSet | Op::Call | Op::CallMethod
+            | Op::Return | Op::ForIter | Op::GetItem | Op::SetItem | Op::GetAttr | Op::SetAttr
+            | Op::LoadMethod | Op::BuildList | Op::BuildTuple | Op::BuildSlice
+            | Op::KeywordNames => Err(unknown_instruction()),
         };
         st.finish_result(vm, result, ins.a)
     }
@@ -1206,11 +1357,11 @@ impl Vm {
                 line: code.line_before(next.take().unwrap_or(frame.next)),
                 function: code.name.clone(),
             });
-            // `try` belongs here: if this function has a handler for the
-            // instruction that failed, keep the frame and continue the main loop at the handler.
-            // The loop must then read `sites` again from the code of this frame, like `next` and
-            // `registers`. A direct call of a native function does not store `frame.next`. So
-            // while such a function runs, only the local variable of the loop has the position.
+            // `try` (step 3) belongs here: if this frame catches the exception, keep it on
+            // `frames` instead of popping it. `fail_unwind` will need the whole `State` so it
+            // can reload `next`, `registers`, and `sites` from the surviving frame and resume
+            // via `st.next(vm)` instead of returning `dispatch::done`. Direct native calls do
+            // not update `frame.next`, so `st.next` holds the failed instruction's position.
             if frame.kind == FrameKind::Entry {
                 break;
             }
