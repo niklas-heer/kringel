@@ -450,7 +450,8 @@ class Generator:
                     "text = repr(long); print(len(text), text[500:520], text.split(',')[-2:], text.replace('1', '').upper()[-20:])",
                 ]),
             ]
-        depth = self.pick([5, 50, 150, 300])
+        # A build without optimization and with AddressSanitizer cannot go much deeper.
+        depth = self.pick([5, 50, 100])
         wrap = self.pick(["[deep]", "(deep,)", "{'k': deep}", "[deep, 1]", "Box(deep)"])
         used = self.pick([
             "deep == other", "len(repr(deep))", "len(str([deep]))", "type(hash(deep))" if wrap == "(deep,)" else "deep != other", "deep in [other]",
