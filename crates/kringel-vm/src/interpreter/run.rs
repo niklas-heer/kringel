@@ -547,6 +547,10 @@ impl Vm {
                         // fail any more.
                         new_object = object;
                         first -= 1;
+                        // After `LoadMethod`, this register is unset instead of the class. The
+                        // check for unset arguments below includes it.
+                        // SAFETY: By rule 1, the class is in a register before the arguments.
+                        unsafe { registers.add(first).write(callee) };
                         count += 1;
                         init_code
                     };

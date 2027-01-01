@@ -557,16 +557,23 @@ pub fn each_item(
     visit: &mut dyn FnMut(&mut Vm, Value) -> Result<bool, Raised>,
 ) -> Result<(), Raised> {
     let iterator = vm.iter(iterable)?;
-    vm.with_roots(&[iterator], |vm| {
-        while let Some(item) = vm.next_in_registers(iterator)?.into_option() {
-            vm.check_stop()?;
-            if !vm.without_collection(|vm| visit(vm, item))? {
-                break;
-            }
-            vm.maybe_collect();
+    vm.with_roots(&[iterator], |vm| each_next(vm, iterator, visit))
+}
+
+/// Like [`each_item`], but for an iterator, without a call of its `__iter__`. It must be a root.
+pub fn each_next(
+    vm: &mut Vm,
+    iterator: Value,
+    visit: &mut dyn FnMut(&mut Vm, Value) -> Result<bool, Raised>,
+) -> Result<(), Raised> {
+    while let Some(item) = vm.next_in_registers(iterator)?.into_option() {
+        vm.check_stop()?;
+        if !vm.without_collection(|vm| visit(vm, item))? {
+            break;
         }
-        Ok(())
-    })
+        vm.maybe_collect();
+    }
+    Ok(())
 }
 
 /// Creates an empty dictionary.

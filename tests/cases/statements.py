@@ -352,7 +352,7 @@ assert [], [1, 2]
 # raises: AssertionError
 assert 0, (1, "a")
 # ---
-# Unpacking never asks for the length.
+# Unpacking does not ask for the length of what it unpacks.
 class Loud:
     def __init__(self, items): self.items = items
     def __iter__(self):
@@ -369,3 +369,34 @@ first, second = Loud((1, 2))
 print(first, second)
 [*everything] = Loud([])
 print(everything)
+# ---
+# The items before the star come first. Only then does the list ask the iterator for its length.
+class Both:
+    def __init__(self, count): self.count = count
+    def __iter__(self):
+        print("iter")
+        return self
+    def __len__(self):
+        print("len")
+        return 2
+    def __next__(self):
+        print("next")
+        self.count -= 1
+        return self.count if self.count >= 0 else next(iter([]))
+first, *rest = Both(3)
+print(first, rest)
+first, second, *rest, last = Both(3)
+print(first, second, rest, last)
+# ---
+# raises: AttributeError
+class B:
+    def __iter__(self): return self
+    def __next__(self): return [].x
+    def __len__(self): return {}["len"]
+a, *b = B()
+# ---
+# raises: ValueError
+a, b, *c = iter([1])
+# ---
+# raises: ValueError
+a, *b, c, d = iter([1, 2])

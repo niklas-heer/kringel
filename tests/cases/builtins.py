@@ -1612,3 +1612,19 @@ read = vars
 
 class C:
     print([sorted(function()) for function in [read]])
+# ---
+# An iterator needs no `__iter__`, and nobody asks it twice.
+class Numbers:
+    def __init__(self): self.left = 3
+    def __next__(self):
+        self.left -= 1
+        return self.left if self.left >= 0 else next(iter([]))
+class Loud(Numbers):
+    def __iter__(self):
+        print("iter")
+        return self
+class Items:
+    def __init__(self, kind): self.kind = kind
+    def __iter__(self): return self.kind()
+print(sum(Items(Numbers)), max(Items(Numbers)), min(Items(Numbers)), max(Items(Numbers), key=str))
+print(sum(Loud()), max(Loud()), min(Loud(), key=abs), sum(Items(Loud)))

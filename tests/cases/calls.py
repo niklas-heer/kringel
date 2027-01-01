@@ -1188,3 +1188,36 @@ f(*[1])
 # raises: TypeError
 items = [1]
 items(*items)
+# ---
+# Classes that are found through an attribute.
+class Outer:
+    class Inner:
+        def __init__(self, x=1, *rest, key=None):
+            self.values = (x, rest, key)
+    class Plain:
+        pass
+    def __init__(self, maker):
+        self.maker = maker
+    def make(self):
+        return self.Inner(7), self.maker(8)
+print(Outer.Inner(4).values, Outer.Inner().values, Outer.Inner(1, 2, 3).values)
+print(Outer.Inner(key=5).values, Outer.Inner(1, key=5).values, Outer.Inner(*[1, 2]).values, Outer.Inner(**{"x": 3}).values)
+outer = Outer(Outer.Inner)
+print([made.values for made in outer.make()], outer.maker(9).values, outer.Inner(1).values)
+print(type(Outer.Plain()).__name__, type(outer.Plain()).__name__)
+Outer.Inner.again = Outer
+print(type(Outer.Inner.again(3)).__name__, Outer.Inner(2).again(4).maker)
+for number in range(3):
+    print(Outer.Inner(Outer.Inner(number)).values[0].values)
+# ---
+# raises: TypeError
+class Outer:
+    class Inner:
+        def __init__(self, x): pass
+Outer.Inner()
+# ---
+# raises: TypeError
+class Outer:
+    class Inner:
+        def __init__(self): return 5
+Outer.Inner()

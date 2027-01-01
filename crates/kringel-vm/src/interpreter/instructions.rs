@@ -443,17 +443,24 @@ impl Vm {
             if list::exact_items(vm, value).is_some() {
                 return list::extend(vm, list, value);
             }
-            // The list must not ask `value` for its length.
             let iterator = vm.iter_to_unpack(value)?;
-            vm.with_roots(&[iterator], |vm| list::extend(vm, list, iterator))
+            vm.with_roots(&[iterator], |vm| {
+                // Like CPython, this first gets the items before the star. Only the list asks
+                // for a length, and only the iterator for its own.
+                for given in 0..before {
+                    vm.check_stop()?;
+                    let item = vm.next(iterator)?;
+                    let item = item.ok_or_else(|| too_few_to_unpack(before + after, given))?;
+                    list::append(vm, list, item)?;
+                }
+                list::extend(vm, list, iterator)
+            })
         })?;
         let mut items = std::mem::take(&mut self.object_mut::<List>(list)?.items);
         let given = items.len();
         let expected = before + after;
         if given < expected {
-            return Err(Raised::value_error(format!(
-                "not enough values to unpack (expected at least {expected}, got {given})"
-            )));
+            return Err(too_few_to_unpack(expected, given));
         }
         let tail = items.split_off(given - after);
         let rest = items.split_off(before);
@@ -466,6 +473,13 @@ impl Vm {
         }
         Ok(())
     }
+}
+
+/// The error for a list of targets with a star.
+fn too_few_to_unpack(expected: usize, given: usize) -> Raised {
+    Raised::value_error(format!(
+        "not enough values to unpack (expected at least {expected}, got {given})"
+    ))
 }
 
 /// Text.

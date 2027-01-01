@@ -693,7 +693,7 @@ fn sum(vm: &mut Vm, args: Args) -> Result<Value, Raised> {
         )));
     }
     vm.with_registers(2, &[start, iterator], |vm, total| {
-        dict::each_item(vm, iterator, &mut |vm, item| {
+        dict::each_next(vm, iterator, &mut |vm, item| {
             if let Some(next) = sum.add(vm, item) {
                 sum = next;
                 return Ok(true);
@@ -773,7 +773,7 @@ fn best(vm: &mut Vm, args: Args, op: Comparison) -> Result<Value, Raised> {
     // The best item, its key and the iterator, which keeps the tuple from above.
     let best = vm.with_registers(3, &[best, best, iterator], |vm, position| {
         let key_position = position.saturating_add(1);
-        dict::each_item(vm, iterator, &mut |vm, item| {
+        dict::each_next(vm, iterator, &mut |vm, item| {
             let item_key = match key {
                 Some(key) => vm.call(key, &[item])?,
                 None => item,
