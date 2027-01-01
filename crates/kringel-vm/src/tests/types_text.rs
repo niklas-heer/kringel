@@ -445,7 +445,7 @@ fn strip_with_a_long_set_is_fast() {
     }
 }
 
-/// `str.replace` above its stored-offset cutoff still checks stop requests in every phase.
+/// `str.replace` looks for many matches in several batches, and each one checks for a stop.
 #[test]
 #[cfg_attr(miri, ignore = "uses a thread")]
 fn replace_with_many_matches_can_be_stopped() {

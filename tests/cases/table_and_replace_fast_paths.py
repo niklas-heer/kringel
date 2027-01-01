@@ -295,25 +295,32 @@ set().add(set())
 # raises: TypeError
 {}.setdefault([], 1)
 # ---
-# str.replace around and above the stored-offset cutoff (65,536 matches).
-for n in (65535, 65536, 65537, 70000):
+# str.replace looks for 1,000 matches at a time in a debug build. This is around that number.
+for n in (999, 1000, 1001, 2000, 2001, 70000):
     s = "a" * n
     r1 = s.replace("a", "b")
     r2 = s.replace("a", "bb")
     r3 = s.replace("a", "")
     print(n, len(r1), r1[:3], r1[-3:], len(r2), r2[:4], len(r3))
-    for lim in (0, 1, 65535, 65536, 65537, 68000, -1):
+    for lim in (0, 1, 999, 1000, 1001, 2000, 2001, 68000, -1):
         rl = s.replace("a", "xy", lim)
         print(n, lim, len(rl), rl.count("xy"), rl.count("a"))
 # ---
-# str.replace streaming with multi-byte, overlapping, Two-Way fallback, and UTF-8.
+# A release build looks for 2**20 matches at a time.
+s = "ab " * (2**20 + 3)
+for new in ("x", "cd", "é"):
+    for lim in (2**20 - 1, 2**20, 2**20 + 1, -1):
+        r = s.replace("ab", new, lim)
+        print(len(r), r[:6], r[-12:], r.count(new), r.count("ab"))
+# ---
+# str.replace with several batches: longer, overlapping and non-ASCII text.
 # Overlapping non-overlapping semantics ("aa" in "a" * 140001 -> 70000 matches).
 s_ov = "a" * 140001
 r_ov = s_ov.replace("aa", "b")
 r_ov_lim = s_ov.replace("aa", "b", 65537)
 print(len(r_ov), r_ov[-2:], len(r_ov_lim), r_ov_lim.count("b"), r_ov_lim.count("a"))
 
-# 3-byte non-overlapping (cat -> dog same length, cat -> horse growing) above 65,536 matches.
+# 3-byte non-overlapping (cat -> dog same length, cat -> horse growing).
 s_cat = "cat " * 70000
 r_dog = s_cat.replace("cat", "dog")
 r_horse = s_cat.replace("cat", "horse")

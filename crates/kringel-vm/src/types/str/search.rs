@@ -653,12 +653,6 @@ impl MatchOffsets {
     }
 
     #[inline]
-    pub fn clear(&mut self) {
-        self.len = 0;
-        self.heap.clear();
-    }
-
-    #[inline]
     pub fn push(&mut self, vm: &Vm, offset: usize) -> Result<(), Raised> {
         let Ok(offset) = u32::try_from(offset) else {
             return Err(Raised::memory_error());
@@ -722,418 +716,111 @@ pub fn find_byte(haystack: &[u8], needle: u8) -> Option<usize> {
         .map(|offset| base.saturating_add(offset))
 }
 
-/// `str.replace` collects at most this many match offsets at a time (256 KiB) so large
-/// inputs do not grow an offset list proportionally to the match count.
-const MAX_STORED_MATCHES: usize = 65_536;
-
-/// Checks whether `haystack[at..]` starts with `needle` when `haystack[at] == needle[0]`.
-#[inline]
-fn matches_tail(haystack: &[u8], at: usize, rest_needle: &[u8]) -> bool {
-    let start = at.saturating_add(1);
-    match *rest_needle {
-        [] => true,
-        [b1] => haystack.get(start) == Some(&b1),
-        [b1, b2] => haystack.get(start..start.saturating_add(2)) == Some(&[b1, b2]),
-        [b1, b2, b3] => haystack.get(start..start.saturating_add(3)) == Some(&[b1, b2, b3]),
-        _ => haystack
-            .get(start..)
-            .is_some_and(|tail| tail.starts_with(rest_needle)),
-    }
-}
-
-/// Scans `text` for up to `limit` occurrences of single ASCII byte `byte` in one SWAR pass.
-#[inline]
-fn scan_single_byte(
-    vm: &Vm,
-    haystack: &[u8],
-    byte: u8,
-    limit: usize,
-    mut on_match: impl FnMut(usize) -> Result<(), Raised>,
-) -> Result<(), Raised> {
-    const LO: u64 = 0x0101_0101_0101_0101;
-    const HI: u64 = 0x8080_8080_8080_8080;
-
-    let splat = u64::from(byte).wrapping_mul(LO);
-    let (chunks, tail) = haystack.as_chunks::<8>();
-    let mut found = 0_usize;
-    let mut until_check: u32 = 256;
-    for (chunk_idx, &chunk) in chunks.iter().enumerate() {
-        let word = u64::from_le_bytes(chunk) ^ splat;
-        let mut zero = word.wrapping_sub(LO) & !word & HI;
-        if zero != 0 {
-            let base = chunk_idx.saturating_mul(8);
-            while zero != 0 {
-                let offset = usize::try_from(zero.trailing_zeros() / 8).unwrap_or(0);
-                zero &= zero.wrapping_sub(1);
-                on_match(base.saturating_add(offset))?;
-                found = found.saturating_add(1);
-                if found >= limit {
-                    return Ok(());
-                }
-                until_check = until_check.saturating_sub(1);
-                if until_check == 0 {
-                    vm.check_stop()?;
-                    until_check = 256;
-                }
-            }
-        }
-        if chunk_idx & 0x1FFF == 0x1FFF {
-            vm.check_stop()?;
-        }
-    }
-    let tail_start = chunks.len().saturating_mul(8);
-    for (offset, &other) in tail.iter().enumerate() {
-        if other == byte {
-            on_match(tail_start.saturating_add(offset))?;
-            found = found.saturating_add(1);
-            if found >= limit {
-                return Ok(());
-            }
-        }
-    }
-    Ok(())
-}
-
-/// Scans `text` for up to `limit` non-overlapping occurrences of non-empty `old_text` in a
-/// single SWAR pass, falling back to `str::match_indices` if partial hits are frequent.
-#[inline]
-fn scan_matches(
+/// Finds up to `limit` non-overlapping occurrences of non-empty `old_text` in a single pass.
+fn collect_matches(
     vm: &Vm,
     text: &str,
     old_text: &str,
     limit: usize,
-    mut on_match: impl FnMut(usize) -> Result<(), Raised>,
-) -> Result<(), Raised> {
-    const LO: u64 = 0x0101_0101_0101_0101;
-    const HI: u64 = 0x8080_8080_8080_8080;
-
-    if limit == 0 || old_text.len() > text.len() {
-        return Ok(());
-    }
+) -> Result<MatchOffsets, Raised> {
+    let mut offsets = MatchOffsets::new();
     let haystack = text.as_bytes();
     let needle = old_text.as_bytes();
-    let Some((&first, rest_needle)) = needle.split_first() else {
-        return Ok(());
+    let Some(&first) = needle.first() else {
+        return Ok(offsets);
     };
-    if rest_needle.is_empty() {
-        return scan_single_byte(vm, haystack, first, limit, on_match);
-    }
-    let splat = u64::from(first).wrapping_mul(LO);
-    let (chunks, _) = haystack.as_chunks::<8>();
-    let mut chunk_idx = 0_usize;
-    let mut min_pos = 0_usize;
-    let mut found = 0_usize;
-    let mut false_positives: u32 = 0;
+    let mut pos = 0_usize;
     let mut until_check: u32 = 256;
-
-    while let Some(&chunk) = chunks.get(chunk_idx) {
-        let word = u64::from_le_bytes(chunk) ^ splat;
-        let mut zero = word.wrapping_sub(LO) & !word & HI;
-        if zero != 0 {
-            let base = chunk_idx.saturating_mul(8);
-            while zero != 0 {
-                let offset = usize::try_from(zero.trailing_zeros() / 8).unwrap_or(0);
-                zero &= zero.wrapping_sub(1);
-                let at = base.saturating_add(offset);
-                if at < min_pos {
-                    continue;
-                }
-                if matches_tail(haystack, at, rest_needle) {
-                    on_match(at)?;
-                    found = found.saturating_add(1);
-                    if found >= limit {
-                        return Ok(());
-                    }
-                    min_pos = at.saturating_add(needle.len());
-                    until_check = until_check.saturating_sub(1);
-                    if until_check == 0 {
-                        vm.check_stop()?;
-                        until_check = 256;
-                    }
-                } else {
-                    false_positives = false_positives.saturating_add(1);
-                    if false_positives >= 16 {
-                        // Advance past any UTF-8 continuation bytes so `text.get(resume..)` starts
-                        // on a valid character boundary even when `first >= 0x80`.
-                        let mut resume = at.saturating_add(1);
-                        while haystack
-                            .get(resume)
-                            .is_some_and(|&byte| byte & 0xC0 == 0x80)
-                        {
-                            resume = resume.saturating_add(1);
-                        }
-                        if let Some(rest_str) = text.get(resume..) {
-                            let remaining = limit.saturating_sub(found);
-                            for (rel, _) in rest_str.match_indices(old_text).take(remaining) {
-                                on_match(resume.saturating_add(rel))?;
-                                until_check = until_check.saturating_sub(1);
-                                if until_check == 0 {
-                                    vm.check_stop()?;
-                                    until_check = 256;
-                                }
-                            }
-                        }
-                        return Ok(());
-                    }
-                }
+    if first >= 0x80 {
+        // Non-ASCII UTF-8 lead bytes (such as 0xC3) collide across many characters; use Two-Way.
+        for (offset, _) in text.match_indices(old_text).take(limit) {
+            offsets.push(vm, offset)?;
+            until_check = until_check.saturating_sub(1);
+            if until_check == 0 {
+                vm.check_stop()?;
+                until_check = 256;
             }
         }
-        chunk_idx = chunk_idx.saturating_add(1);
-        if needle.len() > 8 {
-            let skip_to = min_pos / 8;
-            if skip_to > chunk_idx {
-                chunk_idx = skip_to;
-            }
-        }
-        if chunk_idx & 0x1FFF == 0x1FFF {
-            vm.check_stop()?;
-        }
+        return Ok(offsets);
     }
-
-    let mut at = chunks.len().saturating_mul(8).max(min_pos);
-    let end = haystack.len().saturating_sub(needle.len());
-    while at <= end {
-        if haystack.get(at) == Some(&first) && matches_tail(haystack, at, rest_needle) {
-            on_match(at)?;
-            found = found.saturating_add(1);
-            if found >= limit {
-                return Ok(());
+    if needle.len() == 1 {
+        while offsets.len() < limit {
+            let rest = haystack.get(pos..).unwrap_or_default();
+            let Some(skipped) = find_byte(rest, first) else {
+                break;
+            };
+            let at = pos.saturating_add(skipped);
+            offsets.push(vm, at)?;
+            pos = at.saturating_add(1);
+            until_check = until_check.saturating_sub(1);
+            if until_check == 0 {
+                vm.check_stop()?;
+                until_check = 256;
             }
-            at = at.saturating_add(needle.len());
+        }
+        return Ok(offsets);
+    }
+    let mut false_positives: u32 = 0;
+    while offsets.len() < limit {
+        let rest = haystack.get(pos..).unwrap_or_default();
+        if rest.len() < needle.len() {
+            break;
+        }
+        let Some(skipped) = find_byte(rest, first) else {
+            break;
+        };
+        let at = pos.saturating_add(skipped);
+        let tail = haystack.get(at..).unwrap_or_default();
+        if tail.len() < needle.len() {
+            break;
+        }
+        if tail.starts_with(needle) {
+            offsets.push(vm, at)?;
+            pos = at.saturating_add(needle.len());
+            until_check = until_check.saturating_sub(1);
+            if until_check == 0 {
+                vm.check_stop()?;
+                until_check = 256;
+            }
         } else {
-            at = at.saturating_add(1);
+            pos = at.saturating_add(1);
+            false_positives = false_positives.saturating_add(1);
+            // Fall back to linear Two-Way search on repetitive inputs with many partial hits.
+            if false_positives >= 16 {
+                if let Some(rest_str) = text.get(pos..) {
+                    let remaining = limit.saturating_sub(offsets.len());
+                    for (offset, _) in rest_str.match_indices(old_text).take(remaining) {
+                        offsets.push(vm, pos.saturating_add(offset))?;
+                        until_check = until_check.saturating_sub(1);
+                        if until_check == 0 {
+                            vm.check_stop()?;
+                            until_check = 256;
+                        }
+                    }
+                }
+                break;
+            }
         }
     }
-    Ok(())
+    Ok(offsets)
 }
 
-/// Finds up to `limit` non-overlapping occurrences of non-empty `old_text` into `offsets`.
-fn collect_matches_into(
-    vm: &Vm,
-    text: &str,
-    old_text: &str,
-    limit: usize,
-    offsets: &mut MatchOffsets,
-) -> Result<(), Raised> {
-    offsets.clear();
-    scan_matches(vm, text, old_text, limit, |at| offsets.push(vm, at))
-}
+/// `str.replace` looks for this many matches at a time. So it never keeps more than 4 MB of
+/// offsets, however long the text is. Longer lists cost a second search, which takes about half
+/// as long again. Debug builds use short ones, so that small tests need several.
+const MATCHES_AT_ONCE: usize = if cfg!(debug_assertions) {
+    1_000
+} else {
+    1 << 20
+};
 
+/// Where the last match ends.
 fn end_of_last(offsets: &MatchOffsets, old_text: &str) -> usize {
     offsets.as_slice().last().map_or(0, |&at| {
         usize::try_from(at)
             .unwrap_or(0)
             .saturating_add(old_text.len())
     })
-}
-
-/// Counts occurrences of a short non-overlapping needle (`1..=3` bytes where `needle[0]` does
-/// not appear in `needle[1..]`) in chunked SWAR / vectorizable loops.
-fn count_short_non_overlapping(
-    vm: &Vm,
-    bytes: &[u8],
-    needle: &[u8],
-) -> Result<Option<usize>, Raised> {
-    const LO: u64 = 0x0101_0101_0101_0101;
-    const HI: u64 = 0x8080_8080_8080_8080;
-    // 255 * 8 bytes so no byte lane in the `u64` accumulator can carry inside one block.
-    const BLOCK: usize = 255 * 8;
-    let Some((&b0, rest)) = needle.split_first() else {
-        return Ok(None);
-    };
-    if needle.len() > 3 || rest.contains(&b0) {
-        return Ok(None);
-    }
-    let mut total = 0_usize;
-    let mut pos = 0_usize;
-    let mut blocks = 0_usize;
-    let len = needle.len();
-    while pos.saturating_add(len) <= bytes.len() {
-        if blocks.is_multiple_of(32) {
-            vm.check_stop()?;
-        }
-        blocks = blocks.saturating_add(1);
-        let count = bytes
-            .len()
-            .saturating_sub(pos)
-            .saturating_sub(len)
-            .saturating_add(1)
-            .min(BLOCK);
-        let s0 = bytes
-            .get(pos..pos.saturating_add(count))
-            .unwrap_or_default();
-        let hits = match *needle {
-            [x0] => {
-                let (c0, r0) = s0.as_chunks::<8>();
-                let m0 = u64::from(x0).wrapping_mul(LO);
-                let mut acc = 0_u64;
-                for &a in c0 {
-                    let word = u64::from_le_bytes(a) ^ m0;
-                    let zero = word.wrapping_sub(LO) & !word & HI;
-                    acc = acc.wrapping_add(zero >> 7);
-                }
-                let mut sum: usize = acc.to_le_bytes().into_iter().map(usize::from).sum();
-                for &u in r0 {
-                    sum = sum.saturating_add(usize::from(u == x0));
-                }
-                sum
-            }
-            [x0, x1] => {
-                let s1 = bytes
-                    .get(pos.saturating_add(1)..pos.saturating_add(1).saturating_add(count))
-                    .unwrap_or_default();
-                let (c0, r0) = s0.as_chunks::<8>();
-                let (c1, r1) = s1.as_chunks::<8>();
-                let m0 = u64::from(x0).wrapping_mul(LO);
-                let m1 = u64::from(x1).wrapping_mul(LO);
-                let mut acc = 0_u64;
-                for (&a, &b) in c0.iter().zip(c1) {
-                    let word = (u64::from_le_bytes(a) ^ m0) | (u64::from_le_bytes(b) ^ m1);
-                    let zero = word.wrapping_sub(LO) & !word & HI;
-                    acc = acc.wrapping_add(zero >> 7);
-                }
-                let mut sum: usize = acc.to_le_bytes().into_iter().map(usize::from).sum();
-                for (&u, &v) in r0.iter().zip(r1) {
-                    sum = sum.saturating_add(usize::from(u == x0 && v == x1));
-                }
-                sum
-            }
-            [x0, x1, x2] => {
-                let s1 = bytes
-                    .get(pos.saturating_add(1)..pos.saturating_add(1).saturating_add(count))
-                    .unwrap_or_default();
-                let s2 = bytes
-                    .get(pos.saturating_add(2)..pos.saturating_add(2).saturating_add(count))
-                    .unwrap_or_default();
-                let (c0, r0) = s0.as_chunks::<8>();
-                let (c1, r1) = s1.as_chunks::<8>();
-                let (c2, r2) = s2.as_chunks::<8>();
-                let m0 = u64::from(x0).wrapping_mul(LO);
-                let m1 = u64::from(x1).wrapping_mul(LO);
-                let m2 = u64::from(x2).wrapping_mul(LO);
-                let mut acc = 0_u64;
-                for ((&a, &b), &c) in c0.iter().zip(c1).zip(c2) {
-                    let word = (u64::from_le_bytes(a) ^ m0)
-                        | (u64::from_le_bytes(b) ^ m1)
-                        | (u64::from_le_bytes(c) ^ m2);
-                    let zero = word.wrapping_sub(LO) & !word & HI;
-                    acc = acc.wrapping_add(zero >> 7);
-                }
-                let mut sum: usize = acc.to_le_bytes().into_iter().map(usize::from).sum();
-                for ((&u, &v), &w) in r0.iter().zip(r1).zip(r2) {
-                    sum = sum.saturating_add(usize::from(u == x0 && v == x1 && w == x2));
-                }
-                sum
-            }
-            _ => return Ok(None),
-        };
-        total = total.saturating_add(hits);
-        pos = pos.saturating_add(count);
-    }
-    Ok(Some(total))
-}
-
-/// Counts matches beyond `first` without storing their offsets.
-#[cold]
-#[inline(never)]
-fn count_remaining(
-    vm: &Vm,
-    text: &str,
-    old_text: &str,
-    first: &MatchOffsets,
-    limit: usize,
-) -> Result<usize, Raised> {
-    let start = end_of_last(first, old_text);
-    let rest = text.get(start..).unwrap_or_default();
-    let remaining = limit.saturating_sub(first.len());
-    if remaining == 0 || old_text.len() > rest.len() {
-        return Ok(first.len());
-    }
-    if remaining >= rest.len()
-        && let Some(hits) = count_short_non_overlapping(vm, rest.as_bytes(), old_text.as_bytes())?
-    {
-        return Ok(first.len().saturating_add(hits));
-    }
-    let mut total = first.len();
-    scan_matches(vm, rest, old_text, remaining, |_| {
-        total = total.saturating_add(1);
-        Ok(())
-    })?;
-    Ok(total)
-}
-
-/// Writes all matches in `offsets` from `text` into `target`, returning the byte offset
-/// immediately after the last written match.
-#[inline]
-fn write_offsets(
-    vm: &Vm,
-    target: &mut crate::heap::StrWriter<'_>,
-    text: &str,
-    old_len: usize,
-    new_text: &str,
-    offsets: &[u32],
-) -> Result<usize, Raised> {
-    let mut cursor = 0_usize;
-    let mut until_check: u32 = 256;
-    for &offset in offsets {
-        until_check = until_check.saturating_sub(1);
-        if until_check == 0 {
-            vm.check_stop()?;
-            until_check = 256;
-        }
-        let at = usize::try_from(offset).unwrap_or(0);
-        if at > cursor {
-            write(target, text.get(cursor..at).unwrap_or_default())?;
-        }
-        write(target, new_text)?;
-        cursor = at.saturating_add(old_len);
-    }
-    Ok(cursor)
-}
-
-/// Streams replacements past `first` into `target` in L1-sized batches, reusing `offsets`.
-#[cold]
-#[inline(never)]
-fn write_remaining(
-    vm: &Vm,
-    target: &mut crate::heap::StrWriter<'_>,
-    mut rest: &str,
-    old_text: &str,
-    new_text: &str,
-    mut left: usize,
-    offsets: &mut MatchOffsets,
-) -> Result<(), Raised> {
-    const WRITE_BATCH: usize = 8_192;
-    while left > 0 {
-        let wanted = left.min(WRITE_BATCH);
-        collect_matches_into(vm, rest, old_text, wanted, offsets)?;
-        if offsets.is_empty() {
-            break;
-        }
-        let cursor = write_offsets(
-            vm,
-            target,
-            rest,
-            old_text.len(),
-            new_text,
-            offsets.as_slice(),
-        )?;
-        rest = rest.get(cursor..).unwrap_or_default();
-        left = left.saturating_sub(offsets.len());
-        if offsets.len() < wanted {
-            break;
-        }
-    }
-    write(target, rest)
-}
-
-fn replaced_length(whole: usize, old: usize, new: usize, count: usize) -> Result<usize, Raised> {
-    let removed = old.checked_mul(count).ok_or_else(Raised::memory_error)?;
-    let added = new.checked_mul(count).ok_or_else(Raised::memory_error)?;
-    whole
-        .saturating_sub(removed)
-        .checked_add(added)
-        .ok_or_else(Raised::memory_error)
 }
 
 /// `str.replace("", new, count)` when `limit > 0` and `new` is non-empty.
@@ -1219,141 +906,55 @@ pub fn replace(vm: &mut Vm, args: Args) -> Result<Value, Raised> {
     if old_text.len() > text.len() {
         return unchanged(vm, value);
     }
-    let mut first = MatchOffsets::new();
-    collect_matches_into(
-        vm,
-        text,
-        old_text,
-        limit.min(MAX_STORED_MATCHES),
-        &mut first,
-    )?;
-    if first.is_empty() {
+    let mut offsets = collect_matches(vm, text, old_text, limit.min(MATCHES_AT_ONCE))?;
+    if offsets.is_empty() {
         return unchanged(vm, value);
     }
-    let same_length = old_text.len() == new_text.len() && old.char_len() == new.char_len();
-    let count = if first.len() == MAX_STORED_MATCHES && !same_length && first.len() < limit {
-        count_remaining(vm, text, old_text, &first, limit)?
-    } else {
-        first.len()
-    };
-    let bytes = replaced_length(text.len(), old_text.len(), new_text.len(), count)?;
-    let chars = replaced_length(whole.char_len(), old.char_len(), new.char_len(), count)?;
-    build(vm, bytes, chars, &mut |target| {
-        let cursor = write_offsets(vm, target, text, old_text.len(), new_text, first.as_slice())?;
-        let rest = text.get(cursor..).unwrap_or_default();
-        let left = limit.saturating_sub(first.len());
-        if first.len() < MAX_STORED_MATCHES || left == 0 {
-            return write(target, rest);
-        }
-        write_remaining(vm, target, rest, old_text, new_text, left, &mut first)
-    })
-}
-
-#[cfg(test)]
-mod tests {
-    use std::io;
-
-    use super::*;
-    use crate::vm::Options;
-
-    fn test_vm() -> Vm {
-        Vm::new(Options {
-            output: Box::new(io::sink()),
-            recursion_limit: 100,
-            collect_always: false,
-        })
-    }
-
-    #[test]
-    fn collect_matches_into_honors_stop_request() {
-        let vm = test_vm();
-        let text = "ab".repeat(600);
-        let mut offsets = MatchOffsets::new();
-        vm.interrupt().request_stop();
-        assert_eq!(
-            collect_matches_into(&vm, &text, "ab", usize::MAX, &mut offsets),
-            Err(Raised::Stopped)
-        );
-        assert!(vm.take_stop_request());
-        vm.interrupt().request_stop();
-        assert_eq!(
-            collect_matches_into(&vm, &text, "a", usize::MAX, &mut offsets),
-            Err(Raised::Stopped)
-        );
-    }
-
-    #[test]
-    fn count_and_write_remaining_honor_stop_request() {
-        let vm = test_vm();
-        let mut first = MatchOffsets::new();
-        for needle in ["a", "é", "cat", "aa"] {
-            let text = format!("{needle}x").repeat(600);
-            collect_matches_into(&vm, &text, needle, 10, &mut first).unwrap();
-            vm.interrupt().request_stop();
-            assert_eq!(
-                count_remaining(&vm, &text, needle, &first, usize::MAX),
-                Err(Raised::Stopped),
-                "count_remaining {needle}"
-            );
-            assert!(vm.take_stop_request());
-
-            let rest = text.get(end_of_last(&first, needle)..).unwrap_or_default();
-            let mut scratch = MatchOffsets::new();
-            vm.interrupt().request_stop();
-            let result = build(&vm, text.len(), text.chars().count(), &mut |target| {
-                write_remaining(&vm, target, rest, needle, needle, usize::MAX, &mut scratch)
-            });
-            assert_eq!(result, Err(Raised::Stopped), "write_remaining {needle}");
-            assert!(vm.take_stop_request());
-        }
-    }
-
-    #[test]
-    fn count_short_non_overlapping_matches_across_block_boundaries() {
-        let vm = test_vm();
-        // Overlapping needles must return None so callers fall back to `scan_matches`.
-        for needle in ["aa", "aba", "aab", "abcd"] {
-            assert_eq!(
-                count_short_non_overlapping(&vm, b"aabaaabaaabcd", needle.as_bytes()),
-                Ok(None)
-            );
-        }
-        // Dense needles exceed 255 matches per 2,040-byte block and straddle block boundaries.
-        for (unit, needle) in [("a", "a"), ("ab", "ab"), ("é", "é"), ("cat", "cat")] {
-            let text = unit.repeat(2_500);
-            for trim in 0..=6 {
-                let slice = text.as_bytes().get(trim..).unwrap_or_default();
-                let expected = if let Ok(sub) = std::str::from_utf8(slice) {
-                    sub.match_indices(needle).count()
-                } else {
-                    continue;
-                };
-                assert_eq!(
-                    count_short_non_overlapping(&vm, slice, needle.as_bytes()),
-                    Ok(Some(expected)),
-                    "needle={needle}, trim={trim}"
-                );
+    let mut count = offsets.len();
+    if count == MATCHES_AT_ONCE {
+        // The length of the result must be known first, so this only counts the other matches.
+        let mut rest = text
+            .get(end_of_last(&offsets, old_text)..)
+            .unwrap_or_default();
+        while count < limit {
+            let wanted = limit.saturating_sub(count).min(MATCHES_AT_ONCE);
+            let more = collect_matches(vm, rest, old_text, wanted)?;
+            count = count.saturating_add(more.len());
+            if more.len() < wanted {
+                break;
             }
+            rest = rest.get(end_of_last(&more, old_text)..).unwrap_or_default();
         }
     }
-
-    #[test]
-    fn scan_matches_fallback_preserves_utf8_boundaries() {
-        let vm = test_vm();
-        // Over 16 partial hits on the 0xC3 lead byte trigger the `match_indices` fallback.
-        let text = format!("{}é{}é", "à".repeat(30), "à".repeat(5));
-        let mut offsets = MatchOffsets::new();
-        collect_matches_into(&vm, &text, "é", usize::MAX, &mut offsets).unwrap();
-        let expected: Vec<u32> = text
-            .match_indices("é")
-            .map(|(at, _)| u32::try_from(at).unwrap())
-            .collect();
-        assert_eq!(offsets.as_slice(), expected.as_slice());
-    }
-
-    #[test]
-    fn replaced_length_rejects_overflow() {
-        assert!(replaced_length(10, 1, usize::MAX, 2).is_err());
-        assert_eq!(replaced_length(10, 2, 3, 5).unwrap(), 15);
-    }
+    let new_length = |whole: usize, old: usize, new: usize| {
+        whole
+            .saturating_sub(old.saturating_mul(count))
+            .saturating_add(new.saturating_mul(count))
+    };
+    let bytes = new_length(text.len(), old_text.len(), new_text.len());
+    let chars = new_length(whole.char_len(), old.char_len(), new.char_len());
+    build(vm, bytes, chars, &mut |target| {
+        let (mut rest, mut left) = (text, count);
+        loop {
+            let mut cursor = 0_usize;
+            let mut until_check: u32 = 256;
+            for &offset in offsets.as_slice() {
+                let offset = usize::try_from(offset).unwrap_or(0);
+                until_check = until_check.saturating_sub(1);
+                if until_check == 0 {
+                    vm.check_stop()?;
+                    until_check = 256;
+                }
+                write(target, rest.get(cursor..offset).unwrap_or_default())?;
+                write(target, new_text)?;
+                cursor = offset.saturating_add(old_text.len());
+            }
+            rest = rest.get(cursor..).unwrap_or_default();
+            left = left.saturating_sub(offsets.len());
+            if left == 0 || offsets.is_empty() {
+                return write(target, rest);
+            }
+            offsets = collect_matches(vm, rest, old_text, left.min(MATCHES_AT_ONCE))?;
+        }
+    })
 }
