@@ -437,7 +437,8 @@ ops! {
     ExcInfo = 105,
     /// Yield `r[a]` and receive the next sent value in `r[b]`.
     Yield = 106,
-    /// Prepare the iterator of `r[b]` for `yield from` (0) or `await` (1) in `r[a]`. Mode in `c`.
+    /// Prepare the iterator of `r[b]` in `r[a]`. Mode `c` selects `yield from` (0),
+    /// `await` (1) or the implicit await of `__aenter__` (2) or `__aexit__` (3).
     Delegate = 107,
     /// Send `r[c]` to delegate `r[b]`. Store the yield or return in `r[a]`. On completion
     /// take the following jump. On yield skip it, run `Yield a c`, then jump back here.

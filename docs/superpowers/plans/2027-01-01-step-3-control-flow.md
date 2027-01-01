@@ -83,7 +83,7 @@ Use this operand contract in both dispatch modes. Letters denote registers unles
 | `BindSpecial a b c` | Bind method number `c` on the type of `b` into `a`. Allow only enter, exit, async enter and async exit. |
 | `ExcInfo a b` | Write the actual type, exception `b` and traceback into `a..a+3`. |
 | `Yield a b` | Suspend with `a`. Write the next sent value to `b`. |
-| `Delegate a b c` | Prepare an iterator for `yield from` (mode 0) or an awaitable iterator (mode 1) from `b` in `a`. |
+| `Delegate a b c` | Prepare an iterator from `b` in `a` for `yield from` (0), `await` (1) or the implicit await of `__aenter__` (2) or `__aexit__` (3). The last two modes name the method in a `TypeError`. |
 | `Send a b c` | Advance delegate `b` with `c`. Store its yield or return in `a`. Skip the following `Jump` on yield and take it on completion. |
 | `GetLen a b` | Use `len_in_registers` on `b` and write the Python integer length into `a`. Ignore a rebound global `len`. |
 | `MatchSequence a b`, `MatchMapping a b` | Write a boolean for subject `b`. |

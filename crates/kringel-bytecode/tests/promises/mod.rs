@@ -332,7 +332,7 @@ fn check_instruction(
             uses(&[a, b]);
             is_right = matches!(
                 (function.kind, c),
-                (FunctionKind::Generator, 0) | (FunctionKind::Coroutine, 1)
+                (FunctionKind::Generator, 0) | (FunctionKind::Coroutine, 1..=3)
             );
         }
         Op::Send => {

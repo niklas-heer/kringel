@@ -220,3 +220,52 @@ try:
     next(wrap(one()))
 except StopIteration as e:
     print(e.value)
+# ---
+# The error for a bad return value identifies which method a manager must fix.
+class Entry:
+    def __aenter__(self):
+        return 12
+    async def __aexit__(self, *args):
+        pass
+class Exit:
+    async def __aenter__(self):
+        return 12
+    def __aexit__(self, *args):
+        return None
+
+async def run(manager, fail):
+    async with manager as value:
+        if fail:
+            raise ValueError(value)
+        return value
+
+for obj in (Entry(), Exit()):
+    for fail in (True, False):
+        try:
+            run(obj, fail).send(None)
+        except TypeError as error:
+            print(error, type(error.__context__).__name__)
+# ---
+# An exception raised by __await__ is distinct from failure to provide the method.
+class Bad:
+    def __await__(self):
+        raise KeyError(3)
+class Invalid:
+    def __await__(self):
+        return 42
+class Manager:
+    def __init__(self, obj):
+        self.obj = obj
+    def __aenter__(self):
+        return self.obj
+    async def __aexit__(self, *args):
+        pass
+
+async def run(obj):
+    async with Manager(obj):
+        print("unexpected")
+for obj in (Bad(), Invalid()):
+    try:
+        run(obj).send(None)
+    except Exception as error:
+        print(type(error).__name__, error.args, type(error.__cause__).__name__, type(error.__context__).__name__)

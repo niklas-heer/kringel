@@ -220,7 +220,7 @@ fn new_operands_have_exact_limits() {
         (Op::Import, 2, 0, 0),
         (Op::ImportFrom, 2, 2, 2),
         (Op::Yield, 2, 2, 0),
-        (Op::Delegate, 2, 2, 1),
+        (Op::Delegate, 2, 2, 3),
     ] {
         let mut p = program(vec![Instruction::abc(op, a, b, c), RETURN]);
         p.functions[1].kind = match op {
@@ -325,6 +325,11 @@ fn delegation_has_two_successors_and_an_exact_resume_loop() {
             assert!(check_program(&broken).is_err());
         }
     }
+    for mode in [2, 3] {
+        check_program(&delegation(FunctionKind::Coroutine, mode)).unwrap();
+        assert!(check_program(&delegation(FunctionKind::Generator, mode)).is_err());
+    }
+    assert!(check_program(&delegation(FunctionKind::Coroutine, 4)).is_err());
     let mut p = delegation(FunctionKind::Plain, 0);
     assert!(check_program(&p).is_err());
     p.functions[1].instructions[0] = RETURN;

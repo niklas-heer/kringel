@@ -17,17 +17,22 @@ impl Lowering<'_> {
         let mark = self.body.next_register;
         let source = self.operand(expr)?;
         self.body.next_register = mark;
-        self.delegate(pos, source, target)
+        self.delegate(pos, source, target, u16::from(self.is_coroutine()))
     }
 
-    pub(super) fn delegate(&mut self, pos: TextSize, source: u16, target: u16) -> Lowered {
+    pub(super) fn delegate(
+        &mut self,
+        pos: TextSize,
+        source: u16,
+        target: u16,
+        mode: u16,
+    ) -> Lowered {
         let mark = self.body.next_register;
         let iterator = self.push_register(pos)?;
         let sent = self.push_register(pos)?;
         // A yield must not overwrite an assignment target. Only commit the
         // result after the delegate has returned successfully.
         let result = self.push_register(pos)?;
-        let mode = u16::from(self.is_coroutine());
         self.emit(pos, Instruction::abc(Op::Delegate, iterator, source, mode))?;
         self.emit(pos, Instruction::wide(Op::LoadSpecial, sent, NONE))?;
         self.emit(pos, Instruction::abc(Op::Send, result, iterator, sent))?;

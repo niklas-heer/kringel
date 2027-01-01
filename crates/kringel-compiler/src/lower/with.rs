@@ -32,7 +32,7 @@ impl Lowering<'_> {
         )?;
         self.emit(pos, Instruction::abc(Op::Call, enter, enter, 0))?;
         if node.is_async {
-            self.delegate(pos, enter, enter)?;
+            self.delegate(pos, enter, enter, 2)?;
         }
 
         self.begin_cleanup(pos)?;
@@ -86,7 +86,7 @@ impl Lowering<'_> {
         }
         self.emit(pos, Instruction::abc(Op::Call, exit, callee, 3))?;
         if asynchronous {
-            self.delegate(pos, exit, exit)?;
+            self.delegate(pos, exit, exit, 3)?;
         }
         self.body.next_register = mark;
         Ok(())

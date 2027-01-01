@@ -46,9 +46,15 @@ impl Vm {
             .call_special_in_registers(value, Special::Await, &[])?
             .into_option()
         else {
+            let name = self.type_name(value);
+            if matches!(mode, 2 | 3) {
+                let method = if mode == 2 { "__aenter__" } else { "__aexit__" };
+                return Err(Raised::type_error(format!(
+                    "'async with' received an object from {method} that does not implement __await__: {name}"
+                )));
+            }
             return Err(Raised::type_error(format!(
-                "object {} can't be used in 'await' expression",
-                self.type_name(value)
+                "object {name} can't be used in 'await' expression"
             )));
         };
         if self.type_of(iterator) == TypeId::COROUTINE {

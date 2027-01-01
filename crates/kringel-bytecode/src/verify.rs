@@ -542,7 +542,7 @@ impl InstructionChecker<'_> {
                 ensure(
                     matches!(
                         (self.function.kind, c),
-                        (FunctionKind::Generator, 0) | (FunctionKind::Coroutine, 1)
+                        (FunctionKind::Generator, 0) | (FunctionKind::Coroutine, 1..=3)
                     ),
                     "invalid delegation mode for this function",
                 )
