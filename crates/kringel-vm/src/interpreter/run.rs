@@ -67,7 +67,7 @@ use kringel_bytecode::{Instruction, Op, VerifiedProgram, is_missing_built_in};
 use super::arguments::Given;
 use super::instructions::unknown_instruction;
 use super::items::check_set;
-use super::{Code, Frame, FrameKind, Site, numbers};
+use super::{Code, Frame, FrameKind, LinkedInstruction, Site, numbers};
 use crate::builtins::BUILT_INS;
 use crate::error::{ErrorKind, Raised, RunError};
 use crate::heap::{
@@ -117,13 +117,13 @@ impl Vm {
     /// Handles all requests, and returns whether the program must stop.
     #[cold]
     #[inline(never)]
-    fn handle_interrupts(&mut self, next: *const Instruction) -> bool {
+    fn handle_interrupts(&mut self, next: *const LinkedInstruction) -> bool {
         self.set_next(next);
         self.maybe_collect();
         self.take_stop_request()
     }
 
-    fn set_next(&mut self, next: *const Instruction) {
+    fn set_next(&mut self, next: *const LinkedInstruction) {
         if let Some(frame) = self.interpreter.frames.last_mut() {
             frame.next = next;
         }
@@ -155,7 +155,7 @@ struct Table(*const Handler);
 #[cfg(kringel_tail_calls)]
 type Handler = fn(
     &mut Vm,
-    *const Instruction,
+    *const LinkedInstruction,
     *mut Value,
     *const Site,
     Table,
@@ -174,7 +174,7 @@ type Handler = fn(&mut Vm, &mut State) -> dispatch::Step;
 /// `&mut State`, so a helper taking `State` by value cannot silently discard updates.
 #[cfg_attr(kringel_tail_calls, derive(Clone, Copy))]
 struct State {
-    next: *const Instruction,
+    next: *const LinkedInstruction,
     registers: *mut Value,
     sites: *const Site,
     #[cfg(kringel_tail_calls)]
@@ -185,14 +185,13 @@ struct State {
 impl State {
     #[inline(always)]
     const fn op(&self) -> Op {
-        // SAFETY: `next` points to the current instruction by rules 1 and 5.
-        unsafe { (*self.next).op }
+        self.ins().op
     }
 
     #[inline(always)]
     const fn ins(&self) -> Instruction {
         // SAFETY: `next` points to the current instruction by rules 1 and 5.
-        unsafe { *self.next }
+        unsafe { (*self.next).instruction() }
     }
 
     #[inline(always)]
@@ -314,7 +313,7 @@ impl State {
     fn finish_call(
         &mut self,
         vm: &mut Vm,
-        after: *const Instruction,
+        after: *const LinkedInstruction,
         result: Result<Value, Raised>,
         dst: u16,
     ) -> dispatch::Step {
@@ -841,7 +840,7 @@ macro_rules! def_handler {
         $(#[$meta])*
         fn $name(
             $vm: &mut Vm,
-            next: *const Instruction,
+            next: *const LinkedInstruction,
             registers: *mut Value,
             sites: *const Site,
             table: Table,
@@ -926,7 +925,7 @@ macro_rules! define_cmp_op {
 #[inline(never)]
 fn fail_unwind(
     vm: &mut Vm,
-    next: *const Instruction,
+    next: *const LinkedInstruction,
     error: *mut Option<Raised>,
     raised: Raised,
 ) -> dispatch::Step {
@@ -1574,7 +1573,7 @@ outlined_handlers! {
                 // SAFETY: `KeywordNames` follows `CallKeywords`, and is not last by rule 1.
                 let after = unsafe { st.next.add(2) };
                 // SAFETY: `KeywordNames` follows `CallKeywords` by rule 1.
-                let names = unsafe { (*st.next.add(1)).value() as usize };
+                let names = unsafe { (*st.next.add(1)).instruction().value() as usize };
                 vm.set_next(after);
                 let result = vm.begin_keyword_call(ins, names);
                 return st.finish_call(vm, after, result, ins.a);
@@ -1663,7 +1662,7 @@ impl Vm {
     /// `next` is the position after the instruction that failed.
     #[cold]
     #[inline(never)]
-    fn unwind(&mut self, raised: Raised, next: *const Instruction) -> Raised {
+    fn unwind(&mut self, raised: Raised, next: *const LinkedInstruction) -> Raised {
         if raised == Raised::Stopped {
             return raised;
         }
@@ -1986,7 +1985,7 @@ fn probe_stack_address() -> usize {
 #[inline(never)]
 fn op_probe(
     vm: &mut Vm,
-    next: *const Instruction,
+    next: *const LinkedInstruction,
     registers: *mut Value,
     sites: *const Site,
     table: Table,
@@ -2038,6 +2037,34 @@ fn op_probe(
     st.step_next(vm)
 }
 
+/// The startup probe goes through the same verifier and linker as every other program.
+#[cfg(kringel_tail_calls)]
+fn probe_function(
+    positional: u16,
+    registers: u16,
+    instructions: Vec<Instruction>,
+) -> kringel_bytecode::Function {
+    kringel_bytecode::Function {
+        name: String::new(),
+        qualified_name: String::new(),
+        kind: kringel_bytecode::FunctionKind::Plain,
+        handlers: Vec::new(),
+        doc: None,
+        positional_only: 0,
+        positional,
+        keyword_only: 0,
+        has_rest: false,
+        has_keywords: false,
+        registers,
+        locals: vec![String::new(); usize::from(positional)],
+        first_free: positional,
+        free: Vec::new(),
+        sites: Vec::new(),
+        instructions,
+        lines: vec![kringel_bytecode::LineEntry { start: 0, line: 1 }],
+    }
+}
+
 #[cfg(kringel_tail_calls)]
 #[allow(
     clippy::indexing_slicing,
@@ -2060,8 +2087,10 @@ fn check_tail_calls() -> bool {
     const R_TMP: u16 = 8;
     const R_COND: u16 = 9;
 
-    const MAIN_CODE: [Instruction; 11] = [
-        Instruction::abc(Op::KeywordNames, R_PROBE_SP, R_I, 0),
+    // Use Eq for the probe because all three operands are valid registers.
+    // Only the private dispatch table below gives it a different handler.
+    const MAIN_CODE: [Instruction; 12] = [
+        Instruction::abc(Op::Eq, R_PROBE_SP, R_I, 0),
         Instruction::abc(Op::Move, R_ARG, R_I, 0),
         Instruction::abc(Op::Call, R_TMP, R_CALLEE, 1),
         Instruction::abc(Op::Add, R_TMP, R_F1, R_F2),
@@ -2071,21 +2100,30 @@ fn check_tail_calls() -> bool {
         Instruction::abc(Op::Lt, R_COND, R_I, R_LIMIT),
         Instruction::wide(Op::JumpIfFalse, R_COND, 1),
         Instruction::wide(Op::Jump, 0, -10),
-        Instruction::abc(Op::KeywordNames, R_PROBE_SP, R_LIMIT, 1),
+        Instruction::abc(Op::Eq, R_PROBE_SP, R_LIMIT, 1),
+        Instruction::abc(Op::Return, R_I, 0, 0),
     ];
 
     let mut vm = Vm::new_bare();
-    vm.interpreter.codes.push(Code::without_names(
-        1,
-        1,
-        vec![Instruction::abc(Op::Return, 0, 0, 0)],
-    ));
-    vm.interpreter
-        .codes
-        .push(Code::without_names(0, 10, MAIN_CODE.to_vec()));
+    let program = kringel_bytecode::Program {
+        file_name: String::new(),
+        globals: Vec::new(),
+        names: Vec::new(),
+        constants: Vec::new(),
+        functions: vec![
+            probe_function(0, 10, MAIN_CODE.to_vec()),
+            probe_function(1, 1, vec![Instruction::abc(Op::Return, 0, 0, 0)]),
+        ],
+    };
+    let Ok(program) = program.verify() else {
+        return false;
+    };
+    if vm.load(&program).is_err() {
+        return false;
+    }
 
     let callee = vm.heap.alloc(Function {
-        code: CodeId(0),
+        code: CodeId(1),
         defaults: Value::UNSET,
         keyword_defaults: Value::UNSET,
         closure: Box::default(),
@@ -2099,9 +2137,9 @@ fn check_tail_calls() -> bool {
     vm.interpreter.stack[usize::from(R_F1)] = Value::float(1.5);
     vm.interpreter.stack[usize::from(R_F2)] = Value::float(2.5);
 
-    let main_ptr = ptr::from_ref(&*vm.interpreter.codes[1]);
-    let next = vm.interpreter.codes[1].instructions.as_ptr();
-    let sites = vm.interpreter.codes[1].sites.as_ptr();
+    let main_ptr = ptr::from_ref(&*vm.interpreter.codes[0]);
+    let next = vm.interpreter.codes[0].instructions.as_ptr();
+    let sites = vm.interpreter.codes[0].sites.as_ptr();
     vm.interpreter.frames.reserve(4);
     vm.interpreter.frames.push(Frame {
         next,
@@ -2112,7 +2150,7 @@ fn check_tail_calls() -> bool {
     });
 
     let mut table = HANDLERS;
-    table[Op::KeywordNames as usize] = op_probe;
+    table[Op::Eq as usize] = op_probe;
     let mut error: Option<Raised> = None;
     let state = State {
         next,

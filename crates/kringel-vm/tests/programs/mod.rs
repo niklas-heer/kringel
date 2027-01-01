@@ -32,6 +32,8 @@ pub fn function(
         name: name.to_owned(),
         qualified_name: name.to_owned(),
         doc: None,
+        kind: kringel_bytecode::FunctionKind::Plain,
+        handlers: Vec::new(),
         positional_only: 0,
         positional: parameters,
         keyword_only: 0,

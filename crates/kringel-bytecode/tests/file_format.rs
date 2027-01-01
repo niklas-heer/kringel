@@ -1,6 +1,9 @@
 //! Writes programs to bytes, reads them back and rejects damaged files.
 
-use kringel_bytecode::{Constant, Function, Instruction, LineEntry, LoadError, Op, Program};
+use kringel_bytecode::{
+    Constant, ExceptionHandler, Function, FunctionKind, Instruction, LineEntry, LoadError, Op,
+    Program,
+};
 
 fn sample() -> Program {
     Program {
@@ -21,6 +24,8 @@ fn sample() -> Program {
         ],
         functions: vec![
             Function {
+                kind: FunctionKind::Plain,
+                handlers: Vec::new(),
                 name: "<module>".to_owned(),
                 qualified_name: "<module>".to_owned(),
                 doc: Some(String::new()),
@@ -46,6 +51,14 @@ fn sample() -> Program {
                 ],
             },
             Function {
+                kind: FunctionKind::Generator,
+                handlers: vec![ExceptionHandler {
+                    start: 0,
+                    end: 1,
+                    target: 1,
+                    exc: 2,
+                    keep: 0,
+                }],
                 name: "add".to_owned(),
                 qualified_name: "Größe.add".to_owned(),
                 doc: None,
@@ -87,6 +100,14 @@ fn one_instruction() -> Program {
             Constant::Tuple(vec![4]),
         ],
         functions: vec![Function {
+            kind: FunctionKind::Coroutine,
+            handlers: vec![ExceptionHandler {
+                start: 0x0102_0304,
+                end: 0x0506_0708,
+                target: 0x090a_0b0c,
+                exc: 0x0d0e,
+                keep: 0x0f10,
+            }],
             name: "f".to_owned(),
             qualified_name: "q".to_owned(),
             doc: Some("d".to_owned()),
@@ -111,7 +132,7 @@ fn one_instruction() -> Program {
 
 #[rustfmt::skip]
 const ONE_INSTRUCTION: &[u8] = &[
-    b'K', b'R', b'N', 0, 2, 0,              // magic and version
+    b'K', b'R', b'N', 0, 3, 0,              // magic and version
     1, 0, 0, 0, b'a',                       // file name
     1, 0, 0, 0, 1, 0, 0, 0, b'g',           // globals
     1, 0, 0, 0, 1, 0, 0, 0, b'n',           // names
@@ -123,6 +144,7 @@ const ONE_INSTRUCTION: &[u8] = &[
     7, 8, 7, 6, 5, 4, 3, 2, 1,              // float
     8, 1, 0, 0, 0, 4, 0, 0, 0,              // tuple
     1, 0, 0, 0,                             // functions
+    2,                                      // coroutine
     1, 0, 0, 0, b'f',                       // name
     1, 0, 0, 0, b'q',                       // qualified name
     1, 1, 0, 0, 0, b'd',                    // doc string
@@ -135,6 +157,9 @@ const ONE_INSTRUCTION: &[u8] = &[
     1, 0, 0, 0, 4, 3, 2, 1,                 // sites
     1, 0, 0, 0, 26, 5, 4, 7, 6, 9, 8,       // instructions
     1, 0, 0, 0, 0, 0, 0, 0, 13, 12, 11, 10, // lines
+    1, 0, 0, 0,                             // handlers
+    4, 3, 2, 1, 8, 7, 6, 5,                 // start, end
+    12, 11, 10, 9, 14, 13, 16, 15,          // target, exception register, slots to keep
 ];
 
 /// A complete file from before the format changed.
@@ -164,11 +189,13 @@ const CONSTANT_COUNT: usize = 29;
 const CONSTANT_KIND: usize = 33;
 const BYTES_LENGTH: usize = 44;
 const TUPLE_LENGTH: usize = 65;
-const HAS_DOC: usize = 87;
-const HAS_REST: usize = 99;
-const HAS_KEYWORDS: usize = 100;
-const SITE_COUNT: usize = 123;
-const OP: usize = 135;
+const FUNCTION_KIND: usize = 77;
+const HAS_DOC: usize = 88;
+const HAS_REST: usize = 100;
+const HAS_KEYWORDS: usize = 101;
+const SITE_COUNT: usize = 124;
+const OP: usize = 136;
+const HANDLER_COUNT: usize = 155;
 
 /// `ONE_INSTRUCTION` with some bytes replaced, starting at `position`.
 fn damaged(position: usize, replacement: &[u8]) -> Vec<u8> {
@@ -212,8 +239,10 @@ fn other_files_are_rejected() {
 
 #[test]
 fn other_versions_are_rejected() {
-    let error = Program::from_bytes(&damaged(VERSION, &[3, 0])).unwrap_err();
-    assert_eq!(error, LoadError::Version { found: 3 });
+    for found in [2_u16, 4, u16::MAX] {
+        let error = Program::from_bytes(&damaged(VERSION, &found.to_le_bytes())).unwrap_err();
+        assert_eq!(error, LoadError::Version { found });
+    }
 }
 
 #[test]
@@ -222,7 +251,7 @@ fn version_1_files_are_rejected() {
     assert_eq!(error, LoadError::Version { found: 1 });
     assert_eq!(
         error.to_string(),
-        "this file was compiled for Kringel format 1, but this engine reads format 2; compile it again"
+        "this file was compiled for Kringel format 1, but this engine reads format 3; compile it again"
     );
 }
 
@@ -256,6 +285,7 @@ fn huge_length_does_not_allocate() {
         BYTES_LENGTH,
         TUPLE_LENGTH,
         SITE_COUNT,
+        HANDLER_COUNT,
     ] {
         assert_eq!(
             Program::from_bytes(&damaged(position, &u32::MAX.to_le_bytes())),
@@ -268,6 +298,34 @@ fn huge_length_does_not_allocate() {
         Program::from_bytes(&damaged(CONSTANT_COUNT, &[255, 255, 255, 255, 9])),
         Err(LoadError::Truncated)
     );
+}
+
+#[test]
+fn function_kind_is_one_byte() {
+    for (byte, kind) in [
+        (0, FunctionKind::Plain),
+        (1, FunctionKind::Generator),
+        (2, FunctionKind::Coroutine),
+    ] {
+        let bytes = damaged(FUNCTION_KIND, &[byte]);
+        assert_eq!(Program::from_bytes(&bytes).unwrap().functions[0].kind, kind);
+    }
+    for byte in [3, 255] {
+        assert!(matches!(
+            Program::from_bytes(&damaged(FUNCTION_KIND, &[byte])),
+            Err(LoadError::Invalid(_))
+        ));
+    }
+}
+
+#[test]
+fn truncated_handler_table_is_rejected() {
+    for end in HANDLER_COUNT..ONE_INSTRUCTION.len() {
+        assert_eq!(
+            Program::from_bytes(&ONE_INSTRUCTION[..end]),
+            Err(LoadError::Truncated)
+        );
+    }
 }
 
 #[test]

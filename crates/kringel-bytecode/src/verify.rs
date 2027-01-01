@@ -3,7 +3,10 @@
 //! The engine reads registers, tables and instructions without checking them
 //! again. A rule that is missing here becomes invalid memory access there.
 
-use crate::{Constant, Function, Instruction, LineEntry, LoadError, Op, Program};
+#[cfg(test)]
+mod tests;
+
+use crate::{Constant, Function, FunctionKind, Instruction, LineEntry, LoadError, Op, Program};
 
 /// A program that follows every rule the engine relies on.
 ///
@@ -67,6 +70,20 @@ impl Program {
     /// Returns [`LoadError::Invalid`] for the first broken rule.
     pub fn verify(self) -> Result<VerifiedProgram, LoadError> {
         check_program(&self).map_err(LoadError::Invalid)?;
+        // The format is ahead of the interpreter. Never pass an unsupported
+        // feature to either dispatch loop, even in unreachable code.
+        for function in &self.functions {
+            if function.kind != FunctionKind::Plain {
+                return Err(LoadError::Invalid(
+                    "resumable functions are not supported".into(),
+                ));
+            }
+            if !function.handlers.is_empty() {
+                return Err(LoadError::Invalid(
+                    "exception handlers are not supported".into(),
+                ));
+            }
+        }
         Ok(VerifiedProgram(self))
     }
 }
@@ -76,6 +93,10 @@ type Check = Result<(), String>;
 
 fn check_program(program: &Program) -> Check {
     let module = program.functions.first().ok_or("there is no module body")?;
+    ensure(
+        module.kind == FunctionKind::Plain,
+        "the module body cannot resume",
+    )?;
     ensure(
         parameter_count(module) == 0,
         "the module body has parameters",
@@ -146,7 +167,7 @@ fn check_function(program: &Program, are_names: &[bool], function: &Function) ->
             .check(index, *instruction)
             .map_err(|reason| format!(", instruction {index} {:?}: {reason}", instruction.op))?;
     }
-    Ok(())
+    check_lines(&function.lines, &function.instructions).map_err(|reason| format!(": {reason}"))
 }
 
 /// The number of all parameters. The sum may not fit in 16 bits.
@@ -188,10 +209,14 @@ fn check_layout(program: &Program, function: &Function) -> Check {
             .is_some_and(|last| matches!(last.op, Op::Return | Op::Jump)),
         "the last instruction is not Return or Jump",
     )?;
-    check_lines(&function.lines, function.instructions.len())
+    ensure(
+        function.kind == FunctionKind::Plain || !function.is_class_body(),
+        "a class body cannot resume",
+    )?;
+    check_handlers(function)
 }
 
-fn check_lines(lines: &[LineEntry], instructions: usize) -> Check {
+fn check_lines(lines: &[LineEntry], instructions: &[Instruction]) -> Check {
     ensure(
         lines.first().is_some_and(|first| first.start == 0),
         "the line table does not start at instruction 0",
@@ -203,9 +228,59 @@ fn check_lines(lines: &[LineEntry], instructions: usize) -> Check {
     ensure(
         lines
             .iter()
-            .all(|entry| is_index(entry.start, instructions)),
+            .all(|entry| is_index(entry.start, instructions.len())),
         "the line table goes past the last instruction",
+    )?;
+    ensure(
+        lines
+            .iter()
+            .all(|entry| !is_metadata(instructions, entry.start)),
+        "a line starts at KeywordNames",
     )
+}
+
+fn is_metadata(instructions: &[Instruction], index: u32) -> bool {
+    usize::try_from(index)
+        .ok()
+        .and_then(|at| instructions.get(at))
+        .is_some_and(|ins| ins.op == Op::KeywordNames)
+}
+
+fn check_handlers(function: &Function) -> Check {
+    let instructions = &function.instructions;
+    let mut previous_end = 0;
+    for handler in &function.handlers {
+        let range = handler.start..handler.end;
+        ensure(!range.is_empty(), "empty handler range")?;
+        ensure(
+            range.start >= previous_end,
+            "overlapping or unordered handler ranges",
+        )?;
+        ensure(
+            usize::try_from(range.end).is_ok_and(|end| end <= instructions.len()),
+            "handler range leaves the function",
+        )?;
+        ensure(
+            !is_metadata(instructions, range.start) && !is_metadata(instructions, range.end),
+            "handler boundary splits a keyword call",
+        )?;
+        ensure(
+            !range.contains(&handler.target),
+            "handler targets its own range",
+        )?;
+        ensure_index("handler target", handler.target, instructions.len())?;
+        ensure(
+            !is_metadata(instructions, handler.target),
+            "handler targets KeywordNames",
+        )?;
+        ensure_index("exception register", handler.exc, function.registers.into())?;
+        ensure(
+            usize::from(handler.keep) < instructions.len(),
+            "handler depth exceeds instruction count",
+        )?;
+        previous_end = range.end;
+    }
+    Ok(())
 }
 
 /// Checks the instructions of one function.
@@ -436,6 +511,10 @@ impl InstructionChecker<'_> {
 
     /// Checks a name that belongs to the namespace of a class body.
     fn namespace_name(&self, index: i32) -> Check {
+        ensure(
+            self.function.kind == FunctionKind::Plain,
+            "a class body cannot resume",
+        )?;
         // The namespace is the only argument, so it is in register 0.
         ensure(
             self.function.positional == 1 && parameter_count(self.function) == 1,

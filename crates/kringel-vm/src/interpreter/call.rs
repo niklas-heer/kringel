@@ -11,10 +11,8 @@
 
 use std::ptr;
 
-use kringel_bytecode::Instruction;
-
 use super::arguments::Given;
-use super::{Code, Frame, FrameKind, Interpreter, PausedFrame, SavedFrame};
+use super::{Code, Frame, FrameKind, Interpreter, LinkedInstruction, PausedFrame, SavedFrame};
 use crate::error::Raised;
 use crate::heap::{BoundMethod, Function, List, NativeFunction, NativeKind, Type, TypeId};
 use crate::native::{Keywords, NativeSpec};
@@ -52,9 +50,9 @@ pub struct RunningMethod {
 
 impl Code {
     /// The index of the instruction before `next`.
-    pub(super) fn index_before(&self, next: *const Instruction) -> u32 {
+    pub(super) fn index_before(&self, next: *const LinkedInstruction) -> u32 {
         let bytes = next.addr() - self.instructions.as_ptr().addr();
-        let index = (bytes / size_of::<Instruction>()).saturating_sub(1);
+        let index = (bytes / size_of::<LinkedInstruction>()).saturating_sub(1);
         u32::try_from(index).unwrap_or(u32::MAX)
     }
 
@@ -145,7 +143,7 @@ impl Interpreter {
     /// unset.
     fn push_entry_frame(
         &mut self,
-        next: *const Instruction,
+        next: *const LinkedInstruction,
         code: *const Code,
         base: usize,
         given: usize,

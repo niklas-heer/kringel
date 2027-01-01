@@ -11,7 +11,10 @@ mod promises;
 
 use std::panic::catch_unwind;
 
-use kringel_bytecode::{Constant, Function, Instruction, LineEntry, LoadError, Op, Program, load};
+use kringel_bytecode::{
+    Constant, ExceptionHandler, Function, FunctionKind, Instruction, LineEntry, LoadError, Op,
+    Program, load,
+};
 
 // Sizes of the function that `with_instructions` changes.
 const REGISTERS: u16 = 5;
@@ -32,6 +35,8 @@ fn texts(texts: &[&str]) -> Vec<String> {
 fn function(name: &str, registers: u16, instructions: Vec<Instruction>) -> Function {
     Function {
         name: name.to_owned(),
+        kind: FunctionKind::Plain,
+        handlers: Vec::new(),
         qualified_name: name.to_owned(),
         doc: None,
         positional_only: 0,
@@ -1256,4 +1261,44 @@ fn damaged_files_never_panic_or_break_a_promise() {
         accepted > 0 && rejected_by_verify > 0,
         "of {CHANGES} files, verify accepted {accepted} and rejected {rejected_by_verify}, seed {SEED:#x}"
     );
+}
+
+#[test]
+fn unsupported_function_metadata_cannot_reach_the_vm() {
+    for kind in [FunctionKind::Generator, FunctionKind::Coroutine] {
+        let mut program = valid();
+        program.functions[0].kind = kind;
+        assert_rejected(&program, "module body cannot resume");
+        let mut program = valid();
+        program.functions[3].kind = kind;
+        assert_rejected(&program, "class body cannot resume");
+        program.functions[3].instructions = vec![Instruction::abc(Op::Return, 0, 0, 0)];
+        program.functions[3].locals = texts(&[".namespace"]);
+        assert_rejected(&program, "class body cannot resume");
+        let mut program = valid();
+        program.functions[1].kind = kind;
+        assert_rejected(&program, "resumable functions are not supported");
+    }
+    let ret = Instruction::abc(Op::Return, 0, 0, 0);
+    let mut program = with_instructions(vec![Instruction::wide(Op::LoadInt, 0, 0), ret, ret]);
+    program.functions[1].handlers.push(ExceptionHandler {
+        start: 0,
+        end: 1,
+        target: 2,
+        exc: 0,
+        keep: 0,
+    });
+    assert_rejected(&program, "exception handlers are not supported");
+    program.functions[1].handlers[0].target = 0;
+    let error = load(&program.to_bytes()).unwrap_err();
+    assert!(error.to_string().contains("handler targets its own range"));
+}
+
+#[test]
+fn a_line_cannot_start_between_a_keyword_call_and_its_names() {
+    let mut program = keyword_call(2, keyword_names(KEYWORD_NAMES));
+    program.functions[1]
+        .lines
+        .push(LineEntry { start: 1, line: 2 });
+    assert_rejected(&program, "line starts at KeywordNames");
 }

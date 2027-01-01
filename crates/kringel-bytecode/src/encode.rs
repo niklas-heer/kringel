@@ -61,6 +61,11 @@ fn write_constant(out: &mut Vec<u8>, constant: &Constant) {
 }
 
 fn write_function(out: &mut Vec<u8>, function: &Function) {
+    #[allow(
+        clippy::as_conversions,
+        reason = "FunctionKind has a u8 representation"
+    )]
+    out.push(function.kind as u8);
     write_text(out, &function.name);
     write_text(out, &function.qualified_name);
     write_flag(out, function.doc.is_some());
@@ -85,6 +90,14 @@ fn write_function(out: &mut Vec<u8>, function: &Function) {
     for entry in &function.lines {
         write_u32(out, entry.start);
         write_u32(out, entry.line);
+    }
+    write_length(out, function.handlers.len());
+    for handler in &function.handlers {
+        write_u32(out, handler.start);
+        write_u32(out, handler.end);
+        write_u32(out, handler.target);
+        write_u16(out, handler.exc);
+        write_u16(out, handler.keep);
     }
 }
 

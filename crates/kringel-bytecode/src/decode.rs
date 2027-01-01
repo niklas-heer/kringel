@@ -1,16 +1,17 @@
 //! Reads a program from bytes. The bytes may be damaged in any way.
 
 use crate::{
-    BYTES_CONSTANT, Constant, ELLIPSIS_CONSTANT, FALSE_CONSTANT, FLOAT_CONSTANT, Function,
-    INT_CONSTANT, Instruction, LineEntry, LoadError, MAGIC, NONE_CONSTANT, Op, Program,
-    STR_CONSTANT, TRUE_CONSTANT, TUPLE_CONSTANT, VERSION,
+    BYTES_CONSTANT, Constant, ELLIPSIS_CONSTANT, ExceptionHandler, FALSE_CONSTANT, FLOAT_CONSTANT,
+    Function, FunctionKind, INT_CONSTANT, Instruction, LineEntry, LoadError, MAGIC, NONE_CONSTANT,
+    Op, Program, STR_CONSTANT, TRUE_CONSTANT, TUPLE_CONSTANT, VERSION,
 };
 
 // The fewest bytes that one list entry can take.
 const TEXT_SIZE: usize = 4;
 const INDEX_SIZE: usize = 4;
 const CONSTANT_SIZE: usize = 1;
-const FUNCTION_SIZE: usize = 41;
+const FUNCTION_SIZE: usize = 46;
+const HANDLER_SIZE: usize = 16;
 const INSTRUCTION_SIZE: usize = 7;
 const LINE_SIZE: usize = 8;
 
@@ -74,6 +75,12 @@ impl<'a> Reader<'a> {
 
     fn function(&mut self) -> Result<Function, LoadError> {
         Ok(Function {
+            kind: match self.u8()? {
+                0 => FunctionKind::Plain,
+                1 => FunctionKind::Generator,
+                2 => FunctionKind::Coroutine,
+                kind => return Err(LoadError::Invalid(format!("unknown function kind {kind}"))),
+            },
             name: self.text()?,
             qualified_name: self.text()?,
             doc: if self.flag()? {
@@ -93,6 +100,17 @@ impl<'a> Reader<'a> {
             sites: self.list(INDEX_SIZE, Self::u32)?,
             instructions: self.list(INSTRUCTION_SIZE, Self::instruction)?,
             lines: self.list(LINE_SIZE, Self::line)?,
+            handlers: self.list(HANDLER_SIZE, Self::handler)?,
+        })
+    }
+
+    fn handler(&mut self) -> Result<ExceptionHandler, LoadError> {
+        Ok(ExceptionHandler {
+            start: self.u32()?,
+            end: self.u32()?,
+            target: self.u32()?,
+            exc: self.u16()?,
+            keep: self.u16()?,
         })
     }
 

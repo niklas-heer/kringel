@@ -17,7 +17,7 @@ pub use verify::{VerifiedProgram, load};
 /// The null byte is there because Python source cannot contain one. So no script
 /// looks like a compiled file.
 const MAGIC: &[u8; 4] = b"KRN\0";
-const VERSION: u16 = 2;
+const VERSION: u16 = 3;
 
 // Each constant starts with one of these bytes.
 const NONE_CONSTANT: u8 = 0;
@@ -36,7 +36,7 @@ pub struct Program {
     pub file_name: String,
     /// Names used by [`Op::LoadGlobal`], [`Op::StoreGlobal`] and [`Op::DeleteGlobal`].
     pub globals: Vec<String>,
-    /// Names of attributes and of variables in class bodies.
+    /// Names of attributes, registered modules and variables in class bodies.
     pub names: Vec<String>,
     pub constants: Vec<Constant>,
     /// The first function is the module body.
@@ -61,8 +61,32 @@ pub enum Constant {
     Tuple(Vec<u32>),
 }
 
+/// How a call starts this function.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum FunctionKind {
+    Plain = 0,
+    Generator = 1,
+    Coroutine = 2,
+}
+
+/// The innermost handler for instructions in `start..end`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ExceptionHandler {
+    pub start: u32,
+    pub end: u32,
+    pub target: u32,
+    /// Register to receive the exception.
+    pub exc: u16,
+    /// Handled slots in this frame to retain before pushing it, including empty slots.
+    pub keep: u16,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Function {
+    pub kind: FunctionKind,
+    /// Disjoint ranges sorted by start instruction.
+    pub handlers: Vec<ExceptionHandler>,
     pub name: String,
     /// The name with the classes and functions around it, such as `C.f`.
     pub qualified_name: String,
@@ -90,6 +114,14 @@ pub struct Function {
     pub instructions: Vec<Instruction>,
     /// Sorted by `start`.
     pub lines: Vec<LineEntry>,
+}
+
+impl Function {
+    /// The compiler reserves the first local of a class body for its namespace.
+    #[must_use]
+    pub fn is_class_body(&self) -> bool {
+        self.locals.first().is_some_and(|name| name == ".namespace")
+    }
 }
 
 /// Instructions from `start` up to the next entry belong to `line`.

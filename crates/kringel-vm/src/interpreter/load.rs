@@ -7,7 +7,7 @@
 
 use std::sync::Arc;
 
-use kringel_bytecode::{Constant, Function, Instruction, Op, VerifiedProgram};
+use kringel_bytecode::{Constant, Function, FunctionKind, Instruction, Op, VerifiedProgram};
 
 use super::{Code, Interpreter, Site, SuperMethod};
 use crate::error::{ErrorKind, Raised};
@@ -16,6 +16,22 @@ use crate::int::parse_int;
 use crate::types::shape::Symbol;
 use crate::value::Value;
 use crate::vm::Vm;
+
+/// Only the linker can turn program indexes into engine indexes.
+#[derive(Clone, Copy)]
+#[repr(transparent)]
+pub(super) struct LinkedInstruction(Instruction);
+
+impl LinkedInstruction {
+    pub(super) const fn instruction(self) -> Instruction {
+        self.0
+    }
+}
+
+const _: () = {
+    assert!(size_of::<LinkedInstruction>() == 8);
+    assert!(align_of::<LinkedInstruction>() == align_of::<Instruction>());
+};
 
 /// The position of a function in the engine.
 ///
@@ -133,6 +149,8 @@ impl Vm {
         let file: Arc<str> = program.file_name.as_str().into();
         for function in &program.functions {
             let code = self.load_function(function, &tables, &file)?;
+            // The verifier rejects handlers until the interpreter can unwind to them.
+            debug_assert_eq!(code.handlers, []);
             self.interpreter.codes.push(Box::new(code));
         }
         let doc = program
@@ -190,14 +208,12 @@ impl Vm {
         };
         // This keeps the text alive. No instruction refers to it.
         self.interpreter.constants.push(doc);
-        let is_plain = function.keyword_only == 0
+        let is_plain = function.kind == FunctionKind::Plain
+            && function.keyword_only == 0
             && !function.has_rest
             && !function.has_keywords
             && function.free.is_empty();
-        let is_class_body = function
-            .locals
-            .first()
-            .is_some_and(|name| name == ".namespace");
+        let is_class_body = function.is_class_body();
         let super_method = if function.positional == 0 || is_class_body {
             None
         } else {
@@ -224,6 +240,8 @@ impl Vm {
             id: CodeId(
                 u32::try_from(self.interpreter.codes.len()).map_err(|_| Raised::memory_error())?,
             ),
+            kind: function.kind,
+            handlers: function.handlers.clone(),
             name: function.name.clone(),
             qualified_name: function.qualified_name.clone(),
             doc,
@@ -275,7 +293,7 @@ impl Tables {
         clippy::too_many_lines,
         reason = "one list shows that every instruction has been considered"
     )]
-    fn link(&self, instruction: Instruction) -> Result<Instruction, Raised> {
+    fn link(&self, instruction: Instruction) -> Result<LinkedInstruction, Raised> {
         let Instruction { op, a, .. } = instruction;
         let index = || usize::try_from(instruction.value()).ok();
         // Do not add a `_` arm. An index that stays unchanged here leads to
@@ -374,7 +392,7 @@ impl Tables {
             | Op::SetClosure
             | Op::MakeClass
             | Op::JumpIfSet
-            | Op::RaiseAssertion => return Ok(instruction),
+            | Op::RaiseAssertion => return Ok(LinkedInstruction(instruction)),
             Op::DeleteAttr | Op::LoadNamespace | Op::StoreNamespace | Op::DeleteNamespace => {
                 index()
                     .and_then(|index| self.names.get(index))
@@ -383,7 +401,7 @@ impl Tables {
         };
         index
             .and_then(|index| i32::try_from(index).ok())
-            .map(|index| Instruction::wide(op, a, index))
+            .map(|index| LinkedInstruction(Instruction::wide(op, a, index)))
             .ok_or_else(too_many_programs)
     }
 }

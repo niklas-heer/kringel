@@ -391,6 +391,8 @@ impl<'source> Lowering<'source> {
             name: scope.name.to_owned(),
             qualified_name: body.qualified_name,
             doc: body.doc,
+            kind: kringel_bytecode::FunctionKind::Plain,
+            handlers: Vec::new(),
             positional_only: self.register(signature.positional_only, position)?,
             positional: self.register(signature.positional, position)?,
             keyword_only: self.register(signature.keyword_only, position)?,

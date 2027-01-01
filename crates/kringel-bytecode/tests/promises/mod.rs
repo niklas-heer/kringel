@@ -11,7 +11,7 @@
 
 use std::collections::HashSet;
 
-use kringel_bytecode::{Constant, Function, Op, Program};
+use kringel_bytecode::{Constant, Function, FunctionKind, Op, Program};
 
 /// Returns the first broken promise.
 pub fn check(program: &Program) -> Result<(), String> {
@@ -53,6 +53,10 @@ fn parameters(function: &Function) -> i64 {
 }
 
 fn check_function(program: &Program, function: &Function) -> Result<(), String> {
+    ensure(
+        function.kind == FunctionKind::Plain && function.handlers.is_empty(),
+        "unsupported function metadata",
+    )?;
     let locals = int(function.locals.len());
     let first_free = i64::from(function.first_free);
     ensure(
@@ -72,7 +76,12 @@ fn check_function(program: &Program, function: &Function) -> Result<(), String> 
     ensure(
         starts.first() == Some(&0)
             && starts.is_sorted()
-            && starts.iter().all(|&start| i64::from(start) < length),
+            && starts.iter().all(|&start| {
+                usize::try_from(start)
+                    .ok()
+                    .and_then(|at| function.instructions.get(at))
+                    .is_some_and(|ins| ins.op != Op::KeywordNames)
+            }),
         "lines",
     )?;
     let mut used_sites = HashSet::new();

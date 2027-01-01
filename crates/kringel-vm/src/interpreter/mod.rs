@@ -47,7 +47,9 @@ pub mod programs;
 use std::cell::Cell;
 use std::sync::Arc;
 
-use kringel_bytecode::{Instruction, LineEntry};
+use kringel_bytecode::{ExceptionHandler, FunctionKind, LineEntry};
+
+use load::LinkedInstruction;
 
 pub use load::CodeId;
 pub use run::verify_tail_calls;
@@ -72,6 +74,8 @@ struct SuperMethod {
 /// A loaded function. Its instructions refer to the tables of the engine.
 struct Code {
     id: CodeId,
+    kind: FunctionKind,
+    handlers: Vec<ExceptionHandler>,
     name: String,
     qualified_name: String,
     /// A string or `None`.
@@ -96,7 +100,7 @@ struct Code {
     first_free: u16,
     free: Vec<String>,
     sites: Vec<Site>,
-    instructions: Vec<Instruction>,
+    instructions: Vec<LinkedInstruction>,
     lines: Vec<LineEntry>,
 }
 
@@ -107,38 +111,10 @@ impl Code {
     /// Whether the function has only positional parameters (no keyword-only, `*args`, or
     /// `**kwargs`), so calls without keywords can skip general argument binding.
     const fn is_simple(&self) -> bool {
-        self.keyword_only == 0 && !self.has_rest && !self.has_keywords
-    }
-
-    /// Code that no program contains. The check of the tail calls runs it.
-    #[cfg(kringel_tail_calls)]
-    fn without_names(
-        plain_count: u32,
-        registers: u16,
-        instructions: Vec<Instruction>,
-    ) -> Box<Self> {
-        Box::new(Self {
-            id: CodeId(0),
-            name: String::new(),
-            qualified_name: String::new(),
-            doc: Value::NONE,
-            file: Arc::from(""),
-            plain_count,
-            positional_only: 0,
-            positional: 0,
-            keyword_only: 0,
-            has_rest: false,
-            has_keywords: false,
-            is_class_body: false,
-            super_method: None,
-            registers,
-            locals: Vec::new(),
-            first_free: 0,
-            free: Vec::new(),
-            sites: Vec::new(),
-            instructions,
-            lines: Vec::new(),
-        })
+        matches!(self.kind, FunctionKind::Plain)
+            && self.keyword_only == 0
+            && !self.has_rest
+            && !self.has_keywords
     }
 }
 
@@ -243,7 +219,7 @@ enum FrameKind {
 struct Frame {
     /// The next instruction. This is only up to date while the main loop is in
     /// another frame or not running.
-    next: *const Instruction,
+    next: *const LinkedInstruction,
     code: *const Code,
     /// The position of the first register in the stack.
     base: usize,

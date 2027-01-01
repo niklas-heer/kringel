@@ -1719,6 +1719,8 @@ fn output_panic_inside_without_collection_does_not_lose_collection_request() {
             name: "<module>".to_owned(),
             qualified_name: "<module>".to_owned(),
             doc: None,
+            kind: kringel_bytecode::FunctionKind::Plain,
+            handlers: Vec::new(),
             positional_only: 0,
             positional: 0,
             keyword_only: 0,
