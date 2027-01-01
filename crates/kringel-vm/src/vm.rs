@@ -45,7 +45,7 @@ use crate::error::Raised;
 use crate::heap::{Heap, HeapType, Interrupt, NativeFunction, NativeKind, TypeId};
 use crate::interpreter::Interpreter;
 use crate::native::{Keywords, NativeSpec};
-use crate::table::{Search, Table};
+use crate::table::Table;
 use crate::types::shape::{Shapes, Symbol};
 use crate::types::{Special, TypeObject, TypeTable};
 use crate::value::{MaybeValue, Value};
@@ -148,6 +148,7 @@ impl Vm {
     /// panicked and the host continued.
     pub fn reset(&mut self) {
         self.interpreter.reset();
+        self.symbols.clear_cache();
         self.no_collection = 0;
         if mem::take(&mut self.collection_is_due) {
             self.interrupt.request_collection();
@@ -383,6 +384,8 @@ impl Vm {
 
     /// The heap, the interpreter with its roots, and every root outside of it.
     pub fn heap_and_roots(&mut self) -> (&mut Heap, &Interpreter, impl Iterator<Item = Value>) {
+        // Clear the non-root lookup cache before a collection can free and reuse addresses.
+        self.symbols.clear_cache();
         let names = self.symbols.values();
         let others = names
             .chain(self.types.values())
@@ -581,15 +584,44 @@ impl Vm {
 impl Vm {
     /// Returns the symbol of a name. The engine keeps every name until it is dropped.
     pub fn intern(&mut self, name: &str) -> Symbol {
-        if let Some(symbol) = self.find_symbol(name) {
+        if let Some(special) = Special::find(name) {
+            return special.symbol();
+        }
+        let hash = hash_name(name);
+        if let Some(symbol) = self.find_dynamic_symbol_with_hash(name, hash) {
             return symbol;
         }
         let new = self
             .heap
             .alloc_str(name)
-            .and_then(|value| self.symbols.add(hash_name(name), value));
+            .and_then(|value| self.symbols.add(hash, value));
         // This runs out of memory only together with everything else.
         new.unwrap_or_else(|_| handle_alloc_error(Layout::for_value(name)))
+    }
+
+    /// Returns the symbol of a Python string, interning it without copying into a `String`.
+    pub fn intern_value(&mut self, name: Value) -> Symbol {
+        let Some(text) = self.heap.str(name) else {
+            return self.intern("");
+        };
+        let slice = text.as_str();
+        if let Some(special) = Special::find(slice) {
+            return special.symbol();
+        }
+        let hash = hash_name(slice);
+        if let Some(symbol) = self.find_dynamic_symbol_with_hash(slice, hash) {
+            return symbol;
+        }
+        // Reuse an exact `str` directly; copy a `str` subclass so `Symbols` never retains
+        // a subclass instance or its attributes.
+        let stored = if self.type_of(name) == TypeId::STR {
+            Ok(name)
+        } else {
+            self.heap.alloc_str(slice)
+        };
+        let layout = Layout::for_value(slice);
+        let new = stored.and_then(|value| self.symbols.add(hash, value));
+        new.unwrap_or_else(|_| handle_alloc_error(layout))
     }
 
     /// Returns the symbol of a name that is already interned. No object has an attribute
@@ -598,15 +630,37 @@ impl Vm {
         if let Some(special) = Special::find(name) {
             return Some(special.symbol());
         }
-        let hash = hash_name(name);
-        let mut search = Search::new();
-        loop {
-            let (index, key) = self.symbols.dynamic.candidate(hash, &mut search)?;
-            if self.heap.str(key).is_some_and(|text| text.as_str() == name) {
-                let number = index.checked_add(Special::COUNT)?;
-                return u32::try_from(number).ok().map(Symbol);
-            }
-        }
+        self.find_dynamic_symbol_with_hash(name, hash_name(name))
+    }
+
+    /// Looks up a non-special symbol by its text without checking [`Special::find`].
+    #[inline]
+    pub fn find_dynamic_symbol(&self, name: &str) -> Option<Symbol> {
+        self.find_dynamic_symbol_with_hash(name, hash_name(name))
+    }
+
+    /// Returns the cached dynamic symbol for `name` if it was the last resolved dynamic name.
+    #[inline]
+    pub(crate) fn cached_dynamic_symbol(&self, name: Value) -> Option<Symbol> {
+        self.symbols.cached_dynamic(name)
+    }
+
+    /// Remembers a validated non-hidden, non-dunder string value and its dynamic symbol.
+    #[inline]
+    pub(crate) fn remember_dynamic_symbol(&self, name: Value, symbol: Symbol) {
+        self.symbols.remember_dynamic(name, symbol);
+    }
+
+    #[inline]
+    fn find_dynamic_symbol_with_hash(&self, name: &str, hash: i64) -> Option<Symbol> {
+        let bytes = name.as_bytes();
+        let index = self.symbols.dynamic.find_by_hash(hash, |key| {
+            self.heap
+                .str_exact(key)
+                .is_some_and(|text| name_eq(text.as_str().as_bytes(), bytes))
+        })?;
+        let number = index.checked_add(Special::COUNT)?;
+        u32::try_from(number).ok().map(Symbol)
     }
 
     pub fn symbol_name(&self, name: Symbol) -> &str {
@@ -703,6 +757,9 @@ fn wrong_object() -> Raised {
 struct Symbols {
     special_values: OnceCell<Box<[Cell<Value>; Special::COUNT]>>,
     dynamic: Table<()>,
+    /// Last validated dynamic (non-dunder, non-hidden) string value mapped to its symbol.
+    /// Not a GC root; cleared before every collection so freed addresses cannot match.
+    last_dynamic: Cell<(Value, Symbol)>,
 }
 
 impl Symbols {
@@ -710,7 +767,24 @@ impl Symbols {
         Self {
             special_values: OnceCell::new(),
             dynamic: Table::new(),
+            last_dynamic: Cell::new((Value::UNSET, Symbol(0))),
         }
+    }
+
+    #[inline]
+    fn clear_cache(&self) {
+        self.last_dynamic.set((Value::UNSET, Symbol(0)));
+    }
+
+    #[inline]
+    fn cached_dynamic(&self, name: Value) -> Option<Symbol> {
+        let (cached, symbol) = self.last_dynamic.get();
+        (cached == name && name != Value::UNSET).then_some(symbol)
+    }
+
+    #[inline]
+    fn remember_dynamic(&self, name: Value, symbol: Symbol) {
+        self.last_dynamic.set((name, symbol));
     }
 
     fn add(&mut self, hash: i64, name: Value) -> Result<Symbol, Raised> {
@@ -766,11 +840,24 @@ impl Symbols {
 }
 
 /// The FNV-1a hash. Names are short, and this needs no string object.
+#[inline]
 fn hash_name(name: &str) -> i64 {
     let hash = name.bytes().fold(0xCBF2_9CE4_8422_2325_u64, |hash, byte| {
         (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01B3)
     });
     hash.cast_signed()
+}
+
+/// Compares short identifier byte slices inline to avoid a `bcmp` call on 1..=8 byte names.
+#[inline]
+fn name_eq(left: &[u8], right: &[u8]) -> bool {
+    if left.len() != right.len() {
+        return false;
+    }
+    if left.len() <= 8 {
+        return left.iter().zip(right).all(|(a, b)| a == b);
+    }
+    left == right
 }
 
 /// Returns an address in the part of the Rust stack that is in use.
@@ -793,5 +880,9 @@ impl Vm {
             && self.no_collection == 0
             && stack_clear
             && self.active_reprs.is_empty()
+    }
+
+    pub fn symbol_count(&self) -> usize {
+        Special::COUNT.saturating_add(self.symbols.dynamic.len())
     }
 }

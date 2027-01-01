@@ -91,6 +91,72 @@ c = C()
 setattr(c, Name("x"), 1)
 print(c.x, getattr(c, Name("x")), hasattr(c, Name("x")))
 # ---
+# Computed attribute names pass through hooks unchanged and find lazily filled built-in methods.
+class Name(str):
+    pass
+
+
+class Hook:
+    def __getattribute__(self, name):
+        print("getattribute", type(name).__name__, name)
+        return object.__getattribute__(self, name)
+
+    def __getattr__(self, name):
+        print("getattr", type(name).__name__, name)
+        return "made:" + name
+
+    def __setattr__(self, name, value):
+        print("setattr", type(name).__name__, name, value)
+
+    def __delattr__(self, name):
+        print("delattr", type(name).__name__, name)
+
+
+h = Hook()
+dyn = Name("fresh_" + "name")
+print(getattr(h, dyn), hasattr(h, dyn), getattr(h, dyn, "fallback"))
+setattr(h, dyn, 7)
+delattr(h, dyn)
+print("{0.from_format}".format(h))
+print(getattr("aB", "swap" + "case")(), hasattr(b"ab", "from" + "hex"))
+# ---
+# Dynamic descriptors added/removed on a base or promoted to data descriptors still win in getattr/setattr.
+class Base:
+    pass
+
+
+class Sub(Base):
+    pass
+
+
+s = Sub()
+setattr(s, "x", 1)
+print(getattr(s, "x"), hasattr(s, "x"))
+Base.x = property(lambda self: 99, lambda self, v: print("set", v))
+print(getattr(s, "x"), hasattr(s, "x"))
+setattr(s, "x", 2)
+del Base.x
+print(getattr(s, "x"))
+setattr(s, "x", 3)
+print(getattr(s, "x"))
+
+
+class Desc:
+    def __get__(self, obj, owner=None):
+        return "desc"
+
+
+class Holder:
+    y = Desc()
+
+
+holder = Holder()
+setattr(holder, "y", "inst")
+print(getattr(holder, "y"))
+Desc.__set__ = lambda self, obj, value: print("desc_set", value)
+print(getattr(holder, "y"))
+setattr(holder, "y", "new")
+# ---
 # `callable`
 class C:
     pass

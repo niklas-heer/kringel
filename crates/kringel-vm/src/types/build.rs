@@ -267,7 +267,7 @@ pub fn new_type(vm: &mut Vm, args: Args) -> Result<Value, Raised> {
 /// What a new class adds to the parts of its base.
 struct Additions {
     /// The names in `__slots__`, sorted, as `CPython` puts them into the class.
-    slots: Vec<Symbol>,
+    slots: Vec<String>,
     has_dict: bool,
     has_weakref: bool,
 }
@@ -349,11 +349,13 @@ impl Vm {
         }
         let additions = self.additions(&name, base, &bases, namespace)?;
         let mut entries = self.entries_from(namespace)?;
+        let mro = self.resolution_order(&bases)?;
         // Some entries belong to one class, so they need its number before it is there. The
         // iterator of `__slots__` can create classes, so this must come after it.
         let id = self.types.next_id()?;
         let attributes = &mut entries.attributes;
-        for &slot in &additions.slots {
+        for slot in &additions.slots {
+            let slot = self.intern(slot);
             let descriptor = self.slot(id, slot);
             attributes.set(slot, descriptor)?;
         }
@@ -375,7 +377,6 @@ impl Vm {
         if attributes.get(Special::Eq.symbol()).is_some() && attributes.get(hash).is_none() {
             attributes.set(hash, Value::NONE)?;
         }
-        let mro = self.resolution_order(&bases)?;
         let known = self.type_object(base).instances;
         if self.types.next_id()? != id {
             return Err(Raised::new(
@@ -580,7 +581,7 @@ impl Vm {
                 sorted.insert(position, name);
             }
         }
-        added.slots = sorted.iter().map(|name| self.intern(name)).collect();
+        added.slots = sorted;
         // Another base can have what this one does not.
         for &other in bases.iter().filter(|&&other| other != base) {
             let parts = self.type_object(other).instances;

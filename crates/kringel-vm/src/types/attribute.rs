@@ -5,7 +5,8 @@
 
 use crate::error::{ErrorKind, Raised};
 use crate::heap::{
-    BoundMethod, ClassMethod, Dict, NativeFunction, NativeKind, StaticMethod, Super, Type, TypeId,
+    BoundMethod, ClassMethod, Dict, NativeFunction, NativeKind, StaticMethod, Str, Super, Type,
+    TypeId,
 };
 use crate::native::{Args, Keywords, NativeSpec, Parameters};
 use crate::table::Search;
@@ -13,7 +14,7 @@ use crate::types::descriptor::known_instance;
 use crate::types::function::{is_slot_wrapper, owner_and_name};
 use crate::types::shape::Symbol;
 use crate::types::super_type::Inherited;
-use crate::types::{Special, is_built_in, is_missing, proxy};
+use crate::types::{Special, TypeFlags, is_built_in, is_missing, proxy};
 use crate::value::{MaybeValue, Value};
 use crate::vm::Vm;
 
@@ -127,13 +128,28 @@ impl Vm {
         owner: TypeId,
     ) -> Result<MaybeValue, Raised> {
         let name_value = self.symbol_value(name);
+        self.ask_class_value(object, name_value, Some(name), owner)
+    }
+
+    /// Reads an attribute of an object whose class has `__getattribute__` or `__getattr__`,
+    /// passing `name_value` directly without interning unknown names.
+    #[inline(never)]
+    fn ask_class_value(
+        &mut self,
+        object: Value,
+        name_value: Value,
+        symbol: Option<Symbol>,
+        owner: TypeId,
+    ) -> Result<MaybeValue, Raised> {
         // Reading can replace this method, and `CPython` calls the old one then.
         let fallback = self.special_value_of(owner, Special::GetAttr)?;
-        self.with_roots(&[fallback], |vm| {
+        self.with_roots(&[fallback, name_value], |vm| {
             let found = if vm.type_object(owner).flags.has_custom_getattribute() {
                 vm.call_special_in_registers(object, Special::GetAttribute, &[name_value])
+            } else if let Some(symbol) = symbol {
+                vm.read_attr(object, symbol)
             } else {
-                vm.read_attr(object, name)
+                vm.read_missing_attr_value(object, name_value, owner)
             };
             let is_missing = match &found {
                 Ok(value) => !value.is_some(),
@@ -276,18 +292,19 @@ impl Vm {
 
     /// Whether a class method or a static method gets this attribute from its function.
     fn is_copied_name(&self, name: Symbol) -> bool {
-        matches!(
-            self.symbol_name(name),
-            "__name__" | "__qualname__" | "__doc__" | "__module__" | "__annotations__"
-        )
+        is_copied_name_text(self.symbol_name(name))
     }
 
     /// Whether the object is a class method or a static method, and has or can get this
     /// attribute from its function. The shape does not say if there is a function already.
     fn copies_attribute(&self, object: Value, name: Symbol) -> bool {
+        self.copies_attribute_text(object, self.symbol_name(name))
+    }
+
+    fn copies_attribute_text(&self, object: Value, name: &str) -> bool {
         (self.heap.get::<ClassMethod>(object).is_some()
             || self.heap.get::<StaticMethod>(object).is_some())
-            && self.is_copied_name(name)
+            && is_copied_name_text(name)
     }
 
     /// `object.__getattribute__` for a class or a `super` object, which have other ways to
@@ -650,7 +667,11 @@ impl Vm {
     /// Returns an error for the attributes of functions that `CPython` has and the engine does
     /// not. Without this, they would become ordinary attributes.
     fn check_function_name(&self, name: Symbol, value: Option<Value>) -> Result<(), Raised> {
-        Err(match self.symbol_name(name) {
+        self.check_function_name_text(self.symbol_name(name), value)
+    }
+
+    fn check_function_name_text(&self, name: &str, value: Option<Value>) -> Result<(), Raised> {
+        Err(match name {
             "__code__" => Raised::type_error("__code__ must be set to a code object"),
             "__globals__" | "__builtins__" => Raised::attribute_error("readonly attribute"),
             "__type_params__" if value.is_none_or(|value| self.tuple(value).is_none()) => {
@@ -662,9 +683,12 @@ impl Vm {
     }
 
     pub fn check_mutable(&self, class: TypeId, name: Symbol) -> Result<(), Raised> {
+        self.check_mutable_text(class, self.symbol_name(name))
+    }
+
+    fn check_mutable_text(&self, class: TypeId, name: &str) -> Result<(), Raised> {
         if is_built_in(class) {
             let class = &self.type_object(class).name;
-            let name = self.symbol_name(name);
             return Err(Raised::type_error(format!(
                 "cannot set '{name}' attribute of immutable type '{class}'"
             )));
@@ -674,7 +698,10 @@ impl Vm {
 
     /// Returns an error for the attributes that every class must have.
     fn check_deletable(&self, class: TypeId, name: Symbol) -> Result<(), Raised> {
-        let name = self.symbol_name(name);
+        self.check_deletable_text(class, self.symbol_name(name))
+    }
+
+    fn check_deletable_text(&self, class: TypeId, name: &str) -> Result<(), Raised> {
         if matches!(
             name,
             "__name__" | "__qualname__" | "__module__" | "__bases__" | "__doc__"
@@ -695,7 +722,12 @@ impl Vm {
     #[cold]
     #[inline(never)]
     fn check_known(&self, object: Value, name: Symbol) -> Result<(), Raised> {
-        let text = self.symbol_name(name);
+        self.check_known_text(object, self.symbol_name(name))
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn check_known_text(&self, object: Value, text: &str) -> Result<(), Raised> {
         let class = self.heap.get::<Type>(object).map(|class| class.id);
         let types = class.into_iter().chain([self.type_of(object)]);
         for id in types.flat_map(|id| self.type_object(id).mro.as_ref()) {
@@ -720,13 +752,16 @@ impl Vm {
     /// Returns an error for a name that changes how a class works in a way that the
     /// engine does not know yet.
     pub fn check_class_attribute(&self, name: Symbol) -> Result<(), Raised> {
-        let name = self.symbol_name(name);
-        let is_unknown = matches!(name, "__del__" | "__abstractmethods__");
-        if is_unknown {
-            return Err(Raised::not_supported(&format!("'{name}' in a class")));
-        }
-        Ok(())
+        check_class_attribute_text(self.symbol_name(name))
     }
+}
+
+fn check_class_attribute_text(name: &str) -> Result<(), Raised> {
+    let is_unknown = matches!(name, "__del__" | "__abstractmethods__");
+    if is_unknown {
+        return Err(Raised::not_supported(&format!("'{name}' in a class")));
+    }
+    Ok(())
 }
 
 /// Errors.
@@ -734,7 +769,18 @@ impl Vm {
     /// The error for an attribute that the object does not have.
     #[cold]
     pub fn no_attribute(&self, object: Value, name: Symbol) -> Raised {
-        let name = self.symbol_name(name);
+        self.no_attribute_text(object, self.symbol_name(name))
+    }
+
+    #[cold]
+    fn no_attribute_value(&self, object: Value, name: Value) -> Raised {
+        let text = self.heap.str(name).map_or("", |text| text.as_str());
+        self.no_attribute_text(object, text)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn no_attribute_text(&self, object: Value, name: &str) -> Raised {
         if let Some(class) = self.heap.get::<Type>(object) {
             let class = &self.type_object(class.id).name;
             return Raised::attribute_error(format!(
@@ -747,7 +793,12 @@ impl Vm {
 
     #[cold]
     fn no_change(&self, object: Value, name: Symbol, exists: bool) -> Raised {
-        let text = self.symbol_name(name);
+        self.no_change_text(object, self.symbol_name(name), exists)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn no_change_text(&self, object: Value, text: &str, exists: bool) -> Raised {
         let class = self.type_object(self.type_of(object));
         if class.instances.has_dict {
             return Raised::not_supported(&format!("a new attribute of a '{}' object", class.name));
@@ -758,9 +809,9 @@ impl Vm {
             .find(|&&id| is_built_in(id) && is_missing(id, text));
         let Some(&owner) = missing else {
             if !exists {
-                return self.no_attribute(object, name);
+                return self.no_attribute_text(object, text);
             }
-            return self.read_only(object, name);
+            return self.read_only_text(object, text);
         };
         // These attributes do not exist yet, but every way to change them fails. So this
         // can say the same as `CPython`, which has three texts for it.
@@ -772,14 +823,13 @@ impl Vm {
                     "attribute '{text}' of '{owner}' objects is not writable"
                 ))
             }
-            _ => self.read_only(object, name),
+            _ => self.read_only_text(object, text),
         }
     }
 
     #[cold]
-    fn read_only(&self, object: Value, name: Symbol) -> Raised {
+    fn read_only_text(&self, object: Value, name: &str) -> Raised {
         let class = self.type_name(object);
-        let name = self.symbol_name(name);
         Raised::attribute_error(format!("'{class}' object attribute '{name}' is read-only"))
     }
 }
@@ -806,29 +856,52 @@ const NAME_AND_VALUE: Parameters = Parameters::positional(&["self", "name", "val
 
 /// `__getattribute__` of `type` and `super`. The one of `object` is in `class.rs`.
 pub static GET_ATTRIBUTE: NativeSpec = NativeSpec::new("__getattribute__", NAME, |vm, args| {
-    let (object, name) = (args.receiver(vm), name_argument(vm, args)?);
-    vm.read_attr(object, name)?
-        .ok_or_else(|| vm.no_attribute(object, name))
+    let (object, name) = (args.receiver(vm), args.required(vm, 1));
+    if let Some(symbol) = vm.find_or_fill_attr_name(object, name)? {
+        return vm
+            .read_attr(object, symbol)?
+            .ok_or_else(|| vm.no_attribute(object, symbol));
+    }
+    let owner = vm.type_of(object);
+    vm.read_missing_attr_value(object, name, owner)?
+        .ok_or_else(|| vm.no_attribute_value(object, name))
 });
 
 pub static GET_ATTRIBUTE_OF_OBJECT: NativeSpec =
     NativeSpec::new("__getattribute__", NAME, |vm, args| {
-        let (object, name) = (args.receiver(vm), name_argument(vm, args)?);
+        let (object, name) = (args.receiver(vm), args.required(vm, 1));
+        if let Some(symbol) = vm.find_or_fill_attr_name(object, name)? {
+            if !matches!(vm.layout_of(object), TypeId::TYPE | TypeId::SUPER) {
+                return vm
+                    .read_attr(object, symbol)?
+                    .ok_or_else(|| vm.no_attribute(object, symbol));
+            }
+            return vm.read_as_object(object, symbol)?.ok_or_else(|| {
+                let (class, name) = (vm.type_name(object), vm.symbol_name(symbol));
+                Raised::attribute_error(format!("'{class}' object has no attribute '{name}'"))
+            });
+        }
+        let owner = vm.type_of(object);
         if !matches!(vm.layout_of(object), TypeId::TYPE | TypeId::SUPER) {
             return vm
-                .read_attr(object, name)?
-                .ok_or_else(|| vm.no_attribute(object, name));
+                .read_missing_attr_value(object, name, owner)?
+                .ok_or_else(|| vm.no_attribute_value(object, name));
         }
-        vm.read_as_object(object, name)?.ok_or_else(|| {
-            let (class, name) = (vm.type_name(object), vm.symbol_name(name));
-            Raised::attribute_error(format!("'{class}' object has no attribute '{name}'"))
-        })
+        vm.read_missing_attr_value(object, name, owner)?
+            .ok_or_else(|| {
+                let class = vm.type_name(object);
+                let text = vm.heap.str(name).map_or("", |text| text.as_str());
+                Raised::attribute_error(format!("'{class}' object has no attribute '{text}'"))
+            })
     });
 
 pub static SET_ATTRIBUTE: NativeSpec =
     NativeSpec::new("__setattr__", NAME_AND_VALUE, |vm, args| {
-        let (object, name) = (args.receiver(vm), name_argument(vm, args)?);
-        vm.write_attr(object, name, args.required(vm, 2))?;
+        vm.write_attr_value(
+            args.receiver(vm),
+            args.required(vm, 1),
+            args.required(vm, 2),
+        )?;
         Ok(Value::NONE)
     });
 
@@ -839,8 +912,7 @@ pub static SET_ATTRIBUTE_OF_OBJECT: NativeSpec =
     });
 
 pub static DELETE_ATTRIBUTE: NativeSpec = NativeSpec::new("__delattr__", NAME, |vm, args| {
-    let (object, name) = (args.receiver(vm), name_argument(vm, args)?);
-    vm.erase_attr(object, name)?;
+    vm.erase_attr_value(args.receiver(vm), args.required(vm, 1))?;
     Ok(Value::NONE)
 });
 
@@ -862,23 +934,480 @@ fn check_layout(vm: &Vm, args: Args, method: &str) -> Result<(), Raised> {
     Ok(())
 }
 
-fn name_argument(vm: &mut Vm, args: Args) -> Result<Symbol, Raised> {
-    vm.attribute_name(args.required(vm, 1))
+fn is_copied_name_text(name: &str) -> bool {
+    matches!(
+        name,
+        "__name__" | "__qualname__" | "__doc__" | "__module__" | "__annotations__"
+    )
 }
 
+#[inline]
+fn checked_attr_str(vm: &Vm, name: Value) -> Result<&Str, Raised> {
+    let Some(text) = vm.heap.str(name) else {
+        return Err(not_attribute_name(vm, name));
+    };
+    let slice = text.as_str();
+    if slice.as_bytes().first() == Some(&0) && slice.starts_with(proxy::HIDDEN) {
+        return Err(hidden_attribute_name());
+    }
+    Ok(text)
+}
+
+#[cold]
+#[inline(never)]
+fn not_attribute_name(vm: &Vm, name: Value) -> Raised {
+    let given = vm.type_name(name);
+    Raised::type_error(format!("attribute name must be string, not '{given}'"))
+}
+
+#[cold]
+#[inline(never)]
+fn hidden_attribute_name() -> Raised {
+    Raised::not_supported("an attribute with this name")
+}
+
+#[inline]
+fn catch_attribute_error(found: Result<MaybeValue, Raised>) -> Result<MaybeValue, Raised> {
+    match found {
+        Err(raised) if raised.is(ErrorKind::AttributeError) => Ok(MaybeValue::NONE),
+        found => found,
+    }
+}
+
+/// Operations on attributes whose name is a computed Python string.
 impl Vm {
-    /// Returns the symbol for the name of an attribute that a program computes.
+    /// Returns the symbol for the name of an attribute that a program computes,
+    /// interning it without copying the text.
     pub fn attribute_name(&mut self, name: Value) -> Result<Symbol, Raised> {
-        let Some(text) = self.heap.str(name) else {
-            let given = self.type_name(name);
-            return Err(Raised::type_error(format!(
-                "attribute name must be string, not '{given}'"
-            )));
-        };
-        let text = text.as_str().to_owned();
-        if text.starts_with(proxy::HIDDEN) {
-            return Err(Raised::not_supported("an attribute with this name"));
+        let _ = checked_attr_str(self, name)?;
+        Ok(self.intern_value(name))
+    }
+
+    #[inline]
+    fn fast_plain_instance_attr(&self, object: Value, symbol: Symbol) -> Option<Value> {
+        let owner = self.type_of(object);
+        let flags = self.type_object(owner).flags;
+        if flags.intersects(
+            TypeFlags::HAS_CUSTOM_GETATTRIBUTE
+                .union(TypeFlags::HAS_GETATTR)
+                .union(TypeFlags::HAS_DATA_DESCRIPTOR_ATTR),
+        ) {
+            return None;
         }
-        Ok(self.intern(&text))
+        self.heap.get_attr(object, &self.shapes, symbol)
+    }
+
+    /// `getattr(object, name)` without copying or interning unknown names.
+    #[inline]
+    pub fn get_attr_value(&mut self, object: Value, name: Value) -> Result<Value, Raised> {
+        if let Some(symbol) = self.cached_dynamic_symbol(name) {
+            if let Some(value) = self.fast_plain_instance_attr(object, symbol) {
+                return Ok(value);
+            }
+            return self.get_attr_value_slow(object, name);
+        }
+        self.get_attr_value_uncached(object, name)
+    }
+
+    fn get_attr_value_uncached(&mut self, object: Value, name: Value) -> Result<Value, Raised> {
+        let slice = checked_attr_str(self, name)?.as_str();
+        let owner = self.type_of(object);
+        let flags = self.type_object(owner).flags;
+        if !flags.intersects(
+            TypeFlags::HAS_CUSTOM_GETATTRIBUTE
+                .union(TypeFlags::HAS_GETATTR)
+                .union(TypeFlags::HAS_DATA_DESCRIPTOR_ATTR),
+        ) && !slice.starts_with("__")
+            && let Some(symbol) = self.find_dynamic_symbol(slice)
+        {
+            self.remember_dynamic_symbol(name, symbol);
+            if let Some(value) = self.heap.get_attr(object, &self.shapes, symbol) {
+                return Ok(value);
+            }
+        }
+        self.get_attr_value_slow(object, name)
+    }
+
+    /// `hasattr(object, name)` and 3-argument `getattr` without copying or interning unknown
+    /// names.
+    #[inline]
+    pub fn find_attr_value(&mut self, object: Value, name: Value) -> Result<Option<Value>, Raised> {
+        if let Some(symbol) = self.cached_dynamic_symbol(name) {
+            if let Some(value) = self.fast_plain_instance_attr(object, symbol) {
+                return Ok(Some(value));
+            }
+            return self.find_attr_value_slow(object, name);
+        }
+        self.find_attr_value_uncached(object, name)
+    }
+
+    fn find_attr_value_uncached(
+        &mut self,
+        object: Value,
+        name: Value,
+    ) -> Result<Option<Value>, Raised> {
+        let slice = checked_attr_str(self, name)?.as_str();
+        let owner = self.type_of(object);
+        let flags = self.type_object(owner).flags;
+        if !flags.intersects(
+            TypeFlags::HAS_CUSTOM_GETATTRIBUTE
+                .union(TypeFlags::HAS_GETATTR)
+                .union(TypeFlags::HAS_DATA_DESCRIPTOR_ATTR),
+        ) && !slice.starts_with("__")
+        {
+            let Some(symbol) = self.find_dynamic_symbol(slice) else {
+                return Ok(None);
+            };
+            self.remember_dynamic_symbol(name, symbol);
+            if let Some(value) = self.heap.get_attr(object, &self.shapes, symbol) {
+                return Ok(Some(value));
+            }
+        }
+        self.find_attr_value_slow(object, name)
+    }
+
+    /// `setattr(object, name, value)` without copying text or interning names that never
+    /// become stored attributes.
+    #[inline]
+    pub fn set_attr_value(
+        &mut self,
+        object: Value,
+        name: Value,
+        value: Value,
+    ) -> Result<(), Raised> {
+        if let Some(symbol) = self.cached_dynamic_symbol(name) {
+            let owner = self.type_of(object);
+            let class = self.type_object(owner);
+            if !class.flags.intersects(
+                TypeFlags::HAS_CUSTOM_SETATTR.union(TypeFlags::HAS_DATA_DESCRIPTOR_ATTR),
+            ) && class.instances.has_dict
+                && self
+                    .heap
+                    .set_attr(object, &mut self.shapes, symbol, value)?
+            {
+                return Ok(());
+            }
+            return self.set_attr_value_slow(object, name, value);
+        }
+        self.set_attr_value_uncached(object, name, value)
+    }
+
+    fn set_attr_value_uncached(
+        &mut self,
+        object: Value,
+        name: Value,
+        value: Value,
+    ) -> Result<(), Raised> {
+        let slice = checked_attr_str(self, name)?.as_str();
+        let owner = self.type_of(object);
+        let class = self.type_object(owner);
+        if !class
+            .flags
+            .intersects(TypeFlags::HAS_CUSTOM_SETATTR.union(TypeFlags::HAS_DATA_DESCRIPTOR_ATTR))
+            && class.instances.has_dict
+            && !slice.starts_with("__")
+            && let Some(symbol) = self.find_dynamic_symbol(slice)
+        {
+            self.remember_dynamic_symbol(name, symbol);
+            if self
+                .heap
+                .set_attr(object, &mut self.shapes, symbol, value)?
+            {
+                return Ok(());
+            }
+        }
+        self.set_attr_value_slow(object, name, value)
+    }
+
+    /// `delattr(object, name)` without copying or interning unknown names.
+    pub fn delete_attr_value(&mut self, object: Value, name: Value) -> Result<(), Raised> {
+        let _ = checked_attr_str(self, name)?;
+        let owner = self.type_of(object);
+        if self.type_object(owner).flags.has_custom_delattr() {
+            return self.without_collection(|vm| {
+                vm.call_special_in_registers(object, Special::DelAttr, &[name])
+                    .map(drop)
+            });
+        }
+        self.without_collection(|vm| vm.erase_attr_value(object, name))
+    }
+
+    /// Reads an attribute named by a Rust `&str` (such as a `str.format` field) without
+    /// interning unknown names.
+    pub fn get_attr_str(&mut self, object: Value, text: &str) -> Result<Value, Raised> {
+        if text.as_bytes().first() == Some(&0) && text.starts_with(proxy::HIDDEN) {
+            return Err(hidden_attribute_name());
+        }
+        if let Some(symbol) = self.find_symbol(text) {
+            return self.get_attr(object, symbol);
+        }
+        self.without_collection(|vm| {
+            if vm.ensure_attr_mros_filled(object)?
+                && let Some(symbol) = vm.find_symbol(text)
+            {
+                return vm.get_attr_in_registers(object, symbol);
+            }
+            let owner = vm.type_of(object);
+            let flags = vm.type_object(owner).flags;
+            if flags.has_getattr()
+                || flags.has_custom_getattribute()
+                || owner == TypeId::BOUND_METHOD
+                || (vm.wrapped_function(object) != Value::UNSET && is_copied_name_text(text))
+            {
+                let name = vm.heap.alloc_str(text)?;
+                return vm.read_value_in_registers(object, name, None);
+            }
+            vm.check_known_text(object, text)?;
+            Err(vm.no_attribute_text(object, text))
+        })
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn get_attr_value_slow(&mut self, object: Value, name: Value) -> Result<Value, Raised> {
+        self.without_collection(|vm| {
+            let symbol = vm.find_or_fill_attr_name(object, name)?;
+            vm.read_value_in_registers(object, name, symbol)
+        })
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn find_attr_value_slow(
+        &mut self,
+        object: Value,
+        name: Value,
+    ) -> Result<Option<Value>, Raised> {
+        self.without_collection(|vm| {
+            let symbol = vm.find_or_fill_attr_name(object, name)?;
+            vm.find_value_in_registers(object, name, symbol)
+        })
+        .map(MaybeValue::into_option)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn set_attr_value_slow(
+        &mut self,
+        object: Value,
+        name: Value,
+        value: Value,
+    ) -> Result<(), Raised> {
+        let owner = self.type_of(object);
+        if self.type_object(owner).flags.has_custom_setattr() {
+            return self.without_collection(|vm| {
+                vm.call_special_in_registers(object, Special::SetAttr, &[name, value])
+                    .map(drop)
+            });
+        }
+        self.without_collection(|vm| vm.write_attr_value(object, name, value))
+    }
+
+    fn read_value_in_registers(
+        &mut self,
+        object: Value,
+        name: Value,
+        symbol: Option<Symbol>,
+    ) -> Result<Value, Raised> {
+        let owner = self.type_of(object);
+        let flags = self.type_object(owner).flags;
+        let found = if flags.has_getattr() || flags.has_custom_getattribute() {
+            self.ask_class_value(object, name, symbol, owner)?
+        } else if let Some(symbol) = symbol {
+            self.read_attr(object, symbol)?
+        } else {
+            self.read_missing_attr_value(object, name, owner)?
+        };
+        found.ok_or_else(|| {
+            symbol.map_or_else(
+                || self.no_attribute_value(object, name),
+                |symbol| self.no_attribute(object, symbol),
+            )
+        })
+    }
+
+    fn find_value_in_registers(
+        &mut self,
+        object: Value,
+        name: Value,
+        symbol: Option<Symbol>,
+    ) -> Result<MaybeValue, Raised> {
+        let owner = self.type_of(object);
+        let flags = self.type_object(owner).flags;
+        let found = if flags.has_getattr() || flags.has_custom_getattribute() {
+            self.ask_class_value(object, name, symbol, owner)
+        } else if let Some(symbol) = symbol {
+            self.read_attr(object, symbol)
+        } else {
+            self.read_missing_attr_value(object, name, owner)
+        };
+        catch_attribute_error(found)
+    }
+
+    fn read_missing_attr_value(
+        &mut self,
+        object: Value,
+        name: Value,
+        owner: TypeId,
+    ) -> Result<MaybeValue, Raised> {
+        let text = self.heap.str(name).map_or("", |text| text.as_str());
+        let wrapped = self.wrapped_function(object);
+        if wrapped != Value::UNSET && is_copied_name_text(text) {
+            let found = self.with_roots(&[wrapped, name], |vm| {
+                vm.with_stack(|vm| {
+                    let symbol = vm.find_or_fill_attr_name(wrapped, name)?;
+                    vm.find_value_in_registers(wrapped, name, symbol)
+                })
+            })?;
+            if found.is_some() {
+                return Ok(found);
+            }
+            // The hook on `wrapped` can have added this attribute to the class.
+            let text = self.heap.str(name).map_or("", |text| text.as_str());
+            if let Some(symbol) = self.find_symbol(text)
+                && let Some(attribute) = self.lookup_type(owner, symbol)?.into_option()
+            {
+                return self.bind(attribute, object, owner).map(MaybeValue::some);
+            }
+        }
+        if owner == TypeId::BOUND_METHOD {
+            let function = self.innermost_function(object);
+            let symbol = self.find_or_fill_attr_name(function, name)?;
+            return self
+                .read_value_in_registers(function, name, symbol)
+                .map(MaybeValue::some);
+        }
+        let text = self.heap.str(name).map_or("", |text| text.as_str());
+        self.check_known_text(object, text)?;
+        Ok(MaybeValue::NONE)
+    }
+
+    fn write_attr_value(&mut self, object: Value, name: Value, value: Value) -> Result<(), Raised> {
+        if let Some(symbol) = self.find_or_fill_attr_name(object, name)? {
+            return self.write_attr(object, symbol, value);
+        }
+        let text = self.heap.str(name).map_or("", |text| text.as_str());
+        if let Some(class) = self.heap.get::<Type>(object).map(|class| class.id) {
+            self.check_mutable_text(class, text)?;
+            check_class_attribute_text(text)?;
+            let symbol = self.intern_value(name);
+            return self.set_class_attribute(class, symbol, value);
+        }
+        let owner = self.type_of(object);
+        if owner == TypeId::FUNCTION {
+            self.check_function_name_text(text, Some(value))?;
+            let symbol = self.intern_value(name);
+            return self.set_function_attribute(object, symbol, value);
+        }
+        if self.type_object(owner).instances.has_dict && self.heap.attributes(object).is_some() {
+            let symbol = self.intern_value(name);
+            if self
+                .heap
+                .set_attr(object, &mut self.shapes, symbol, value)?
+            {
+                return Ok(());
+            }
+            return Err(self.no_change(object, symbol, false));
+        }
+        Err(self.no_change_text(object, text, false))
+    }
+
+    fn erase_attr_value(&mut self, object: Value, name: Value) -> Result<(), Raised> {
+        if let Some(symbol) = self.find_or_fill_attr_name(object, name)? {
+            return self.erase_attr(object, symbol);
+        }
+        self.erase_attr_missing(object, name)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn erase_attr_missing(&self, object: Value, name: Value) -> Result<(), Raised> {
+        let text = self.heap.str(name).map_or("", |text| text.as_str());
+        let class = self.heap.get::<Type>(object).map(|class| class.id);
+        if let Some(class) = class {
+            self.check_mutable_text(class, text)?;
+            self.check_deletable_text(class, text)?;
+        }
+        let owner = self.type_of(object);
+        if owner == TypeId::FUNCTION {
+            self.check_function_name_text(text, None)?;
+        }
+        if self.copies_attribute_text(object, text) {
+            let class = &self.type_object(owner).name;
+            return Err(Raised::not_supported(&format!(
+                "deleting '{text}' of a '{class}' object"
+            )));
+        }
+        if class.is_some() || self.type_object(owner).instances.has_dict {
+            self.check_known_text(object, text)?;
+            return Err(self.no_attribute_text(object, text));
+        }
+        Err(self.no_change_text(object, text, false))
+    }
+
+    fn find_or_fill_attr_name(
+        &mut self,
+        object: Value,
+        name: Value,
+    ) -> Result<Option<Symbol>, Raised> {
+        let slice = checked_attr_str(self, name)?.as_str();
+        if let Some(symbol) = self.find_symbol(slice) {
+            return Ok(Some(symbol));
+        }
+        self.find_after_fill_value(object, name)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn find_after_fill_value(
+        &mut self,
+        object: Value,
+        name: Value,
+    ) -> Result<Option<Symbol>, Raised> {
+        if !self.ensure_attr_mros_filled(object)? {
+            return Ok(None);
+        }
+        let Some(text) = self.heap.str(name) else {
+            return Ok(None);
+        };
+        Ok(self.find_symbol(text.as_str()))
+    }
+
+    /// Populates any unfilled built-in types whose attributes could be reached from `object`.
+    /// Returns whether at least one built-in type was filled.
+    fn ensure_attr_mros_filled(&mut self, object: Value) -> Result<bool, Raised> {
+        let mut filled_any = false;
+        let owner = self.type_of(object);
+        if is_built_in(owner) && !self.type_object(owner).filled {
+            self.ensure_mro_filled(owner)?;
+            filled_any = true;
+        }
+        if let Some(class) = self.heap.get::<Type>(object).map(|class| class.id)
+            && is_built_in(class)
+            && !self.type_object(class).filled
+        {
+            self.ensure_mro_filled(class)?;
+            filled_any = true;
+        }
+        if owner == TypeId::SUPER
+            && let Some(target) = self
+                .heap
+                .get::<Super>(object)
+                .map(|known| known.object_type)
+            && target != TypeId::UNSET
+            && is_built_in(target)
+            && !self.type_object(target).filled
+        {
+            self.ensure_mro_filled(target)?;
+            filled_any = true;
+        }
+        if owner == TypeId::BOUND_METHOD {
+            let func_type = self.type_of(self.innermost_function(object));
+            if is_built_in(func_type) && !self.type_object(func_type).filled {
+                self.ensure_mro_filled(func_type)?;
+                filled_any = true;
+            }
+        }
+        Ok(filled_any)
     }
 }

@@ -392,3 +392,228 @@ fn contains_in_registers_keeps_long_range_memory_bounded() {
     });
     assert_at_rest(&vm);
 }
+
+fn built_in(vm: &mut Vm, name: &str) -> Value {
+    let sym = vm.intern(name);
+    vm.interpreter.global(sym)
+}
+
+#[test]
+fn unknown_attribute_queries_do_not_grow_symbols() {
+    const COUNT: usize = if cfg!(miri) { 40 } else { 100_000 };
+    let (mut vm, _) = new_vm(false);
+    let plain = object(&mut vm, &[("known", int(1))]);
+    let object_cls = vm.type_value(TypeId::OBJECT);
+    let obj_getattribute = vm
+        .get_attr(object_cls, crate::types::Special::GetAttribute.symbol())
+        .unwrap();
+    let hasattr_fn = built_in(&mut vm, "hasattr");
+    let getattr_fn = built_in(&mut vm, "getattr");
+    let delattr_fn = built_in(&mut vm, "delattr");
+    let default = int(7);
+
+    // Warm up built-in types once before recording the baseline symbol count.
+    let warm = text(&vm, "warm_missing");
+    assert_eq!(vm.call(hasattr_fn, &[plain, warm]), Ok(Value::FALSE));
+    let _ = vm.call(obj_getattribute, &[plain, warm]);
+
+    let before_symbols = vm.symbol_count();
+    let kept = [plain, obj_getattribute, hasattr_fn, getattr_fn, delattr_fn];
+    vm.with_roots(&kept, |vm| {
+        for i in 0..COUNT {
+            let name = text(vm, &format!("dyn_{i}"));
+            assert_eq!(vm.call(hasattr_fn, &[plain, name])?, Value::FALSE);
+            if i < 200 {
+                assert_eq!(vm.call(getattr_fn, &[plain, name, default])?, default);
+                assert!(vm.call(getattr_fn, &[plain, name]).is_err());
+                assert!(vm.call(delattr_fn, &[plain, name]).is_err());
+                assert!(vm.call(obj_getattribute, &[plain, name]).is_err());
+            }
+            if i.is_multiple_of(4096) {
+                vm.maybe_collect();
+            }
+        }
+        Ok(())
+    })
+    .unwrap();
+
+    assert_eq!(vm.symbol_count(), before_symbols);
+    vm.collect();
+    assert!(
+        vm.heap.bytes() < 4 << 20,
+        "heap grew to {} bytes",
+        vm.heap.bytes()
+    );
+    assert_at_rest(&vm);
+}
+
+#[test]
+fn attribute_hooks_format_and_failed_slots_do_not_grow_symbols() {
+    const COUNT: usize = if cfg!(miri) { 20 } else { 200 };
+    let (mut vm, _) = new_vm(false);
+    let plain = object(&mut vm, &[("known", int(1))]);
+    let echo = method(
+        &vm,
+        native!("__getattr__", ANY, |vm, args| {
+            Ok(args.rest(vm, 1).unwrap())
+        }),
+    );
+    let with_getattr = object(&mut vm, &[("__getattr__", echo)]);
+    let delegate = method(
+        &vm,
+        native!("__getattribute__", ANY, |vm, args| {
+            let receiver = args.rest(vm, 0).unwrap();
+            let name = args.rest(vm, 1).unwrap();
+            let object_type = vm.type_value(TypeId::OBJECT);
+            let getattribute = crate::types::Special::GetAttribute.symbol();
+            let super_get = vm.get_attr(object_type, getattribute)?;
+            vm.call(super_get, &[receiver, name])
+        }),
+    );
+    let with_both = object(
+        &mut vm,
+        &[("__getattribute__", delegate), ("__getattr__", echo)],
+    );
+    let noop = method(&vm, native!("hook", ANY, |_, _| Ok(Value::NONE)));
+    let with_write_hooks = object(&mut vm, &[("__setattr__", noop), ("__delattr__", noop)]);
+    let base_id = class(&mut vm, "Base", TypeId::OBJECT, &[]);
+    let sub_id = class(&mut vm, "Sub", base_id, &[]);
+    let bad_bases = vm
+        .heap
+        .alloc_tuple(&[vm.type_value(base_id), vm.type_value(sub_id)])
+        .unwrap();
+    let type_cls = vm.type_value(TypeId::TYPE);
+    let int_cls = vm.type_value(TypeId::INT);
+    let slots_key = text(&vm, "__slots__");
+    let bad_name = text(&vm, "Bad");
+    let format_sym = vm.intern("format");
+    let getattr_fn = built_in(&mut vm, "getattr");
+    let setattr_fn = built_in(&mut vm, "setattr");
+    let delattr_fn = built_in(&mut vm, "delattr");
+    let default = int(7);
+
+    let warm = text(&vm, "warm_hook");
+    assert_eq!(vm.call(getattr_fn, &[with_getattr, warm]), Ok(warm));
+    assert_eq!(vm.call(getattr_fn, &[with_both, warm]), Ok(warm));
+    let _ = vm.call(setattr_fn, &[int(1), warm, default]);
+    let _ = vm.call(setattr_fn, &[int_cls, warm, default]);
+    let format_warm = text(&vm, "{0.warm_hook}");
+    let fmt = vm.get_attr(format_warm, format_sym).unwrap();
+    let _ = vm.call(fmt, &[with_getattr]);
+    let _ = vm.call(fmt, &[plain]);
+    let warm_slots = vm.heap.alloc_tuple(&[warm]).unwrap();
+    let warm_ns = crate::types::dict::new(&vm);
+    crate::types::dict::insert(&mut vm, warm_ns, slots_key, warm_slots).unwrap();
+    let _ = vm.call(type_cls, &[bad_name, bad_bases, warm_ns]);
+
+    let before_symbols = vm.symbol_count();
+    let kept = [
+        plain,
+        with_getattr,
+        with_both,
+        with_write_hooks,
+        bad_bases,
+        type_cls,
+        int_cls,
+        slots_key,
+        bad_name,
+        getattr_fn,
+        setattr_fn,
+        delattr_fn,
+    ];
+    vm.with_roots(&kept, |vm| {
+        for i in 0..COUNT {
+            let name = text(vm, &format!("hook_{i}"));
+            assert_eq!(vm.call(getattr_fn, &[with_getattr, name])?, name);
+            assert_eq!(vm.call(getattr_fn, &[with_both, name])?, name);
+            let set = vm.call(setattr_fn, &[with_write_hooks, name, default])?;
+            assert_eq!(set, Value::NONE);
+            let del = vm.call(delattr_fn, &[with_write_hooks, name])?;
+            assert_eq!(del, Value::NONE);
+            assert!(vm.call(setattr_fn, &[int(1), name, default]).is_err());
+            assert!(vm.call(setattr_fn, &[int_cls, name, default]).is_err());
+            let tmpl = text(vm, &format!("{{0.hook_{i}}}"));
+            let fmt = vm.get_attr(tmpl, format_sym)?;
+            let formatted = vm.call(fmt, &[with_getattr])?;
+            let shown = vm.heap.str(formatted).unwrap().as_str();
+            assert_eq!(shown, format!("hook_{i}"));
+            assert!(vm.call(fmt, &[plain]).is_err());
+            let slot_tuple = vm.heap.alloc_tuple(&[name])?;
+            let ns = crate::types::dict::new(vm);
+            crate::types::dict::insert(vm, ns, slots_key, slot_tuple)?;
+            assert!(vm.call(type_cls, &[bad_name, bad_bases, ns]).is_err());
+        }
+        Ok(())
+    })
+    .unwrap();
+
+    assert_eq!(vm.symbol_count(), before_symbols);
+    assert_at_rest(&vm);
+}
+
+#[test]
+fn getattr_finds_unfilled_built_in_attributes_without_interning_unknowns() {
+    let (mut vm, _) = new_vm(false);
+    let getattr_fn = built_in(&mut vm, "getattr");
+    let hasattr_fn = built_in(&mut vm, "hasattr");
+
+    // `str` is lazily filled, so `"swapcase"` is not interned yet on a fresh engine.
+    assert_eq!(vm.find_symbol("swapcase"), None);
+    let sample = text(&vm, "aB");
+    let method_name = text(&vm, "swapcase");
+    let bound = vm.call(getattr_fn, &[sample, method_name]).unwrap();
+    let result = vm.call(bound, &[]);
+    assert_eq!(show(&mut vm, result), "'Ab'");
+
+    // Unsupported CPython attributes still raise `NotImplementedError` without interning.
+    let before = vm.symbol_count();
+    let missing_cpython = text(&vm, "casefold");
+    let error = vm.call(hasattr_fn, &[sample, missing_cpython]).unwrap_err();
+    assert!(error.is(crate::error::ErrorKind::NotImplementedError));
+    assert_eq!(vm.symbol_count(), before);
+    assert_at_rest(&vm);
+}
+
+#[test]
+fn dynamic_symbol_cache_clears_across_collections() {
+    let (mut vm, _) = new_vm(true);
+    let target = object(&mut vm, &[]);
+    let first = vm.intern("aa");
+    let second = vm.intern("bb");
+    vm.set_attr(target, first, int(11)).unwrap();
+    vm.set_attr(target, second, int(22)).unwrap();
+    let getattr_fn = built_in(&mut vm, "getattr");
+    let setattr_fn = built_in(&mut vm, "setattr");
+
+    // Repeatedly allocate equal-length strings and collect so slab slots are reused.
+    let kept = [target, getattr_fn, setattr_fn];
+    vm.with_roots(&kept, |vm| {
+        for round in 0..32_i32 {
+            let name_a = text(vm, "aa");
+            assert_eq!(
+                vm.call(getattr_fn, &[target, name_a])?,
+                int(11_i64.strict_add(round.into()))
+            );
+            vm.collect();
+            let name_b = text(vm, "bb");
+            assert_eq!(
+                vm.call(getattr_fn, &[target, name_b])?,
+                int(22_i64.strict_add(round.into()))
+            );
+            vm.call(
+                setattr_fn,
+                &[target, name_b, int(23_i64.strict_add(round.into()))],
+            )?;
+            vm.collect();
+            let name_a2 = text(vm, "aa");
+            vm.call(
+                setattr_fn,
+                &[target, name_a2, int(12_i64.strict_add(round.into()))],
+            )?;
+            vm.collect();
+        }
+        Ok(())
+    })
+    .unwrap();
+    assert_at_rest(&vm);
+}

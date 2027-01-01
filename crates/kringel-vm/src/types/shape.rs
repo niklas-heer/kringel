@@ -140,10 +140,18 @@ impl Shapes {
     }
 
     /// Returns the position of a name. This takes one step for each attribute.
-    pub fn position(&self, id: ShapeId, name: Symbol) -> Option<usize> {
-        self.ancestors(id)
-            .find(|(_, shape)| shape.name == name && shape.len > 0)
-            .and_then(|(_, shape)| usize::try_from(shape.len.checked_sub(1)?).ok())
+    #[inline]
+    pub fn position(&self, mut id: ShapeId, name: Symbol) -> Option<usize> {
+        while let Some(shape) = self.get(id) {
+            if shape.len == 0 {
+                return None;
+            }
+            if shape.name == name {
+                return usize::try_from(shape.len.saturating_sub(1)).ok();
+            }
+            id = shape.parent;
+        }
+        None
     }
 
     /// Returns the shape that has one more name at the end. The shape must not have
@@ -222,6 +230,7 @@ impl Shapes {
 
 /// Access by name. An instruction with a cache uses positions instead.
 impl Attributes {
+    #[inline]
     pub fn get(&self, shape: ShapeId, shapes: &Shapes, name: Symbol) -> Option<Value> {
         if shape == ShapeId::IN_TABLE {
             return self.get_in_table(name);

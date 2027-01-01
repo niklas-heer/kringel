@@ -202,8 +202,7 @@ impl Values {
                 let end = after.find(['.', '[']).unwrap_or(after.len());
                 (part, rest) = after.split_at_checked(end).unwrap_or((after, ""));
                 if !part.is_empty() {
-                    let name = vm.intern(part);
-                    value = vm.get_attr(value, name)?;
+                    value = vm.get_attr_str(value, part)?;
                 }
             } else if kind == '[' {
                 (part, rest) = after

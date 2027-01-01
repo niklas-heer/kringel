@@ -86,30 +86,31 @@ pub static BUILT_INS: &[NativeSpec] = &[
         Parameters::positional(&["object", "name", "default"]).optional(1),
         |vm, args| {
             let object = args.required(vm, 0);
-            let name = vm.attribute_name(args.required(vm, 1))?;
-            match args.get(vm, 2) {
-                Some(default) => Ok(vm.find_attr(object, name)?.unwrap_or(default)),
-                None => vm.get_attr(object, name),
+            let name = args.required(vm, 1);
+            match args.positional(vm, 2) {
+                Some(default) => Ok(vm.find_attr_value(object, name)?.unwrap_or(default)),
+                None => vm.get_attr_value(object, name),
             }
         },
     ),
     NativeSpec::new("hasattr", ATTRIBUTE, |vm, args| {
-        let name = vm.attribute_name(args.required(vm, 1))?;
-        let found = vm.find_attr(args.required(vm, 0), name)?;
+        let found = vm.find_attr_value(args.required(vm, 0), args.required(vm, 1))?;
         Ok(Value::bool(found.is_some()))
     }),
     NativeSpec::new(
         "setattr",
         Parameters::positional(&["object", "name", "value"]),
         |vm, args| {
-            let name = vm.attribute_name(args.required(vm, 1))?;
-            vm.set_attr(args.required(vm, 0), name, args.required(vm, 2))?;
+            vm.set_attr_value(
+                args.required(vm, 0),
+                args.required(vm, 1),
+                args.required(vm, 2),
+            )?;
             Ok(Value::NONE)
         },
     ),
     NativeSpec::new("delattr", ATTRIBUTE, |vm, args| {
-        let name = vm.attribute_name(args.required(vm, 1))?;
-        vm.delete_attr(args.required(vm, 0), name)?;
+        vm.delete_attr_value(args.required(vm, 0), args.required(vm, 1))?;
         Ok(Value::NONE)
     }),
     NativeSpec::new("dir", OBJECT.optional(1), dir),

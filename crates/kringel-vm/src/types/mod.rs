@@ -695,6 +695,8 @@ impl TypeFlags {
     pub const HASHABLE: Self = Self(1 << 9);
     /// `__class__` or `__getattribute__` differs from the default.
     pub const HAS_CUSTOM_CLASS: Self = Self(1 << 10);
+    /// A non-dunder attribute on this type or a base may be a data descriptor.
+    pub const HAS_DATA_DESCRIPTOR_ATTR: Self = Self(1 << 11);
 
     #[inline]
     pub const fn contains(self, other: Self) -> bool {
@@ -778,6 +780,11 @@ impl TypeFlags {
     #[inline]
     pub const fn has_custom_class(self) -> bool {
         self.contains(Self::HAS_CUSTOM_CLASS)
+    }
+
+    #[inline]
+    pub const fn has_data_descriptor_attr(self) -> bool {
+        self.contains(Self::HAS_DATA_DESCRIPTOR_ATTR)
     }
 }
 
@@ -1630,6 +1637,11 @@ impl Vm {
         if is_special {
             self.update_special(id, name);
         }
+        if self.may_be_data_descriptor(name, value) {
+            self.mark_data_descriptor_attr(id);
+        } else if old.is_some_and(|old| self.may_be_data_descriptor(name, old)) {
+            self.refresh_data_descriptor_attr(id);
+        }
         Ok(())
     }
 
@@ -1650,7 +1662,76 @@ impl Vm {
         let removed = self.types.get_mut(id)?.attributes.remove(name)?;
         self.types.bump_class_epoch();
         self.update_special(id, name);
+        if self.may_be_data_descriptor(name, removed) {
+            self.refresh_data_descriptor_attr(id);
+        }
         Some(removed)
+    }
+
+    /// Whether a non-dunder class attribute is a data descriptor or a user-class object that
+    /// could gain `__set__` or `__delete__` later.
+    fn may_be_data_descriptor(&self, name: Symbol, value: Value) -> bool {
+        if self.symbol_name(name).starts_with("__") {
+            return false;
+        }
+        let id = self.type_of(value);
+        !is_built_in(id) || self.type_object(id).flags.is_data_descriptor()
+    }
+
+    /// Computes [`TypeFlags::HAS_DATA_DESCRIPTOR_ATTR`] for `id` from its MRO.
+    fn compute_has_data_descriptor_attr(&self, id: TypeId) -> bool {
+        if is_built_in(id) {
+            return true;
+        }
+        self.types.get(id).mro.iter().any(|&class| {
+            if class == TypeId::OBJECT {
+                return false;
+            }
+            if is_built_in(class) {
+                return true;
+            }
+            self.types
+                .get(class)
+                .attributes
+                .iter()
+                .any(|(name, value)| self.may_be_data_descriptor(name, value))
+        })
+    }
+
+    /// Marks `id` and all its subclasses as potentially having a non-dunder data descriptor.
+    fn mark_data_descriptor_attr(&mut self, id: TypeId) {
+        let mut stack = vec![id];
+        while let Some(class) = stack.pop() {
+            let Some(object) = self.types.get_mut(class) else {
+                continue;
+            };
+            if object.flags.has_data_descriptor_attr() {
+                continue;
+            }
+            object.flags = object.flags.union(TypeFlags::HAS_DATA_DESCRIPTOR_ATTR);
+            stack.extend_from_slice(&object.subclasses);
+        }
+    }
+
+    /// Recomputes [`TypeFlags::HAS_DATA_DESCRIPTOR_ATTR`] for `id` and all its subclasses.
+    fn refresh_data_descriptor_attr(&mut self, id: TypeId) {
+        let mut seen = vec![false; self.types.types.len()];
+        let mut stack = vec![id];
+        while let Some(class) = stack.pop() {
+            let Some(visited) = seen.get_mut(index_of(class)) else {
+                continue;
+            };
+            if std::mem::replace(visited, true) {
+                continue;
+            }
+            let has_desc = self.compute_has_data_descriptor_attr(class);
+            if let Some(object) = self.types.get_mut(class) {
+                object.flags = object
+                    .flags
+                    .with(TypeFlags::HAS_DATA_DESCRIPTOR_ATTR, has_desc);
+                stack.extend_from_slice(&object.subclasses);
+            }
+        }
     }
 
     /// Fills the boxed special-method table of a new user class.
@@ -1671,6 +1752,12 @@ impl Vm {
         }
         // This one has an additional rule and also updates `flags`.
         self.find_special(id, Special::New);
+        let has_desc = self.compute_has_data_descriptor_attr(id);
+        if let Some(object) = self.types.get_mut(id) {
+            object.flags = object
+                .flags
+                .with(TypeFlags::HAS_DATA_DESCRIPTOR_ATTR, has_desc);
+        }
     }
 
     /// Looks up a special method again.
@@ -1705,7 +1792,11 @@ impl Vm {
         {
             *entry = value;
         }
-        let flags = self.types.compute_flags(id);
+        let has_desc = self.types.get(id).flags.has_data_descriptor_attr();
+        let flags = self
+            .types
+            .compute_flags(id)
+            .with(TypeFlags::HAS_DATA_DESCRIPTOR_ATTR, has_desc);
         if let Some(object) = self.types.get_mut(id) {
             object.flags = flags;
         }
@@ -1806,6 +1897,7 @@ fn built_in_flags(spec: &TypeSpec, overridden: u128, has_special: u128) -> TypeF
         .with(TypeFlags::HAS_GET_DESCRIPTOR, has_get_descriptor)
         .with(TypeFlags::HAS_CALL, has_call)
         .with(TypeFlags::HASHABLE, spec.hashable)
+        .with(TypeFlags::HAS_DATA_DESCRIPTOR_ATTR, true)
 }
 
 /// Whether this is an exact built-in type. Programs cannot change these.

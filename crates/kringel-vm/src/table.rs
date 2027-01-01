@@ -245,6 +245,36 @@ impl<V: Copy> Table<V> {
         }
     }
 
+    /// Probes the table directly for an entry with `hash` matching `matches`.
+    /// Avoids `Search` state when the caller does not mutate the table during comparison.
+    #[inline]
+    pub fn find_by_hash(&self, hash: i64, mut matches: impl FnMut(Value) -> bool) -> Option<usize> {
+        let Some(positions) = &self.positions else {
+            for (index, entry) in self.entries.iter().enumerate() {
+                if entry.hash == hash && entry.is_live() && matches(entry.key) {
+                    return Some(index);
+                }
+            }
+            return None;
+        };
+        let mask = positions.len() - 1;
+        let mut probe = Probe::new(hash, mask);
+        loop {
+            let position = *positions.get(probe.slot)?;
+            if position == EMPTY {
+                return None;
+            }
+            let index = position as usize;
+            if let Some(entry) = self.entries.get(index)
+                && entry.hash == hash
+                && matches(entry.key)
+            {
+                return Some(index);
+            }
+            probe.advance(mask);
+        }
+    }
+
     /// Whether one more entry fits. Adding it then changes neither the memory of the table nor
     /// the place of another entry.
     #[inline]

@@ -200,6 +200,14 @@ impl Args {
         (value != Value::UNSET).then_some(value)
     }
 
+    /// The argument of a positional-only parameter with this index, if given.
+    #[inline]
+    pub fn positional(self, vm: &Vm, index: usize) -> Option<Value> {
+        (index < self.count())
+            .then(|| vm.interpreter.register(self.start + index))
+            .filter(|&value| value != Value::UNSET)
+    }
+
     /// The first argument, which is `self` in a method.
     #[inline]
     pub fn receiver(self, vm: &Vm) -> Value {
