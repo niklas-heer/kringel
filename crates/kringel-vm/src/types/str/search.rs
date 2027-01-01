@@ -716,32 +716,67 @@ pub fn find_byte(haystack: &[u8], needle: u8) -> Option<usize> {
         .map(|offset| base.saturating_add(offset))
 }
 
-/// Finds up to `limit` non-overlapping occurrences of non-empty `old_text` in a single pass.
+/// Above this many matches, `str.replace` stops recording offsets and streams the result
+/// directly so large inputs do not allocate 4 bytes per match.
+const MAX_STORED_MATCHES: usize = 4096;
+
+enum CollectedMatches {
+    All(MatchOffsets),
+    /// More than [`MAX_STORED_MATCHES`] matches exist; `matched` counts the overflow match
+    /// ending at `resume_pos`.
+    Overflow {
+        matched: usize,
+        resume_pos: usize,
+    },
+}
+
+/// Pushes `offset` into `offsets`, or returns `Some(Overflow)` if `offsets` is full.
+#[inline]
+fn record_match(
+    vm: &Vm,
+    offsets: &mut MatchOffsets,
+    offset: usize,
+    old_len: usize,
+) -> Result<Option<CollectedMatches>, Raised> {
+    if offsets.len() == MAX_STORED_MATCHES {
+        return Ok(Some(CollectedMatches::Overflow {
+            matched: offsets.len().saturating_add(1),
+            resume_pos: offset.saturating_add(old_len),
+        }));
+    }
+    offsets.push(vm, offset)?;
+    Ok(None)
+}
+
+/// Finds up to `limit` non-overlapping occurrences of non-empty `old_text` in a single pass,
+/// stopping if more than [`MAX_STORED_MATCHES`] are found.
 fn collect_matches(
     vm: &Vm,
     text: &str,
     old_text: &str,
     limit: usize,
-) -> Result<MatchOffsets, Raised> {
+) -> Result<CollectedMatches, Raised> {
     let mut offsets = MatchOffsets::new();
     let haystack = text.as_bytes();
     let needle = old_text.as_bytes();
     let Some(&first) = needle.first() else {
-        return Ok(offsets);
+        return Ok(CollectedMatches::All(offsets));
     };
     let mut pos = 0_usize;
     let mut until_check: u32 = 256;
     if first >= 0x80 {
         // Non-ASCII UTF-8 lead bytes (such as 0xC3) collide across many characters; use Two-Way.
         for (offset, _) in text.match_indices(old_text).take(limit) {
-            offsets.push(vm, offset)?;
+            if let Some(overflow) = record_match(vm, &mut offsets, offset, needle.len())? {
+                return Ok(overflow);
+            }
             until_check = until_check.saturating_sub(1);
             if until_check == 0 {
                 vm.check_stop()?;
                 until_check = 256;
             }
         }
-        return Ok(offsets);
+        return Ok(CollectedMatches::All(offsets));
     }
     if needle.len() == 1 {
         while offsets.len() < limit {
@@ -750,7 +785,9 @@ fn collect_matches(
                 break;
             };
             let at = pos.saturating_add(skipped);
-            offsets.push(vm, at)?;
+            if let Some(overflow) = record_match(vm, &mut offsets, at, 1)? {
+                return Ok(overflow);
+            }
             pos = at.saturating_add(1);
             until_check = until_check.saturating_sub(1);
             if until_check == 0 {
@@ -758,7 +795,7 @@ fn collect_matches(
                 until_check = 256;
             }
         }
-        return Ok(offsets);
+        return Ok(CollectedMatches::All(offsets));
     }
     let mut false_positives: u32 = 0;
     while offsets.len() < limit {
@@ -775,7 +812,9 @@ fn collect_matches(
             break;
         }
         if tail.starts_with(needle) {
-            offsets.push(vm, at)?;
+            if let Some(overflow) = record_match(vm, &mut offsets, at, needle.len())? {
+                return Ok(overflow);
+            }
             pos = at.saturating_add(needle.len());
             until_check = until_check.saturating_sub(1);
             if until_check == 0 {
@@ -790,7 +829,14 @@ fn collect_matches(
                 if let Some(rest_str) = text.get(pos..) {
                     let remaining = limit.saturating_sub(offsets.len());
                     for (offset, _) in rest_str.match_indices(old_text).take(remaining) {
-                        offsets.push(vm, pos.saturating_add(offset))?;
+                        if let Some(overflow) = record_match(
+                            vm,
+                            &mut offsets,
+                            pos.saturating_add(offset),
+                            needle.len(),
+                        )? {
+                            return Ok(overflow);
+                        }
                         until_check = until_check.saturating_sub(1);
                         if until_check == 0 {
                             vm.check_stop()?;
@@ -802,7 +848,129 @@ fn collect_matches(
             }
         }
     }
-    Ok(offsets)
+    Ok(CollectedMatches::All(offsets))
+}
+
+fn replaced_length(whole: usize, old: usize, new: usize, count: usize) -> Result<usize, Raised> {
+    let removed = old.checked_mul(count).ok_or_else(Raised::memory_error)?;
+    let added = new.checked_mul(count).ok_or_else(Raised::memory_error)?;
+    whole
+        .saturating_sub(removed)
+        .checked_add(added)
+        .ok_or_else(Raised::memory_error)
+}
+
+/// Counts up to `limit` non-overlapping occurrences of `old_text` in `rest` without
+/// allocating an offset list.
+#[cold]
+#[inline(never)]
+fn count_remaining_matches(
+    vm: &Vm,
+    rest: &str,
+    old_text: &str,
+    limit: usize,
+) -> Result<usize, Raised> {
+    if limit == 0 || old_text.len() > rest.len() {
+        return Ok(0);
+    }
+    // Single-ASCII-byte counting never splits UTF-8 characters and auto-vectorizes.
+    if let [byte] = *old_text.as_bytes()
+        && byte < 0x80
+        && limit >= rest.len()
+    {
+        const CHUNK: usize = 65_536;
+        let mut total = 0_usize;
+        for chunk in rest.as_bytes().chunks(CHUNK) {
+            vm.check_stop()?;
+            #[allow(
+                clippy::naive_bytecount,
+                reason = "LLVM auto-vectorizes this loop without adding a dependency"
+            )]
+            let hits = chunk.iter().filter(|&&other| other == byte).count();
+            total = total.saturating_add(hits);
+        }
+        return Ok(total);
+    }
+    let mut count = 0_usize;
+    let mut until_check: u32 = 256;
+    for _ in rest.match_indices(old_text).take(limit) {
+        count = count.saturating_add(1);
+        until_check = until_check.saturating_sub(1);
+        if until_check == 0 {
+            vm.check_stop()?;
+            until_check = 256;
+        }
+    }
+    Ok(count)
+}
+
+/// Builds the result of `str.replace` directly into the output allocation without keeping a
+/// list of match offsets.
+#[cold]
+#[inline(never)]
+fn replace_direct(
+    vm: &Vm,
+    whole: &crate::heap::Str,
+    old: &crate::heap::Str,
+    new: &crate::heap::Str,
+    limit: usize,
+    matched: usize,
+    resume_pos: usize,
+) -> Result<Value, Raised> {
+    let (text, old_text, new_text) = (whole.as_str(), old.as_str(), new.as_str());
+    let (bytes, chars) = if old_text.len() == new_text.len() && old.char_len() == new.char_len() {
+        (text.len(), whole.char_len())
+    } else {
+        let rest = text.get(resume_pos..).unwrap_or_default();
+        let remaining = limit.saturating_sub(matched);
+        let more = count_remaining_matches(vm, rest, old_text, remaining)?;
+        let count = matched.saturating_add(more);
+        let bytes = replaced_length(text.len(), old_text.len(), new_text.len(), count)?;
+        let chars = replaced_length(whole.char_len(), old.char_len(), new.char_len(), count)?;
+        (bytes, chars)
+    };
+    build(vm, bytes, chars, &mut |target| {
+        let mut cursor = 0_usize;
+        let mut until_check: u32 = 256;
+        if let [byte] = *old_text.as_bytes()
+            && byte < 0x80
+        {
+            let haystack = text.as_bytes();
+            let mut written = 0_usize;
+            while written < limit {
+                let rest = haystack.get(cursor..).unwrap_or_default();
+                let Some(skipped) = find_byte(rest, byte) else {
+                    break;
+                };
+                if skipped > 0 {
+                    let end = cursor.saturating_add(skipped);
+                    write(target, text.get(cursor..end).unwrap_or_default())?;
+                }
+                write(target, new_text)?;
+                cursor = cursor.saturating_add(skipped).saturating_add(1);
+                written = written.saturating_add(1);
+                until_check = until_check.saturating_sub(1);
+                if until_check == 0 {
+                    vm.check_stop()?;
+                    until_check = 256;
+                }
+            }
+        } else {
+            for (offset, _) in text.match_indices(old_text).take(limit) {
+                if offset > cursor {
+                    write(target, text.get(cursor..offset).unwrap_or_default())?;
+                }
+                write(target, new_text)?;
+                cursor = offset.saturating_add(old_text.len());
+                until_check = until_check.saturating_sub(1);
+                if until_check == 0 {
+                    vm.check_stop()?;
+                    until_check = 256;
+                }
+            }
+        }
+        write(target, text.get(cursor..).unwrap_or_default())
+    })
 }
 
 /// `str.replace("", new, count)` when `limit > 0` and `new` is non-empty.
@@ -888,18 +1056,19 @@ pub fn replace(vm: &mut Vm, args: Args) -> Result<Value, Raised> {
     if old_text.len() > text.len() {
         return unchanged(vm, value);
     }
-    let offsets = collect_matches(vm, text, old_text, limit)?;
+    let offsets = match collect_matches(vm, text, old_text, limit)? {
+        CollectedMatches::All(offsets) => offsets,
+        CollectedMatches::Overflow {
+            matched,
+            resume_pos,
+        } => return replace_direct(vm, whole, old, new, limit, matched, resume_pos),
+    };
     if offsets.is_empty() {
         return unchanged(vm, value);
     }
     let count = offsets.len();
-    let new_length = |whole: usize, old: usize, new: usize| {
-        whole
-            .saturating_sub(old.saturating_mul(count))
-            .saturating_add(new.saturating_mul(count))
-    };
-    let bytes = new_length(text.len(), old_text.len(), new_text.len());
-    let chars = new_length(whole.char_len(), old.char_len(), new.char_len());
+    let bytes = replaced_length(text.len(), old_text.len(), new_text.len(), count)?;
+    let chars = replaced_length(whole.char_len(), old.char_len(), new.char_len(), count)?;
     build(vm, bytes, chars, &mut |target| {
         let mut cursor = 0_usize;
         let mut until_check: u32 = 256;
@@ -910,10 +1079,73 @@ pub fn replace(vm: &mut Vm, args: Args) -> Result<Value, Raised> {
                 vm.check_stop()?;
                 until_check = 256;
             }
-            write(target, text.get(cursor..offset).unwrap_or_default())?;
+            if offset > cursor {
+                write(target, text.get(cursor..offset).unwrap_or_default())?;
+            }
             write(target, new_text)?;
             cursor = offset.saturating_add(old_text.len());
         }
         write(target, text.get(cursor..).unwrap_or_default())
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io;
+
+    use super::*;
+    use crate::vm::Options;
+
+    fn test_vm() -> Vm {
+        Vm::new(Options {
+            output: Box::new(io::sink()),
+            recursion_limit: 100,
+            collect_always: false,
+        })
+    }
+
+    #[test]
+    fn collect_matches_switches_to_overflow_above_threshold() {
+        let vm = test_vm();
+        // Exact threshold stays in All.
+        let exact = "a".repeat(MAX_STORED_MATCHES);
+        let CollectedMatches::All(offsets) = collect_matches(&vm, &exact, "a", usize::MAX).unwrap()
+        else {
+            panic!("expected All at exact threshold");
+        };
+        assert_eq!(offsets.len(), MAX_STORED_MATCHES);
+
+        // One match past the threshold overflows across all search branches.
+        let over_count = MAX_STORED_MATCHES.saturating_add(1);
+        let one_byte = "a".repeat(over_count);
+        let multi_byte = "ab".repeat(over_count);
+        let false_pos = format!("{}{}", "a".repeat(25), "ab".repeat(over_count));
+        let non_ascii = "é".repeat(over_count);
+        for (text, needle, expected_resume) in [
+            (one_byte.as_str(), "a", over_count),
+            (multi_byte.as_str(), "ab", over_count.saturating_mul(2)),
+            (
+                false_pos.as_str(),
+                "ab",
+                25_usize.saturating_add(over_count.saturating_mul(2)),
+            ),
+            (non_ascii.as_str(), "é", over_count.saturating_mul(2)),
+        ] {
+            let CollectedMatches::Overflow {
+                matched,
+                resume_pos,
+            } = collect_matches(&vm, text, needle, usize::MAX).unwrap()
+            else {
+                panic!("expected Overflow for {needle:?}");
+            };
+            assert_eq!(matched, over_count);
+            assert_eq!(resume_pos, expected_resume);
+        }
+    }
+
+    #[test]
+    fn replaced_length_rejects_overflow() {
+        assert!(replaced_length(10, 1, usize::MAX, 2).is_err());
+        assert_eq!(replaced_length(10, 2, 3, 5).unwrap(), 15);
+    }
 }
