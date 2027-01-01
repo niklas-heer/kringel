@@ -1450,3 +1450,46 @@ fn type_flags_track_user_class_changes() {
     assert!(child_flags.has_default_init());
     assert!(child_flags.is_hashable());
 }
+
+#[test]
+fn descriptor_and_class_flags_survive_recomputation() {
+    let (mut vm, _) = new_vm(false);
+    let base = class(&mut vm, "Base", TypeId::OBJECT, &[]);
+    let child = class(&mut vm, "Child", base, &[]);
+    let stub = method(&vm, native!("stub", ANY, |_, _| Ok(Value::NONE)));
+
+    assert!(!vm.type_object(base).flags.has_data_descriptor_attr());
+    assert!(!vm.type_object(child).flags.has_data_descriptor_attr());
+    let prop_type = vm.type_value(TypeId::PROPERTY);
+    let prop = vm.call(prop_type, &[stub]).unwrap();
+    let x = vm.intern("x");
+    vm.set_class_attribute(base, x, prop).unwrap();
+    assert!(vm.type_object(base).flags.has_data_descriptor_attr());
+    assert!(vm.type_object(child).flags.has_data_descriptor_attr());
+    vm.set_class_attribute(base, Special::Repr.symbol(), stub)
+        .unwrap();
+    assert!(vm.type_object(base).flags.has_data_descriptor_attr());
+    assert!(vm.type_object(child).flags.has_data_descriptor_attr());
+    vm.remove_class_attribute(base, Special::Repr.symbol())
+        .unwrap();
+    assert!(vm.type_object(base).flags.has_data_descriptor_attr());
+    assert!(vm.type_object(child).flags.has_data_descriptor_attr());
+    vm.remove_class_attribute(base, x).unwrap();
+    assert!(!vm.type_object(base).flags.has_data_descriptor_attr());
+    assert!(!vm.type_object(child).flags.has_data_descriptor_attr());
+
+    vm.set_class_attribute(base, Special::GetAttribute.symbol(), stub)
+        .unwrap();
+    assert!(vm.type_object(base).flags.has_custom_class());
+    assert!(vm.type_object(child).flags.has_custom_class());
+    vm.set_class_attribute(base, Special::Repr.symbol(), stub)
+        .unwrap();
+    assert!(vm.type_object(base).flags.has_custom_class());
+    assert!(vm.type_object(child).flags.has_custom_class());
+    vm.remove_class_attribute(base, Special::Repr.symbol())
+        .unwrap();
+    vm.remove_class_attribute(base, Special::GetAttribute.symbol())
+        .unwrap();
+    assert!(!vm.type_object(base).flags.has_custom_class());
+    assert!(!vm.type_object(child).flags.has_custom_class());
+}

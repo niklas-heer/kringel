@@ -1328,6 +1328,8 @@ impl TypeTable {
             || (!is_built_in(id)
                 && self.special(id, Special::Class)
                     != self.special(TypeId::OBJECT, Special::Class));
+        let has_data_descriptor_attr =
+            is_built_in(id) || self.get(id).flags.has_data_descriptor_attr();
 
         TypeFlags::EMPTY
             .with(TypeFlags::HAS_DEFAULT_NEW, has_default_new)
@@ -1341,6 +1343,10 @@ impl TypeTable {
             .with(TypeFlags::HAS_CALL, has_call)
             .with(TypeFlags::HASHABLE, hashable)
             .with(TypeFlags::HAS_CUSTOM_CLASS, has_custom_class)
+            .with(
+                TypeFlags::HAS_DATA_DESCRIPTOR_ATTR,
+                has_data_descriptor_attr,
+            )
     }
 
     /// Every value that belongs to a type. They are roots, because types live as long as
@@ -1791,11 +1797,7 @@ impl Vm {
         {
             *entry = value;
         }
-        let has_desc = self.types.get(id).flags.has_data_descriptor_attr();
-        let flags = self
-            .types
-            .compute_flags(id)
-            .with(TypeFlags::HAS_DATA_DESCRIPTOR_ATTR, has_desc);
+        let flags = self.types.compute_flags(id);
         if let Some(object) = self.types.get_mut(id) {
             object.flags = flags;
         }

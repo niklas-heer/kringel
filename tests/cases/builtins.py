@@ -135,10 +135,23 @@ print(getattr(s, "x"), hasattr(s, "x"))
 Base.x = property(lambda self: 99, lambda self, v: print("set", v))
 print(getattr(s, "x"), hasattr(s, "x"))
 setattr(s, "x", 2)
+# Recomputing flags via a special-method change must keep the descriptor flag on class and subclass.
+Base.__repr__ = lambda self: "base"
+print(getattr(s, "x"), hasattr(s, "x"))
+del Base.__repr__
+print(getattr(s, "x"), hasattr(s, "x"))
 del Base.x
 print(getattr(s, "x"))
 setattr(s, "x", 3)
 print(getattr(s, "x"))
+setattr(s, "z", 10)
+print(getattr(s, "z"), hasattr(s, "z"))
+Sub.z = property(lambda self: 77)
+Sub.__repr__ = lambda self: "sub"
+print(getattr(s, "z"), hasattr(s, "z"))
+del Sub.__repr__
+del Sub.z
+print(getattr(s, "z"))
 
 
 class Desc:
