@@ -69,8 +69,13 @@ impl Lowering<'_> {
             // `scope` has already used these.
             Stmt::Global(_) | Stmt::Nonlocal(_) | Stmt::Pass(_) => return Ok(()),
             Stmt::TypeAlias(_) => "a type alias",
-            Stmt::For(_) => "async for",
-            Stmt::With(node) if node.is_async && !self.is_coroutine() => "async with",
+            Stmt::For(_) if self.is_coroutine() => "async for",
+            Stmt::For(node) => {
+                return Err(self.syntax(node, "'async for' outside async function"));
+            }
+            Stmt::With(node) if node.is_async && !self.is_coroutine() => {
+                return Err(self.syntax(node, "'async with' outside async function"));
+            }
             Stmt::With(node) => return self.with_statement(node),
             Stmt::Match(node) => return self.match_statement(node),
             Stmt::Raise(node) => return self.raise_statement(node),

@@ -32,15 +32,16 @@ impl Lowering<'_> {
         let additions = self.additions(position, &function.parameters, returns)?;
 
         let scope = self.scope_of(function)?;
+        self.enter_scope(position, scope)?;
+        self.body.doc = doc_string(&function.body).map(|doc| doc.value.to_str().to_owned());
+        self.statements(&function.body)?;
+        // Check the body first so an illegal yield from gets its syntax error.
         if function.is_async && self.module.scopes.get(scope).generator {
             return Err(self
                 .module
                 .source
                 .unsupported(position, "an asynchronous generator"));
         }
-        self.enter_scope(position, scope)?;
-        self.body.doc = doc_string(&function.body).map(|doc| doc.value.to_str().to_owned());
-        self.statements(&function.body)?;
         let end = function.body.last().map_or(position, Ranged::start);
         let index = self.leave_scope(end)?;
 

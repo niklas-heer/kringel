@@ -12,6 +12,7 @@ use ruff_text_size::{Ranged, TextRange, TextSize};
 use super::{Label, Lowered, Lowering};
 use crate::CompileError;
 use crate::literals::{Literal, NONE, literal};
+use crate::scope::ScopeKind;
 
 /// Up to this many operands, a display evaluates all of them before it creates the
 /// object. A longer one adds them one by one, so it does not need many registers.
@@ -157,8 +158,19 @@ impl Lowering<'_> {
             Expr::Await(node) if self.is_coroutine() => {
                 return self.delegate_expression(position, &node.value, target);
             }
-            Expr::Await(_) => "await",
+            Expr::Await(_) => match self.module.scopes.get(self.body.scope).kind {
+                ScopeKind::Module | ScopeKind::Class => {
+                    return Err(self.syntax(expression, "'await' outside function"));
+                }
+                ScopeKind::Function => {
+                    return Err(self.syntax(expression, "'await' outside async function"));
+                }
+                ScopeKind::Comprehension | ScopeKind::Generator => "await",
+            },
             Expr::Yield(node) => return self.suspend(position, node.value.as_deref(), target),
+            Expr::YieldFrom(_) if self.is_coroutine() => {
+                return Err(self.syntax(expression, "'yield from' inside async function"));
+            }
             Expr::YieldFrom(node) => {
                 return self.delegate_expression(position, &node.value, target);
             }
