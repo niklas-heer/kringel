@@ -329,3 +329,28 @@ fn no_c_dependencies() {
         assert!(!packages.iter().any(|name| name == builder), "{builder}");
     }
 }
+
+#[test]
+fn both_commands_close_generators_after_a_python_failure() {
+    let source = r"
+def g():
+    try:
+        yield 1
+    finally:
+        print('cleanup')
+        raise ValueError('secondary')
+
+it = g()
+print(next(it))
+raise KeyError('primary')
+";
+    let file = compiled("generator_shutdown", source);
+    let small = kringel_run().arg(&file).output().unwrap();
+    let full = kringel().arg("run").arg(&file).output().unwrap();
+    for output in [small, full] {
+        let error = assert_fails(&output);
+        assert!(error.contains("ValueError: secondary"), "{error}");
+        assert!(error.ends_with("KeyError: 'primary'\n"), "{error}");
+        assert_eq!(text(&output.stdout), "1\ncleanup\n");
+    }
+}

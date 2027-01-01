@@ -32,14 +32,20 @@ pub fn file_error(command: &str, file: &OsStr, problem: &str) -> String {
 /// be written.
 pub fn run(command: &str, program: &VerifiedProgram) -> Result<(), String> {
     let output = Output::new();
-    let result = Engine::builder()
-        .output(output.clone())
-        .build()
-        .run(program);
+    let mut engine = Engine::builder().output(output.clone()).build();
+    let result = engine.run(program);
+    let shutdown = engine.close();
     // The caller prints the error, which must come after the output.
     let flushed = output.lock().flush();
     // If `print` failed, flushing fails for the same reason. One error is enough.
-    result.map_err(|error| error.to_string())?;
+    if result.is_err()
+        && let Err(error) = &shutdown
+    {
+        print_error(format!(
+            "Exception ignored during generator cleanup: {error}"
+        ));
+    }
+    result.and(shutdown).map_err(|error| error.to_string())?;
     flushed.map_err(|error| format!("{command}: cannot write the output: {error}"))
 }
 
