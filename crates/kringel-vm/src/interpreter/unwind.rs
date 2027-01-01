@@ -214,19 +214,28 @@ impl Vm {
                     error.fill_lookup_details(object, name);
                 }
             }
-            if frame.kind.is_generator()
+            let kind = frame.kind;
+            let coroutine = code.kind == FunctionKind::Coroutine;
+            let handler = code.handler(instruction);
+            let code_id = code.id;
+            if kind.is_generator()
                 && let Some(&owner) = self.interpreter.running.last()
                 && let Some(g) = self.heap.get_mut::<Generator>(owner)
                 && g.delegate_pc == Some(instruction)
             {
+                let has_handler = g.handled.iter().any(|&v| v != Value::NONE);
+                self.interpreter.handled.append(&mut g.handled);
                 let closing = g.clear_delegate();
                 if closing != Value::UNSET && self.is_instance(exc, TypeId::GENERATOR_EXIT) {
                     exc = closing;
                 }
+                if has_handler {
+                    self.attach_context(exc);
+                }
             }
             if !reraised && let Some(object) = self.heap.get::<ExceptionObject>(exc) {
                 let traceback = self.heap.alloc(Traceback {
-                    code: code.id,
+                    code: code_id,
                     instruction,
                     next: object.traceback,
                 });
@@ -235,14 +244,12 @@ impl Vm {
                 }
             }
             reraised = false;
-            if let Some(handler) = code.handler(instruction) {
+            if let Some(handler) = handler {
                 return match self.interpreter.catch(handler, exc) {
                     Ok(()) => Transfer::Caught,
                     Err(error) => self.escape_entry(error),
                 };
             }
-            let kind = frame.kind;
-            let coroutine = code.kind == FunctionKind::Coroutine;
             self.interpreter.pop_frame();
             if kind.is_generator() {
                 self.release_running();

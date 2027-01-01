@@ -12,6 +12,7 @@ use crate::error::{ErrorKind, Raised};
 use crate::heap::{CoroutineWrapper, ExceptionObject, Generator, GeneratorState, TypeId};
 use crate::native::Keywords;
 use crate::types::Special;
+use crate::types::generator::normalize_throw;
 use crate::value::Value;
 use crate::vm::Vm;
 
@@ -140,8 +141,8 @@ impl Vm {
             self.step_in_registers(delegate)
         } else {
             let name = self.intern("send");
-            let method = self.get_attr_in_registers(delegate, name)?;
-            self.call_values(method, None, &[sent], Keywords::None)
+            self.get_attr_in_registers(delegate, name)
+                .and_then(|method| self.call_values(method, None, &[sent], Keywords::None))
                 .map(ResumeResult::Yielded)
         };
         let result = self.consume_return(step)?;
@@ -170,11 +171,20 @@ impl Vm {
             .heap
             .get_mut::<Generator>(owner)
             .ok_or_else(Raised::unset)?;
+        let has_handler = g.handled.iter().any(|&v| v != Value::NONE);
+        if !g.handled.is_empty() {
+            self.interpreter.handled.append(&mut g.handled);
+        }
         if g.closing != Value::UNSET {
             let delegate = g.delegate;
             let exit = g.clear_delegate();
             return match step {
-                ResumeResult::Returned(_) => Err(self.raise_object(exit)),
+                ResumeResult::Returned(_) => {
+                    if has_handler {
+                        self.attach_context(exit);
+                    }
+                    Err(self.raise_object(exit))
+                }
                 ResumeResult::Yielded(_) => {
                     let child = self.native_delegate(delegate).unwrap_or(delegate);
                     Err(Raised::new(
@@ -215,16 +225,37 @@ impl Vm {
     pub(super) fn forward_exception(
         &mut self,
         mut owner: Value,
-        mut exc: Value,
+        mut exc: Option<Value>,
         args: [Value; 3],
         mut after: *const LinkedInstruction,
     ) -> Transfer {
-        let closing = self.is_instance(exc, TypeId::GENERATOR_EXIT);
+        let closing = exc.is_some_and(|e| self.is_instance(e, TypeId::GENERATOR_EXIT));
+        let [kind, ..] = args;
+        let mut fresh_exit = kind == Value::UNSET;
         let failure = loop {
+            // A fresh GeneratorExit can see its caller, even when the
+            // generator is suspended in a delegation with no local handler.
+            if fresh_exit && let Some(exit) = exc {
+                self.attach_context(exit);
+            }
             let Some(g) = self.heap.get::<Generator>(owner) else {
                 break Raised::unset();
             };
             let Some(pc) = g.delegate_pc else {
+                let (Some(exc), Some(frame)) = (exc, self.interpreter.frames.last()) else {
+                    break Raised::unset();
+                };
+                // An explicit throw chains only to the receiving handler.
+                if !fresh_exit
+                    && self
+                        .interpreter
+                        .handled
+                        .iter()
+                        .skip(frame.exception_base())
+                        .any(|&v| v != Value::NONE)
+                {
+                    self.attach_context(exc);
+                }
                 break self.raise_object(exc);
             };
             let delegate = g.delegate;
@@ -247,6 +278,19 @@ impl Vm {
             let Some(child) = self.native_delegate(delegate) else {
                 return self.forward_iterator(delegate, exc, args, send, after);
             };
+            // The constructor may itself resume or close the child. Check
+            // its state again after normalization, before moving its frame.
+            if exc.is_none()
+                && self
+                    .heap
+                    .get::<Generator>(child)
+                    .is_some_and(|g| g.delegate_pc.is_none())
+            {
+                exc = match normalize_throw(self, args) {
+                    Ok(value) => Some(value),
+                    Err(error) => break error,
+                };
+            }
             if self
                 .heap
                 .get::<Generator>(child)
@@ -255,33 +299,28 @@ impl Vm {
                 if !closing && self.type_of(child) == TypeId::COROUTINE {
                     break Self::coroutine_reuse();
                 }
-                break self.raise_object(exc);
-            }
-            if closing {
-                let Some(parent) = self.heap.get_mut::<Generator>(owner) else {
+                let Some(exc) = exc else {
                     break Raised::unset();
                 };
-                parent.closing = exc;
+                let error = self.raise_object(exc);
+                return self.finish_forward(Err(error), send, after);
+            }
+            if closing {
+                let (Some(parent), Some(exit)) = (self.heap.get_mut::<Generator>(owner), exc)
+                else {
+                    break Raised::unset();
+                };
+                parent.closing = exit;
                 exc = match self.generator_exit() {
-                    Ok(exit) => exit,
+                    Ok(exit) => Some(exit),
                     Err(error) => break error,
                 };
+                fresh_exit = true;
             }
-            let outer = self.interpreter.handled.len();
             after = match self.activate(child, send.a, FrameKind::Delegate, None) {
                 Ok(next) => next,
                 Err(error) => break error,
             };
-            if closing
-                || self
-                    .interpreter
-                    .handled
-                    .iter()
-                    .skip(outer)
-                    .any(|&v| v != Value::NONE)
-            {
-                self.attach_context(exc);
-            }
             owner = child;
         };
         self.unwind(failure, after, false)
@@ -290,14 +329,14 @@ impl Vm {
     fn forward_iterator(
         &mut self,
         delegate: Value,
-        exc: Value,
+        exc: Option<Value>,
         args: [Value; 3],
         send: Instruction,
         after: *const LinkedInstruction,
     ) -> Transfer {
-        // Keep even a newly constructed exception alive across lookup.
-        let original = self.raise_object(exc);
-        let closing = self.is_instance(exc, TypeId::GENERATOR_EXIT);
+        // Only GeneratorExit is constructed before looking up the method.
+        let original = exc.map(|exit| self.raise_object(exit));
+        let closing = original.is_some();
         let name = self.intern(if closing { "close" } else { "throw" });
         let method = match self.find_attr_in_registers(delegate, name) {
             Ok(found) => found.into_option(),
@@ -312,23 +351,19 @@ impl Vm {
                 let _ = writeln!(io::stderr(), "Exception ignored looking up close: {error}");
                 None
             }
-            Err(error) => {
-                // Python failed to find throw before resuming the delegator.
-                // Restore its suspended yield and report the error to its caller.
-                return match self.suspend_generator(after.wrapping_add(2), send.c) {
-                    Err(error) => Transfer::Escaped(error),
-                    Ok(frame) if frame.kind.is_entry() => Transfer::Escaped(error),
-                    Ok(_) => match self.interpreter.frames.last() {
-                        Some(caller) => self.unwind(error, caller.next, false),
-                        None => Transfer::Escaped(error),
-                    },
-                };
-            }
+            Err(error) => return self.reject_forward(error, after, send.c),
         };
         let Some(method) = method else {
-            return self.unwind(original, after, false);
+            let error = match original {
+                Some(error) => error,
+                None => match normalize_throw(self, args) {
+                    Ok(value) => self.raise_object(value),
+                    Err(error) => return self.reject_forward(error, after, send.c),
+                },
+            };
+            return self.unwind(error, after, false);
         };
-        if closing {
+        if let Some(original) = original {
             let error = self
                 .call_values(method, None, &[], Keywords::None)
                 .err()
@@ -340,6 +375,33 @@ impl Vm {
         let step = self
             .call_values(method, None, given, Keywords::None)
             .map(ResumeResult::Yielded);
+        self.finish_forward(step, send, after)
+    }
+
+    // A failed throw lookup or invalid arguments leave the delegator at
+    // the same suspended yield. Its caller receives the error instead.
+    fn reject_forward(
+        &mut self,
+        error: Raised,
+        after: *const LinkedInstruction,
+        send_reg: u16,
+    ) -> Transfer {
+        match self.suspend_generator(after.wrapping_add(2), send_reg) {
+            Err(error) => Transfer::Escaped(error),
+            Ok(frame) if frame.kind.is_entry() => Transfer::Escaped(error),
+            Ok(_) => match self.interpreter.frames.last() {
+                Some(caller) => self.unwind(error, caller.next, false),
+                None => Transfer::Escaped(error),
+            },
+        }
+    }
+
+    fn finish_forward(
+        &mut self,
+        step: Result<ResumeResult, Raised>,
+        send: Instruction,
+        after: *const LinkedInstruction,
+    ) -> Transfer {
         match self
             .consume_return(step)
             .and_then(|step| self.finish_send(send.a, step))

@@ -79,8 +79,40 @@ fn advance(vm: &mut Vm, owner: Value, input: ResumeInput) -> Result<Value, Raise
 fn throw(vm: &mut Vm, args: Args) -> Result<Value, Raised> {
     let owner = receiver(vm, args);
     let kind = args.required(vm, 1);
-    let value = args.get(vm, 2).unwrap_or(Value::NONE);
-    let traceback = args.get(vm, 3).unwrap_or(Value::NONE);
+    let original = [
+        kind,
+        args.get(vm, 2).unwrap_or(Value::UNSET),
+        args.get(vm, 3).unwrap_or(Value::UNSET),
+    ];
+    // A delegate's throw method receives the raw arguments. Only GeneratorExit
+    // bypasses it and closes the delegate instead.
+    let g = vm.object::<Generator>(owner)?;
+    let forward = g.state == GeneratorState::Suspended
+        && g.delegate_pc.is_some()
+        && !vm.is_instance(kind, TypeId::GENERATOR_EXIT)
+        && !vm
+            .heap
+            .get::<Type>(kind)
+            .is_some_and(|t| vm.is_subclass(t.id, TypeId::GENERATOR_EXIT));
+    let exc = if forward {
+        None
+    } else {
+        Some(normalize_throw(vm, original)?)
+    };
+    advance(vm, owner, ResumeInput::Throw(exc, original))
+}
+
+pub fn normalize_throw(vm: &mut Vm, [kind, value, traceback]: [Value; 3]) -> Result<Value, Raised> {
+    let value = if value == Value::UNSET {
+        Value::NONE
+    } else {
+        value
+    };
+    let traceback = if traceback == Value::UNSET {
+        Value::NONE
+    } else {
+        traceback
+    };
     if traceback != Value::NONE && vm.heap.get::<Traceback>(traceback).is_none() {
         return Err(Raised::type_error(
             "throw() third argument must be a traceback object",
@@ -106,13 +138,20 @@ fn throw(vm: &mut Vm, args: Args) -> Result<Value, Raised> {
                     .unwrap_or_else(|| std::slice::from_ref(&value))
                     .to_vec()
             };
-            let exc = vm.call_values(kind, None, &arguments, Keywords::None)?;
-            if vm.heap.get::<ExceptionObject>(exc).is_none() {
-                return Err(Raised::type_error(
-                    "exception constructor did not return a BaseException",
-                ));
+            // Constructor failures are injected into the generator. Argument
+            // validation failures above instead leave it suspended.
+            match vm.call_values(kind, None, &arguments, Keywords::None) {
+                Ok(exc) if vm.heap.get::<ExceptionObject>(exc).is_some() => exc,
+                Ok(other) => {
+                    let name = vm.type_name(other).to_owned();
+                    let class = vm.repr(kind)?;
+                    vm.materialize(Raised::type_error(format!(
+                        "calling {} should have returned an instance of BaseException, not {name}",
+                        super::str::read(vm, class)?.as_str(),
+                    )))?
+                }
+                Err(error) => vm.materialize(error)?,
             }
-            exc
         }
     } else {
         return Err(Raised::type_error(format!(
@@ -123,10 +162,5 @@ fn throw(vm: &mut Vm, args: Args) -> Result<Value, Raised> {
     if traceback != Value::NONE {
         vm.object_mut::<ExceptionObject>(exc)?.traceback = traceback;
     }
-    let original = [
-        kind,
-        args.get(vm, 2).unwrap_or(Value::UNSET),
-        args.get(vm, 3).unwrap_or(Value::UNSET),
-    ];
-    advance(vm, owner, ResumeInput::Throw(exc, original))
+    Ok(exc)
 }

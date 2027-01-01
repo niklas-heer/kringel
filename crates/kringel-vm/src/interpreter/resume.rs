@@ -12,7 +12,8 @@ use crate::vm::Vm;
 #[derive(Clone, Copy)]
 pub enum ResumeInput {
     Send(Value),
-    Throw(Value, [Value; 3]),
+    /// None defers construction while forwarding the original arguments.
+    Throw(Option<Value>, [Value; 3]),
     Close,
 }
 
@@ -117,7 +118,11 @@ impl Vm {
                 .ok_or_else(Raised::unset)? = value;
         }
         g.registers.fill(Value::UNSET);
-        stack.handled.append(&mut g.handled);
+        // Forwarding throw or close does not resume a delegator's handlers
+        // until its child yields, returns or propagates an exception.
+        if sent.is_some() || g.delegate_pc.is_none() {
+            stack.handled.append(&mut g.handled);
+        }
         stack.running.push(owner);
         stack.frames.push(frame);
         g.state = GeneratorState::Running;
@@ -207,7 +212,7 @@ impl Vm {
                 return Err(Raised::value_error(format!("{name} already executing")));
             }
             (GeneratorState::Closed, ResumeInput::Throw(exc, _)) => {
-                return Err(self.raise_object(exc));
+                return Err(self.raise_object(exc.ok_or_else(Raised::unset)?));
             }
             (GeneratorState::Closed, _) => return Ok(ResumeResult::Returned(Value::NONE)),
             (GeneratorState::Created, ResumeInput::Send(v)) if v != Value::NONE => {
@@ -220,6 +225,7 @@ impl Vm {
                 return Ok(ResumeResult::Returned(Value::NONE));
             }
             (GeneratorState::Created, ResumeInput::Throw(exc, _)) => {
+                let exc = exc.ok_or_else(Raised::unset)?;
                 let code = g.code;
                 let next = self.object::<ExceptionObject>(exc)?.traceback;
                 let tb = self.heap.alloc(Traceback {
@@ -242,37 +248,20 @@ impl Vm {
     }
 
     fn run_generator(&mut self, owner: Value, input: ResumeInput) -> Result<ResumeResult, Raised> {
-        let (sent, thrown) = match input {
-            ResumeInput::Send(value) => (Some(value), None),
-            ResumeInput::Throw(exc, _) => (None, Some(exc)),
-            ResumeInput::Close => (None, Some(self.generator_exit()?)),
-        };
         let closing = matches!(input, ResumeInput::Close);
-        let outer = self.interpreter.handled.len();
+        let (sent, exc, args) = match input {
+            ResumeInput::Send(value) => (Some(value), None, [Value::UNSET; 3]),
+            ResumeInput::Throw(exc, args) => (None, exc, args),
+            ResumeInput::Close => (None, Some(self.generator_exit()?), [Value::UNSET; 3]),
+        };
         let after = self.activate(owner, 0, FrameKind::GeneratorEntry, sent)?;
-        let result = if let Some(exc) = thrown {
-            // throw supplies an existing exception. Only the generator's own
-            // handler chains it. close raises a new GeneratorExit here.
-            if closing
-                || self
-                    .interpreter
-                    .handled
-                    .iter()
-                    .skip(outer)
-                    .any(|&v| v != Value::NONE)
-            {
-                self.attach_context(exc);
-            }
-            let args = match input {
-                ResumeInput::Throw(_, args) => args,
-                _ => [Value::UNSET; 3],
-            };
+        let result = if sent.is_some() {
+            self.execute()
+        } else {
             match self.forward_exception(owner, exc, args, after) {
                 Transfer::Caught => self.execute(),
                 Transfer::Escaped(error) => Err(error),
             }
-        } else {
-            self.execute()
         };
         match result {
             Err(error) if closing && self.is_error(&error, ErrorKind::GeneratorExit) => {

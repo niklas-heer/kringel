@@ -284,3 +284,205 @@ def parent():
 
 it = parent()
 print(next(it), it.close())
+# ---
+# Throw and close inject into the child before the outer handler resumes.
+def child(escape):
+    try:
+        yield 1
+    except BaseException as error:
+        print("child", type(error).__name__, type(error.__context__).__name__)
+        if escape:
+            raise
+        if not isinstance(error, GeneratorExit):
+            yield "caught"
+
+def parent(escape):
+    try:
+        raise KeyError("outer")
+    except KeyError:
+        try:
+            yield from child(escape)
+        except BaseException as error:
+            print("outer", type(error).__name__, type(error.__context__).__name__)
+            raise
+
+for escape in (True, False):
+    for closing in (True, False):
+        g = parent(escape)
+        print(next(g))
+        try:
+            if closing:
+                print(g.close())
+            else:
+                print(g.throw(ValueError()))
+        except ValueError as error:
+            print("caller", type(error.__context__).__name__)
+        g.close()
+# ---
+# Forward the original arguments without calling the exception constructor first.
+class Bad(Exception):
+    def __init__(self):
+        print("constructed")
+        raise RuntimeError("unexpected")
+
+class Source:
+    def __iter__(self):
+        return self
+    def __next__(self):
+        return 2
+    def throw(self, *args):
+        print(args[0] is Bad, len(args))
+        return 7
+
+def child():
+    yield from Source()
+def parent():
+    yield from child()
+
+g = parent()
+print(next(g))
+try:
+    print(g.throw(Bad))
+except RuntimeError as error:
+    print(error)
+g.close()
+# ---
+# A send descriptor can complete delegation without returning a method.
+class Source:
+    def __iter__(self):
+        return self
+    def __next__(self):
+        return 1
+    @property
+    def send(self):
+        raise StopIteration(23)
+
+def wrap(source):
+    result = yield from source
+    yield result
+
+it = wrap(Source())
+print(next(it))
+try:
+    print(it.send(12))
+except RuntimeError as error:
+    print(error)
+it.close()
+# ---
+# An independently closed delegate passes its completion value to the parent.
+def child():
+    yield 1
+def parent(inner):
+    result = yield from inner
+    yield result
+it = child()
+g = parent(it)
+print(next(g))
+it.close()
+try:
+    print(g.throw(StopIteration(42)))
+except RuntimeError as error:
+    print(error)
+g.close()
+# ---
+# Each suspended handler becomes active again only as the exception reaches it.
+def info(where, error):
+    print(where, type(error).__name__, type(error.__context__).__name__)
+
+def leaf(handling):
+    try:
+        if handling:
+            raise ArithmeticError()
+    except ArithmeticError:
+        try:
+            yield "a"
+        except BaseException as error:
+            info("inner", error)
+            raise
+    else:
+        try:
+            yield "b"
+        except BaseException as error:
+            info("inner", error)
+            raise
+
+def wrap(g, kind):
+    try:
+        raise kind()
+    except Exception:
+        try:
+            yield from g
+        except BaseException as error:
+            info(kind.__name__, error)
+            raise
+
+for handling in (False, True):
+    for close in (False, True):
+        g = wrap(wrap(leaf(handling), LookupError), KeyError)
+        print(next(g))
+        try:
+            raise OSError()
+        except OSError:
+            try:
+                if close:
+                    g.close()
+                else:
+                    g.throw(ValueError())
+            except BaseException as error:
+                info("end", error)
+# ---
+# An explicit GeneratorExit belongs to its caller. close creates a fresh one.
+def child():
+    yield 1
+
+def parent(source):
+    try:
+        yield from source
+    except GeneratorExit as error:
+        print(type(error.__context__).__name__)
+        raise
+
+for source in (child, lambda: iter([1])):
+    for closing in (True, False):
+        g = parent(source())
+        print(next(g))
+        try:
+            raise OSError()
+        except OSError:
+            try:
+                if closing:
+                    g.close()
+                else:
+                    g.throw(GeneratorExit())
+            except GeneratorExit:
+                print("escaped")
+# ---
+# A failing constructor injects its error, but invalid arguments do not resume.
+class Bad(Exception):
+    def __init__(self):
+        raise RuntimeError("constructed")
+
+def child():
+    try:
+        yield 1
+    except RuntimeError as error:
+        yield str(error)
+
+def parent(inner):
+    yield from inner
+
+for g in (child(), parent(child())):
+    print(next(g))
+    try:
+        print(g.throw(Bad))
+    except RuntimeError:
+        print("escaped")
+    g.close()
+
+g = parent([2, 3])
+print(next(g))
+try:
+    g.throw(123)
+except TypeError:
+    print("still open", g.gi_suspended)
+print(list(g))
