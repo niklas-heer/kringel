@@ -806,7 +806,16 @@ impl Vm {
     }
 
     pub fn type_name(&self, value: Value) -> &str {
-        &self.type_object(self.type_of(value)).name
+        self.class_name(self.type_of(value))
+    }
+
+    /// Native type names in error messages include the module outside `builtins`.
+    pub fn class_name(&self, id: TypeId) -> &str {
+        match id {
+            TypeId::UNION => "types.UnionType",
+            TypeId::GENERIC_ALIAS => "types.GenericAlias",
+            _ => &self.type_object(id).name,
+        }
     }
 
     /// The name of the type in an error about an argument of a built-in function. Most of these

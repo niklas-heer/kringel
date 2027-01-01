@@ -15,6 +15,7 @@
     reason = "protocol.rs calls the same function of each type, so all have one signature"
 )]
 
+pub mod annotations;
 pub mod attribute;
 pub mod bool;
 pub mod build;
@@ -1263,7 +1264,8 @@ impl TypeTable {
         };
         let has_default_init =
             default_init != Value::UNSET && self.special(id, Special::Init) == default_init;
-        let has_custom_getattribute = is_custom(Special::GetAttribute);
+        let has_custom_getattribute =
+            annotations::is_hint(layout) || is_custom(Special::GetAttribute);
         let has_getattr = self.special(id, Special::GetAttr) != Value::UNSET;
         let has_custom_setattr = is_custom(Special::SetAttr);
         let has_custom_delattr = is_custom(Special::DelAttr);
@@ -1862,6 +1864,8 @@ fn built_in_flags(spec: &TypeSpec, overridden: u128, has_special: u128) -> TypeF
     TypeFlags::EMPTY
         .with(TypeFlags::HAS_DEFAULT_NEW, has_default_new)
         .with(TypeFlags::HAS_DEFAULT_INIT, has_default_init)
+        .with(TypeFlags::HAS_CUSTOM_GETATTRIBUTE, annotations::is_hint(id))
+        .with(TypeFlags::HAS_CUSTOM_CLASS, annotations::is_hint(id))
         .with(TypeFlags::HAS_GETATTR, has_getattr)
         .with(TypeFlags::IS_DATA_DESCRIPTOR, is_data_descriptor)
         .with(TypeFlags::HAS_GET_DESCRIPTOR, has_get_descriptor)
@@ -1973,6 +1977,8 @@ crate::error::exceptions!(built_in_types! {
     &function::BUILT_IN_METHOD,
     &function::METHOD_WRAPPER,
     &exception::TRACEBACK,
+    &annotations::UNION,
+    &annotations::GENERIC_ALIAS,
 });
 
 const _: () = assert!(BUILT_IN_TYPES.len() == TypeId::BUILT_IN_COUNT);

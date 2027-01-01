@@ -66,12 +66,15 @@ pub static REVERSED: TypeSpec = named_iterator(
     CLASS.rest().extra_keywords(),
     new_reversed,
 );
-pub static ENUMERATE: TypeSpec = named_iterator(
-    TypeId::ENUMERATE,
-    "__class_getitem__",
-    CLASS.rest().extra_keywords(),
-    new_enumerate,
-);
+pub static ENUMERATE: TypeSpec = TypeSpec {
+    class_methods: &[super::annotations::CLASS_GET_ITEM],
+    ..named_iterator(
+        TypeId::ENUMERATE,
+        "",
+        CLASS.rest().extra_keywords(),
+        new_enumerate,
+    )
+};
 pub static ZIP: TypeSpec = named_iterator(
     TypeId::ZIP,
     "__setstate__",

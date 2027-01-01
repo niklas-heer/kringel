@@ -97,7 +97,7 @@ pub static TYPE: TypeSpec = TypeSpec {
     )),
     can_be_base: true,
     hashable: false,
-    missing: "__class_getitem__",
+    class_methods: &[super::annotations::CLASS_GET_ITEM],
     ..TypeSpec::built_in(TypeId::SET)
 };
 
@@ -137,7 +137,7 @@ pub static FROZEN_SET: TypeSpec = TypeSpec {
         new_frozen,
     )),
     can_be_base: true,
-    missing: "__class_getitem__",
+    class_methods: &[super::annotations::CLASS_GET_ITEM],
     ..TypeSpec::built_in(TypeId::FROZEN_SET)
 };
 

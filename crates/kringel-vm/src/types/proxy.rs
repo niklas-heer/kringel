@@ -64,7 +64,8 @@ pub static MAPPING_PROXY: TypeSpec = TypeSpec {
         from_copy!("values"),
         from_copy!("items"),
     ],
-    missing: "__class_getitem__ __ior__ __or__ __reversed__ __ror__",
+    class_methods: &[super::annotations::CLASS_GET_ITEM],
+    missing: "__ior__ __or__ __reversed__ __ror__",
     ..TypeSpec::built_in(TypeId::MAPPING_PROXY)
 };
 

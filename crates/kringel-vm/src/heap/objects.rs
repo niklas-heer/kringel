@@ -294,6 +294,19 @@ macro_rules! heap_type {
 }
 
 heap_type! {
+    pub struct Union: UNION {
+        pub args: Value,
+    }
+}
+
+heap_type! {
+    pub struct GenericAlias: GENERIC_ALIAS {
+        pub origin: Value,
+        pub args: Value,
+    }
+}
+
+heap_type! {
     pub struct ExceptionObject: BASE_EXCEPTION {
         pub args: Value,
         pub cause: Value,

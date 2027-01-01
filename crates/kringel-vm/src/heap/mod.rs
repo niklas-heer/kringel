@@ -55,9 +55,9 @@ use num_bigint::BigInt;
 
 pub use objects::{
     Attributes, BoundMethod, Bytes, CellObject, ClassMethod, Dict, DictPart, DictView,
-    ExceptionObject, Float, Function, FunctionDetails, HeapType, Instance, IteratorObject,
-    IteratorState, List, MappingProxy, Member, MemberDescriptor, NativeFunction, NativeKind,
-    Property, Range, Set, Slice, StaticMethod, Super, Trace, Traceback, Type,
+    ExceptionObject, Float, Function, FunctionDetails, GenericAlias, HeapType, Instance,
+    IteratorObject, IteratorState, List, MappingProxy, Member, MemberDescriptor, NativeFunction,
+    NativeKind, Property, Range, Set, Slice, StaticMethod, Super, Trace, Traceback, Type, Union,
 };
 pub use text::format_small_int;
 pub use text::{Str, StrWriter};
@@ -172,6 +172,8 @@ crate::error::exceptions!(built_in_types! {
     BUILT_IN_METHOD = "builtin_function_or_method",
     METHOD_WRAPPER = "method-wrapper",
     TRACEBACK = "traceback",
+    UNION = "UnionType",
+    GENERIC_ALIAS = "GenericAlias",
 });
 
 /// Requests to the interpreter, which another thread can make too.
@@ -255,6 +257,8 @@ macro_rules! with_all_kinds {
             Member: MemberDescriptor,
             Exception: ExceptionObject,
             Traceback: Traceback,
+            Union: Union,
+            GenericAlias: GenericAlias,
             // Tests use it to watch and disturb the collector.
             #[cfg(test)]
             Probe: tests::Probe,
@@ -363,6 +367,8 @@ const fn type_matches_kind(type_id: TypeId, kind: Kind) -> bool {
         TypeId::TYPE => Some(Kind::Type),
         TypeId::OBJECT => Some(Kind::Instance),
         TypeId::TRACEBACK => Some(Kind::Traceback),
+        TypeId::UNION => Some(Kind::Union),
+        TypeId::GENERIC_ALIAS => Some(Kind::GenericAlias),
         id if ErrorKind::from_type(id).is_some() => Some(Kind::Exception),
         TypeId::PROPERTY => Some(Kind::Property),
         TypeId::CLASS_METHOD => Some(Kind::ClassMethod),

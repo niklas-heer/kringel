@@ -25,8 +25,9 @@ use crate::int::big_int_to_float;
 use crate::types::int::IntRef;
 use crate::types::str::TextBuilder;
 use crate::types::{
-    Comparison, Operator, Special, UnaryOperator, bool, bytes, class, dict, float, function, int,
-    is_built_in, iterators, list, none, proxy, range, set, slice, str, super_type, tuple,
+    Comparison, Operator, Special, UnaryOperator, annotations, bool, bytes, class, dict, float,
+    function, int, is_built_in, iterators, list, none, proxy, range, set, slice, str, super_type,
+    tuple,
 };
 use crate::value::{MaybeBool, MaybeLen, MaybeValue, Truth, Value};
 use crate::vm::Vm;
@@ -495,7 +496,9 @@ impl Vm {
                 function::compare_methods(self, op, left, right)
             }
             // These compare their items, which can be collections too.
-            TypeId::LIST
+            TypeId::UNION
+            | TypeId::GENERIC_ALIAS
+            | TypeId::LIST
             | TypeId::TUPLE
             | TypeId::SLICE
             | TypeId::DICT
@@ -504,6 +507,7 @@ impl Vm {
             | TypeId::DICT_KEYS
             | TypeId::DICT_ITEMS
             | TypeId::MAPPING_PROXY => self.with_stack_in(COMPARE_RECURSION, |vm| match id {
+                TypeId::UNION | TypeId::GENERIC_ALIAS => annotations::compare(vm, op, left, right),
                 TypeId::LIST => list::compare(vm, op, left, right),
                 TypeId::TUPLE => tuple::compare(vm, op, left, right),
                 TypeId::SLICE => slice::compare(vm, op, left, right),
@@ -596,7 +600,10 @@ impl Vm {
             | TypeId::METHOD_WRAPPER
             | TypeId::TUPLE
             | TypeId::SLICE
+            | TypeId::UNION
+            | TypeId::GENERIC_ALIAS
             | TypeId::FROZEN_SET => self.with_stack(|vm| match id {
+                TypeId::UNION | TypeId::GENERIC_ALIAS => annotations::hash(vm, value),
                 TypeId::TUPLE => tuple::hash(vm, value),
                 TypeId::SLICE => slice::hash(vm, value),
                 TypeId::FROZEN_SET => set::hash(vm, value),
@@ -672,7 +679,9 @@ impl Vm {
             TypeId::TYPE => class::repr_type(self, value),
             // These contain other values, which can contain them again.
             TypeId::RANGE => range::repr(self, value),
-            TypeId::BOUND_METHOD
+            TypeId::UNION
+            | TypeId::GENERIC_ALIAS
+            | TypeId::BOUND_METHOD
             | TypeId::LIST
             | TypeId::TUPLE
             | TypeId::SLICE
@@ -685,6 +694,7 @@ impl Vm {
             | TypeId::MAPPING_PROXY
             | TypeId::SUPER => self.with_stack_in(REPR_RECURSION, |vm| match id {
                 TypeId::BOUND_METHOD => function::repr_method(vm, value),
+                TypeId::UNION | TypeId::GENERIC_ALIAS => annotations::repr(vm, value),
                 TypeId::LIST => list::repr(vm, value),
                 TypeId::TUPLE => tuple::repr(vm, value),
                 TypeId::SLICE => slice::repr(vm, value),
@@ -834,10 +844,18 @@ impl Vm {
         let Some(class) = self.heap.get::<Type>(object).map(|class| class.id) else {
             return Err(self.not_subscriptable(object));
         };
+        // `type` itself accepts parameters without exposing a class method to metaclasses.
+        if class == TypeId::TYPE {
+            return annotations::alias(self, object, key);
+        }
         // The two calls need `method` and `key` at different times, so this must not collect.
         self.without_collection(|vm| {
             let name = Special::ClassGetItem.symbol();
-            let Some(method) = vm.find_attr_in_registers(object, name)?.into_option() else {
+            let Some(method) = vm
+                .find_attr_in_registers(object, name)?
+                .into_option()
+                .filter(|&method| method != Value::NONE)
+            else {
                 return Err(vm.type_not_subscriptable(class));
             };
             vm.call(method, &[key])
@@ -854,7 +872,7 @@ impl Vm {
     #[cold]
     #[inline(never)]
     fn type_not_subscriptable(&self, class: TypeId) -> Raised {
-        let name = &self.type_object(class).name;
+        let name = self.class_name(class);
         Raised::type_error(format!("type '{name}' is not subscriptable"))
     }
 
@@ -874,6 +892,7 @@ impl Vm {
             TypeId::TUPLE => tuple::get_item(self, object, key),
             TypeId::RANGE => range::get_item(self, object, key),
             TypeId::DICT => dict::get_item(self, object, key),
+            TypeId::UNION | TypeId::GENERIC_ALIAS => annotations::resubscribe(self, object),
             TypeId::MAPPING_PROXY => proxy::proxy_get_item(self, object, key),
             _ => return Ok(MaybeValue::NONE),
         };
@@ -1216,6 +1235,9 @@ impl Vm {
     ) -> Result<MaybeValue, Raised> {
         self.can_collect(&[left, right]);
         match id {
+            TypeId::TYPE | TypeId::UNION | TypeId::GENERIC_ALIAS if op == Operator::Or => {
+                annotations::union(self, left, right)
+            }
             TypeId::BOOL => bool::binary(self, op, left, right),
             TypeId::INT => int::binary_operator(self, op, left, right),
             TypeId::FLOAT => float::binary(self, op, left, right),
@@ -1332,36 +1354,18 @@ impl Vm {
         right_type: TypeId,
         symbol: &str,
     ) -> Raised {
-        if op == Operator::Or && self.is_union(left, right) {
-            return Raised::not_supported("the attribute '__or__' of 'type'");
-        }
         match self.sequence_operand(op, left, right, left_type, right_type, symbol) {
             Some(_) if op == Operator::Add => self.no_concatenation(left, right),
             Some((sequence, _)) if sequence == left => self.no_repeat_count(right),
             Some(_) => self.no_repeat_count(left),
             None => {
-                let left = &self.type_object(left_type).name;
-                let right = &self.type_object(right_type).name;
+                let left = self.class_name(left_type);
+                let right = self.class_name(right_type);
                 Raised::type_error(format!(
                     "unsupported operand type(s) for {symbol}: '{left}' and '{right}'"
                 ))
             }
         }
-    }
-
-    /// Whether `left | right` is a type such as `int | None` in `CPython`.
-    #[allow(
-        clippy::suspicious_operation_groupings,
-        reason = "the left type is asked for `__or__` and the right one for `__ror__`"
-    )]
-    fn is_union(&self, left: Value, right: Value) -> bool {
-        let is_type = |value| self.heap.get::<Type>(value).is_some();
-        // A metaclass can have a method of its own, which has refused the other operand.
-        let has_default = |value, method| is_type(value) && !self.has_special(value, method);
-        let can_be_part = |value| value == Value::NONE || is_type(value);
-        can_be_part(left)
-            && can_be_part(right)
-            && (has_default(left, Special::Or) || has_default(right, Special::ROr))
     }
 
     #[cold]

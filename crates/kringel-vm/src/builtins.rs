@@ -3,7 +3,7 @@
 use std::{io, iter, mem};
 
 use crate::error::{ErrorKind, Raised};
-use crate::heap::{Bytes, Dict, IteratorState, List, MappingProxy, Set, Str, Type, TypeId};
+use crate::heap::{Bytes, Dict, IteratorState, List, MappingProxy, Set, Str, Type, TypeId, Union};
 use crate::native::{Args, Keywords, NativeSpec, Parameters};
 use crate::types::int::IntRef;
 use crate::types::{
@@ -404,14 +404,18 @@ fn known_instance(vm: &Vm, value: Value, class: Value) -> Option<bool> {
 
 /// `isinstance` and `issubclass`, which ask the metaclass for a special method.
 ///
-/// This searches nested tuples from left to right, so a wrong entry after a match does not
-/// matter.
+/// Search unions and nested tuples from left to right. An invalid entry after a match
+/// never gets checked.
 fn belongs_to(vm: &mut Vm, value: Value, class: Value, check: Special) -> Result<bool, Raised> {
     let is_instance = check == Special::InstanceCheck;
     if is_instance && let Some(answer) = known_instance(vm, value, class) {
         return Ok(answer);
     }
     if vm.type_of(class) != TypeId::TYPE {
+        let class = vm
+            .heap
+            .get::<Union>(class)
+            .map_or(class, |union| union.args);
         if vm.tuple(class).is_some() {
             let context = if is_instance {
                 " in __instancecheck__"

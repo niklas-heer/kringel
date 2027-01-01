@@ -70,11 +70,14 @@ pub static TYPE: TypeSpec = TypeSpec {
             init,
         ),
     ],
-    class_methods: &[NativeSpec::new(
-        "fromkeys",
-        Parameters::positional(&["cls", "iterable", "value"]).optional(1),
-        from_keys,
-    )],
+    class_methods: &[
+        super::annotations::CLASS_GET_ITEM,
+        NativeSpec::new(
+            "fromkeys",
+            Parameters::positional(&["cls", "iterable", "value"]).optional(1),
+            from_keys,
+        ),
+    ],
     // `__init__` reads the arguments.
     new: Some(NativeSpec::new(
         "__new__",
@@ -87,7 +90,6 @@ pub static TYPE: TypeSpec = TypeSpec {
     )),
     can_be_base: true,
     hashable: false,
-    missing: "__class_getitem__",
     ..TypeSpec::built_in(TypeId::DICT)
 };
 

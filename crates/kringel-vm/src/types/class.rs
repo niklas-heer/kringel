@@ -12,8 +12,8 @@ use crate::native::{Args, Keywords, NativeSpec, Parameters};
 use crate::protocol::identity_hash;
 use crate::types::methods::bad_format_spec;
 use crate::types::{
-    PropertySpec, Special, TypeSpec, attribute, build, built_in_spec, descriptor, dict,
-    is_built_in, list, methods, proxy,
+    PropertySpec, Special, TypeSpec, annotations, attribute, build, built_in_spec, descriptor,
+    dict, is_built_in, list, methods, proxy,
 };
 use crate::value::Value;
 use crate::vm::Vm;
@@ -109,6 +109,8 @@ pub static TYPE: TypeSpec = TypeSpec {
     )],
     methods: &[
         &methods::REPR,
+        &methods::OR,
+        &methods::ROR,
         &NativeSpec::new("__dir__", Parameters::SELF, builtins::dir_of_class),
         &NativeSpec::new(
             "__instancecheck__",
@@ -246,7 +248,7 @@ pub static TYPE: TypeSpec = TypeSpec {
     ],
     can_be_base: true,
     missing: "__basicsize__ __dictoffset__ __flags__ \
-              __itemsize__ __or__ __ror__ __text_signature__ __type_params__ \
+              __itemsize__ __text_signature__ __type_params__ \
               __weakrefoffset__",
     ..TypeSpec::built_in(TypeId::TYPE)
 };
@@ -268,7 +270,11 @@ fn own_entry(vm: &mut Vm, class: TypeId, name: &str) -> Option<Value> {
 fn read_module(vm: &mut Vm, args: Args) -> Result<Value, Raised> {
     let class = vm.object::<Type>(args.receiver(vm))?.id;
     if is_built_in(class) {
-        return vm.heap.alloc_str("builtins");
+        return vm.heap.alloc_str(if annotations::is_hint(class) {
+            "types"
+        } else {
+            "builtins"
+        });
     }
     own_entry(vm, class, "__module__").ok_or_else(|| Raised::attribute_error("__module__"))
 }
@@ -372,7 +378,7 @@ impl Vm {
         // `type.__init__` only checks the arguments, and `type.__new__` has done that.
         if is_built_in(id) && (has_default_init || id == TypeId::TYPE) {
             let Some(new) = built_in_spec(id).and_then(|spec| spec.new.as_ref()) else {
-                let name = &self.type_object(id).name;
+                let name = self.class_name(id);
                 return Err(Raised::type_error(format!(
                     "cannot create '{name}' instances"
                 )));
@@ -574,10 +580,13 @@ fn call_type(vm: &mut Vm, args: Args) -> Result<Value, Raised> {
 /// The name of a class with its module in front, as `repr` shows it.
 fn full_name(vm: &Vm, id: TypeId) -> String {
     let class = vm.type_object(id);
+    if is_built_in(id) {
+        return vm.class_name(id).to_owned();
+    }
     let module = vm.find_symbol("__module__");
     let module = module.and_then(|name| class.attributes.get(name));
     match module.and_then(|module| vm.heap.str(module)) {
-        Some(module) if !is_built_in(id) && module.as_str() != "builtins" => {
+        Some(module) if module.as_str() != "builtins" => {
             format!("{}.{}", module.as_str(), class.qualified_name())
         }
         _ => class.name.as_ref().to_owned(),
