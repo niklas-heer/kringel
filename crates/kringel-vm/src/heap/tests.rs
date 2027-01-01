@@ -1645,3 +1645,103 @@ fn empty_slabs_are_reclaimed_after_a_peak() {
     assert_eq!(heap.live_objects(), 0);
     assert_eq!(heap.slabs.slab_bytes(), 0);
 }
+
+/// If host output panics inside `without_collection` after `collect_or_wait` cleared
+/// the interrupt, `Vm::reset` must restore the collection request so later runs collect.
+#[test]
+fn output_panic_inside_without_collection_does_not_lose_collection_request() {
+    use std::io::{self, Write};
+
+    use kringel_bytecode::{Constant, Function, Instruction, LineEntry, Op, Program};
+
+    use crate::vm::{Options, Vm};
+
+    struct PanickingOutput;
+
+    impl Write for PanickingOutput {
+        #[allow(
+            clippy::panic_in_result_fn,
+            reason = "test simulates a host writer that panics"
+        )]
+        fn write(&mut self, _buf: &[u8]) -> io::Result<usize> {
+            panic!("expected output panic");
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let mut vm = Vm::new(Options {
+        output: Box::new(PanickingOutput),
+        recursion_limit: 1000,
+        collect_always: false,
+    });
+
+    // Allocate past `MIN_THRESHOLD` inside `without_collection`, let `maybe_collect`
+    // defer the request to `collection_is_due`, then panic in host output.
+    let alloc_count = (MIN_THRESHOLD / 48) + 64;
+    let panicked = panic::catch_unwind(AssertUnwindSafe(|| {
+        vm.without_collection(|vm| {
+            for _ in 0..alloc_count {
+                vm.heap.alloc_str("abcdefghijkx").unwrap();
+            }
+            vm.maybe_collect();
+            let _ = vm.output().write(b"boom");
+        });
+    }));
+    assert!(panicked.is_err());
+
+    // A loop that allocates > 3 * MIN_THRESHOLD bytes of short-lived strings must still
+    // trigger collections on the next `Vm::run` instead of growing without bound.
+    let iterations = i32::try_from((MIN_THRESHOLD * 3) / 48).unwrap();
+    let program = Program {
+        file_name: "alloc_loop.py".to_owned(),
+        globals: vec![],
+        names: vec![],
+        constants: vec![
+            Constant::Str("abcdefghijk".to_owned()),
+            Constant::Str("x".to_owned()),
+        ],
+        functions: vec![Function {
+            name: "<module>".to_owned(),
+            qualified_name: "<module>".to_owned(),
+            doc: None,
+            positional_only: 0,
+            positional: 0,
+            keyword_only: 0,
+            has_rest: false,
+            has_keywords: false,
+            registers: 6,
+            locals: vec![],
+            first_free: 0,
+            free: vec![],
+            sites: vec![],
+            instructions: vec![
+                Instruction::wide(Op::LoadInt, 0, 0),
+                Instruction::wide(Op::LoadInt, 1, iterations),
+                Instruction::wide(Op::LoadInt, 2, 1),
+                Instruction::wide(Op::LoadConst, 3, 0),
+                Instruction::wide(Op::LoadConst, 4, 1),
+                // loop:
+                Instruction::abc(Op::Lt, 5, 0, 1),
+                Instruction::wide(Op::JumpIfFalse, 5, 3),
+                Instruction::abc(Op::Add, 5, 3, 4),
+                Instruction::abc(Op::Add, 0, 0, 2),
+                Instruction::wide(Op::Jump, 0, -5),
+                Instruction::abc(Op::Return, 0, 0, 0),
+            ],
+            lines: vec![LineEntry { start: 0, line: 1 }],
+        }],
+    }
+    .verify()
+    .unwrap();
+
+    vm.run(&program).unwrap();
+    assert!(
+        vm.heap.bytes() <= MIN_THRESHOLD.saturating_mul(2),
+        "collection request was lost: heap grew to {} bytes (threshold {})",
+        vm.heap.bytes(),
+        MIN_THRESHOLD
+    );
+}

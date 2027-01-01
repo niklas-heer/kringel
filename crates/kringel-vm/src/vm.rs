@@ -33,6 +33,7 @@ use std::cell::{Cell, OnceCell};
 #[cfg(not(miri))]
 use std::hint::black_box;
 use std::io::Write;
+use std::mem;
 use std::ops::ControlFlow;
 #[cfg(not(miri))]
 use std::ptr;
@@ -148,6 +149,9 @@ impl Vm {
     pub fn reset(&mut self) {
         self.interpreter.reset();
         self.no_collection = 0;
+        if mem::take(&mut self.collection_is_due) {
+            self.interrupt.request_collection();
+        }
         self.active_reprs.clear();
         #[cfg(not(miri))]
         {
