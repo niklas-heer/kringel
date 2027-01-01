@@ -848,7 +848,7 @@ pub fn binary(vm: &mut Vm, op: Operator, left: Value, right: Value) -> Result<Ma
             let Some(count) = vm.repeat_count(count)? else {
                 return Ok(MaybeValue::NONE);
             };
-            repeat(vm, data_of(vm, bytes)?, count)?
+            repeat_bytes(vm, data_of(vm, bytes)?, count)?
         }
         Operator::Mod if is_own(vm, left) => {
             return Err(Raised::not_supported("the operator '%' of 'bytes'"));
@@ -858,7 +858,12 @@ pub fn binary(vm: &mut Vm, op: Operator, left: Value, right: Value) -> Result<Ma
     Ok(MaybeValue::some(new(vm, data)))
 }
 
-fn repeat(vm: &Vm, part: &[u8], count: isize) -> Result<Vec<u8>, Raised> {
+/// `bytes * count`, returning a plain `bytes` object.
+pub fn repeat(vm: &Vm, value: Value, count: isize) -> Result<Value, Raised> {
+    repeat_bytes(vm, data_of(vm, value)?, count).map(|data| new(vm, data))
+}
+
+fn repeat_bytes(vm: &Vm, part: &[u8], count: isize) -> Result<Vec<u8>, Raised> {
     let size = (part.len(), part.len());
     let count = slice::repetitions(vm, size, count, Some("repeated bytes are too long"))?;
     let size = part.len().saturating_mul(count);

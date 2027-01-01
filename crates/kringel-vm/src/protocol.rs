@@ -1162,8 +1162,14 @@ impl Vm {
         let Some(count) = self.repeat_count(number)? else {
             return Ok(MaybeValue::NONE);
         };
-        let count = self.int(count);
-        self.built_in_binary(layout, Operator::Mul, sequence, count)
+        let repeated = match layout {
+            TypeId::STR => str::repeat(self, sequence, count)?,
+            TypeId::BYTES => bytes::repeat(self, sequence, count)?,
+            TypeId::LIST => list::repeat_value(self, sequence, count)?,
+            TypeId::TUPLE => tuple::repeat(self, sequence, count)?,
+            _ => return Ok(MaybeValue::NONE),
+        };
+        Ok(MaybeValue::some(repeated))
     }
 
     /// The operand that does `op` as a sequence, with its already-computed type.

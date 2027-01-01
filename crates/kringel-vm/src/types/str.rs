@@ -660,7 +660,7 @@ pub fn binary(vm: &mut Vm, op: Operator, left: Value, right: Value) -> Result<Ma
     }
 }
 
-fn repeat(vm: &Vm, value: Value, count: isize) -> Result<Value, Raised> {
+pub fn repeat(vm: &Vm, value: Value, count: isize) -> Result<Value, Raised> {
     if count == 1 {
         return unchanged(vm, value);
     }

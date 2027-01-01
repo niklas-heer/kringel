@@ -130,16 +130,21 @@ pub fn binary(vm: &mut Vm, op: Operator, left: Value, right: Value) -> Result<Ma
             let Some(count) = vm.repeat_count(number)? else {
                 return Ok(MaybeValue::NONE);
             };
-            if count == 1 || items(vm, tuple).is_empty() {
-                exact(vm, tuple)?
-            } else {
-                vm.heap
-                    .alloc_tuple(&list::repeated(vm, items(vm, tuple), count)?)?
-            }
+            repeat(vm, tuple, count)?
         }
         _ => return Ok(MaybeValue::NONE),
     };
     Ok(MaybeValue::some(result))
+}
+
+/// `tuple * count`, returning a plain `tuple`.
+pub fn repeat(vm: &Vm, tuple: Value, count: isize) -> Result<Value, Raised> {
+    if count == 1 || items(vm, tuple).is_empty() {
+        exact(vm, tuple)
+    } else {
+        vm.heap
+            .alloc_tuple(&list::repeated(vm, items(vm, tuple), count)?)
+    }
 }
 
 /// `left + right`. As in `CPython`, an empty tuple gives the other one back.

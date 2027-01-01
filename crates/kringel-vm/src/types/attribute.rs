@@ -1167,7 +1167,7 @@ impl Vm {
             if vm.ensure_attr_mros_filled(object)?
                 && let Some(symbol) = vm.find_symbol(text)
             {
-                return vm.get_attr_in_registers(object, symbol);
+                return vm.with_roots(&[object], |vm| vm.get_attr_in_registers(object, symbol));
             }
             let owner = vm.type_of(object);
             let flags = vm.type_object(owner).flags;
@@ -1177,7 +1177,9 @@ impl Vm {
                 || (vm.wrapped_function(object) != Value::UNSET && is_copied_name_text(text))
             {
                 let name = vm.heap.alloc_str(text)?;
-                return vm.read_value_in_registers(object, name, None);
+                return vm.with_roots(&[object, name], |vm| {
+                    vm.read_value_in_registers(object, name, None)
+                });
             }
             vm.check_known_text(object, text)?;
             Err(vm.no_attribute_text(object, text))

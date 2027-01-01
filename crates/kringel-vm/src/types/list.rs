@@ -1057,6 +1057,11 @@ pub fn binary(vm: &mut Vm, op: Operator, left: Value, right: Value) -> Result<Ma
     Ok(MaybeValue::some(new(vm, all)))
 }
 
+/// `list * count`, returning a plain `list`.
+pub fn repeat_value(vm: &Vm, list: Value, count: isize) -> Result<Value, Raised> {
+    repeated(vm, items(vm, list), count).map(|all| new(vm, all))
+}
+
 /// Changes the list itself, for `+=` and `*=`.
 ///
 /// **A collection can happen inside `+=`.** Both operands must be roots.
