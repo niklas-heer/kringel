@@ -182,7 +182,7 @@ impl Mixer {
     }
 
     /// Only a tuple mixes its length in.
-    const fn add_length(&mut self, length: u64) {
+    pub const fn add_length(&mut self, length: u64) {
         self.0 = self.0.wrapping_add(length ^ Self::PRIME_5 ^ 0x0035_D373);
     }
 

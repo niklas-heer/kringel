@@ -95,7 +95,8 @@ impl Vm {
                 Found::Missing(_) => return Err(Raised::key_error(self, key)),
                 Found::Unknown => {
                     check_set(key)?;
-                    return dict::get_item_slow(self, object, key);
+                    return dict::get_unknown(self, object, key)?
+                        .ok_or_else(|| Raised::key_error(self, key));
                 }
             }
         }

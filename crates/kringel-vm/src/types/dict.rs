@@ -247,34 +247,48 @@ pub enum Found {
 /// `vm.equal`, which check for stop requests.
 const MAX_SIMPLE_TUPLE: usize = 32;
 
+/// Whether `key` has one of the types that [`find_simple`] handles directly.
+#[inline]
+fn is_simple_kind(heap: &Heap, key: Value) -> bool {
+    key.as_small_int().is_some()
+        || (key.is_heap() && matches!(heap.type_of(key), TypeId::STR | TypeId::TUPLE))
+}
+
 /// Searches for a small integer, exact string or simple tuple without running any Python code.
 ///
 /// The search for an integer calls no other function, which makes it faster.
 pub fn find_simple<V: Copy>(heap: &Heap, table: &Table<V>, key: Value) -> Found {
-    let Some(number) = key.as_small_int() else {
-        return find_text(heap, table, key);
-    };
-    // A small integer is its own hash.
-    let hash = avoid_minus_one(number);
-    match table.probe_by_hash(hash, |candidate| {
-        if candidate == key {
-            ProbeMatch::Equal
-        } else if is_simple(heap, candidate) {
-            ProbeMatch::Different
-        } else {
-            ProbeMatch::Unknown
-        }
-    }) {
-        ProbeOutcome::Entry(index) => Found::Entry(index),
-        ProbeOutcome::Missing => Found::Missing(hash),
-        ProbeOutcome::Unknown => Found::Unknown,
+    if let Some(number) = key.as_small_int() {
+        // A small integer is its own hash.
+        let hash = avoid_minus_one(number);
+        return match table.probe_by_hash(hash, |candidate| {
+            if candidate == key {
+                ProbeMatch::Equal
+            } else if is_simple(heap, candidate) {
+                ProbeMatch::Different
+            } else {
+                ProbeMatch::Unknown
+            }
+        }) {
+            ProbeOutcome::Entry(index) => Found::Entry(index),
+            ProbeOutcome::Missing => Found::Missing(hash),
+            ProbeOutcome::Unknown => Found::Unknown,
+        };
+    }
+    if !key.is_heap() {
+        return Found::Unknown;
+    }
+    match heap.type_of(key) {
+        TypeId::STR => find_text(heap, table, key),
+        TypeId::TUPLE => find_tuple(heap, table, key),
+        _ => Found::Unknown,
     }
 }
 
 #[inline(never)]
 fn find_text<V: Copy>(heap: &Heap, table: &Table<V>, key: Value) -> Found {
     let Some(text) = heap.str_exact(key) else {
-        return find_tuple(heap, table, key);
+        return Found::Unknown;
     };
     let hash = text.hash();
     match table.probe_by_hash(hash, |candidate| {
@@ -300,35 +314,21 @@ fn find_text<V: Copy>(heap: &Heap, table: &Table<V>, key: Value) -> Found {
 
 /// Computes the hash of a tuple whose elements are all small integers or exact strings,
 /// matching `tuple::hash`.
-#[inline(never)]
 fn simple_tuple_hash(heap: &Heap, items: &[Value]) -> Option<i64> {
-    const PRIME_1: u64 = 0x9E37_79B1_85EB_CA87;
-    const PRIME_2: u64 = 0xC2B2_AE3D_27D4_EB4F;
-    const PRIME_5: u64 = 0x27D4_EB2F_1656_67C5;
-    const LENGTH_TAG: u64 = 0x0035_D373;
-
     if items.len() > MAX_SIMPLE_TUPLE {
         return None;
     }
-    let mut acc = PRIME_5;
+    let mut mixer = tuple::Mixer::new();
     for &item in items {
         let hash = if let Some(number) = item.as_small_int() {
             avoid_minus_one(number)
         } else {
             heap.str_exact(item)?.hash()
         };
-        acc = acc
-            .wrapping_add(hash.cast_unsigned().wrapping_mul(PRIME_2))
-            .rotate_left(31)
-            .wrapping_mul(PRIME_1);
+        mixer.add(hash);
     }
-    let length = u64::try_from(items.len()).ok()?;
-    acc = acc.wrapping_add(length ^ PRIME_5 ^ LENGTH_TAG);
-    Some(if acc == u64::MAX {
-        1_546_275_796
-    } else {
-        acc.cast_signed()
-    })
+    mixer.add_length(u64::try_from(items.len()).ok()?);
+    Some(mixer.finish())
 }
 
 /// Compares two exact tuples without running Python code when every differing pair consists
@@ -492,6 +492,19 @@ pub fn insert_fast<T: Hashed>(
     key: Value,
     item: T::Item,
 ) -> Result<Option<T::Item>, Raised> {
+    if !is_simple_kind(&vm.heap, key) {
+        return insert_slow::<T>(vm, owner, key, item);
+    }
+    insert_simple::<T>(vm, owner, key, item)
+}
+
+#[inline(never)]
+fn insert_simple<T: Hashed>(
+    vm: &mut Vm,
+    owner: Value,
+    key: Value,
+    item: T::Item,
+) -> Result<Option<T::Item>, Raised> {
     let table = vm.object::<T>(owner)?.table();
     match find_simple(&vm.heap, table, key) {
         Found::Entry(index) => {
@@ -509,7 +522,6 @@ pub fn insert_fast<T: Hashed>(
     }
 }
 
-#[cold]
 #[inline(never)]
 pub fn insert_slow<T: Hashed>(
     vm: &mut Vm,
@@ -758,10 +770,26 @@ pub fn new(vm: &Vm) -> Value {
 
 /// `dict.get(key)`, but `None` means that the key is missing. No subclass can change this.
 pub fn get(vm: &mut Vm, dict: Value, key: Value) -> Result<Option<Value>, Raised> {
-    let index = find_key(vm, dict, key)?;
+    if is_simple_kind(&vm.heap, key) {
+        let table = &vm.object::<Dict>(dict)?.table;
+        match find_simple(&vm.heap, table, key) {
+            Found::Entry(index) => return Ok(table.entry(index).map(|(_, _, value)| value)),
+            Found::Missing(_) => return Ok(None),
+            Found::Unknown => {}
+        }
+    }
+    get_unknown(vm, dict, key)
+}
+
+/// Slow path of [`get`] when [`find_simple`] returned [`Found::Unknown`].
+#[inline(never)]
+pub fn get_unknown(vm: &mut Vm, dict: Value, key: Value) -> Result<Option<Value>, Raised> {
+    let hash = vm.hash(key)?;
+    let index = find::<Dict>(vm, dict, hash, key)?;
     let table = &vm.object::<Dict>(dict)?.table;
-    let entry = index.and_then(|index| table.entry(index));
-    Ok(entry.map(|(_, _, value)| value))
+    Ok(index
+        .and_then(|index| table.entry(index))
+        .map(|(_, _, value)| value))
 }
 
 /// `dict[key] = value`, which returns the old value. No subclass can change this.
@@ -1066,19 +1094,21 @@ fn pop_item(vm: &mut Vm, args: Args) -> Result<Value, Raised> {
 /// `dict.setdefault`
 fn set_default(vm: &mut Vm, args: Args) -> Result<Value, Raised> {
     let (dict, key) = (args.receiver(vm), args.required(vm, 1));
-    let table = &vm.object::<Dict>(dict)?.table;
-    match find_simple(&vm.heap, table, key) {
-        Found::Entry(index) => {
-            if let Some((_, _, value)) = table.entry(index) {
+    if is_simple_kind(&vm.heap, key) {
+        let table = &vm.object::<Dict>(dict)?.table;
+        match find_simple(&vm.heap, table, key) {
+            Found::Entry(index) => {
+                if let Some((_, _, value)) = table.entry(index) {
+                    return Ok(value);
+                }
+            }
+            Found::Missing(hash) => {
+                let value = args.get(vm, 2).unwrap_or(Value::NONE);
+                insert_new::<Dict>(vm, dict, hash, key, value)?;
                 return Ok(value);
             }
+            Found::Unknown => {}
         }
-        Found::Missing(hash) => {
-            let value = args.get(vm, 2).unwrap_or(Value::NONE);
-            insert_new::<Dict>(vm, dict, hash, key, value)?;
-            return Ok(value);
-        }
-        Found::Unknown => {}
     }
     let hash = vm.hash(key)?;
     let index = find::<Dict>(vm, dict, hash, key)?;
@@ -1395,19 +1425,6 @@ fn write_entries(vm: &mut Vm, text: &mut TextBuilder, dict: Value) -> Result<(),
 
 pub fn contains(vm: &mut Vm, dict: Value, key: Value) -> Result<bool, Raised> {
     Ok(find_key(vm, dict, key)?.is_some())
-}
-
-/// Slow path of `dict[key]` for an exact `dict` when [`find_simple`] returned [`Found::Unknown`].
-#[cold]
-#[inline(never)]
-pub fn get_item_slow(vm: &mut Vm, dict: Value, key: Value) -> Result<Value, Raised> {
-    let hash = vm.hash(key)?;
-    let index = find::<Dict>(vm, dict, hash, key)?;
-    let table = &vm.object::<Dict>(dict)?.table;
-    if let Some((_, _, value)) = index.and_then(|index| table.entry(index)) {
-        return Ok(value);
-    }
-    Err(Raised::key_error(vm, key))
 }
 
 /// **A collection can happen inside**, in `__missing__`. This function keeps both values
