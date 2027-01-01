@@ -217,3 +217,6 @@ type(list[int])[str]
 # An explicit method lookup on the alias finds dict's operator.
 # raises: TypeError
 dict[str, int].__or__(str)
+# ---
+# waits for: unpacking a generic alias
+print(tuple[*tuple[int, str]])

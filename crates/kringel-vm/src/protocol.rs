@@ -263,6 +263,7 @@ impl Vm {
 
     pub fn built_in_iter(&mut self, id: TypeId, value: Value) -> Result<MaybeValue, Raised> {
         let iterator = match id {
+            TypeId::GENERIC_ALIAS => Err(Raised::not_supported("unpacking a generic alias")),
             TypeId::STR => str::iter(self, value),
             TypeId::BYTES => bytes::iter(self, value),
             TypeId::LIST => list::iter(self, value),
