@@ -1,17 +1,18 @@
 //! The main loop, and what it does when a program ends early.
 //!
-//! Each bytecode operation has a handler in [`HANDLERS`]. When `cfg(kringel_tail_calls)` is
-//! active, every handler ends with a sibling tail call to the next handler so each operation
-//! gets its own indirect branch instead of routing all instructions through one shared jump.
-//! Otherwise, handlers return the next state to a trampoline loop in [`dispatch::run`] so deep
-//! loops never grow the Rust call stack.
+//! Each bytecode operation is written once as a handler and mapped once in [`dispatch_ops!`].
+//! When `cfg(kringel_tail_calls)` is active, every handler sits in [`HANDLERS`] and ends with a
+//! sibling tail call to the next handler so each operation gets its own indirect branch instead
+//! of routing all instructions through one shared jump. Otherwise, [`run_switch`] runs a single
+//! `loop { match op { ... } }` that inlines the hot handlers directly and keeps cold or large
+//! handlers out of line, so deep loops never grow the Rust call stack.
 //!
 //! `crates/kringel-vm/build.rs` sets `kringel_tail_calls` only when targeting `aarch64` or
 //! `x86_64` (excluding Windows), `OPT_LEVEL` is `2`, `3`, `s` or `z`, debug assertions,
 //! Miri and sanitizers are all off, and `CARGO_ENCODED_RUSTFLAGS` does not contain
-//! `opt-level` or `no-prepopulate-passes`. `OPT_LEVEL` `0` and `1` stay on the trampoline
+//! `opt-level` or `no-prepopulate-passes`. `OPT_LEVEL` `0` and `1` stay on the single-switch
 //! loop because `opt-level = 1` with `lto = "fat"` missed sibling tail calls. A host program
-//! can force the trampoline loop on any target by compiling with `--cfg kringel_no_tail_calls`.
+//! can force the single-switch loop on any target by compiling with `--cfg kringel_no_tail_calls`.
 //!
 //! With fat or thin LTO, a host crate's own `opt-level = 0` can still override this crate's
 //! optimization level and drop tail calls without `build.rs` seeing it. [`verify_tail_calls`]
@@ -24,8 +25,9 @@
 //!   Running a destructor after the call blocks sibling tail-call optimization.
 //! - Keep no borrowed or address-taken local variable live across the final tail call. If a
 //!   handler needs a stack probe or a temporary buffer, put it in a `#[inline(never)]` helper.
-//! - Mark helpers that receive [`State`] (`State` methods and `enter_plain`) `#[inline(always)]`
-//!   so LLVM never passes the 40-byte `State` on the stack.
+//! - Mark helpers that receive [`State`] (`State` methods) `#[inline(always)]` so LLVM never
+//!   passes the 40-byte `State` on the stack and can keep its fields in registers in the
+//!   single-switch loop.
 //! - For `try` (step 3), pass the whole `State` into the error path (`fail_unwind`) so a
 //!   catching frame can reload `next`, `registers`, and `sites` and continue with `st.next(vm)`.
 //! - For `yield` (step 3), store `frame.next` before pausing the frame, then leave through
@@ -132,12 +134,14 @@ impl Vm {
 }
 
 /// Breaks the recursive type alias between [`Handler`] and the dispatch table.
+#[cfg(kringel_tail_calls)]
 #[derive(Clone, Copy)]
 #[repr(transparent)]
 struct Table(*const Handler);
 
 /// Every handler receives the six live pointers as separate arguments so all of them stay in
 /// registers on arm64 (`x0..x5`) and x86-64 System V (`rdi..r9`).
+#[cfg(kringel_tail_calls)]
 type Handler = fn(
     &mut Vm,
     *const Instruction,
@@ -146,6 +150,9 @@ type Handler = fn(
     Table,
     *mut Option<Raised>,
 ) -> dispatch::Step;
+
+#[cfg(not(kringel_tail_calls))]
+type Handler = fn(&mut Vm, &mut State) -> dispatch::Step;
 
 /// Loop pointers grouped inside a handler so the safety rules of `interpreter/mod.rs`
 /// (rules 1 to 5) live in one place: `next` points into the current frame's instructions
@@ -156,11 +163,18 @@ struct State {
     next: *const Instruction,
     registers: *mut Value,
     sites: *const Site,
+    #[cfg(kringel_tail_calls)]
     table: Table,
     error: *mut Option<Raised>,
 }
 
 impl State {
+    #[inline(always)]
+    const fn op(self) -> Op {
+        // SAFETY: `next` points to the current instruction by rules 1 and 5.
+        unsafe { (*self.next).op }
+    }
+
     #[inline(always)]
     const fn ins(self) -> Instruction {
         // SAFETY: `next` points to the current instruction by rules 1 and 5.
@@ -195,6 +209,7 @@ impl State {
         unsafe { &*self.sites.add(usize::from(index)) }
     }
 
+    #[cfg(kringel_tail_calls)]
     #[inline(always)]
     const fn handler(self, op: usize) -> Handler {
         // SAFETY: `table` points to `HANDLERS` and every `Op` discriminant is `< HANDLER_COUNT`.
@@ -225,20 +240,20 @@ impl State {
     }
 
     #[inline(always)]
-    fn step_next(mut self, vm: &mut Vm) -> dispatch::Step {
+    fn step_next(&mut self, vm: &mut Vm) -> dispatch::Step {
         self.step_by(1);
         self.next(vm)
     }
 
     #[inline(always)]
-    fn set_next(mut self, vm: &mut Vm, r: u16, value: Value) -> dispatch::Step {
+    fn set_next(&mut self, vm: &mut Vm, r: u16, value: Value) -> dispatch::Step {
         self.step_by(1);
         self.set(r, value);
         self.next(vm)
     }
 
     #[inline(always)]
-    fn jump_next(mut self, vm: &mut Vm, distance: i32) -> dispatch::Step {
+    fn jump_next(&mut self, vm: &mut Vm, distance: i32) -> dispatch::Step {
         // SAFETY: Rule 1 keeps jump targets inside the function.
         self.next = unsafe { self.next.offset(distance as isize + 1) };
         if distance < 0 && vm.interrupt().is_any_requested() {
@@ -248,7 +263,7 @@ impl State {
     }
 
     #[inline(always)]
-    fn check_interrupts_next(self, vm: &mut Vm) -> dispatch::Step {
+    fn check_interrupts_next(&mut self, vm: &mut Vm) -> dispatch::Step {
         if vm.interrupt().is_any_requested() {
             return self.tail(vm, op_interrupt);
         }
@@ -256,15 +271,8 @@ impl State {
     }
 
     #[inline(always)]
-    fn tail(self, vm: &mut Vm, handler: Handler) -> dispatch::Step {
-        handler(
-            vm,
-            self.next,
-            self.registers,
-            self.sites,
-            self.table,
-            self.error,
-        )
+    fn tail(&mut self, vm: &mut Vm, handler: Handler) -> dispatch::Step {
+        dispatch::tail(vm, self, handler)
     }
 
     #[inline(always)]
@@ -274,7 +282,7 @@ impl State {
 
     #[inline(always)]
     fn finish_result(
-        mut self,
+        &mut self,
         vm: &mut Vm,
         result: Result<Value, Raised>,
         dst: u16,
@@ -290,7 +298,7 @@ impl State {
 
     #[inline(always)]
     fn finish_call(
-        mut self,
+        &mut self,
         vm: &mut Vm,
         after: *const Instruction,
         result: Result<Value, Raised>,
@@ -314,7 +322,7 @@ impl State {
     }
 
     #[inline(always)]
-    fn resume_caller(mut self, vm: &mut Vm, result: u16, value: Value) -> dispatch::Step {
+    fn resume_caller(&mut self, vm: &mut Vm, result: u16, value: Value) -> dispatch::Step {
         // SAFETY: A non-`Entry` frame always has a caller below it on `frames`.
         let caller = unsafe { vm.interpreter.frames.last().unwrap_unchecked() };
         self.next = caller.next;
@@ -324,132 +332,107 @@ impl State {
         self.set(result, value);
         self.next(vm)
     }
-}
-
-/// The single compile-time switch between tail-call dispatch and the trampoline loop.
-#[cfg(kringel_tail_calls)]
-mod dispatch {
-    use super::{State, Value, Vm};
-    pub(super) type Step = Value;
 
     #[inline(always)]
-    pub(super) fn next(vm: &mut Vm, st: State) -> Step {
-        let handler = st.handler(st.ins().op as usize);
-        handler(vm, st.next, st.registers, st.sites, st.table, st.error)
-    }
-
-    #[inline(always)]
-    pub(super) const fn done(value: Value) -> Step {
-        value
-    }
-
-    #[inline]
-    pub(super) fn run(vm: &mut Vm, st: State) -> Value {
-        next(vm, st)
+    fn enter_plain(
+        &mut self,
+        vm: &mut Vm,
+        result_reg: u16,
+        first: usize,
+        count: usize,
+        code: *const Code,
+    ) -> dispatch::Step {
+        // SAFETY: The code lives as long as the engine by rule 2.
+        let code_ref = unsafe { &*code };
+        if (0..count).any(|index| self.at(first + index) == Value::UNSET) {
+            return self.tail(vm, fail_unset);
+        }
+        let depth = vm.interpreter.frames.len();
+        if depth >= vm.recursion_limit() {
+            return self.tail(vm, fail_recursion);
+        }
+        if depth == vm.interpreter.frames.capacity() {
+            return self.tail(vm, op_call_other);
+        }
+        // SAFETY: An active frame is running.
+        let current = unsafe { vm.interpreter.frames.last_mut().unwrap_unchecked() };
+        let base = current.base + first;
+        let end = base + usize::from(code_ref.registers);
+        if end > vm.interpreter.stack.len() {
+            return self.tail(vm, op_call_other);
+        }
+        // SAFETY: Rule 1 keeps the instruction after a call inside the function.
+        current.next = unsafe { self.next.add(1) };
+        // SAFETY: `end <= stack.len()`, so the new frame's registers are inside `stack`.
+        let registers = unsafe { vm.interpreter.stack.as_mut_ptr().add(base) };
+        for index in count..usize::from(code_ref.registers) {
+            // A normal write becomes a call to `bzero`, which takes longer than setting the few
+            // registers that most functions have.
+            // SAFETY: `index < code_ref.registers` and `base + code_ref.registers <= stack.len()`.
+            unsafe { registers.add(index).write_volatile(Value::UNSET) };
+        }
+        self.next = code_ref.instructions.as_ptr();
+        self.registers = registers;
+        self.sites = code_ref.sites.as_ptr();
+        // SAFETY: `depth < frames.capacity()` was checked above.
+        unsafe {
+            vm.interpreter.frames.as_mut_ptr().add(depth).write(Frame {
+                next: self.next,
+                code,
+                base,
+                result: result_reg,
+                kind: FrameKind::Call,
+            });
+            vm.interpreter.frames.set_len(depth + 1);
+        }
+        self.check_interrupts_next(vm)
     }
 }
 
-#[cfg(not(kringel_tail_calls))]
-mod dispatch {
-    use super::{Instruction, Site, State, Value, Vm};
-
-    pub(super) enum Step {
-        Next {
-            next: *const Instruction,
-            registers: *mut Value,
-            sites: *const Site,
-        },
-        Done(Value),
-    }
-
-    #[allow(
-        clippy::missing_const_for_fn,
-        reason = "the tail-call counterpart calls the next handler and cannot be const"
-    )]
-    #[inline]
-    pub(super) fn next(_vm: &mut Vm, st: State) -> Step {
-        Step::Next {
-            next: st.next,
-            registers: st.registers,
-            sites: st.sites,
-        }
-    }
-
-    #[inline]
-    pub(super) const fn done(value: Value) -> Step {
-        Step::Done(value)
-    }
-
-    pub(super) fn run(vm: &mut Vm, mut st: State) -> Value {
-        loop {
-            let handler = st.handler(st.ins().op as usize);
-            match handler(vm, st.next, st.registers, st.sites, st.table, st.error) {
-                Step::Next {
-                    next,
-                    registers,
-                    sites,
-                } => {
-                    st.next = next;
-                    st.registers = registers;
-                    st.sites = sites;
-                }
-                Step::Done(value) => return value,
-            }
-        }
-    }
-}
-
-const HANDLER_COUNT: usize = Op::ALL.len();
-
-#[allow(
-    clippy::indexing_slicing,
-    reason = "compile-time table build indexed by Op::ALL discriminants"
-)]
-static HANDLERS: [Handler; HANDLER_COUNT] = {
-    let mut table = [op_other as Handler; HANDLER_COUNT];
-    let mut index = 0;
-    while index < HANDLER_COUNT {
-        let op = Op::ALL[index];
-        table[op as usize] = match op {
-            Op::LoadConst => op_load_const,
-            Op::LoadInt => op_load_int,
-            Op::LoadSpecial => op_load_special,
-            Op::Move => op_move,
-            Op::LoadGlobal => op_load_global,
-            Op::StoreGlobal => op_store_global,
-            Op::CheckLocal => op_check_local,
-            Op::Add | Op::InPlaceAdd => op_add,
-            Op::Sub | Op::InPlaceSub => op_sub,
-            Op::Mul | Op::InPlaceMul => op_mul,
-            Op::FloorDiv | Op::InPlaceFloorDiv => op_floor_div,
-            Op::Mod | Op::InPlaceMod => op_mod,
-            Op::Eq => op_eq,
-            Op::Ne => op_ne,
-            Op::Lt => op_lt,
-            Op::Le => op_le,
-            Op::Gt => op_gt,
-            Op::Ge => op_ge,
-            Op::Is => op_is,
-            Op::IsNot => op_is_not,
-            Op::Neg => op_neg,
-            Op::Not => op_not,
-            Op::Jump => op_jump,
-            Op::JumpIfFalse => op_jump_if_false,
-            Op::JumpIfTrue => op_jump_if_true,
-            Op::JumpIfSet => op_jump_if_set,
-            Op::Call => op_call,
-            Op::CallMethod => op_call_method,
-            Op::Return => op_return,
-            Op::ForIter => op_for_iter,
-            Op::GetItem => op_get_item,
-            Op::SetItem => op_set_item,
-            Op::GetAttr => op_get_attr,
-            Op::SetAttr => op_set_attr,
-            Op::LoadMethod => op_load_method,
-            Op::LoadCell => op_load_cell,
-            Op::StoreCell => op_store_cell,
-            Op::BuildList | Op::BuildTuple | Op::BuildSlice => op_build,
-            Op::ListAppend => op_list_append,
+/// Maps every [`Op`] to its handler in one place so both the tail-call table and the
+/// single-switch fallback loop stay exhaustive and identical.
+macro_rules! dispatch_ops {
+    ($op:expr, $emit:ident) => {
+        match $op {
+            Op::LoadConst => $emit!(op_load_const),
+            Op::LoadInt => $emit!(op_load_int),
+            Op::LoadSpecial => $emit!(op_load_special),
+            Op::Move => $emit!(op_move),
+            Op::LoadGlobal => $emit!(op_load_global),
+            Op::StoreGlobal => $emit!(op_store_global),
+            Op::CheckLocal => $emit!(op_check_local),
+            Op::Add | Op::InPlaceAdd => $emit!(op_add),
+            Op::Sub | Op::InPlaceSub => $emit!(op_sub),
+            Op::Mul | Op::InPlaceMul => $emit!(op_mul),
+            Op::FloorDiv | Op::InPlaceFloorDiv => $emit!(op_floor_div),
+            Op::Mod | Op::InPlaceMod => $emit!(op_mod),
+            Op::Eq => $emit!(op_eq),
+            Op::Ne => $emit!(op_ne),
+            Op::Lt => $emit!(op_lt),
+            Op::Le => $emit!(op_le),
+            Op::Gt => $emit!(op_gt),
+            Op::Ge => $emit!(op_ge),
+            Op::Is => $emit!(op_is),
+            Op::IsNot => $emit!(op_is_not),
+            Op::Neg => $emit!(op_neg),
+            Op::Not => $emit!(op_not),
+            Op::Jump => $emit!(op_jump),
+            Op::JumpIfFalse => $emit!(op_jump_if_false),
+            Op::JumpIfTrue => $emit!(op_jump_if_true),
+            Op::JumpIfSet => $emit!(op_jump_if_set),
+            Op::Call => $emit!(op_call),
+            Op::CallMethod => $emit!(op_call_method),
+            Op::Return => $emit!(op_return),
+            Op::ForIter => $emit!(op_for_iter),
+            Op::GetItem => $emit!(op_get_item),
+            Op::SetItem => $emit!(op_set_item),
+            Op::GetAttr => $emit!(op_get_attr),
+            Op::SetAttr => $emit!(op_set_attr),
+            Op::LoadMethod => $emit!(op_load_method),
+            Op::LoadCell => $emit!(op_load_cell),
+            Op::StoreCell => $emit!(op_store_cell),
+            Op::BuildList | Op::BuildTuple | Op::BuildSlice => $emit!(op_build),
+            Op::ListAppend => $emit!(op_list_append),
             // Operations handled in `op_other` (plus `KeywordNames`, which `verify.rs` forbids
             // jumping to and `CallKeywords` always skips). Listed by name so a new `Op` fails to
             // compile here until assigned a handler.
@@ -505,8 +488,153 @@ static HANDLERS: [Handler; HANDLER_COUNT] = {
             | Op::LoadNamespace
             | Op::StoreNamespace
             | Op::DeleteNamespace
-            | Op::RaiseAssertion => op_other,
+            | Op::RaiseAssertion => $emit!(op_other),
+        }
+    };
+}
+
+/// The single compile-time switch between tail-call dispatch and the single-switch loop.
+#[cfg(kringel_tail_calls)]
+mod dispatch {
+    use super::{HANDLERS, Handler, State, Table, Value, Vm};
+    pub(super) type Step = Value;
+
+    #[inline(always)]
+    pub(super) fn table() -> Table {
+        Table(HANDLERS.as_ptr())
+    }
+
+    #[inline(always)]
+    pub(super) fn next(vm: &mut Vm, st: State) -> Step {
+        let handler = st.handler(st.op() as usize);
+        handler(vm, st.next, st.registers, st.sites, st.table, st.error)
+    }
+
+    #[allow(
+        clippy::needless_pass_by_ref_mut,
+        reason = "the single-switch counterpart updates State in place"
+    )]
+    #[inline(always)]
+    pub(super) fn tail(vm: &mut Vm, st: &mut State, handler: Handler) -> Step {
+        let st = *st;
+        handler(vm, st.next, st.registers, st.sites, st.table, st.error)
+    }
+
+    #[inline(always)]
+    pub(super) const fn done(value: Value) -> Step {
+        value
+    }
+
+    #[inline(always)]
+    pub(super) const fn done_error() -> Step {
+        Value::UNSET
+    }
+
+    #[inline]
+    pub(super) fn run(vm: &mut Vm, st: State) -> Value {
+        next(vm, st)
+    }
+}
+
+#[cfg(not(kringel_tail_calls))]
+mod dispatch {
+    use super::{Handler, State, Value, Vm, run_switch};
+
+    /// `Value::UNSET` continues the loop; any other value ends [`run`]. Using one 8-byte
+    /// register avoids stack-returned structs (`sret`) on all 64-bit ABIs including Windows.
+    pub(super) type Step = Value;
+
+    #[allow(
+        clippy::missing_const_for_fn,
+        reason = "the tail-call counterpart calls the next handler and cannot be const"
+    )]
+    #[inline(always)]
+    pub(super) fn next(_vm: &mut Vm, _st: State) -> Step {
+        Value::UNSET
+    }
+
+    #[inline(always)]
+    pub(super) fn tail(vm: &mut Vm, st: &mut State, handler: Handler) -> Step {
+        // Copying through a local keeps the caller's `State` fields in scalar registers
+        // along fast paths even when a cold branch calls an outlined handler.
+        let mut local = *st;
+        let step = handler(vm, &mut local);
+        *st = local;
+        step
+    }
+
+    #[inline(always)]
+    pub(super) fn done(value: Value) -> Step {
+        debug_assert_ne!(value, Value::UNSET);
+        value
+    }
+
+    #[inline(always)]
+    pub(super) const fn done_error() -> Step {
+        // Any non-`UNSET` sentinel ends the loop; `Vm::execute` reads `*error` first.
+        Value::NONE
+    }
+
+    #[inline]
+    pub(super) fn run(vm: &mut Vm, st: State) -> Value {
+        run_switch(vm, st)
+    }
+}
+
+#[cfg(not(kringel_tail_calls))]
+#[allow(
+    clippy::too_many_lines,
+    reason = "one match loop keeps instruction state in registers when tail calls are off"
+)]
+#[inline(never)]
+fn run_switch(vm: &mut Vm, st: State) -> Value {
+    let (mut next, mut registers, mut sites, error) = (st.next, st.registers, st.sites, st.error);
+    macro_rules! step {
+        ($handler:ident) => {{
+            let mut local = State {
+                next,
+                registers,
+                sites,
+                error,
+            };
+            let value = $handler(vm, &mut local);
+            if value != Value::UNSET {
+                return value;
+            }
+            (next, registers, sites) = (local.next, local.registers, local.sites);
+        }};
+    }
+    loop {
+        let op = State {
+            next,
+            registers,
+            sites,
+            error,
+        }
+        .op();
+        dispatch_ops!(op, step);
+    }
+}
+
+#[cfg(kringel_tail_calls)]
+const HANDLER_COUNT: usize = Op::ALL.len();
+
+#[cfg(kringel_tail_calls)]
+#[allow(
+    clippy::indexing_slicing,
+    reason = "compile-time table build indexed by Op::ALL discriminants"
+)]
+static HANDLERS: [Handler; HANDLER_COUNT] = {
+    macro_rules! handler_ptr {
+        ($handler:ident) => {
+            $handler as Handler
         };
+    }
+    let mut table = [op_other as Handler; HANDLER_COUNT];
+    let mut index = 0;
+    while index < HANDLER_COUNT {
+        let op = Op::ALL[index];
+        table[op as usize] = dispatch_ops!(op, handler_ptr);
         index += 1;
     }
     table
@@ -584,24 +712,50 @@ pub(super) mod fast_path_hits {
     }
 }
 
-/// Defines bytecode handlers sharing the six-register signature and binds [`State`].
+/// Defines one bytecode handler with the active dispatch signature.
+#[cfg(kringel_tail_calls)]
+macro_rules! def_handler {
+    ($(#[$meta:meta])* fn $name:ident($vm:ident, $st:ident) $body:block) => {
+        $(#[$meta])*
+        fn $name(
+            $vm: &mut Vm,
+            next: *const Instruction,
+            registers: *mut Value,
+            sites: *const Site,
+            table: Table,
+            error: *mut Option<Raised>,
+        ) -> dispatch::Step {
+            #[allow(unused_mut, reason = "one macro covers mutating and non-mutating handlers")]
+            let mut $st = State { next, registers, sites, table, error };
+            $body
+        }
+    };
+}
+
+#[cfg(not(kringel_tail_calls))]
+macro_rules! def_handler {
+    ($(#[$meta:meta])* fn $name:ident($vm:ident, $st:ident) $body:block) => {
+        $(#[$meta])*
+        fn $name($vm: &mut Vm, $st: &mut State) -> dispatch::Step $body
+    };
+}
+
+/// Hot handlers: inlined into `run_switch` in optimized fallback builds, separate functions
+/// with tail calls or in debug/unoptimized builds.
 macro_rules! handlers {
     ($($(#[$meta:meta])* fn $name:ident($vm:ident, $st:ident) $body:block)*) => {
-        $(
+        $(def_handler! {
             $(#[$meta])*
-            fn $name(
-                $vm: &mut Vm,
-                next: *const Instruction,
-                registers: *mut Value,
-                sites: *const Site,
-                table: Table,
-                error: *mut Option<Raised>,
-            ) -> dispatch::Step {
-                #[allow(unused_mut, reason = "one macro covers mutating and non-mutating handlers")]
-                let mut $st = State { next, registers, sites, table, error };
-                $body
-            }
-        )*
+            #[cfg_attr(kringel_inline_switch, inline(always))]
+            fn $name($vm, $st) $body
+        })*
+    };
+}
+
+/// Outlined handlers: stay `#[inline(never)]` in both dispatch modes.
+macro_rules! outlined_handlers {
+    ($($(#[$meta:meta])* fn $name:ident($vm:ident, $st:ident) $body:block)*) => {
+        $(def_handler! { $(#[$meta])* #[inline(never)] fn $name($vm, $st) $body })*
     };
 }
 
@@ -646,62 +800,7 @@ fn fail_unwind(
     let unwound = vm.unwind(raised, unsafe { next.add(1) });
     // SAFETY: `error` points to `Vm::execute`'s local slot.
     unsafe { *error = Some(unwound) };
-    dispatch::done(Value::UNSET)
-}
-
-#[inline(always)]
-fn enter_plain(
-    vm: &mut Vm,
-    mut st: State,
-    result_reg: u16,
-    first: usize,
-    count: usize,
-    code: *const Code,
-) -> dispatch::Step {
-    // SAFETY: The code lives as long as the engine by rule 2.
-    let code_ref = unsafe { &*code };
-    if (0..count).any(|index| st.at(first + index) == Value::UNSET) {
-        return st.tail(vm, fail_unset);
-    }
-    let depth = vm.interpreter.frames.len();
-    if depth >= vm.recursion_limit() {
-        return st.tail(vm, fail_recursion);
-    }
-    if depth == vm.interpreter.frames.capacity() {
-        return st.tail(vm, op_call_other);
-    }
-    // SAFETY: An active frame is running.
-    let current = unsafe { vm.interpreter.frames.last_mut().unwrap_unchecked() };
-    let base = current.base + first;
-    let end = base + usize::from(code_ref.registers);
-    if end > vm.interpreter.stack.len() {
-        return st.tail(vm, op_call_other);
-    }
-    // SAFETY: Rule 1 keeps the instruction after a call inside the function.
-    current.next = unsafe { st.next.add(1) };
-    // SAFETY: `end <= stack.len()`, so the new frame's registers are inside `stack`.
-    let registers = unsafe { vm.interpreter.stack.as_mut_ptr().add(base) };
-    for index in count..usize::from(code_ref.registers) {
-        // A normal write becomes a call to `bzero`, which takes longer than setting the few
-        // registers that most functions have.
-        // SAFETY: `index < code_ref.registers` and `base + code_ref.registers <= stack.len()`.
-        unsafe { registers.add(index).write_volatile(Value::UNSET) };
-    }
-    st.next = code_ref.instructions.as_ptr();
-    st.registers = registers;
-    st.sites = code_ref.sites.as_ptr();
-    // SAFETY: `depth < frames.capacity()` was checked above.
-    unsafe {
-        vm.interpreter.frames.as_mut_ptr().add(depth).write(Frame {
-            next: st.next,
-            code,
-            base,
-            result: result_reg,
-            kind: FrameKind::Call,
-        });
-        vm.interpreter.frames.set_len(depth + 1);
-    }
-    st.check_interrupts_next(vm)
+    dispatch::done_error()
 }
 
 #[inline]
@@ -746,43 +845,53 @@ macro_rules! result_handlers {
     };
 }
 
-result_handlers! {
-    #[cold] #[inline(never)]
-    fn op_slow_binary(vm, st, ins) => vm.slow_operator(ins.op, st.get(ins.b), st.get(ins.c));
-    #[cold] #[inline(never)]
-    fn op_slow_cmp(vm, st, ins) => vm.slow_comparison(ins);
-    #[cold] #[inline(never)]
-    fn op_get_item_other(vm, st, ins) => vm.other_item(st.get(ins.b), st.get(ins.c));
-    #[inline(never)]
-    fn op_set_item_other(vm, st, ins) => {
-        vm.set_other_item(st.get(ins.a), st.get(ins.b), st.get(ins.c))
+macro_rules! cold_result_handlers {
+    ($(fn $name:ident($vm:ident, $st:ident, $ins:ident) => $expr:expr;)*) => {
+        outlined_handlers! {
+            $(#[cold] fn $name($vm, $st) {
+                let $ins = $st.ins();
+                let res = $expr;
+                $st.finish_result($vm, res, $ins.a)
+            })*
+        }
     };
-    #[cold] #[inline(never)]
+}
+
+cold_result_handlers! {
+    fn op_slow_binary(vm, st, ins) => vm.slow_operator(ins.op, st.get(ins.b), st.get(ins.c));
+    fn op_slow_cmp(vm, st, ins) => vm.slow_comparison(ins);
+    fn op_get_item_other(vm, st, ins) => vm.other_item(st.get(ins.b), st.get(ins.c));
     fn op_get_attr_other(vm, st, ins) => vm.load_attribute(st.get(ins.b), st.site(ins.c));
-    #[cold] #[inline(never)]
     fn op_set_attr_other(vm, st, ins) => {
         vm.store_attribute(st.get(ins.a), st.get(ins.b), st.site(ins.c))
+    };
+}
+
+result_handlers! {
+    #[cfg_attr(kringel_tail_calls, inline(never))]
+    fn op_set_item_other(vm, st, ins) => {
+        vm.set_other_item(st.get(ins.a), st.get(ins.b), st.get(ins.c))
     };
     fn op_build(vm, st, ins) => vm.build(ins);
 }
 
-handlers! {
-    #[cold] #[inline(never)]
+outlined_handlers! {
+    #[cold]
     fn fail_unset(vm, st) { st.fail(vm, Raised::unset()) }
-    #[cold] #[inline(never)]
+    #[cold]
     fn fail_recursion(vm, st) { st.fail(vm, Raised::recursion_error()) }
-    #[cold] #[inline(never)]
+    #[cold]
     fn fail_missing_global(vm, st) {
         let r = vm.missing_global(st.ins().value() as usize);
         st.fail(vm, r)
     }
-    #[cold] #[inline(never)]
+    #[cold]
     fn fail_unbound_local(vm, st) {
         let r = vm.unbound_local(st.ins().a);
         st.fail(vm, r)
     }
 
-    #[cold] #[inline(never)]
+    #[cold]
     fn fail_wrong_init(vm, st) {
         let value = st.get(st.ins().a);
         // SAFETY: Caller verified `frames.last()` is an `Init` frame with a caller below it.
@@ -793,18 +902,21 @@ handlers! {
         let unwound = vm.unwind(vm.wrong_init_result(value), caller_next);
         // SAFETY: `error` points to `Vm::execute`'s local slot.
         unsafe { *st.error = Some(unwound) };
-        dispatch::done(Value::UNSET)
+        dispatch::done_error()
     }
 
-    #[cold] #[inline(never)]
+    #[cold]
     fn op_interrupt(vm, st) {
         if vm.handle_interrupts(st.next) {
             // SAFETY: `error` points to `Vm::execute`'s local slot.
             unsafe { *st.error = Some(Raised::Stopped) };
-            return dispatch::done(Value::UNSET);
+            return dispatch::done_error();
         }
         st.next(vm)
     }
+}
+
+handlers! {
 
     fn op_load_const(vm, st) {
         let ins = st.ins();
@@ -904,12 +1016,12 @@ handlers! {
         let ins = st.ins();
         let (first, count) = (usize::from(ins.b) + 1, usize::from(ins.c));
         if let Some(code) = vm.plain_code(st.get(ins.b), count) {
-            return enter_plain(vm, st, ins.a, first, count, code);
+            return st.enter_plain(vm, ins.a, first, count, code);
         }
         st.tail(vm, op_call_fast)
     }
     /// Frame-free fast path for `len(x)` on exact built-in containers.
-    #[inline(never)]
+    #[cfg_attr(kringel_tail_calls, inline(never))]
     #[allow(
         clippy::indexing_slicing,
         reason = "LEN_INDEX is verified in bounds of BUILT_INS at compile time"
@@ -931,12 +1043,12 @@ handlers! {
         let ins = st.ins();
         let (first, count) = st.method_args(ins);
         if let Some(code) = vm.plain_code(st.get(ins.b), count) {
-            return enter_plain(vm, st, ins.a, first, count, code);
+            return st.enter_plain(vm, ins.a, first, count, code);
         }
         st.tail(vm, op_call_method_fast)
     }
     /// Frame-free fast path for `list.append(x)` and slim handoff for `dict.get`.
-    #[inline(never)]
+    #[cfg_attr(kringel_tail_calls, inline(never))]
     fn op_call_method_fast(vm, st) {
         let ins = st.ins();
         let (first, count) = st.method_args(ins);
@@ -957,7 +1069,7 @@ handlers! {
         st.tail(vm, op_call_other)
     }
     /// Slim handler for `dict.get` so it does not pay `op_call_other`'s register spills.
-    #[inline(never)]
+    #[cfg_attr(kringel_tail_calls, inline(never))]
     fn op_call_dict_get(vm, st) {
         let ins = st.ins();
         let (first, count) = st.method_args(ins);
@@ -972,10 +1084,11 @@ handlers! {
         }
         st.tail(vm, op_call_other)
     }
+}
 
+outlined_handlers! {
     /// Handles `Call` and `CallMethod` when no fast path applies, or when the stack or
     /// frame vector must grow.
-    #[inline(never)]
     #[allow(clippy::too_many_lines)]
     fn op_call_other(vm, st) {
         let ins = st.ins();
@@ -1074,9 +1187,11 @@ handlers! {
         vm.interpreter.frames.push(Frame { next: st.next, code, base, result: a, kind });
         st.check_interrupts_next(vm)
     }
+}
 
+handlers! {
     /// Frame-free return from `__init__` when it returns `None`.
-    #[inline(never)]
+    #[cfg_attr(kringel_tail_calls, inline(never))]
     fn op_return_init(vm, st) {
         if st.get(st.ins().a) != Value::NONE { return st.tail(vm, fail_wrong_init); }
         // SAFETY: Caller verified `frames.last()` is an `Init` frame.
@@ -1095,7 +1210,7 @@ handlers! {
         if kind == FrameKind::Entry { return dispatch::done(value); }
         st.resume_caller(vm, frame.result, value)
     }
-    #[inline(never)]
+    #[cfg_attr(kringel_tail_calls, inline(never))]
     fn op_for_iter_other(vm, st) {
         let ins = st.ins();
         let iter = st.get(ins.b);
@@ -1156,7 +1271,10 @@ handlers! {
         }
         st.tail(vm, op_set_attr_other)
     }
-    #[cold] #[inline(never)]
+}
+
+outlined_handlers! {
+    #[cold]
     fn op_load_method_other(vm, st) {
         let ins = st.ins();
         if let Err(raised) = vm.load_method(st.get(ins.b), st.site(ins.c), ins.a) {
@@ -1165,6 +1283,9 @@ handlers! {
         st.reload_registers(vm);
         st.step_next(vm)
     }
+}
+
+handlers! {
     fn op_load_method(vm, st) {
         let ins = st.ins();
         let object = st.get(ins.b);
@@ -1198,9 +1319,10 @@ handlers! {
         if vm.push_to_list(st.get(ins.a), st.get(ins.b)) { return st.step_next(vm); }
         st.tail(vm, op_other)
     }
+}
 
+outlined_handlers! {
     /// Runs one remaining or slow-path instruction, then continues via [`State::next`].
-    #[inline(never)]
     #[allow(clippy::too_many_lines)]
     fn op_other(vm, st) {
         macro_rules! check {
@@ -1328,7 +1450,8 @@ impl Vm {
             next,
             registers,
             sites,
-            table: Table(HANDLERS.as_ptr()),
+            #[cfg(kringel_tail_calls)]
+            table: dispatch::table(),
             error: &raw mut error,
         };
         let value = dispatch::run(self, state);
@@ -1658,7 +1781,7 @@ fn op_probe(
     const EARLY_BAIL_BYTES: usize = 16 * 1024;
     const FINAL_LIMIT_BYTES: usize = 4096;
 
-    let st = State {
+    let mut st = State {
         next,
         registers,
         sites,

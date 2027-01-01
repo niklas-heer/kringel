@@ -28,7 +28,7 @@ use std::thread;
 
 use kringel_bytecode::{Constant, Function, Instruction, Op, Program, VerifiedProgram};
 use kringel_vm::{Engine, ErrorKind, RunError};
-use programs::{abc, function, module, wide};
+use programs::{Output, abc, function, module, wide};
 
 const NONE: i32 = 0;
 const FALSE: i32 = 1;
@@ -71,9 +71,10 @@ const G_OBJECT: i32 = 5;
 const G_PROPERTY: i32 = 6;
 const G_INT: i32 = 7;
 const G_SORTED: i32 = 8;
+const G_LIST: i32 = 9;
 
 const GLOBALS: &[&str] = &[
-    "print", "g", "len", "str", "range", "object", "property", "int", "sorted",
+    "print", "g", "len", "str", "range", "object", "property", "int", "sorted", "list",
 ];
 
 // `Program::names` indexes.
@@ -2067,7 +2068,7 @@ fn exit_paths_iterators_items_and_attributes() {
         );
     }
 
-    // 11. ListAppend slow path (repeated growth in a loop).
+    // 11. ListAppend fast path, growth fallback, and list-subclass fallback.
     assert_constant_stack(
         "ListAppend fast and slow growth",
         vec![abc(Op::BuildList, R1, R2, 0), wide(Op::LoadInt, R2, 1)],
@@ -2075,6 +2076,104 @@ fn exit_paths_iterators_items_and_attributes() {
         if cfg!(miri) { 10 } else { 200 },
         false,
     );
+    assert_constant_stack(
+        "ListAppend list subclass fallback",
+        vec![
+            wide(Op::MakeFunction, R3, FN_CLASS_EMPTY),
+            wide(Op::LoadConst, R4, C_CLASS_NAME),
+            wide(Op::LoadGlobal, R6, G_LIST),
+            abc(Op::BuildTuple, R5, R6, 1),
+            abc(Op::MakeClass, R1, R3, 0),
+            abc(Op::Call, R1, R1, 0),
+            wide(Op::LoadInt, R2, 1),
+        ],
+        vec![abc(Op::ListAppend, R1, R2, 0)],
+        if cfg!(miri) { 4 } else { 50 },
+        false,
+    );
+}
+
+/// Verifies `Op::ListAppend` on both its fast `push_to_list` path and its `append_to_list`
+/// fallbacks: exact list capacity growth, a `list` subclass, a non-list target, and an unset
+/// item register.
+#[test]
+fn list_append_fast_and_fallback_paths() {
+    let rounds = if cfg!(miri) { 20 } else { 200 };
+    // 1. Exact list crossing capacity growths (fast path + growth fallback) and verifying items.
+    let mut code = vec![
+        abc(Op::BuildList, R0, R1, 0),
+        wide(Op::LoadInt, R_I, 0),
+        wide(Op::LoadInt, R_LIMIT, rounds),
+        wide(Op::LoadInt, R_ONE, 1),
+    ];
+    let loop_start = code.len();
+    code.extend([
+        abc(Op::ListAppend, R0, R_I, 0),
+        abc(Op::Add, R_I, R_I, R_ONE),
+        abc(Op::Lt, R_COND, R_I, R_LIMIT),
+    ]);
+    let back = -((code.len() - loop_start + 1) as i32);
+    code.extend([
+        wide(Op::JumpIfTrue, R_COND, back),
+        // Print `len(xs)`, `xs[0]`, `xs[rounds - 1]`.
+        wide(Op::LoadGlobal, R1, G_LEN),
+        abc(Op::Move, R2, R0, 0),
+        abc(Op::Call, R3, R1, 1),
+        wide(Op::LoadInt, R4, 0),
+        abc(Op::GetItem, R4, R0, R4),
+        wide(Op::LoadInt, R5, rounds - 1),
+        abc(Op::GetItem, R5, R0, R5),
+        wide(Op::LoadGlobal, R2, G_PRINT),
+        abc(Op::Call, R2, R2, 3),
+        // 2. `list` subclass leaves `push_to_list` and appends via `append_to_list`.
+        wide(Op::MakeFunction, R6, FN_CLASS_EMPTY),
+        wide(Op::LoadConst, R7, C_CLASS_NAME),
+        wide(Op::LoadGlobal, R9, G_LIST),
+        abc(Op::BuildTuple, R8, R9, 1),
+        abc(Op::MakeClass, R6, R6, 0),
+        abc(Op::Call, R6, R6, 0),
+        wide(Op::LoadInt, R7, 10),
+        abc(Op::ListAppend, R6, R7, 0),
+        wide(Op::LoadInt, R7, 20),
+        abc(Op::ListAppend, R6, R7, 0),
+        wide(Op::LoadGlobal, R5, G_PRINT),
+        abc(Op::Call, R5, R5, 1),
+        wide(Op::LoadSpecial, R0, NONE),
+        abc(Op::Return, R0, 0, 0),
+    ]);
+    let output = Output::default();
+    let mut engine = Engine::builder().output(output.clone()).build();
+    assert_eq!(engine.run(&build_program(code)), Ok(()));
+    assert_eq!(
+        output.take(),
+        format!("{rounds} 0 {}\n[10, 20]\n", rounds - 1)
+    );
+
+    // 3. Non-list target raises `TypeError` through `append_to_list`.
+    let non_list = build_program(vec![
+        wide(Op::LoadInt, R0, 1),
+        wide(Op::LoadInt, R1, 2),
+        abc(Op::ListAppend, R0, R1, 0),
+        abc(Op::Return, R0, 0, 0),
+    ]);
+    match engine.run(&non_list) {
+        Err(RunError::Python(err)) => assert_eq!(err.kind, ErrorKind::TypeError),
+        other => panic!("expected TypeError for ListAppend on int, got {other:?}"),
+    }
+
+    // 4. Unset item register raises `TypeError` through `append_to_list`.
+    let unset_item = build_program(vec![
+        abc(Op::BuildList, R0, R1, 0),
+        abc(Op::ListAppend, R0, R1, 0),
+        abc(Op::Return, R0, 0, 0),
+    ]);
+    match engine.run(&unset_item) {
+        Err(RunError::Python(err)) => {
+            assert_eq!(err.kind, ErrorKind::TypeError);
+            assert!(err.message.contains("unset"), "{err:?}");
+        }
+        other => panic!("expected TypeError for ListAppend with unset item, got {other:?}"),
+    }
 }
 
 /// Runs 100,000 iterations of a mixed workload on a small 256 KiB thread stack.
