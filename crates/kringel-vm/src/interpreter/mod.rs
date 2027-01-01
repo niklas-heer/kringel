@@ -156,9 +156,28 @@ enum CacheKind {
     Addition,
     /// The class has a function in [`Site::value`] that becomes a method.
     Method,
+    /// The class has a `@staticmethod` or static built-in in [`Site::value`] that is called
+    /// without prepending the object.
+    UnboundMethod,
+    /// The class has a `@classmethod` or built-in classmethod in [`Site::value`] that is called
+    /// with the class [`Site::class`] as its first argument.
+    ClassMethod,
+    /// The object is the exact `type` object for [`Site::class`], and [`Site::value`] is called
+    /// with that class object as its first argument (`@classmethod`, built-in classmethod, or a
+    /// method of `type`).
+    TypeMethod,
+    /// The object is the exact `type` object for [`Site::class`], and [`Site::value`] is called
+    /// without prepending the class (`@staticmethod` or unbound `A.method(x)`).
+    TypeUnboundMethod,
     /// The object does not have the attribute, but [`Site::class`] has a plain value for it, at
     /// the position [`Site::slot`] of its table.
     ClassValue,
+    /// The object is the exact `type` object in [`Site::value`], and [`Site::class`] has a plain
+    /// value for the attribute at the position [`Site::slot`] of its table.
+    TypeClassValue,
+    /// The class has an exact `property` whose getter (for `GetAttr`) or setter (for `SetAttr`)
+    /// is the exact Python function in [`Site::value`].
+    Property,
 }
 
 /// What one instruction that reads, changes or calls an attribute knows about it. See
@@ -170,16 +189,19 @@ enum CacheKind {
 struct Site {
     /// The epoch of the classes for which the entry is right, or 0 for no entry.
     epoch: Cell<u64>,
-    /// The function of a method. It may be gone if the epoch is another one.
+    /// The cached callable, or the exact `type` object for [`CacheKind::TypeClassValue`].
+    /// It may be gone if the epoch is another one.
     value: Cell<Value>,
-    /// The shape for which the entry is right.
+    /// The shape for which the entry is right, or [`ShapeId::NONE`] for `type`-keyed entries.
     shape: Cell<ShapeId>,
     /// The shape after adding the attribute.
     target_shape: Cell<ShapeId>,
     name: Symbol,
     kind: Cell<CacheKind>,
     slot: Cell<u8>,
-    /// Only for [`CacheKind::ClassValue`]: the class of the object, or a base of it.
+    /// The owner class for [`CacheKind::ClassValue`] / [`CacheKind::TypeClassValue`], the
+    /// receiver class for [`CacheKind::ClassMethod`], or the target `Type::id` for
+    /// [`CacheKind::TypeMethod`] / [`CacheKind::TypeUnboundMethod`].
     class: Cell<TypeId>,
 }
 
@@ -209,6 +231,8 @@ enum FrameKind {
     /// Like `Call`, for the `__init__` of a new object. The result of the call is the
     /// object, which is the last one in `new_objects`.
     Init,
+    /// Like `Call`, for a `@property` setter whose return value is discarded.
+    Discard,
     /// [`Vm::execute`] returns.
     Entry,
 }

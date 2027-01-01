@@ -129,7 +129,13 @@ pub static CLASS_METHOD: TypeSpec = TypeSpec {
     methods: &[
         &NativeSpec::new("__init__", CHANGE, |vm, args| {
             let (method, function) = (args.receiver(vm), args.required(vm, 1));
-            vm.object_mut::<ClassMethod>(method)?.function = function;
+            let old = std::mem::replace(
+                &mut vm.object_mut::<ClassMethod>(method)?.function,
+                function,
+            );
+            if old != Value::UNSET {
+                vm.types.bump_class_epoch();
+            }
             Ok(Value::NONE)
         }),
         &NativeSpec::new("__get__", GET, |vm, args| {
@@ -164,7 +170,13 @@ pub static STATIC_METHOD: TypeSpec = TypeSpec {
     methods: &[
         &NativeSpec::new("__init__", CHANGE, |vm, args| {
             let (method, function) = (args.receiver(vm), args.required(vm, 1));
-            vm.object_mut::<StaticMethod>(method)?.function = function;
+            let old = std::mem::replace(
+                &mut vm.object_mut::<StaticMethod>(method)?.function,
+                function,
+            );
+            if old != Value::UNSET {
+                vm.types.bump_class_epoch();
+            }
             Ok(Value::NONE)
         }),
         &NativeSpec::new("__get__", GET, |vm, args| {
@@ -260,13 +272,19 @@ fn init_property(vm: &mut Vm, args: Args) -> Result<Value, Raised> {
     let part = |index| args.get(vm, index).filter(|&value| value != Value::NONE);
     let [getter, setter, deleter, doc] = [part(1), part(2), part(3), part(4)];
     let has_doc = doc.is_some();
-    *vm.object_mut::<Property>(property)? = Property {
+    let old = vm.object_mut::<Property>(property)?;
+    let had_accessor =
+        old.getter != Value::UNSET || old.setter != Value::UNSET || old.deleter != Value::UNSET;
+    *old = Property {
         getter: getter.unwrap_or(Value::UNSET),
         setter: setter.unwrap_or(Value::UNSET),
         deleter: deleter.unwrap_or(Value::UNSET),
         doc: doc.unwrap_or(Value::UNSET),
         name: Value::UNSET,
     };
+    if had_accessor {
+        vm.types.bump_class_epoch();
+    }
     if vm.type_of(property) != TypeId::PROPERTY {
         // The docstring of the subclass would hide the one of the property.
         let doc = match (doc, getter) {

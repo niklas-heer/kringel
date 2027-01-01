@@ -26,7 +26,7 @@ use std::ptr;
 use std::sync::{Arc, Mutex};
 use std::thread;
 
-use kringel_bytecode::{Constant, Function, Instruction, Op, Program, VerifiedProgram};
+use kringel_bytecode::{Constant, Function, Instruction, LineEntry, Op, Program, VerifiedProgram};
 use kringel_vm::{Engine, ErrorKind, RunError};
 use programs::{Output, abc, function, module, wide};
 
@@ -72,9 +72,22 @@ const G_PROPERTY: i32 = 6;
 const G_INT: i32 = 7;
 const G_SORTED: i32 = 8;
 const G_LIST: i32 = 9;
+const G_STATICMETHOD: i32 = 10;
+const G_CLASSMETHOD: i32 = 11;
 
 const GLOBALS: &[&str] = &[
-    "print", "g", "len", "str", "range", "object", "property", "int", "sorted", "list",
+    "print",
+    "g",
+    "len",
+    "str",
+    "range",
+    "object",
+    "property",
+    "int",
+    "sorted",
+    "list",
+    "staticmethod",
+    "classmethod",
 ];
 
 // `Program::names` indexes.
@@ -104,6 +117,12 @@ const N_D: u32 = 22;
 const N_E: u32 = 23;
 const N_FN_ATTR: u32 = 24;
 const N_CLS_ATTR: u32 = 25;
+const N_SM: u32 = 26;
+const N_CM: u32 = 27;
+const N_MRO: u32 = 28;
+const N_PROP_CL: u32 = 29;
+const N_PROP_ERR: u32 = 30;
+const N_PROP_REC: u32 = 31;
 
 const NAMES: &[&str] = &[
     "x",
@@ -132,6 +151,12 @@ const NAMES: &[&str] = &[
     "e",
     "fn_attr",
     "cls_attr",
+    "sm",
+    "cm",
+    "mro",
+    "prop_cl",
+    "prop_err",
+    "prop_rec",
 ];
 
 // `Function::sites` in the module maps site `i` directly to `NAMES[i]`.
@@ -150,6 +175,12 @@ const S_D: u16 = N_D as u16;
 const S_E: u16 = N_E as u16;
 const S_FN_ATTR: u16 = N_FN_ATTR as u16;
 const S_CLS_ATTR: u16 = N_CLS_ATTR as u16;
+const S_SM: u16 = N_SM as u16;
+const S_CM: u16 = N_CM as u16;
+const S_MRO: u16 = N_MRO as u16;
+const S_PROP_CL: u16 = N_PROP_CL as u16;
+const S_PROP_ERR: u16 = N_PROP_ERR as u16;
+const S_PROP_REC: u16 = N_PROP_REC as u16;
 
 // `Program::constants` indexes.
 const C_HI: i32 = 0;
@@ -194,6 +225,13 @@ const FN_RECURSE: i32 = 23;
 const FN_CLASS_EMPTY: i32 = 24;
 const FN_INIT_NON_NONE: i32 = 25;
 const FN_CLASS_WRONG_INIT: i32 = 26;
+const FN_PROP_GET_CLOSURE: i32 = 27;
+const FN_PROP_SET_CLOSURE: i32 = 28;
+const FN_PROP_GET_ERR: i32 = 29;
+const FN_PROP_SET_ERR: i32 = 30;
+const FN_PROP_GET_REC: i32 = 31;
+const FN_PROP_SET_REC: i32 = 32;
+const FN_CLASS_S4: i32 = 33;
 
 // Registers reserved for the loop harness in `<module>`.
 const R_I: u16 = 0;
@@ -555,6 +593,139 @@ fn helper_functions() -> Vec<Function> {
         ],
     );
 
+    // 27: Closure property getter with 1 free variable in r[1]: returns cell value.
+    let mut f_prop_get_closure = function(
+        "prop_get_cl",
+        1,
+        &["self"],
+        3,
+        vec![abc(Op::LoadCell, 2, 1, 0), abc(Op::Return, 2, 0, 0)],
+    );
+    f_prop_get_closure.first_free = 1;
+    f_prop_get_closure.free = vec!["c".to_owned()];
+
+    // 28: Closure property setter with 1 free variable in r[2]: stores value, returns 99.
+    let mut f_prop_set_closure = function(
+        "prop_set_cl",
+        2,
+        &["self", "v"],
+        4,
+        vec![
+            abc(Op::StoreCell, 2, 1, 0),
+            wide(Op::LoadInt, 3, 99),
+            abc(Op::Return, 3, 0, 0),
+        ],
+    );
+    f_prop_set_closure.first_free = 2;
+    f_prop_set_closure.free = vec!["c".to_owned()];
+
+    // 29: Property getter raising ZeroDivisionError at line 42.
+    let mut f_prop_get_err = function(
+        "prop_get_err",
+        1,
+        &["self"],
+        3,
+        vec![
+            wide(Op::LoadInt, 1, 1),
+            wide(Op::LoadInt, 2, 0),
+            abc(Op::FloorDiv, 1, 1, 2),
+            abc(Op::Return, 1, 0, 0),
+        ],
+    );
+    f_prop_get_err.lines = vec![LineEntry { start: 0, line: 42 }];
+
+    // 30: Property setter raising ZeroDivisionError at line 43.
+    let mut f_prop_set_err = function(
+        "prop_set_err",
+        2,
+        &["self", "v"],
+        4,
+        vec![
+            wide(Op::LoadInt, 2, 1),
+            wide(Op::LoadInt, 3, 0),
+            abc(Op::FloorDiv, 2, 2, 3),
+            abc(Op::Return, 2, 0, 0),
+        ],
+    );
+    f_prop_set_err.lines = vec![LineEntry { start: 0, line: 43 }];
+
+    // 31: Recursive property getter: return self.prop_rec
+    let f_prop_get_rec = with_sites(function(
+        "prop_get_rec",
+        1,
+        &["self"],
+        2,
+        vec![abc(Op::GetAttr, 1, 0, S_PROP_REC), abc(Op::Return, 1, 0, 0)],
+    ));
+
+    // 32: Recursive property setter: self.prop_rec = v; return None
+    let f_prop_set_rec = with_sites(function(
+        "prop_set_rec",
+        2,
+        &["self", "v"],
+        3,
+        vec![
+            abc(Op::SetAttr, 0, 1, S_PROP_REC),
+            wide(Op::LoadSpecial, 2, NONE),
+            abc(Op::Return, 2, 0, 0),
+        ],
+    ));
+
+    // 33: Class body for S4 cache tests: cls_val, sm, cm, m, prop, prop_cl, prop_err, prop_rec.
+    let f_class_s4 = function(
+        "S4",
+        1,
+        &["ns"],
+        7,
+        vec![
+            wide(Op::LoadInt, 1, 42),
+            wide(Op::StoreNamespace, 1, N_CLS_VAL as i32),
+            // sm = staticmethod(plain)
+            wide(Op::LoadGlobal, 1, G_STATICMETHOD),
+            wide(Op::MakeFunction, 2, FN_PLAIN),
+            abc(Op::Call, 1, 1, 1),
+            wide(Op::StoreNamespace, 1, N_SM as i32),
+            // cm = classmethod(method)
+            wide(Op::LoadGlobal, 1, G_CLASSMETHOD),
+            wide(Op::MakeFunction, 2, FN_METHOD),
+            abc(Op::Call, 1, 1, 1),
+            wide(Op::StoreNamespace, 1, N_CM as i32),
+            // m = method
+            wide(Op::MakeFunction, 1, FN_METHOD),
+            wide(Op::StoreNamespace, 1, N_M as i32),
+            // prop = property(prop_get, prop_set)
+            wide(Op::LoadGlobal, 1, G_PROPERTY),
+            wide(Op::MakeFunction, 2, FN_PROP_GET),
+            wide(Op::MakeFunction, 3, FN_PROP_SET),
+            abc(Op::Call, 1, 1, 2),
+            wide(Op::StoreNamespace, 1, N_PROP as i32),
+            // prop_cl = property(closure_get, closure_set)
+            wide(Op::LoadInt, 4, 5),
+            abc(Op::MakeCell, 4, 1, 0),
+            wide(Op::LoadGlobal, 1, G_PROPERTY),
+            wide(Op::MakeFunction, 2, FN_PROP_GET_CLOSURE),
+            abc(Op::SetClosure, 2, 4, 1),
+            wide(Op::MakeFunction, 3, FN_PROP_SET_CLOSURE),
+            abc(Op::SetClosure, 3, 4, 1),
+            abc(Op::Call, 1, 1, 2),
+            wide(Op::StoreNamespace, 1, N_PROP_CL as i32),
+            // prop_err = property(prop_get_err, prop_set_err)
+            wide(Op::LoadGlobal, 1, G_PROPERTY),
+            wide(Op::MakeFunction, 2, FN_PROP_GET_ERR),
+            wide(Op::MakeFunction, 3, FN_PROP_SET_ERR),
+            abc(Op::Call, 1, 1, 2),
+            wide(Op::StoreNamespace, 1, N_PROP_ERR as i32),
+            // prop_rec = property(prop_get_rec, prop_set_rec)
+            wide(Op::LoadGlobal, 1, G_PROPERTY),
+            wide(Op::MakeFunction, 2, FN_PROP_GET_REC),
+            wide(Op::MakeFunction, 3, FN_PROP_SET_REC),
+            abc(Op::Call, 1, 1, 2),
+            wide(Op::StoreNamespace, 1, N_PROP_REC as i32),
+            wide(Op::LoadSpecial, 1, NONE),
+            abc(Op::Return, 1, 0, 0),
+        ],
+    );
+
     vec![
         f_plain,
         f_kw,
@@ -582,6 +753,13 @@ fn helper_functions() -> Vec<Function> {
         f_class_empty,
         f_init_non_none,
         f_class_wrong_init,
+        f_prop_get_closure,
+        f_prop_set_closure,
+        f_prop_get_err,
+        f_prop_set_err,
+        f_prop_get_rec,
+        f_prop_set_rec,
+        f_class_s4,
     ]
 }
 
@@ -2227,4 +2405,202 @@ fn hundred_thousand_iterations_on_small_stack() {
         })
         .unwrap();
     handle.join().unwrap();
+}
+
+/// Exercises S4 exit paths: `TypeClassValue`, `@property` direct frame push (plain and closure
+/// getters and setters, with and without `collect_always`), class/instance `LoadMethod` caches,
+/// and direct non-plain `Function` / `BoundMethod` calls in `op_call_other`.
+#[test]
+fn exit_paths_s4_class_property_and_calls() {
+    const N: i32 = if cfg!(miri) { 2 } else { 150 };
+
+    let mut setup = make_class(R1, FN_CLASS_S4, R8);
+    setup.extend(make_class(R2, FN_CLASS_PLAIN, R8));
+    setup.extend([
+        // S4.cls_attr = Plain (constructor via TypeClassValue)
+        abc(Op::SetAttr, R1, R2, S_CLS_ATTR),
+        // R3 = S4()
+        abc(Op::Move, R8, R1, 0),
+        abc(Op::Call, R3, R8, 0),
+        // R3.fn_attr = plain (own inline callable via LoadMethod)
+        wide(Op::MakeFunction, R4, FN_PLAIN),
+        abc(Op::SetAttr, R3, R4, S_FN_ATTR),
+        // R5 = closure()
+        wide(Op::LoadInt, R8, 11),
+        abc(Op::MakeCell, R8, 1, 0),
+        wide(Op::MakeFunction, R5, FN_CLOSURE),
+        abc(Op::SetClosure, R5, R8, 1),
+        // R6 = fn_with_default(a, b=1)
+        wide(Op::MakeFunction, R6, FN_KW),
+        wide(Op::LoadInt, R8, 1),
+        abc(Op::BuildTuple, R9, R8, 1),
+        abc(Op::SetDefaults, R6, R9, 0),
+        // R7 = bound method R3.m
+        abc(Op::GetAttr, R7, R3, S_M),
+        // R12 = 7 (argument)
+        wide(Op::LoadInt, R12, 7),
+    ]);
+    let body = vec![
+        // TypeClassValue (`S4.cls_val`) and ClassValue (`s4.cls_val`)
+        abc(Op::GetAttr, R0, R1, S_CLS_VAL),
+        abc(Op::GetAttr, R0, R3, S_CLS_VAL),
+        // Plain @property getter & setter (`FrameKind::Call` and `FrameKind::Discard`)
+        abc(Op::GetAttr, R0, R3, S_PROP),
+        abc(Op::SetAttr, R3, R12, S_PROP),
+        // Closure @property getter & setter (`begin_property_call`)
+        abc(Op::GetAttr, R0, R3, S_PROP_CL),
+        abc(Op::SetAttr, R3, R12, S_PROP_CL),
+        // Class LoadMethod: staticmethod, classmethod, unbound method, constructor, mro()
+        abc(Op::LoadMethod, R10, R1, S_SM),
+        abc(Op::CallMethod, R0, R10, 1),
+        abc(Op::LoadMethod, R10, R1, S_CM),
+        abc(Op::CallMethod, R0, R10, 1),
+        abc(Op::LoadMethod, R10, R1, S_M),
+        abc(Op::Move, R13, R12, 0),
+        abc(Op::Move, R12, R3, 0),
+        abc(Op::CallMethod, R0, R10, 2),
+        abc(Op::Move, R12, R13, 0),
+        abc(Op::LoadMethod, R10, R1, S_CLS_ATTR),
+        abc(Op::CallMethod, R0, R10, 0),
+        abc(Op::LoadMethod, R10, R1, S_MRO),
+        abc(Op::CallMethod, R0, R10, 0),
+        // Instance LoadMethod: staticmethod, classmethod, own inline callable
+        abc(Op::LoadMethod, R10, R3, S_SM),
+        abc(Op::CallMethod, R0, R10, 1),
+        abc(Op::LoadMethod, R10, R3, S_CM),
+        abc(Op::CallMethod, R0, R10, 1),
+        abc(Op::LoadMethod, R10, R3, S_FN_ATTR),
+        abc(Op::CallMethod, R0, R10, 1),
+        // Direct op_call_other: closure, defaults, bound method
+        abc(Op::Move, R10, R5, 0),
+        abc(Op::Call, R0, R10, 0),
+        abc(Op::Move, R10, R6, 0),
+        abc(Op::Move, R11, R12, 0),
+        abc(Op::Call, R0, R10, 1),
+        abc(Op::Move, R10, R7, 0),
+        abc(Op::Move, R11, R12, 0),
+        abc(Op::Call, R0, R10, 1),
+    ];
+    assert_constant_stack(
+        "S4 class/property/call fast paths",
+        setup.clone(),
+        body.clone(),
+        N,
+        false,
+    );
+    assert_constant_stack(
+        "S4 class/property/call fast paths (collect_always)",
+        setup,
+        body,
+        if cfg!(miri) { 2 } else { 20 },
+        true,
+    );
+}
+
+/// Verifies tracebacks, recursion limits, and stop requests on direct-frame `@property` calls.
+#[test]
+fn property_direct_frame_tracebacks_recursion_and_stop() {
+    struct StopOnWrite(Arc<Mutex<Option<kringel_vm::StopHandle>>>);
+    impl Write for StopOnWrite {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            let handle = self.0.lock().unwrap().take();
+            if let Some(handle) = handle {
+                handle.stop();
+            }
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    // 1. Getter error traceback includes `<module>` and `prop_get_err` at line 42.
+    let mut getter_err = make_class(R1, FN_CLASS_S4, R4);
+    getter_err.extend([
+        abc(Op::Call, R2, R1, 0),
+        abc(Op::GetAttr, R0, R2, S_PROP_ERR),
+        abc(Op::Return, R0, 0, 0),
+    ]);
+    let mut engine = Engine::builder().build();
+    match engine.run(&build_program(getter_err)) {
+        Err(RunError::Python(err)) => {
+            assert_eq!(err.kind, ErrorKind::ZeroDivisionError);
+            let frames: Vec<_> = err
+                .traceback
+                .iter()
+                .map(|t| (t.function.as_str(), t.line))
+                .collect();
+            assert_eq!(frames.last(), Some(&("prop_get_err", 42)), "{frames:?}");
+            assert_eq!(frames.first().map(|t| t.0), Some("<module>"), "{frames:?}");
+        }
+        other => panic!("expected ZeroDivisionError from property getter, got {other:?}"),
+    }
+
+    // 2. Setter error traceback includes `<module>` and `prop_set_err` at line 43.
+    let mut setter_err = make_class(R1, FN_CLASS_S4, R4);
+    setter_err.extend([
+        abc(Op::Call, R2, R1, 0),
+        wide(Op::LoadInt, R3, 1),
+        abc(Op::SetAttr, R2, R3, S_PROP_ERR),
+        abc(Op::Return, R2, 0, 0),
+    ]);
+    match engine.run(&build_program(setter_err)) {
+        Err(RunError::Python(err)) => {
+            assert_eq!(err.kind, ErrorKind::ZeroDivisionError);
+            let frames: Vec<_> = err
+                .traceback
+                .iter()
+                .map(|t| (t.function.as_str(), t.line))
+                .collect();
+            assert_eq!(frames.last(), Some(&("prop_set_err", 43)), "{frames:?}");
+            assert_eq!(frames.first().map(|t| t.0), Some("<module>"), "{frames:?}");
+        }
+        other => panic!("expected ZeroDivisionError from property setter, got {other:?}"),
+    }
+
+    // 3. Recursive property getter and setter hit RecursionError cleanly.
+    let mut rec_engine = Engine::builder().recursion_limit(20).build();
+    let mut rec_get = make_class(R1, FN_CLASS_S4, R4);
+    rec_get.extend([
+        abc(Op::Call, R2, R1, 0),
+        abc(Op::GetAttr, R0, R2, S_PROP_REC),
+        abc(Op::Return, R0, 0, 0),
+    ]);
+    match rec_engine.run(&build_program(rec_get)) {
+        Err(RunError::Python(err)) => assert_eq!(err.kind, ErrorKind::RecursionError),
+        other => panic!("expected RecursionError from recursive getter, got {other:?}"),
+    }
+    let mut rec_set = make_class(R1, FN_CLASS_S4, R4);
+    rec_set.extend([
+        abc(Op::Call, R2, R1, 0),
+        wide(Op::LoadInt, R3, 1),
+        abc(Op::SetAttr, R2, R3, S_PROP_REC),
+        abc(Op::Return, R2, 0, 0),
+    ]);
+    match rec_engine.run(&build_program(rec_set)) {
+        Err(RunError::Python(err)) => assert_eq!(err.kind, ErrorKind::RecursionError),
+        other => panic!("expected RecursionError from recursive setter, got {other:?}"),
+    }
+
+    // 4. Stop request triggered right before entering a cached `@property` getter stops cleanly.
+    let slot = Arc::new(Mutex::new(None));
+    let mut stop_engine = Engine::builder()
+        .output(StopOnWrite(Arc::clone(&slot)))
+        .build();
+    *slot.lock().unwrap() = Some(stop_engine.stop_handle());
+    let mut stop_code = make_class(R1, FN_CLASS_S4, R4);
+    stop_code.extend([
+        abc(Op::Call, R2, R1, 0),
+        // Warm cache on first property read, then print (triggers stop), then second read.
+        abc(Op::GetAttr, R0, R2, S_PROP),
+        wide(Op::LoadGlobal, R3, G_PRINT),
+        abc(Op::Move, R4, R0, 0),
+        abc(Op::Call, R3, R3, 1),
+        abc(Op::GetAttr, R0, R2, S_PROP),
+        abc(Op::Return, R0, 0, 0),
+    ]);
+    assert_eq!(
+        stop_engine.run(&build_program(stop_code)),
+        Err(RunError::Stopped)
+    );
 }

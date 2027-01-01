@@ -5,18 +5,44 @@
 
 use crate::error::{ErrorKind, Raised};
 use crate::heap::{
-    BoundMethod, ClassMethod, Dict, NativeFunction, NativeKind, StaticMethod, Str, Super, Type,
-    TypeId,
+    BoundMethod, ClassMethod, Dict, Member, MemberDescriptor, NativeFunction, NativeKind,
+    StaticMethod, Str, Super, Type, TypeId,
 };
 use crate::native::{Args, Keywords, NativeSpec, Parameters};
 use crate::table::Search;
 use crate::types::descriptor::known_instance;
 use crate::types::function::{is_slot_wrapper, owner_and_name};
-use crate::types::shape::Symbol;
+use crate::types::shape::{ShapeId, Symbol};
 use crate::types::super_type::Inherited;
 use crate::types::{Special, TypeFlags, is_built_in, is_missing, proxy};
 use crate::value::{MaybeValue, Value};
 use crate::vm::Vm;
+
+/// How a `LoadMethod` site may cache the result of [`Vm::find_method`].
+#[derive(Clone, Copy)]
+pub enum MethodCache {
+    None,
+    /// Instance method bound to `object` (keyed by shape).
+    Method,
+    /// `@staticmethod` or static built-in on an instance (keyed by shape, no receiver).
+    UnboundMethod,
+    /// `@classmethod` or built-in classmethod on an instance (keyed by shape, receiver is class).
+    ClassMethod(TypeId),
+    /// Own attribute at `slot` of a shape-backed object (no receiver; also covers Step 4 module
+    /// functions).
+    OwnSlot(usize),
+    /// Plain class attribute in `class.attributes[slot]` on an instance (no receiver).
+    ClassValue(TypeId, usize),
+    /// Method bound to an exact `type` object (`@classmethod`, built-in classmethod, or `type`
+    /// method), keyed by exact `Type::id`.
+    TypeMethod(TypeId),
+    /// Unbound callable on an exact `type` object (`@staticmethod` or `A.method(x)`), keyed by
+    /// exact `Type::id`.
+    TypeUnboundMethod(TypeId),
+    /// Plain class attribute in `owner.attributes[slot]` on an exact `type` object (such as a
+    /// nested class constructor `A.Inner(x)`), keyed by exact `Type` `Value`.
+    TypeClassValue(TypeId, usize),
+}
 
 /// What [`Vm::find_method`] returns.
 pub struct FoundMethod {
@@ -25,7 +51,26 @@ pub struct FoundMethod {
     pub receiver: Value,
     /// Whether every object with the same shape gives the same function, as long as the epoch
     /// of the classes stays the same.
+    #[cfg(test)]
     pub is_plain: bool,
+    pub cache: MethodCache,
+}
+
+impl FoundMethod {
+    const fn new(
+        function: Value,
+        receiver: Value,
+        #[allow(unused_variables, reason = "only tests inspect `is_plain`")] is_plain: bool,
+        cache: MethodCache,
+    ) -> Self {
+        Self {
+            function,
+            receiver,
+            #[cfg(test)]
+            is_plain,
+            cache,
+        }
+    }
 }
 
 /// `__get__` of class methods that are written in Rust. In `CPython` they have a type of their
@@ -271,6 +316,17 @@ impl Vm {
         Ok(MaybeValue::NONE)
     }
 
+    /// Whether a class attribute is a plain value that needs no binding when read from an
+    /// instance or class, and whose replacement by another plain value keeps the class epoch.
+    #[inline]
+    pub(crate) fn is_plain_class_value(&self, value: Value) -> bool {
+        let kind = self.type_of(value);
+        let flags = self.type_object(kind).flags;
+        !matches!(kind, TypeId::FUNCTION | TypeId::BUILT_IN_FUNCTION)
+            && !flags.has_get_descriptor()
+            && !flags.is_data_descriptor()
+    }
+
     /// Finds the attribute that an object without an attribute of this name gets from its class,
     /// if that is a plain value. Returns the class that has it, the position in its table, and
     /// the value.
@@ -284,12 +340,45 @@ impl Vm {
             Some((class, position))
         })?;
         let value = self.class_value(class, position, name)?;
-        let kind = self.type_of(value);
-        let flags = self.type_object(kind).flags;
-        let is_plain = !matches!(kind, TypeId::FUNCTION | TypeId::BUILT_IN_FUNCTION)
-            && !flags.has_get_descriptor()
-            && !flags.is_data_descriptor();
-        is_plain.then_some((class, position, value))
+        self.is_plain_class_value(value)
+            .then_some((class, position, value))
+    }
+
+    /// Finds the attribute that an exact `type` object gets from its own MRO, if that is a plain
+    /// value and `type` has no data descriptor of the same name. Returns the class that has it,
+    /// the position in its table, and the value.
+    #[cold]
+    pub fn find_type_class_value(
+        &mut self,
+        object: Value,
+        name: Symbol,
+    ) -> Result<Option<(TypeId, usize, Value)>, Raised> {
+        let Some(class) = self.heap.get_exact::<Type>(object).map(|class| class.id) else {
+            return Ok(None);
+        };
+        if self
+            .lookup_type(TypeId::TYPE, name)?
+            .into_option()
+            .is_some_and(|attribute| self.reads_first(attribute))
+        {
+            return Ok(None);
+        }
+        if is_built_in(class) && !self.type_object(class).filled {
+            self.ensure_mro_filled(class)?;
+        }
+        let classes = &self.type_object(class).mro;
+        let Some((owner, position)) = classes.iter().find_map(|&id| {
+            let position = self.type_object(id).attributes.position(name)?;
+            Some((id, position))
+        }) else {
+            return Ok(None);
+        };
+        let Some(value) = self.class_value(owner, position, name) else {
+            return Ok(None);
+        };
+        Ok(self
+            .is_plain_class_value(value)
+            .then_some((owner, position, value)))
     }
 
     /// Returns the value at one position in the table of a class, if it still has this name.
@@ -342,68 +431,242 @@ impl Vm {
     /// that only the call would use.
     ///
     /// **A collection can happen inside.** The object must be a root.
+    #[cold]
+    #[inline(never)]
     pub fn find_method(&mut self, object: Value, name: Symbol) -> Result<FoundMethod, Raised> {
         self.can_collect(&[object]);
         let owner = self.type_of(object);
-        if !self.type_object(owner).flags.has_custom_getattribute()
-            && let Some(function) = self.find_function(object, name, owner)?
-        {
-            return Ok(FoundMethod {
-                function,
-                receiver: object_of(self, object, owner),
-                is_plain: true,
-            });
+        if !self.type_object(owner).flags.has_custom_getattribute() {
+            if owner == TypeId::SUPER {
+                if let Some(found) = self.find_inherited(object, name)?
+                    && found.object != Value::UNSET
+                    && self.binds_to(found.attribute, self.type_of(found.object))
+                {
+                    return Ok(FoundMethod::new(
+                        found.attribute,
+                        found.object,
+                        true,
+                        MethodCache::None,
+                    ));
+                }
+            } else if let Some(class) = self.heap.get::<Type>(object).map(|class| class.id) {
+                if let Some(found) = self.find_type_method(object, class, owner, name)? {
+                    return Ok(found);
+                }
+            } else if let Some(found) = self.find_instance_method(object, owner, name)? {
+                return Ok(found);
+            }
         }
         let attribute = self.get_attr_in_registers(object, name)?;
-        Ok(FoundMethod {
-            function: attribute,
-            receiver: Value::UNSET,
-            is_plain: false,
-        })
+        Ok(FoundMethod::new(
+            attribute,
+            Value::UNSET,
+            false,
+            MethodCache::None,
+        ))
     }
 
-    /// Returns the function that `object.name(...)` calls with the object in front of the
-    /// arguments, or `None` if it is not that simple. That includes everything that fails:
-    /// then the program sees the error of reading the attribute.
-    fn find_function(
+    /// Resolves `LoadMethod` on a class object `object` with `Type::id == class` and metaclass
+    /// `owner`. Only exact `TypeId::TYPE` classes produce cacheable entries.
+    fn find_type_method(
         &mut self,
         object: Value,
-        name: Symbol,
+        class: TypeId,
         owner: TypeId,
-    ) -> Result<Option<Value>, Raised> {
-        if owner == TypeId::SUPER {
-            let found = self.find_inherited(object, name)?;
-            return Ok(found
-                .filter(|found| {
-                    found.object != Value::UNSET
-                        && self.binds_to(found.attribute, self.type_of(found.object))
-                })
-                .map(|found| found.attribute));
-        }
+        name: Symbol,
+    ) -> Result<Option<FoundMethod>, Raised> {
         let from_type = self.lookup_type(owner, name)?.into_option();
-        let Some(class) = self.heap.get::<Type>(object).map(|class| class.id) else {
-            // `CPython` checks the object of a method that is written in C only after the
-            // arguments, except for classes with `__getattr__`.
-            let checks = self.type_object(owner).flags.has_getattr();
-            return Ok(from_type.filter(|&attribute| {
-                self.takes_object(attribute)
-                    && (!checks || self.binds_to(attribute, owner))
-                    && self.own_attribute(object, name).is_none()
-                    && !self.copies_attribute(object, name)
-            }));
-        };
         if from_type.is_some_and(|attribute| self.reads_first(attribute)) {
             return Ok(None);
         }
-        // An attribute of the class wins over a method of its metaclass.
-        let Some(attribute) = self.lookup_type(class, name)?.into_option() else {
-            return Ok(from_type.filter(|&attribute| self.binds_to(attribute, owner)));
+        let is_exact_type = owner == TypeId::TYPE;
+        if is_built_in(class) && !self.type_object(class).filled {
+            self.ensure_mro_filled(class)?;
+        }
+        let found = self.type_object(class).mro.iter().find_map(|&id| {
+            let position = self.type_object(id).attributes.position(name)?;
+            let value = self.class_value(id, position, name)?;
+            Some((id, position, value))
+        });
+        let Some((attr_owner, position, attribute)) = found else {
+            return Ok(from_type
+                .filter(|&attribute| self.binds_to(attribute, owner))
+                .map(|function| {
+                    let cache = if is_exact_type {
+                        MethodCache::TypeMethod(class)
+                    } else {
+                        MethodCache::None
+                    };
+                    FoundMethod::new(function, object, true, cache)
+                }));
         };
-        if self.type_of(attribute) != TypeId::CLASS_METHOD {
+        if self.type_of(attribute) == TypeId::CLASS_METHOD {
+            let function = self.object::<ClassMethod>(attribute)?.function;
+            if self.type_of(function) == TypeId::FUNCTION {
+                let cache = if is_exact_type {
+                    MethodCache::TypeMethod(class)
+                } else {
+                    MethodCache::None
+                };
+                return Ok(Some(FoundMethod::new(function, object, true, cache)));
+            }
             return Ok(None);
         }
-        let function = self.object::<ClassMethod>(attribute)?.function;
-        Ok((self.type_of(function) == TypeId::FUNCTION).then_some(function))
+        if !is_exact_type {
+            return Ok(None);
+        }
+        if matches!(
+            self.type_of(attribute),
+            TypeId::FUNCTION | TypeId::METHOD_DESCRIPTOR
+        ) {
+            return Ok(Some(FoundMethod::new(
+                attribute,
+                Value::UNSET,
+                false,
+                MethodCache::TypeUnboundMethod(class),
+            )));
+        }
+        if self.is_plain_class_value(attribute) {
+            return Ok(Some(FoundMethod::new(
+                attribute,
+                Value::UNSET,
+                false,
+                MethodCache::TypeClassValue(attr_owner, position),
+            )));
+        }
+        self.find_descriptor_callable(attribute, class, object, true)
+    }
+
+    /// Resolves `LoadMethod` on a non-`Type`, non-`Super` object of class `owner`.
+    fn find_instance_method(
+        &mut self,
+        object: Value,
+        owner: TypeId,
+        name: Symbol,
+    ) -> Result<Option<FoundMethod>, Raised> {
+        let from_type = self.lookup_type(owner, name)?.into_option();
+        let shape = self.heap.shape(object);
+        if let Some(attribute) = from_type
+            && self.reads_first(attribute)
+        {
+            if shape != ShapeId::IN_TABLE
+                && let Some(MemberDescriptor {
+                    member: Member::Slot { place, .. },
+                    ..
+                }) = self.heap.get::<MemberDescriptor>(attribute)
+                && let Some(slot) = self.shapes.position(shape, *place)
+                && let Some(function) = self.heap.get_cached_slot(object, shape, slot)
+            {
+                return Ok(Some(FoundMethod::new(
+                    function,
+                    Value::UNSET,
+                    false,
+                    MethodCache::OwnSlot(slot),
+                )));
+            }
+            return Ok(None);
+        }
+        if let Some(function) = self.own_attribute(object, name) {
+            let cache = if shape != ShapeId::IN_TABLE
+                && let Some(slot) = self.shapes.position(shape, name)
+            {
+                MethodCache::OwnSlot(slot)
+            } else {
+                MethodCache::None
+            };
+            return Ok(Some(FoundMethod::new(function, Value::UNSET, false, cache)));
+        }
+        if self.copies_attribute(object, name) {
+            return Ok(None);
+        }
+        let Some(attribute) = from_type else {
+            return Ok(None);
+        };
+        // `CPython` checks the object of a method that is written in C only after the
+        // arguments, except for classes with `__getattr__`.
+        let checks = self.type_object(owner).flags.has_getattr();
+        if self.takes_object(attribute) && (!checks || self.binds_to(attribute, owner)) {
+            return Ok(Some(FoundMethod::new(
+                attribute,
+                object,
+                true,
+                MethodCache::Method,
+            )));
+        }
+        if self.is_plain_class_value(attribute) {
+            return Ok(self
+                .find_class_value(object, name)
+                .map(|(class, position, function)| {
+                    FoundMethod::new(
+                        function,
+                        Value::UNSET,
+                        false,
+                        MethodCache::ClassValue(class, position),
+                    )
+                }));
+        }
+        let class_value = self.type_value(owner);
+        self.find_descriptor_callable(attribute, owner, class_value, false)
+    }
+
+    /// Classifies a `@staticmethod`, `@classmethod`, or built-in function attribute found on a
+    /// class MRO for either a class target (`on_type == true`) or an instance target.
+    fn find_descriptor_callable(
+        &self,
+        attribute: Value,
+        class: TypeId,
+        class_value: Value,
+        on_type: bool,
+    ) -> Result<Option<FoundMethod>, Raised> {
+        let unbound_cache = if on_type {
+            MethodCache::TypeUnboundMethod(class)
+        } else {
+            MethodCache::UnboundMethod
+        };
+        let bound_cache = if on_type {
+            MethodCache::TypeMethod(class)
+        } else {
+            MethodCache::ClassMethod(class)
+        };
+        match self.type_of(attribute) {
+            TypeId::STATIC_METHOD => {
+                let function = self.object::<StaticMethod>(attribute)?.function;
+                Ok((function != Value::UNSET).then_some(FoundMethod::new(
+                    function,
+                    Value::UNSET,
+                    false,
+                    unbound_cache,
+                )))
+            }
+            TypeId::CLASS_METHOD => {
+                let function = self.object::<ClassMethod>(attribute)?.function;
+                Ok(
+                    (self.type_of(function) == TypeId::FUNCTION).then_some(FoundMethod::new(
+                        function,
+                        class_value,
+                        false,
+                        bound_cache,
+                    )),
+                )
+            }
+            TypeId::BUILT_IN_FUNCTION => {
+                let kind = self.object::<NativeFunction>(attribute)?.kind;
+                match kind {
+                    NativeKind::ClassMethod(decl_class) => Ok(self
+                        .is_subclass(class, decl_class)
+                        .then_some(FoundMethod::new(attribute, class_value, false, bound_cache))),
+                    NativeKind::Function | NativeKind::StaticMethod(_) | NativeKind::Method(_) => {
+                        Ok(Some(FoundMethod::new(
+                            attribute,
+                            Value::UNSET,
+                            false,
+                            unbound_cache,
+                        )))
+                    }
+                }
+            }
+            _ => Ok(None),
+        }
     }
 
     /// Whether an attribute of the class wins over one of the instance.
@@ -547,16 +810,6 @@ impl Vm {
         self.heap
             .alloc_with_type(BoundMethod { function, receiver }, id)
     }
-}
-
-/// The first argument of a method that [`Vm::find_function`] has found.
-fn object_of(vm: &Vm, object: Value, owner: TypeId) -> Value {
-    if owner == TypeId::SUPER
-        && let Some(known) = vm.heap.get::<Super>(object)
-    {
-        return known.object;
-    }
-    object
 }
 
 /// Changing.

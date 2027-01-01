@@ -777,6 +777,60 @@ impl Vm {
         value
     }
 
+    /// Pushes a frame for an exact Python `Function` called without keywords from
+    /// `op_call_other`, bypassing `new_instance`, `begin_local_call`, and `begin_call`.
+    #[inline(never)]
+    pub(super) fn push_local_function(
+        &mut self,
+        function: Value,
+        start: usize,
+        count: usize,
+        result: u16,
+    ) -> Result<Value, Raised> {
+        if self.try_push_simple(function, start, count, start, result, FrameKind::Call)? {
+            return Ok(Value::UNSET);
+        }
+        let given = Given {
+            start,
+            count,
+            keywords: Keywords::None,
+        };
+        self.push_function_slow(function, given, start, result, FrameKind::Call)?;
+        Ok(Value::UNSET)
+    }
+
+    /// Pushes a frame for a non-plain `@property` getter (`value == None`) or setter
+    /// (`value == Some(v)`), such as a closure, a function with defaults, or one with wrong
+    /// arity.
+    #[inline(never)]
+    pub(super) fn begin_property_call(
+        &mut self,
+        accessor: Value,
+        object: Value,
+        value: Option<Value>,
+        result: u16,
+    ) -> Result<Value, Raised> {
+        let count = 1 + usize::from(value.is_some());
+        let base = self.interpreter.stack_end();
+        self.interpreter.make_room(base + count);
+        self.interpreter.set_register(base, object);
+        if let Some(value) = value {
+            self.interpreter.set_register(base + 1, value);
+        }
+        let kind = if value.is_some() {
+            FrameKind::Discard
+        } else {
+            FrameKind::Call
+        };
+        let given = Given {
+            start: base,
+            count,
+            keywords: Keywords::None,
+        };
+        self.push_function(accessor, given, base, result, kind)?;
+        Ok(Value::UNSET)
+    }
+
     /// Calls a built-in function with the `count` registers of the running function from
     /// `first` on.
     ///

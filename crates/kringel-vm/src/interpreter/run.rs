@@ -67,12 +67,12 @@ use kringel_bytecode::{Instruction, Op, VerifiedProgram, is_missing_built_in};
 use super::arguments::Given;
 use super::instructions::unknown_instruction;
 use super::items::check_set;
-use super::{Code, Frame, FrameKind, Site, numbers};
+use super::{CacheKind, Code, Frame, FrameKind, Site, numbers};
 use crate::builtins::BUILT_INS;
 use crate::error::{ErrorKind, Raised, RunError, TraceEntry};
 use crate::heap::{
-    CellObject, Dict, Function, Instance, IteratorObject, IteratorState, List, NativeFunction,
-    NativeKind, Type, TypeId,
+    BoundMethod, CellObject, Dict, Function, Instance, IteratorObject, IteratorState, List,
+    NativeFunction, NativeKind, Type, TypeId,
 };
 use crate::int::small;
 use crate::native::{Args, Keywords};
@@ -399,6 +399,70 @@ impl State {
             vm.interpreter.frames.set_len(depth + 1);
         }
         self.check_interrupts_next(vm)
+    }
+
+    /// Pushes a frame directly for a cached `@property` getter (`value == None`,
+    /// `FrameKind::Call`) or setter (`value == Some(v)`, `FrameKind::Discard`).
+    #[inline(always)]
+    fn enter_property(
+        &mut self,
+        vm: &mut Vm,
+        result_reg: u16,
+        object: Value,
+        value: Option<Value>,
+        accessor: Value,
+    ) -> dispatch::Step {
+        let count = 1 + usize::from(value.is_some());
+        if let Some(code) = vm.plain_code(accessor, count) {
+            // SAFETY: The code lives as long as the engine by rule 2.
+            let code_ref = unsafe { &*code };
+            if vm.interpreter.frames.len() >= vm.recursion_limit() {
+                return self.tail(vm, fail_recursion);
+            }
+            let base = vm.interpreter.stack_end();
+            let end = base + usize::from(code_ref.registers);
+            if end > vm.interpreter.stack.len() {
+                vm.interpreter.grow_stack(end);
+            }
+            // SAFETY: An active frame is running.
+            let current = unsafe { vm.interpreter.frames.last_mut().unwrap_unchecked() };
+            // SAFETY: Rule 1 keeps the instruction after `GetAttr`/`SetAttr` inside the function.
+            current.next = unsafe { self.next.add(1) };
+            // SAFETY: `end <= stack.len()`, so the new frame's registers are inside `stack`.
+            let registers = unsafe { vm.interpreter.stack.as_mut_ptr().add(base) };
+            // SAFETY: `code_ref.registers >= count` because `plain_count == count`.
+            unsafe {
+                registers.write(object);
+                if let Some(value) = value {
+                    registers.add(1).write(value);
+                }
+            }
+            for index in count..usize::from(code_ref.registers) {
+                // SAFETY: `index < code_ref.registers` and `base + code_ref.registers <= stack.len()`.
+                unsafe { registers.add(index).write_volatile(Value::UNSET) };
+            }
+            self.next = code_ref.instructions.as_ptr();
+            self.registers = registers;
+            self.sites = code_ref.sites.as_ptr();
+            let kind = if value.is_some() {
+                FrameKind::Discard
+            } else {
+                FrameKind::Call
+            };
+            vm.interpreter.frames.push(Frame {
+                next: self.next,
+                code,
+                base,
+                result: result_reg,
+                kind,
+            });
+            return self.check_interrupts_next(vm);
+        }
+        // SAFETY: Rule 1 keeps the instruction after `GetAttr`/`SetAttr` inside the function.
+        let after = unsafe { self.next.add(1) };
+        vm.set_next(after);
+        let result = vm.begin_property_call(accessor, object, value, result_reg);
+        self.finish_call(vm, after, result, result_reg)
     }
 }
 
@@ -920,13 +984,62 @@ result_handlers!(outlined_handlers {
     fn op_slow_cmp(vm, st, ins) => vm.slow_comparison(ins);
     #[cold]
     fn op_get_item_other(vm, st, ins) => vm.other_item(st.get(ins.b), st.get(ins.c));
-    #[cold]
-    fn op_get_attr_other(vm, st, ins) => vm.load_attribute(st.get(ins.b), st.site(ins.c));
-    #[cold]
-    fn op_set_attr_other(vm, st, ins) => {
-        vm.store_attribute(st.get(ins.a), st.get(ins.b), st.site(ins.c))
-    };
 });
+
+outlined_handlers! {
+    #[cold]
+    fn op_get_attr_other(vm, st) {
+        let ins = st.ins();
+        let (object, site) = (st.get(ins.b), st.site(ins.c));
+        let getter = if site.epoch.get() == vm.class_epoch() {
+            let kind = site.kind.get();
+            if kind == CacheKind::Property {
+                if vm.heap.shape(object) == site.shape.get() {
+                    site.value.get()
+                } else {
+                    Value::UNSET
+                }
+            } else {
+                let value = vm.cached_other_attribute(object, site, kind);
+                if value != Value::UNSET {
+                    return st.set_next(vm, ins.a, value);
+                }
+                Value::UNSET
+            }
+        } else {
+            Value::UNSET
+        };
+        let getter = if getter == Value::UNSET {
+            match vm.load_attribute(object, site) {
+                Ok(Value::UNSET) => site.value.get(),
+                result => return st.finish_result(vm, result, ins.a),
+            }
+        } else {
+            getter
+        };
+        st.enter_property(vm, ins.a, object, None, getter)
+    }
+
+    #[cold]
+    fn op_set_attr_other(vm, st) {
+        let ins = st.ins();
+        let (object, value, site) = (st.get(ins.a), st.get(ins.b), st.site(ins.c));
+        let setter = if value == Value::UNSET {
+            Value::UNSET
+        } else {
+            vm.cached_property(object, site)
+        };
+        let setter = if setter == Value::UNSET {
+            match vm.store_attribute(object, value, site) {
+                Ok(Value::UNSET) => site.value.get(),
+                result => return st.finish_result(vm, result, ins.a),
+            }
+        } else {
+            setter
+        };
+        st.enter_property(vm, 0, object, Some(value), setter)
+    }
+}
 
 result_handlers!(split_handlers {
     fn op_set_item_other(vm, st, ins) => {
@@ -1147,13 +1260,30 @@ split_handlers! {
         }
         st.tail(vm, op_call_other)
     }
-    /// Frame-free return from `__init__` when it returns `None`.
-    fn op_return_init(vm, st) {
-        if st.get(st.ins().a) != Value::NONE { return st.tail(vm, fail_wrong_init); }
-        // SAFETY: Caller verified `frames.last()` is an `Init` frame.
-        let frame = unsafe { vm.interpreter.frames.pop().unwrap_unchecked() };
-        let object = vm.interpreter.new_objects.pop().unwrap_or(Value::NONE);
-        st.resume_caller(vm, frame.result, object)
+    /// Returns from `__init__`, a `@property` setter (`FrameKind::Discard`), or an entry frame.
+    fn op_return_other(vm, st) {
+        let value = st.get(st.ins().a);
+        // SAFETY: Caller verified `frames.last()` is not `FrameKind::Call`.
+        let kind = unsafe { vm.interpreter.frames.last().unwrap_unchecked().kind };
+        if kind == FrameKind::Init {
+            if value != Value::NONE { return st.tail(vm, fail_wrong_init); }
+            // SAFETY: Checked `frames` is non-empty above.
+            let frame = unsafe { vm.interpreter.frames.pop().unwrap_unchecked() };
+            let object = vm.interpreter.new_objects.pop().unwrap_or(Value::NONE);
+            return st.resume_caller(vm, frame.result, object);
+        }
+        // SAFETY: Checked `frames` is non-empty above.
+        let _ = unsafe { vm.interpreter.frames.pop().unwrap_unchecked() };
+        if kind == FrameKind::Discard {
+            // SAFETY: A `Discard` frame always has a caller below it on `frames`.
+            let caller = unsafe { vm.interpreter.frames.last().unwrap_unchecked() };
+            st.next = caller.next;
+            st.sites = caller.code().sites.as_ptr();
+            // SAFETY: `caller.base` is inside `stack` by rule 3.
+            st.registers = unsafe { vm.interpreter.stack.as_mut_ptr().add(caller.base) };
+            return st.next(vm);
+        }
+        dispatch::done(value)
     }
     fn op_for_iter_other(vm, st) {
         let ins = st.ins();
@@ -1188,8 +1318,7 @@ outlined_handlers! {
         } else {
             (usize::from(b) + 1, usize::from(c))
         };
-        let mut new_object = Value::UNSET;
-        let code: *const Code = if let Some(native) = vm.heap.get::<NativeFunction>(callee) {
+        if let Some(native) = vm.heap.get::<NativeFunction>(callee) {
             let (function, kind) = (native.function, native.kind);
             let has_unset = (0..count).any(|index| st.at(first + index) == Value::UNSET);
             let parameters = &function.parameters;
@@ -1223,28 +1352,43 @@ outlined_handlers! {
             st.reload_registers(vm);
             st.set(a, value);
             return st.check_interrupts_next(vm);
-        } else if let Some(code) = vm.plain_code(callee, count) {
-            code
-        } else {
-            let (object, init_code) = vm.new_instance(callee, first, count);
-            if init_code.is_null() {
-                if object != Value::UNSET { return st.set_next(vm, a, object); }
-                // SAFETY: Rule 1 keeps the instruction after a call inside the function.
-                let after = unsafe { st.next.add(1) };
-                vm.set_next(after);
-                let result = vm.begin_local_call(callee, first, count, a);
-                return st.finish_call(vm, after, result, a);
+        }
+        if let Some((function, receiver)) = vm.local_function_target(callee) {
+            if (0..count).any(|index| st.at(first + index) == Value::UNSET) {
+                return st.fail(vm, Raised::unset());
             }
-            new_object = object;
-            first -= 1;
-            // After `LoadMethod`, this register is unset instead of the class. The check for
-            // unset arguments below includes it.
-            st.set_at(first, callee);
-            count += 1;
-            init_code
-        };
+            if receiver != Value::UNSET {
+                first -= 1;
+                st.set_at(first, receiver);
+                count += 1;
+            }
+            // SAFETY: Rule 1 keeps the instruction after a call inside the function.
+            let after = unsafe { st.next.add(1) };
+            // SAFETY: An active frame is running.
+            let current = unsafe { vm.interpreter.frames.last_mut().unwrap_unchecked() };
+            let start = current.base + first;
+            current.next = after;
+            let result = vm.push_local_function(function, start, count, a);
+            return st.finish_call(vm, after, result, a);
+        }
+        let (new_object, init_code) = vm.new_instance(callee, first, count);
+        if init_code.is_null() {
+            if new_object != Value::UNSET {
+                return st.set_next(vm, a, new_object);
+            }
+            // SAFETY: Rule 1 keeps the instruction after a call inside the function.
+            let after = unsafe { st.next.add(1) };
+            vm.set_next(after);
+            let result = vm.begin_local_call(callee, first, count, a);
+            return st.finish_call(vm, after, result, a);
+        }
+        first -= 1;
+        // After `LoadMethod`, this register is unset instead of the class. The check for
+        // unset arguments below includes it.
+        st.set_at(first, callee);
+        count += 1;
         // SAFETY: The code lives as long as the engine by rule 2.
-        let code = unsafe { &*code };
+        let code = unsafe { &*init_code };
         if (0..count).any(|index| st.at(first + index) == Value::UNSET) {
             return st.fail(vm, Raised::unset());
         }
@@ -1266,14 +1410,9 @@ outlined_handlers! {
         }
         st.next = code.instructions.as_ptr();
         st.sites = code.sites.as_ptr();
-        let kind = if new_object == Value::UNSET {
-            FrameKind::Call
-        } else {
-            st.set_at(0, new_object);
-            vm.interpreter.new_objects.push(new_object);
-            FrameKind::Init
-        };
-        vm.interpreter.frames.push(Frame { next: st.next, code, base, result: a, kind });
+        st.set_at(0, new_object);
+        vm.interpreter.new_objects.push(new_object);
+        vm.interpreter.frames.push(Frame { next: st.next, code, base, result: a, kind: FrameKind::Init });
         st.check_interrupts_next(vm)
     }
 }
@@ -1284,10 +1423,9 @@ handlers! {
         if value == Value::UNSET { return st.tail(vm, fail_unset); }
         // SAFETY: An active frame is always on `frames`.
         let kind = unsafe { vm.interpreter.frames.last().unwrap_unchecked().kind };
-        if kind == FrameKind::Init { return st.tail(vm, op_return_init); }
+        if kind != FrameKind::Call { return st.tail(vm, op_return_other); }
         // SAFETY: Checked `frames` is non-empty above.
         let frame = unsafe { vm.interpreter.frames.pop().unwrap_unchecked() };
-        if kind == FrameKind::Entry { return dispatch::done(value); }
         st.resume_caller(vm, frame.result, value)
     }
     fn op_for_iter(vm, st) {
@@ -1338,7 +1476,15 @@ outlined_handlers! {
     #[cold]
     fn op_load_method_other(vm, st) {
         let ins = st.ins();
-        if let Err(raised) = vm.load_method(st.get(ins.b), st.site(ins.c), ins.a) {
+        let (object, site) = (st.get(ins.b), st.site(ins.c));
+        if let Some((function, receiver)) = vm.cached_other_method(object, site) {
+            st.step_by(1);
+            let dst = usize::from(ins.a);
+            st.set_at(dst, function);
+            st.set_at(dst + 1, receiver);
+            return st.next(vm);
+        }
+        if let Err(raised) = vm.load_method(object, site, ins.a) {
             return st.fail(vm, raised);
         }
         st.reload_registers(vm);
@@ -1679,6 +1825,20 @@ impl Vm {
                 .get_unchecked(function.code.0 as usize)
         };
         (code.plain_count as usize == count).then_some(ptr::from_ref(code))
+    }
+
+    /// Returns `(function, receiver)` if `callee` is an exact Python `Function` (with
+    /// `receiver == Value::UNSET`) or a `BoundMethod` wrapping an exact Python `Function`.
+    #[inline]
+    fn local_function_target(&self, callee: Value) -> Option<(Value, Value)> {
+        if self.heap.get_exact::<Function>(callee).is_some() {
+            return Some((callee, Value::UNSET));
+        }
+        let method = self.heap.get::<BoundMethod>(callee)?;
+        self.heap
+            .get_exact::<Function>(method.function)
+            .is_some()
+            .then_some((method.function, method.receiver))
     }
 
     /// Creates an object if `callee` is a class that needs only that and a frame for its
