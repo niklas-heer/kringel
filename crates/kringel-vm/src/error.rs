@@ -532,6 +532,10 @@ impl Vm {
             }
         }
         for (detail, root) in chain.iter_mut().zip(&roots).rev() {
+            if self.interrupt().is_stop_requested() {
+                detail.message = self.stopped_message(root.value);
+                continue;
+            }
             let text = match self.str_in_registers(root.value) {
                 Ok(value) => self.heap.str(value).map_or("", |s| s.as_str()),
                 Err(Raised::Stopped) => return RunError::Stopped,
@@ -553,6 +557,28 @@ impl Vm {
             traceback,
             chain,
         })
+    }
+
+    /// Preserve stored text, including failed writes, without invoking
+    /// __str__ or __repr__ on the exception or any of its arguments.
+    fn stopped_message(&self, value: Value) -> String {
+        if let Some(exc) = self.heap.get::<ExceptionObject>(value) {
+            if let Some(errno) = exc.errno.as_small_int()
+                && let Some(message) = self.heap.str(exc.strerror)
+            {
+                return format!("[Errno {errno}] {}", message.as_str());
+            }
+            match self.tuple(exc.args) {
+                Some([]) => return String::new(),
+                Some(&[arg]) => {
+                    if let Some(text) = self.heap.str(arg) {
+                        return text.as_str().to_owned();
+                    }
+                }
+                _ => {}
+            }
+        }
+        "<exception formatting stopped>".to_owned()
     }
 
     fn trace_entries(&self, mut value: Value) -> Vec<TraceEntry> {

@@ -71,8 +71,10 @@ impl Engine {
     /// call counts too. One that comes at the very end also gives
     /// [`RunError::Stopped`], although the program has done everything by then.
     ///
-    /// If there is an exception and a request, this returns the exception. In every
-    /// case the request is used up and does not stop the next program.
+    /// If a stop is pending when the program raises an exception, the engine
+    /// returns the exception. It copies stored text without calling Python.
+    /// Messages that need Python formatting read `<exception formatting stopped>`.
+    /// The request is used up and does not stop the next program.
     pub fn run(&mut self, program: &VerifiedProgram) -> Result<(), RunError> {
         self.0.run(program)
     }

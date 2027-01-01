@@ -1402,3 +1402,49 @@ for action in ['send', 'throw', 'close']:
         b"ready\nlimit\nresumed\nclosed\n".repeat(3).as_slice()
     );
 }
+
+#[test]
+fn generator_cleanup_stop_keeps_the_error_without_calling_python() {
+    struct StopOnWrite(Arc<std::sync::OnceLock<kringel::StopHandle>>);
+    impl Write for StopOnWrite {
+        fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+            self.0.get().unwrap().stop();
+            Err(io::Error::other("output failed"))
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let source = r"
+called = False
+class E(Exception):
+    def __str__(self):
+        global called
+        called = True
+        return 'ran Python after stop'
+try:
+    raise E('initial')
+except E:
+    print()
+";
+    let handle = Arc::new(std::sync::OnceLock::new());
+    let mut engine = Engine::builder()
+        .output(StopOnWrite(handle.clone()))
+        .build();
+    handle.set(engine.stop_handle()).unwrap();
+    let Err(RunError::Python(error)) = engine.run(&compile(source, "stopped.py").unwrap()) else {
+        panic!("lost the output failure");
+    };
+    assert_eq!(error.type_name, "OSError");
+    assert_eq!(error.message, "output failed");
+    assert_eq!(error.chain.len(), 1);
+    let context = error.chain.first().unwrap();
+    assert_eq!(context.type_name, "E");
+    assert_eq!(context.traceback.first().unwrap().line, 9);
+    engine
+        .run(&compile("assert not called", "reuse.py").unwrap())
+        .unwrap();
+    assert_eq!(context.message, "initial");
+}

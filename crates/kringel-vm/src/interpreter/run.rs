@@ -105,12 +105,10 @@ impl Vm {
     /// Ends a run: uses up a stop request so it cannot stop the next program. An exception
     /// wins over the request, because its details would be lost.
     pub(super) fn finish(&mut self, result: Result<Value, Raised>) -> Result<(), RunError> {
-        let stopped = self.take_stop_request() || matches!(result, Err(Raised::Stopped));
-        if stopped {
-            self.heap.abandon_generators();
-        }
+        // Leave the stop visible until the error chain has been copied.
+        // Formatting a user exception must not restart Python after a stop.
         let result = result.map(|_| ()).map_err(|error| self.run_error(error));
-        if self.take_stop_request() || stopped || matches!(result, Err(RunError::Stopped)) {
+        if self.take_stop_request() || matches!(result, Err(RunError::Stopped)) {
             self.heap.abandon_generators();
             return result.and(Err(RunError::Stopped));
         }
