@@ -36,7 +36,7 @@ import threading
 import time
 from pathlib import Path
 
-from random_programs import Program, attributes, callbacks, class_changes, statements, values
+from random_programs import Program, attributes, callbacks, calls, class_changes, statements, values
 from random_programs.shrink import shrink
 
 RUNNER = Path(os.environ.get("CARGO_TARGET_DIR", "target"), "release/examples/run_many")
@@ -48,6 +48,7 @@ KINDS = {
     "callbacks": callbacks.create,
     "attributes": attributes.create,
     "class_changes": class_changes.create,
+    "calls": calls.create,
 }
 MIN_USEFUL = 0.8
 PROGRAMS_PER_PROCESS = 25
