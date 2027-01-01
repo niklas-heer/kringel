@@ -402,13 +402,11 @@ impl Vm {
         self.can_collect_but_keeps(&[function, class]);
         let function = initialized(function, "classmethod")?;
         match self.type_of(function) {
-            // The other built-in types with `__get__` need no class.
             TypeId::CLASS_METHOD => {
                 let function = self.object::<ClassMethod>(function)?.function;
                 // One class method can contain another one, and so on.
                 self.with_stack(|vm| vm.bind_class_method(function, class))
             }
-            TypeId::BOUND_METHOD => Ok(function),
             id if self.type_object(id).flags.has_get_descriptor() => {
                 self.with_stack(|vm| vm.bind_values(function, class, class))
             }

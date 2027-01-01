@@ -175,6 +175,22 @@ class A:
     h = classmethod(classmethod(lambda cls: cls))
 print(A.f(1), A().f(2), type(A.g), A.h())
 # ---
+# A class method of a method: the class comes after the object of the method
+class A:
+    def m(*args): return [x.__name__ if isinstance(x, type) else type(x).__name__ for x in args]
+    @classmethod
+    def c(*args): return [x.__name__ for x in args]
+o = A()
+class B:
+    m = classmethod(o.m)
+    again = classmethod(classmethod(o.m))
+    c = classmethod(A.c)
+    add = classmethod([1].append)
+class C(B): pass
+print(B.m(), B().m(1), C.m("a", 2), C().again(), B.c(), C().c(), B.add(), C().add())
+print(B.m.__self__, type(B.m.__func__), B.m.__func__ == o.m, B.__dict__["m"].__get__(None, C)())
+for _ in range(3): print(B.m(1), B().m(1))
+# ---
 # raises: TypeError
 # A class method of something that is no descriptor.
 class A:
