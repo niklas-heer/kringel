@@ -21,6 +21,7 @@ type KringelCi {
   pub check: String! {
     withSource(tools, "check")
       .withExec(["mise", "run", "check"])
+      .withExec(["mise", "run", "compare-random"])
       .combinedOutput
   }
 
