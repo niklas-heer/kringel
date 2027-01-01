@@ -89,7 +89,7 @@ The command line tool `kringel`, which includes the compiler, has 2,407,744 byte
 | `kringel-vm` | 36,477 | 29,806 |
 | All | 43,583 | 35,529 |
 
-This counts all files in `crates/*/src` without tests, as in step 1. Step 1 had 5,562 lines. The design says to stop and ask if Kringel passes 30,000 lines before step 4. It did, so step 3 starts only if Niklas decides to go on.
+This counts all files in `crates/*/src` without tests, as in step 1. Step 1 had 5,562 lines. Crossing 30,000 lines triggered the [scope review](../docs/superpowers/specs/2026-12-31-kringel-prototype-design.md#risks). Niklas approved steps 3 and 4 on 2027-01-01.
 
 ## Tests
 

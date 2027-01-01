@@ -237,7 +237,7 @@ Kipferl's 1,725 compatibility checks mostly cover standard library modules, so t
 ## Risks
 
 - **Speed.** Step 1 exists to find this out cheaply.
-- **Scope.** Python has many small rules. Monty has about 178,000 lines of Rust in its core crate. If Kringel passes 30,000 lines before step 4, stop and ask Niklas whether to continue.
+- **Scope.** Python has many small rules. Monty has about 178,000 lines of Rust in its core crate. The plan called for a review at 30,000 lines. On 2027-01-01 Niklas approved steps 3 and 4 after [step 2](../../../evidence/step-2-results.md#other-numbers) reached 43,583 lines of Rust excluding tests.
 - **Parser changes.** Ruff's parser is at version 0.0.23 and may change often. Pin the exact version and use it only in `kringel-compiler`.
 - **Moving Kipferl.** Only about 1,700 of the 15,900 lines in Kipferl's Rust modules are separate from PocketPy today. The rest must be adapted, so a passing prototype is the start of that work.
 
