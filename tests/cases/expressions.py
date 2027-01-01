@@ -397,3 +397,90 @@ print(1 in [1], 1.0 in (1,), "b" in "abc", "" in "", 5 in range(9), 1 in {1: 2},
 # Text in a number.
 # raises: TypeError
 1 in "abc"
+# ---
+# An annotation is an expression like any other.
+# waits for: the attribute '__or__' of 'type'
+def area(height: float | None = None, width: "int | None" = 1):
+    return (height or 2.0) * width
+
+
+print(area(), area(1.5, 2))
+# ---
+# A union as a default value.
+# waits for: the attribute '__or__' of 'type'
+def check(value, kinds=int | str):
+    return isinstance(value, kinds)
+
+
+print(check(1), check("a"), check(1.5))
+# ---
+# waits for: the attribute '__or__' of 'type'
+print(isinstance(1, int | str), isinstance(None, int | None), isinstance(1.5, int | str))
+# ---
+# `None` can also be on the left.
+# waits for: the attribute '__or__' of 'type'
+print(None | int)
+# ---
+# waits for: the attribute '__or__' of 'type'
+kinds = int
+kinds |= None
+print(kinds)
+# ---
+# The classes of a program can be parts of a union too.
+# waits for: the attribute '__or__' of 'type'
+class A:
+    pass
+
+
+print(isinstance(A(), A | int), isinstance(1, A | int))
+# ---
+# Only types and `None` can be parts of a union.
+# raises: TypeError
+int | 5
+# ---
+# raises: TypeError
+5 | int
+# ---
+# raises: TypeError
+None | None
+# ---
+# A metaclass can have a `|` of its own.
+class Meta(type):
+    def __or__(cls, other):
+        return ("or", cls.__name__, other)
+
+    def __ror__(cls, other):
+        return ("ror", cls.__name__, other)
+
+
+class A(metaclass=Meta):
+    pass
+
+
+print(A | None, None | A, A | 5, 5 | A)
+# ---
+# If it refuses `None`, nobody else makes a union.
+# raises: TypeError
+class Meta(type):
+    def __or__(cls, other):
+        return NotImplemented
+
+
+class A(metaclass=Meta):
+    pass
+
+
+A | None
+# ---
+# But `type` still answers for the right operand.
+# waits for: the attribute '__or__' of 'type'
+class Meta(type):
+    def __or__(cls, other):
+        return NotImplemented
+
+
+class A(metaclass=Meta):
+    pass
+
+
+print(isinstance(1, A | int), isinstance(None, None | A))

@@ -1311,6 +1311,9 @@ impl Vm {
         right_type: TypeId,
         symbol: &str,
     ) -> Raised {
+        if op == Operator::Or && self.is_union(left, right) {
+            return Raised::not_supported("the attribute '__or__' of 'type'");
+        }
         match self.sequence_operand(op, left, right, left_type, right_type, symbol) {
             Some(_) if op == Operator::Add => self.no_concatenation(left, right),
             Some((sequence, _)) if sequence == left => self.no_repeat_count(right),
@@ -1323,6 +1326,21 @@ impl Vm {
                 ))
             }
         }
+    }
+
+    /// Whether `left | right` is a type such as `int | None` in `CPython`.
+    #[allow(
+        clippy::suspicious_operation_groupings,
+        reason = "the left type is asked for `__or__` and the right one for `__ror__`"
+    )]
+    fn is_union(&self, left: Value, right: Value) -> bool {
+        let is_type = |value| self.heap.get::<Type>(value).is_some();
+        // A metaclass can have a method of its own, which has refused the other operand.
+        let has_default = |value, method| is_type(value) && !self.has_special(value, method);
+        let can_be_part = |value| value == Value::NONE || is_type(value);
+        can_be_part(left)
+            && can_be_part(right)
+            && (has_default(left, Special::Or) || has_default(right, Special::ROr))
     }
 
     #[cold]
