@@ -93,13 +93,17 @@ class Generator:
 
     def make(self, kind, depth):
         """An expression that usually has this type."""
+        requested = kind
         if self.chance(0.012):
             kind = self.pick([kind for kind in TYPES if kind != "set"] + ["none", "box"])
         names = self.visible(kind)
         if names and self.chance(0.75 if depth <= 0 else 0.25):
             return self.pick(names)
         if depth <= 0:
-            return self.constant(kind)
+            value = self.constant(kind)
+            # A substituted integer may precede a dot. Keep it separate
+            # from the method name so Python can parse the call.
+            return f"({value})" if requested != kind and value.isdecimal() else value
         made = getattr(self, "make_" + kind)(depth - 1)
         if self.chance(0.06):
             return f"({made} if {self.make('bool', depth - 1)} else {self.make(kind, depth - 1)})"

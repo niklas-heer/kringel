@@ -6,7 +6,7 @@ import warnings
 
 import compare_random
 from compare_random import Result, compare
-from random_programs import errors
+from random_programs import errors, values
 
 # Types that Kringel does not have, and `super`, whose methods are those of other objects.
 OTHER_TYPES = {"bytearray", "complex", "memoryview", "super"}
@@ -52,6 +52,13 @@ class Errors(unittest.TestCase):
 
     def test_same_number_gives_the_same_program(self):
         self.assertEqual([program(number) for number in range(50)], [program(number) for number in range(50)])
+
+
+class Values(unittest.TestCase):
+    def test_integer_in_place_of_a_set_can_receive_a_method_call(self):
+        # Seed 1, program 182 used to emit 255.issubset(...).
+        source = values.create(random.Random("1-182"))
+        compile(source, "random_program.py", "exec")
 
 
 class Comparison(unittest.TestCase):
