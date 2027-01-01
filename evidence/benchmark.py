@@ -37,6 +37,8 @@ from pathlib import Path
 PROGRAMS = {
     "hello": 31, "fib": 9, "loop": 9, "containers": 9, "methods": 9, "strings": 9, "churn": 9,
 }
+# These programs only run when named explicitly. They have no PocketPy limits.
+OPTIONAL = {"exceptions": 7}
 # The slowest program needs 0.13 seconds in PocketPy on a busy Mac. A correct
 # engine is far below this limit, and an endless loop still ends.
 MAX_SECONDS = 10
@@ -72,7 +74,7 @@ def launch(command):
 def program_list(text):
     names = text.split(",")
     for name in names:
-        if name not in PROGRAMS:
+        if name not in PROGRAMS and name not in OPTIONAL:
             raise argparse.ArgumentTypeError(f"unknown program {name!r}")
     return names
 
@@ -116,7 +118,8 @@ def measure(program, engines, folder):
     """Return the median time and peak memory of each engine, or None if it failed."""
     commands, expected = prepare(program, engines, folder)
     results = {name: [] for name, command in commands.items() if command}
-    for _ in range(PROGRAMS[program] + 1):
+    starts = PROGRAMS[program] if program in PROGRAMS else OPTIONAL[program]
+    for _ in range(starts + 1):
         for name in list(results):
             elapsed, peak, text = launch(commands[name])
             if text == expected:

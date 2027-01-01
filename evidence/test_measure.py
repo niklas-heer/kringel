@@ -315,6 +315,38 @@ class Saving(unittest.TestCase):
         self.assertIn("0.500", text)
         self.assertIn("fairly quiet machine", text)
 
+    def test_exceptions_are_optional_and_cannot_replace_the_required_programs(self):
+        with mock.patch("sys.argv", ["benchmark.py", "python=python3.12"]):
+            self.assertEqual(benchmark.parse_arguments().programs, list(POCKETPY))
+        with mock.patch("sys.argv", ["benchmark.py", "--programs", "exceptions", "p=python"]):
+            self.assertEqual(benchmark.parse_arguments().programs, ["exceptions"])
+        args = ["measure.py", "--programs", "exceptions"]
+        stderr = io.StringIO()
+        with mock.patch("sys.argv", args), contextlib.redirect_stderr(stderr):
+            with self.assertRaises(SystemExit) as error:
+                measure.parse_arguments()
+            self.assertEqual(error.exception.code, 2)
+        self.assertIn("--programs requires --instructions", stderr.getvalue())
+        for name in measure.BUILT:
+            path = self.folder / name
+            path.touch()
+            args += [f"--{name}", str(path)]
+        with mock.patch("sys.argv", [*args, "--instructions"]):
+            options = measure.parse_arguments()
+        with (
+            mock.patch.object(measure, "count_program", return_value={"a": None, "b": None}) as count,
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            measure.print_counts(options)
+        self.assertEqual([call.args[0] for call in count.call_args_list], ["exceptions"])
+
+    def test_exception_benchmark_discards_one_warmup_and_times_seven_runs(self):
+        starts = [(100, 1, b"1249975000\n")] + [(ms, 1, b"1249975000\n") for ms in range(7)]
+        with mock.patch.object(benchmark, "launch", side_effect=starts) as launch:
+            results = benchmark.measure("exceptions", {"python": sys.executable}, self.folder)
+        self.assertEqual(launch.call_count, 8)
+        self.assertEqual(results["python"]["milliseconds"], 3)
+
     def test_the_benchmark_belongs_to_the_build(self):
         paths = {name: self.folder / name for name in measure.BUILT}
         for path in paths.values():

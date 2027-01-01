@@ -2,7 +2,7 @@
 
 Usage: python3.12 evidence/measure.py [--pocketpy PATH] [--runner PATH]
                                       [--compiler PATH] [--wait SECONDS]
-                                      [--runs FILE] [--instructions]
+                                      [--runs FILE] [--instructions [--programs LIST]]
 
 One run measures all seven programs with benchmark.py --require-idle. The same
 build must pass three runs in a row within five. The limits cover the size of
@@ -244,7 +244,7 @@ def print_counts(options):
     print(f"{'':<12}{'million instructions':>30}{'million cycles':>30}{'peak memory in MB':>30}")
     print(f"{'program':<12}" + f"{'PocketPy':>10}{'Kringel':>10}{'ratio':>10}" * 3)
     with tempfile.TemporaryDirectory() as folder:
-        for program in benchmark.PROGRAMS:
+        for program in options.programs:
             counted = count_program(program, engines, folder)
             row = f"{program:<12}"
             for unit, scale in [
@@ -331,7 +331,12 @@ def parse_arguments():
     parser.add_argument("--wait", type=float, default=540)
     parser.add_argument("--runs", type=Path, default=EVIDENCE / "build/runs.json")
     parser.add_argument("--instructions", action="store_true")
+    parser.add_argument("--programs", type=benchmark.program_list)
     options = parser.parse_args()
+    if options.programs is not None and not options.instructions:
+        parser.error("--programs requires --instructions")
+    if options.programs is None:
+        options.programs = list(benchmark.PROGRAMS)
     for name in BUILT:
         path = getattr(options, name).resolve()
         if not path.is_file():
