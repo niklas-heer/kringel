@@ -298,7 +298,7 @@ pub fn from_object(vm: &mut Vm, object: Value) -> Result<Value, Raised> {
         loop {
             vm.check_stop()?;
             vm.maybe_collect();
-            let Some(item) = vm.next(iterator)? else {
+            let Some(item) = vm.next_in_registers(iterator)?.into_option() else {
                 return Ok(new(vm, data));
             };
             let number = vm.index(item)?;

@@ -351,3 +351,21 @@ assert [], [1, 2]
 # An assertion with several objects.
 # raises: AssertionError
 assert 0, (1, "a")
+# ---
+# Unpacking never asks for the length.
+class Loud:
+    def __init__(self, items): self.items = items
+    def __iter__(self):
+        print("iter")
+        return iter(self.items)
+    def __len__(self):
+        print("len")
+        return len(self.items)
+first, *rest = Loud([1, 2, 3])
+print(first, rest)
+*rest, last = Loud("ab")
+print(rest, last)
+first, second = Loud((1, 2))
+print(first, second)
+[*everything] = Loud([])
+print(everything)

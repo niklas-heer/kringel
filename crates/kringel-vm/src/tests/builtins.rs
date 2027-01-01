@@ -309,6 +309,12 @@ fn a_long_step_of_an_iterator_does_not_collect_garbage() {
         (None, "min", "99"),
         (None, "any", "True"),
         (None, "all", "True"),
+        (None, "bytes", "b'c'"),
+        (
+            None,
+            "dict",
+            "TypeError: cannot convert dictionary update sequence element #0 to a sequence",
+        ),
         (Some(no_dict), "fromkeys", "{99: None}"),
         (Some(no_list), "extend", "None"),
         (Some(no_set), "union", "{99}"),

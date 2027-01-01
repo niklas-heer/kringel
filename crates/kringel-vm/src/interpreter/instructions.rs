@@ -439,12 +439,13 @@ impl Vm {
         let [after, before] = c.to_le_bytes().map(usize::from);
         let list = list::new(self, Vec::new());
         // This keeps the list while the items come.
-        let filled = self.with_roots(&[list], |vm| list::extend(vm, list, value));
-        filled.map_err(|raised| {
-            let name = self.type_name(value);
-            self.describe_not_iterable(raised, value, || {
-                format!("cannot unpack non-iterable {name} object")
-            })
+        self.with_roots(&[list], |vm| {
+            if list::exact_items(vm, value).is_some() {
+                return list::extend(vm, list, value);
+            }
+            // The list must not ask `value` for its length.
+            let iterator = vm.iter_to_unpack(value)?;
+            vm.with_roots(&[iterator], |vm| list::extend(vm, list, iterator))
         })?;
         let mut items = std::mem::take(&mut self.object_mut::<List>(list)?.items);
         let given = items.len();

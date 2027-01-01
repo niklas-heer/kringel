@@ -763,7 +763,7 @@ pub fn update(vm: &mut Vm, dict: Value, other: Value) -> Result<(), Raised> {
     let iterator = vm.iter(other)?;
     vm.with_roots(&[iterator], |vm| {
         let mut number = 0_usize;
-        while let Some(pair) = vm.next(iterator)? {
+        while let Some(pair) = vm.next_in_registers(iterator)?.into_option() {
             vm.check_stop()?;
             add_pair(vm, dict, pair, number)?;
             vm.maybe_collect();

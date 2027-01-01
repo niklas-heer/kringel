@@ -383,7 +383,7 @@ impl Vm {
             loop {
                 vm.check_stop()?;
                 vm.maybe_collect();
-                let Some(candidate) = vm.next(iterator)? else {
+                let Some(candidate) = vm.next_in_registers(iterator)?.into_option() else {
                     return Ok(false);
                 };
                 if vm.equal(candidate, item)? {
