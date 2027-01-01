@@ -206,6 +206,34 @@ impl Vm {
         Ok(MaybeValue::NONE)
     }
 
+    /// Finds the attribute that an object without an attribute of this name gets from its class,
+    /// if that is a plain value. Returns the class that has it, the position in its table, and
+    /// the value.
+    pub fn find_class_value(&self, object: Value, name: Symbol) -> Option<(TypeId, usize, Value)> {
+        if self.copies_attribute(object, name) {
+            return None;
+        }
+        let classes = &self.type_object(self.type_of(object)).mro;
+        let (class, position) = classes.iter().find_map(|&class| {
+            let position = self.type_object(class).attributes.position(name)?;
+            Some((class, position))
+        })?;
+        let value = self.class_value(class, position, name)?;
+        let kind = self.type_of(value);
+        let flags = self.type_object(kind).flags;
+        let is_plain = !matches!(kind, TypeId::FUNCTION | TypeId::BUILT_IN_FUNCTION)
+            && !flags.has_get_descriptor()
+            && !flags.is_data_descriptor();
+        is_plain.then_some((class, position, value))
+    }
+
+    /// Returns the value at one position in the table of a class, if it still has this name.
+    #[inline]
+    pub fn class_value(&self, class: TypeId, position: usize, name: Symbol) -> Option<Value> {
+        let (found, value) = self.type_object(class).attributes.entry(position)?;
+        (found == name).then_some(value)
+    }
+
     /// Whether a class method or a static method gets this attribute from its function.
     fn is_copied_name(&self, name: Symbol) -> bool {
         matches!(

@@ -980,3 +980,163 @@ class C:
 def read(x): return x.k, x.p
 def write(x, value): x.k = value
 for x in [A(), B(), A(), B()] * 12 + [C()] * 20 + [A(), B()] * 3: write(x, read(x)); print(read(x))
+# ---
+# Reading a plain value of the class many times, while everything around it changes.
+class Base:
+    a = "base"
+    b = 1
+class C(Base):
+    LIMIT = 3
+    def limit(self): return self.LIMIT
+    def a_(self): return self.a
+x, y = C(), C()
+def both(): return x.limit(), y.limit(), x.a_(), y.a_()
+print(both(), both())
+C.LIMIT = 4
+print(both())
+C.LIMIT += 1
+Base.a = [1]
+print(both())
+x.LIMIT = "own"
+y.a = "own"
+print(both(), both())
+del x.LIMIT, y.a
+print(both(), both())
+C.a = "sub"
+print(both(), both())
+del C.a
+print(both())
+C.LIMIT = lambda self: 1
+print(type(x.limit()).__name__, x.limit()(), type(y.limit()).__name__)
+C.LIMIT = property(lambda self: "property")
+print(both())
+C.LIMIT = 6
+print(both())
+C.LIMIT = staticmethod(len)
+print(x.limit() is len, x.limit() is len)
+C.LIMIT = classmethod(lambda cls: cls.__name__)
+print(x.limit()(), y.limit()())
+C.LIMIT = None
+print(both(), both())
+C.LIMIT = Base
+print(x.limit() is Base, y.limit() is Base)
+# ---
+# The class of a value becomes a descriptor, and stops being one.
+class Value: pass
+class C: v = Value()
+def value(x): return x.v
+def read(x): return type(value(x)).__name__
+x = C()
+print(read(x), read(x))
+Value.__get__ = lambda self, object, owner: owner
+print(read(x), read(x))
+del Value.__get__
+print(read(x), read(x))
+Value.__set__ = lambda self, object, value: None
+print(read(x), read(x))
+x.v = 5
+print(read(x), read(x))
+del Value.__set__
+x.v = 6
+print(read(x), read(x))
+# ---
+# Names go and come back, so the values are at other places.
+class B:
+    n0 = 0; n1 = 1; n2 = 2; n3 = 3; n4 = 4; n5 = 5; n6 = 6; n7 = 7; n8 = 8; n9 = 9
+x = B()
+def last(x): return x.n9
+def five(x): return x.n5
+print(last(x), five(x), last(x), five(x))
+del B.n0, B.n1, B.n2, B.n3, B.n4
+print(last(x), five(x), last(x), five(x))
+B.n0 = "back"; B.n10 = "new"
+print(last(x), five(x), last(x), five(x))
+del B.n9
+B.n1 = "x"
+B.n9 = "again"
+print(last(x), five(x), last(x), five(x))
+del B.n5
+# ---
+# raises: AttributeError
+class B:
+    n4 = 4; n5 = 5; n6 = 6
+x = B()
+def five(x): return x.n5
+print(five(x), five(x))
+del B.n5
+five(x)
+# ---
+# One instruction and objects of several classes.
+class A: k = "A"
+class B(A): pass
+class C(A): k = "C"
+class D(A):
+    def __init__(self): self.k = "own"
+class E(A):
+    def __getattr__(self, name): return "missing"
+class F(A):
+    def __getattribute__(self, name): return "always"
+class G: __slots__ = "k",
+class H(G): k = "H"
+class I(list): k = "I"
+class J:
+    @property
+    def k(self): return "J"
+class K:
+    def __getattr__(self, name): return "none"
+g = G(); g.k = "slot"
+h = H()
+objects = [A(), B(), C(), D(), E(), F(), g, h, I(), J(), K(), A, C]
+print([x.k for x in objects])
+for _ in range(3): print([x.k for x in objects + [y for x in objects for y in [x, x]]])
+A.k = "changed"
+H.k = 1
+del C.k
+print([x.k for x in objects])
+# ---
+# Attributes that a class method takes from its function, and those of other objects.
+def f(): "doc of f"
+class CM(classmethod): __doc__ = "class"; other = 1
+class SM(staticmethod): __doc__ = "class"; __module__ = "mine"; other = 2
+def doc(x): return x.__doc__
+def other(x): return x.other
+def module(x): return x.__module__
+for x in [CM(f), SM(f), CM(f), SM(f), CM.__new__(CM), SM.__new__(SM), CM(f)]: print(doc(x), other(x), doc(x), other(x))
+print(module(SM(f)), module(SM.__new__(SM)))
+class M:
+    "doc of M"
+    def m(self): "doc of m"
+    def n(self): pass
+x = M()
+print([doc(y) for y in [x, x.m, x.m, x.n, x, x.n, M, M.m, f, x.m]])
+print([y.__hash__ is None for y in [[], {}, [], {}, set(), []]])
+# ---
+# A value that only the class keeps alive.
+class C: v = "x" * 9
+x = C()
+def read(): return x.v
+for i in range(300):
+    C.v = [str(i) * 9 for i in range(20)]
+    last = read()[19]
+    [str(i) * 5 for i in range(20)]
+print(last, read()[3], len(read()))
+# ---
+# All kinds of values in a class, with a plain one in between.
+class P:
+    def __init__(self, value): self.value = value
+class B: b = "base"
+class C(B, list): pass
+def read(x): return x.v
+def show(y):
+    t = type(y).__name__
+    return t if t != "str" else y
+x = C([1])
+def f(self): return 1
+s = super(C, x)
+values = [list.append, list.__dict__["append"], dict.fromkeys,
+    len, print, x.append, [].__len__, f, C(), C, int, None, 1.5, s, super(C), property(f), staticmethod(f), staticmethod(len),
+    classmethod(f), classmethod(C), range(3), iter([1]), x.sort, "text", f.__get__(5), f.__get__, NotImplemented, ..., {}.keys(), slice(1), type, object()]
+for value in values:
+    C.v = value
+    first = show(read(x)); second = show(read(x)); C.v = 1; third = read(x); C.v = value; fourth = show(read(x)); fifth = show(read(x))
+    print(show(value), first, second, third, fourth, fifth, read(x) is value)

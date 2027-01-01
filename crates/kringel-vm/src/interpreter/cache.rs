@@ -25,7 +25,8 @@
 //! | A descriptor, also one for `__slots__`, is replaced | epoch: the old value is one |
 //! | A value in a class turns into a descriptor, because its own class gets `__get__` or `__set__` | epoch: that class gets an attribute |
 //! | A class gets or loses `__getattribute__` or `__setattr__` | epoch: as for all special methods |
-//! | A plain value in a class is replaced by another one | nothing: no entry depends on it |
+//! | A plain value in a class is replaced by another one | nothing: an entry only says where the value is |
+//! | The values of a class move in its table | epoch: that needs the loss of an attribute |
 //! | `__getattr__` changes | nothing: only missing attributes need it, and they have no entry |
 //! | `x.__class__` or `cls.__bases__` changes | cannot happen: Kringel does not support it |
 //!
@@ -58,7 +59,7 @@
 use super::items::check_set;
 use super::{CacheKind, Site};
 use crate::error::Raised;
-use crate::heap::{Member, MemberDescriptor};
+use crate::heap::{Member, MemberDescriptor, TypeId};
 use crate::types::shape::{ShapeId, Symbol};
 use crate::value::Value;
 use crate::vm::Vm;
@@ -102,6 +103,7 @@ impl Site {
         self.shape.set(shape);
         self.kind.set(entry.kind);
         self.slot.set(slot);
+        self.class.set(entry.class);
         self.value.set(entry.function);
         self.target_shape
             .set(entry.target_shape.unwrap_or(ShapeId::IN_TABLE));
@@ -113,6 +115,8 @@ impl Site {
 struct Entry {
     kind: CacheKind,
     slot: usize,
+    /// Only for [`CacheKind::ClassValue`].
+    class: TypeId,
     /// Only for [`CacheKind::Method`].
     function: Value,
     /// Only for the kinds that add an attribute.
@@ -123,6 +127,7 @@ impl Entry {
     const NOTHING: Self = Self {
         kind: CacheKind::Nothing,
         slot: 0,
+        class: TypeId::UNSET,
         function: Value::UNSET,
         target_shape: None,
     };
@@ -194,9 +199,14 @@ impl Vm {
         check_set(object)?;
         let (epoch, shape) = (self.class_epoch(), self.heap.shape(object));
         let is_known = site.fits(epoch, shape);
-        if is_known && site.kind.get() == CacheKind::Place {
+        if is_known {
             let slot = usize::from(site.slot.get());
-            if let Some(value) = self.heap.get_cached_slot(object, shape, slot) {
+            let value = match site.kind.get() {
+                CacheKind::Place => self.heap.get_cached_slot(object, shape, slot),
+                CacheKind::ClassValue => self.class_value(site.class.get(), slot, site.name),
+                _ => None,
+            };
+            if let Some(value) = value {
                 return Ok(value);
             }
         }
@@ -207,6 +217,17 @@ impl Vm {
                 if let Some(value) = self.heap.get_cached_slot(object, shape, slot) {
                     return Ok(value);
                 }
+            } else if place.is_some()
+                && let Some((class, slot, value)) = self.find_class_value(object, site.name)
+            {
+                let entry = Entry {
+                    kind: CacheKind::ClassValue,
+                    slot,
+                    class,
+                    ..Entry::NOTHING
+                };
+                site.remember(self.class_epoch(), shape, entry);
+                return Ok(value);
             } else {
                 site.remember(self.class_epoch(), shape, Entry::NOTHING);
             }

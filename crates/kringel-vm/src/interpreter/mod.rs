@@ -51,6 +51,7 @@ use kringel_bytecode::{Instruction, LineEntry};
 
 pub use load::CodeId;
 
+use crate::heap::TypeId;
 use crate::types::NameTable;
 use crate::types::shape::{ShapeId, Symbol};
 use crate::value::Value;
@@ -108,6 +109,9 @@ enum CacheKind {
     Addition,
     /// The class has a function in [`Site::value`] that becomes a method.
     Method,
+    /// The object does not have the attribute, but [`Site::class`] has a plain value for it, at
+    /// the position [`Site::slot`] of its table.
+    ClassValue,
 }
 
 /// What one instruction that reads, changes or calls an attribute knows about it. See
@@ -128,6 +132,8 @@ struct Site {
     name: Symbol,
     kind: Cell<CacheKind>,
     slot: Cell<u8>,
+    /// Only for [`CacheKind::ClassValue`]: the class of the object, or a base of it.
+    class: Cell<TypeId>,
 }
 
 const _: () = assert!(size_of::<Site>() == 32);
@@ -142,6 +148,7 @@ impl Site {
             name,
             kind: Cell::new(CacheKind::Nothing),
             slot: Cell::new(0),
+            class: Cell::new(TypeId::UNSET),
         }
     }
 }

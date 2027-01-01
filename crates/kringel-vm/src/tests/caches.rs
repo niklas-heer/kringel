@@ -429,18 +429,16 @@ fn plain_values_in_a_class_keep_the_entries() {
     assert_eq!(e.call(x), Ok(int(1)));
     e.set_in_class(id, "total", int(1));
     e.expect(e.call, x, Some(("Method", 0)));
-    // A value of the class itself has no entry.
+    // The entry says where the value is, so the instruction sees each new one.
     e.set_in_class(id, "a", int(5));
     for number in [6, 7] {
         e.set_in_class(id, "a", int(number));
         assert_eq!(e.read(x), Ok(int(number)));
-        e.expect(e.read, x, Some(("Nothing", 0)));
+        e.expect(e.read, x, Some(("ClassValue", 0)));
     }
-    // It does not hide an attribute of the object, which gets an entry after a few tries.
+    // It does not hide an attribute of the object.
     assert_eq!(e.write(x, int(8)), Ok(int(8)));
-    for _ in 0..16 {
-        assert_eq!(e.read(x), Ok(int(8)));
-    }
+    assert_eq!(e.read(x), Ok(int(8)));
     e.set_in_class(id, "a", int(9));
     e.expect(e.read, x, Some(("Inline", 0)));
     assert_eq!(e.read(x), Ok(int(8)));
@@ -697,11 +695,13 @@ fn attributes_that_a_static_method_gets_from_its_function() {
 #[test]
 fn an_instruction_without_an_entry_searches_now_and_then() {
     let mut e = Engine::new();
-    let plain = e.class(TypeId::OBJECT, &[("a", int(1))]);
+    let computed = property(&e.vm);
+    let computed = e.class(TypeId::OBJECT, &[("a", computed)]);
     let other = e.class(TypeId::OBJECT, &[]);
-    let [x, y] = [plain, other].map(|class| e.instance(class));
+    let [x, y] = [computed, other].map(|class| e.instance(class));
     assert_eq!(e.write(y, int(2)), Ok(int(2)));
-    assert_eq!(e.read(x), Ok(int(1)));
+    e.read(x).unwrap();
+    e.expect(e.read, x, Some(("Nothing", 0)));
     let mut tries = 0;
     while e.vm.remembered(e.read, y).is_none() {
         assert_eq!(e.read(y), Ok(int(2)));
@@ -709,4 +709,58 @@ fn an_instruction_without_an_entry_searches_now_and_then() {
     }
     assert_eq!(tries, 16);
     e.expect(e.read, y, Some(("Inline", 0)));
+}
+
+#[test]
+fn plain_values_of_a_class_are_found_again() {
+    let mut e = Engine::new();
+    let base = e.class(TypeId::OBJECT, &[("b", int(0)), ("a", int(1))]);
+    let class = e.class(base, &[("c", int(9))]);
+    let x = e.instance(class);
+    let read = e.read;
+    let position = |e: &Engine, class: TypeId| {
+        let position = e.vm.type_object(class).attributes.position(e.a).unwrap();
+        u8::try_from(position).unwrap()
+    };
+    let first = position(&e, base);
+    for _ in 0..2 {
+        assert_eq!(e.read(x), Ok(int(1)));
+        e.expect(read, x, Some(("ClassValue", first)));
+    }
+
+    // Another plain value keeps the entry, and the instruction reads the new one.
+    e.set_in_class(base, "a", int(2));
+    e.expect(read, x, Some(("ClassValue", first)));
+    assert_eq!(e.read(x), Ok(int(2)));
+
+    // The positions change when the class loses a name.
+    e.remove_from_class(base, "b");
+    e.expect(read, x, None);
+    assert_eq!(e.read(x), Ok(int(2)));
+    e.expect(read, x, Some(("ClassValue", position(&e, base))));
+
+    // A class in front of the other one gets the name.
+    e.set_in_class(class, "a", int(3));
+    e.expect(read, x, None);
+    assert_eq!(e.read(x), Ok(int(3)));
+    e.expect(read, x, Some(("ClassValue", position(&e, class))));
+
+    // The object gets the name itself, and loses it again.
+    e.set(x, "a", int(4));
+    e.expect(read, x, None);
+    assert_eq!(e.read(x), Ok(int(4)));
+    e.vm.remove_own_attribute(x, e.a).unwrap();
+    assert_eq!(e.read(x), Ok(int(3)));
+    e.expect(read, x, Some(("ClassValue", position(&e, class))));
+
+    // Values that are bound to the object have no such entry.
+    let bound = property(&e.vm);
+    e.set_in_class(class, "a", bound);
+    e.expect(read, x, None);
+    e.read(x).unwrap();
+    e.expect(read, x, Some(("Nothing", 0)));
+    let function = returns(&e.vm, 5);
+    e.set_in_class(class, "a", function);
+    e.read(x).unwrap();
+    e.expect(read, x, Some(("Nothing", 0)));
 }
