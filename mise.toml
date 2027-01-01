@@ -7,15 +7,40 @@ dagger = "0.21.9"
 
 [tasks.check]
 description = "Check formatting, lints and tests"
-run = [
-  "cargo fmt --all --check",
-  "cargo clippy --locked --workspace --all-targets -- -D warnings",
-  "cargo test --locked --workspace",
-  "cargo test --locked --release -p kringel-vm --test engine --test tail_calls",
-  "cargo test --locked --release -p kringel-cli --test cases",
-  "python3.12 -m unittest discover -s evidence",
-  "python3.12 -m unittest discover -s scripts",
-]
+run = """
+set -e
+cargo fmt --all --check
+cargo clippy --locked --workspace --all-targets -- -D warnings
+cargo test --locked --workspace
+
+# Run release tests with and without tail calls in parallel using separate target folders so
+# neither build invalidates the other and both single-threaded LTO links overlap.
+no_tc_log=$(mktemp)
+trap 'rm -f "$no_tc_log"' EXIT
+(
+  set -e
+  export RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }--cfg kringel_no_tail_calls"
+  export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-target}/no-tail-calls"
+  cargo test --locked --release -p kringel-vm --test engine --test tail_calls
+  cargo test --locked --release -p kringel-cli --test cases
+) >"$no_tc_log" 2>&1 &
+no_tc_pid=$!
+
+status=0
+(
+  set -e
+  cargo test --locked --release -p kringel-vm --test engine --test tail_calls
+  cargo test --locked --release -p kringel-cli --test cases
+) || status=$?
+wait "$no_tc_pid" || status=$?
+cat "$no_tc_log"
+if [ "$status" -ne 0 ]; then
+  exit "$status"
+fi
+
+python3.12 -m unittest discover -s evidence
+python3.12 -m unittest discover -s scripts
+"""
 
 [tasks.miri]
 description = "Run the tests under Miri, Rust's checker for invalid memory use, optionally with parts of test names"
