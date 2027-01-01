@@ -149,6 +149,69 @@ async def outer(mode, pair):
 '''
 
 
+FORWARDING = '''
+def observe(source):
+    try:
+        raise KeyError('parent')
+    except KeyError:
+        try:
+            print('returned', (yield from source))
+        except BaseException as error:
+            caught('parent received', error)
+            raise
+
+def receive():
+    try:
+        yield 'open'
+    except BaseException as error:
+        caught('child received', error)
+        raise
+'''
+
+CUSTOM = '''
+class Unexpected(Exception):
+    def __init__(self):
+        raise RuntimeError('constructed too early')
+
+class Custom:
+    def __iter__(self):
+        return self
+
+    def __next__(self):
+        return 'custom'
+
+    def throw(self, kind):
+        print('forwarded class', kind is Unexpected)
+        return 'handled'
+
+    @property
+    def send(self):
+        raise StopIteration(23)
+'''
+
+
+def forwarding(random):
+    """Change the receiver and its state independently of the delegator."""
+    variant = random.choice(['throw', 'close', 'closed', 'custom'])
+    source = [FORWARDING]
+    if variant == 'custom':
+        source.append(CUSTOM)
+        source.append("child_it = Custom()\n")
+    else:
+        source.append("child_it = receive()\n")
+    source.append("parent_it = observe(child_it)\nattempt('prime', parent_it.__next__)\n")
+    if variant == 'custom':
+        source.append("attempt('custom', lambda: parent_it.throw(Unexpected))\n")
+        source.append("attempt('descriptor', parent_it.send, 1)\n")
+    elif variant == 'closed':
+        source.append("attempt('close child', child_it.close)\n")
+        source.append(f"attempt('complete', parent_it.throw, StopIteration({random.randint(1, 99)}))\n")
+    elif variant == 'throw':
+        source.append("attempt('propagate', parent_it.throw, ValueError('injected'))\n")
+    source.append("attempt('close parent', parent_it.close)\n")
+    return ''.join(source)
+
+
 def create(random):
     """Interleave a bounded series of resumptions with ordinary calls and catches."""
     source = [COMMON]
@@ -197,6 +260,8 @@ def create(random):
     # Follow a caught failure with more work. Sometimes let an exception
     # reach the runner as well.
     x, y = pair()
+    if random.randrange(3) == 0:
+        source.append(forwarding(random))
     source.append(f"attempt('caught guard', choose, {(x, x)})\n")
     source.append(f"print('done', choose({(x, y)}))\n")
     return ''.join(source)

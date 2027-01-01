@@ -63,7 +63,7 @@ class Transcripts(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         python = Comparison(SimpleNamespace(runner="unused"), 2).isolated
-        numbers = [3, 7, 10, 24, 30, 173]
+        numbers = [1, 3, 6, 7, 10, 24, 30, 173]
         sources = [program.source for program in control_programs(*numbers)]
         cls.results = dict(zip(numbers, python.run(sources), strict=True))
 
@@ -90,6 +90,20 @@ class Transcripts(unittest.TestCase):
                       "context ('ValueError', ('child', (0, -1)), [61]) False\n"
                       "finally (0, -1)\nexit suppress False\ndelegated (0, -1)", result.output)
         self.assertIn("result throw (0, -1)\ncall close ()\nparent finally\nresult close None", result.output)
+
+    def test_delegator_restores_its_handler_after_injection(self):
+        for number, name in [(1, "GeneratorExit"), (3, "ValueError")]:
+            output = self.results[number].output
+            child, parent = output.split("parent received ", 1)
+            self.assertIn(f"child received ('{name}',", child)
+            self.assertTrue(child.endswith("cause None context None False\n"))
+            self.assertIn("context ('KeyError', ('parent',)", parent.splitlines()[0])
+
+    def test_custom_throw_and_separately_closed_child(self):
+        self.assertIn("forwarded class True\nresult custom handled\n"
+                      "call descriptor (1,)\nreturned 23", self.results[6].output)
+        self.assertIn("result close child None\ncall complete (StopIteration(66),)\n"
+                      "returned 66", self.results[7].output)
 
     def test_coroutine_suspends_at_entry_body_and_exit(self):
         result = self.results[173]
