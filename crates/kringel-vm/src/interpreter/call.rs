@@ -16,7 +16,7 @@ use kringel_bytecode::{Instruction, Op};
 use super::arguments::Given;
 use super::{Code, Frame, FrameKind, Interpreter, PausedFrame, SavedFrame};
 use crate::error::Raised;
-use crate::heap::{BoundMethod, Function, NativeFunction, NativeKind, Type, TypeId};
+use crate::heap::{BoundMethod, Function, List, NativeFunction, NativeKind, Type, TypeId};
 use crate::native::{Keywords, NativeSpec};
 use crate::types::Special;
 use crate::value::Value;
@@ -613,8 +613,8 @@ impl Vm {
         Ok(Value::UNSET)
     }
 
-    /// Calls any value with the items of a tuple and of a dictionary, or without the
-    /// dictionary if it is unset. The rest is like in [`Vm::begin_call`].
+    /// Calls any value with the items of an exact list or tuple and of a dictionary, or without
+    /// the dictionary if it is unset. The rest is like in [`Vm::begin_call`].
     pub(super) fn begin_spread_call(
         &mut self,
         callee: Value,
@@ -622,18 +622,19 @@ impl Vm {
         keywords: Value,
         result: u16,
     ) -> Result<Value, Raised> {
-        let count = self.tuple(arguments).map_or(0, <[Value]>::len);
+        let items = match self.heap.get_exact::<List>(arguments) {
+            Some(list) => list.items.as_slice(),
+            None => self.heap.tuple_exact(arguments).unwrap_or_default(),
+        };
+        let count = items.len();
         // The register before the arguments must be there for `begin_call`.
         let first = self.interpreter.frames.last().map_or(0, Frame::end);
         let start = first + 1;
         let end = start + count;
         self.interpreter.make_room(end);
         self.interpreter.set_register(first, Value::UNSET);
-        for index in 0..count {
-            let items = self.tuple(arguments);
-            let item = items.and_then(|items| items.get(index)).copied();
-            let item = item.unwrap_or(Value::UNSET);
-            self.interpreter.set_register(start + index, item);
+        if let Some(registers) = self.interpreter.stack.get_mut(start..end) {
+            registers.copy_from_slice(items);
         }
         let given = Given {
             start,

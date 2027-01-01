@@ -728,7 +728,13 @@ impl Vm {
         let Instruction { a, b, c, .. } = instruction;
         let callee = self.set_value(b)?;
         let iterable = self.set_value(b + 1)?;
-        let arguments = match tuple::from_iterable(self, iterable, TypeId::TUPLE) {
+        let arguments = if list::exact_items(self, iterable).is_some() {
+            // The registers get the items before anything can change a list.
+            Ok(iterable)
+        } else {
+            tuple::from_iterable(self, iterable, TypeId::TUPLE)
+        };
+        let arguments = match arguments {
             Ok(arguments) => arguments,
             // Finding the name can run code of the callee, so it must not happen for an error
             // that stays.

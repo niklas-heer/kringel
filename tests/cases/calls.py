@@ -1109,3 +1109,83 @@ def f():
     return a, b, c
 print(f())
 print(len(*["ab"]) + len(*["abc"]), [len(*["a"]), len(*["ab"])], (len(*[""]), 1))
+# ---
+# One list or tuple after `*`. The callee gets the items from before the call.
+items = [1, 2, 3]
+def f(*rest):
+    items.clear()
+    items.append([str(i) * 9 for i in range(50)])
+    return rest
+def g(a, b=5, *rest, k=7):
+    items.append(a)
+    return a, b, rest, k
+print(f(*items), len(items))
+items = [[1], "b"]
+print(g(*items), items, g(*items, k=8), items, g(*(1,)), g(*(1, 2, 3)), g(*[1]))
+class Keys:
+    def keys(self): items.clear(); items.append("late"); return ["k"]
+    def __getitem__(self, key): return key * 2
+print(g(*items, **Keys()), items)
+def late():
+    items.append("argument")
+    return 1
+print(g(*items, k=late()), items)
+# ---
+class A:
+    def __init__(self, *rest): self.rest = rest
+    def m(self, *rest): return rest
+    def __call__(self, *rest): return ("call", rest)
+    @classmethod
+    def c(cls, *rest): return cls.__name__, rest
+    @staticmethod
+    def s(*rest): return rest
+for items in [], [1], [1, 2], (), (1,), list(range(300)):
+    a = A(*items)
+    print(a.rest == tuple(items), len(a.m(*items)), len(a(*items)[1]), len(A.c(*items)[1]), len(a.s(*items)), len(A.m(a, *items)))
+print(len(*[[1, 2]]), str(*[5]), int(*["12"]), str(*(5,)), [].append(*[3]), "a-b".split(*["-"]), dict(*[[(1, 2)]]))
+print([1, 2].index(*(2,)), A.m(*[A(), 1]), list.pop(*[[1, 2, 3], 0]))
+# ---
+class L(list):
+    def __iter__(self): return iter(["own"])
+class T(tuple):
+    def __iter__(self): return iter(["own", "two"])
+class M(list): pass
+def f(*rest): return rest
+print(f(*L([1, 2])), f(*T((1, 2, 3))), f(*M([1, 2])), f(*"ab"), f(*{1: 2}), f(*range(3)), f(*{5}))
+# ---
+# A list looks empty while it is sorted.
+def f(*rest): return rest
+items = [3, 1, 2]
+seen = []
+def key(x):
+    seen.append(f(*items))
+    return x
+items.sort(key=key)
+print(items, seen)
+# ---
+def f(n, *rest): return n if n == 0 else f(*[n - 1, *rest, n])
+print(f(100))
+def g(items): return len(items) if len(items) > 50 else g(*[items + [str(len(items))]])
+print(g([]))
+# ---
+# raises: RecursionError
+def f(*rest): return f(*rest)
+f(1, 2)
+# ---
+# raises: RecursionError
+items = [1, 2]
+def f(*rest): return f(*items)
+f()
+# ---
+# raises: TypeError
+def f(a, b): pass
+items = [1, 2, 3]
+f(*items)
+# ---
+# raises: TypeError
+def f(a, b): pass
+f(*[1])
+# ---
+# raises: TypeError
+items = [1]
+items(*items)
