@@ -3,8 +3,9 @@
 use super::types_values::compare_with_cpython;
 use super::*;
 use crate::error::ErrorKind;
+use crate::heap::Bytes;
 use crate::types::testing::cpython;
-use crate::types::{Operator, slice};
+use crate::types::{Operator, TypeSpec, slice};
 
 /// Calls a method of a string.
 fn call(vm: &mut Vm, receiver: Value, name: &str, arguments: &[Value]) -> Result<Value, Raised> {
@@ -325,10 +326,15 @@ fn stop_first(vm: &mut Vm, args: Args) -> Result<Value, Raised> {
     (METHOD.get().unwrap().code)(vm, args)
 }
 
-/// Calls a method of `str`. The request to stop comes after the last check of `Vm::call`, so
-/// only the loops of the method can see it.
-fn call_and_stop(vm: &mut Vm, name: &str, arguments: &[Value]) -> Result<Value, Raised> {
-    let mut specs = crate::types::str::TYPE.methods.iter();
+/// Calls a method of `str` or `bytes`. The request to stop comes after the last check of
+/// `Vm::call`, so only the loops of the method can see it.
+fn call_and_stop(
+    vm: &mut Vm,
+    class: &'static TypeSpec,
+    name: &str,
+    arguments: &[Value],
+) -> Result<Value, Raised> {
+    let mut specs = class.methods.iter().copied().chain(class.class_methods);
     let spec: &'static NativeSpec = specs.find(|spec| spec.name == name).unwrap();
     METHOD.set(Some(spec));
     let parameters = spec.parameters;
@@ -390,7 +396,7 @@ fn a_request_to_stop_ends_every_long_loop() {
         ("__repr__", &[wide]),
     ];
     for (index, &(name, arguments)) in calls.iter().enumerate() {
-        let result = call_and_stop(&mut vm, name, arguments);
+        let result = call_and_stop(&mut vm, &crate::types::str::TYPE, name, arguments);
         assert_eq!(result, Err(Raised::Stopped), "{name}, call {index}");
     }
 
@@ -429,4 +435,68 @@ fn strip_with_a_long_set_is_fast() {
         let seconds = start.elapsed().as_secs();
         assert!(seconds < 5, "{letter}: {seconds} seconds");
     }
+}
+
+fn bytes(vm: &Vm, data: &[u8]) -> Value {
+    vm.heap.alloc(Bytes { data: data.into() })
+}
+
+/// The same for `bytes`.
+#[test]
+fn a_request_to_stop_ends_every_long_loop_over_bytes() {
+    let (mut vm, _) = new_vm(false);
+    let new = |part: &str| bytes(&vm, part.repeat(3000).as_bytes());
+    let (letters, spaces) = (new("ab"), new("a "));
+    let digits = text(&vm, &"6a ".repeat(3000));
+    let [a, ab, x, empty] = ["a", "ab", "x", ""].map(|part| bytes(&vm, part.as_bytes()));
+    let items = list(&vm, vec![a; 3000]);
+    let affixes = vm.heap.alloc_tuple(&vec![x; 3000]).unwrap();
+    let class = vm.type_value(TypeId::BYTES);
+    let calls: &[(&str, &[Value])] = &[
+        ("find", &[letters, x]),
+        ("strip", &[letters, ab]),
+        ("strip", &[new(" ")]),
+        ("strip", &[x, letters]),
+        ("split", &[letters, a]),
+        ("split", &[spaces]),
+        ("join", &[ab, items]),
+        ("replace", &[letters, a, x]),
+        ("replace", &[letters, empty, x]),
+        ("startswith", &[letters, affixes]),
+        ("endswith", &[letters, affixes]),
+        ("hex", &[letters]),
+        ("fromhex", &[class, digits]),
+    ];
+    for (index, &(name, arguments)) in calls.iter().enumerate() {
+        let result = call_and_stop(&mut vm, &crate::types::bytes::TYPE, name, arguments);
+        assert_eq!(result, Err(Raised::Stopped), "{name}, call {index}");
+    }
+
+    let every_second = slice::new(&vm, Value::NONE, Value::NONE, int(2));
+    vm.interrupt().request_stop();
+    let results = [
+        crate::types::bytes::binary(&mut vm, Operator::Mul, a, int(5000)).map(drop),
+        crate::types::bytes::get_item(&mut vm, letters, every_second).map(drop),
+        crate::types::bytes::contains(&mut vm, letters, x).map(drop),
+        crate::types::bytes::repr(&mut vm, letters).map(drop),
+    ];
+    for (index, result) in results.into_iter().enumerate() {
+        assert_eq!(result, Err(Raised::Stopped), "{index}");
+    }
+    assert!(vm.take_stop_request());
+    assert_at_rest(&vm);
+}
+
+/// This took minutes before, as for `str`.
+#[test]
+#[cfg_attr(miri, ignore = "too slow for Miri")]
+fn strip_of_bytes_with_a_long_set_is_fast() {
+    let (mut vm, _) = new_vm(false);
+    let long = bytes(&vm, &b"a".repeat(400_000));
+    let set = bytes(&vm, &[b"b".repeat(400_000), b"a".to_vec()].concat());
+    let start = std::time::Instant::now();
+    let result = call(&mut vm, long, "strip", &[set]).unwrap();
+    assert_eq!(vm.len(result), Ok(0));
+    let seconds = start.elapsed().as_secs();
+    assert!(seconds < 5, "{seconds} seconds");
 }

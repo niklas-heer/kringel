@@ -344,3 +344,9 @@ b"".join(A())
 # raises: TypeError
 # An error of the iterator itself stays.
 b"".join(map(len, [5]))
+# ---
+# `strip` with every byte, and slices with all kinds of steps.
+every = bytes(range(256))
+print(every.strip(every[:100] + every[200:]) == every[100:200], every.strip(every), every.strip(every[1:]))
+print((b" \n" * 9 + b"a b" + b"\t\r\x0b\x0c " * 9).strip(), b"\x00\xff\x00".strip(b"\x00"), b"\xffa\xff".strip(b"\xfe\xff" * 50))
+print(every[10:13], every[250:900], every[5:2], every[-3:], every[::100], every[200:3:-50], every[3:200:-1], every[-300:2])

@@ -14,6 +14,9 @@ use crate::types::{Comparison, Operator, Special, TypeSpec, iterators, list, met
 use crate::value::{MaybeBool, MaybeValue, Value};
 use crate::vm::Vm;
 
+/// How many bytes a quick loop handles between two checks for a request to stop.
+const PART: usize = 4096;
+
 pub static TYPE: TypeSpec = TypeSpec {
     methods: &[
         // Without this, `str` would call the `__repr__` of a subclass.
@@ -340,6 +343,7 @@ fn has_affix(
     let is_found = |affix: &[u8]| part.is_some_and(|part| test(part, affix));
     if let Some(affixes) = vm.tuple(affix) {
         for &affix in affixes {
+            vm.check_stop()?;
             if is_found(data_of(vm, affix)?) {
                 return Ok(Value::TRUE);
             }
@@ -397,6 +401,8 @@ fn position_of(
     range: Range<usize>,
 ) -> Result<Option<usize>, Raised> {
     let Range { mut start, end } = range;
+    // An empty text is everywhere, and `replace` then asks once for each byte.
+    vm.check_stop()?;
     let Some(first) = part.first() else {
         return Ok(Some(start));
     };
@@ -492,6 +498,7 @@ fn join(vm: &mut Vm, args: Args) -> Result<Value, Raised> {
         .len()
         .saturating_mul(items.len().saturating_sub(1));
     for (index, &item) in items.iter().enumerate() {
+        vm.check_stop()?;
         let Some(item) = vm.heap.get::<Bytes>(item) else {
             let name = vm.type_name(item);
             return Err(Raised::type_error(format!(
@@ -502,6 +509,7 @@ fn join(vm: &mut Vm, args: Args) -> Result<Value, Raised> {
     }
     let mut data = with_capacity(vm, size)?;
     for (index, &item) in items.iter().enumerate() {
+        vm.check_stop()?;
         if index > 0 {
             data.extend_from_slice(separator);
         }
@@ -554,19 +562,40 @@ fn replace(vm: &mut Vm, args: Args) -> Result<Value, Raised> {
 /// `bytes.strip(bytes=None)`
 fn strip(vm: &mut Vm, args: Args) -> Result<Value, Raised> {
     let data = data_of(vm, args.receiver(vm))?;
-    let removed = match args.get(vm, 1).filter(|&removed| removed != Value::NONE) {
-        Some(removed) => Some(data_of(vm, removed)?),
-        None => None,
+    // With a table, the time does not grow with both lengths.
+    let mut is_removed = [false; 256];
+    match args.get(vm, 1).filter(|&removed| removed != Value::NONE) {
+        Some(removed) => {
+            for part in data_of(vm, removed)?.chunks(PART) {
+                vm.check_stop()?;
+                for &byte in part {
+                    if let Some(place) = is_removed.get_mut(usize::from(byte)) {
+                        *place = true;
+                    }
+                }
+            }
+        }
+        None => {
+            for (byte, place) in (0..=u8::MAX).zip(&mut is_removed) {
+                *place = is_space_byte(byte);
+            }
+        }
+    }
+    let ends_here = |&byte: &u8| {
+        // This cannot return the request to stop. So it ends the search, and the check below
+        // returns the request.
+        let stays = !is_removed
+            .get(usize::from(byte))
+            .copied()
+            .unwrap_or_default();
+        stays || vm.check_stop().is_err()
     };
-    let stays = |&byte: &u8| {
-        let is_removed = removed.map_or_else(|| is_space_byte(byte), |set| set.contains(&byte));
-        !is_removed
-    };
-    let start = data.iter().position(stays).unwrap_or(data.len());
+    let start = data.iter().position(ends_here).unwrap_or(data.len());
     let end = data
         .iter()
-        .rposition(stays)
+        .rposition(ends_here)
         .map_or(start, |last| last.saturating_add(1));
+    vm.check_stop()?;
     copy(vm, data.get(start..end).unwrap_or_default())
 }
 
@@ -595,6 +624,9 @@ fn hex(vm: &mut Vm, args: Args) -> Result<Value, Raised> {
     let data = data_of(vm, args.receiver(vm))?;
     let mut text = TextBuilder::new();
     for (index, byte) in data.iter().enumerate() {
+        if index.is_multiple_of(PART) {
+            vm.check_stop()?;
+        }
         // The groups are complete at the right, or at the left for a negative number.
         let counted = if group < 0 {
             index
@@ -653,6 +685,7 @@ fn from_hex(vm: &mut Vm, args: Args) -> Result<Value, Raised> {
             .and_then(|digit| u8::try_from(digit).ok())
     };
     while let Some((position, first)) = bytes.next() {
+        vm.check_stop()?;
         if is_space_byte(first) {
             continue;
         }
@@ -734,6 +767,7 @@ fn repeat(vm: &Vm, part: &[u8], count: isize) -> Result<Vec<u8>, Raised> {
     }
     // Each step copies everything that is there.
     while !data.is_empty() && data.len() < size {
+        vm.check_stop()?;
         let missing = size.saturating_sub(data.len());
         data.extend_from_within(..missing.min(data.len()));
     }
@@ -761,7 +795,10 @@ pub fn write_repr(vm: &mut Vm, text: &mut TextBuilder, value: Value) -> Result<(
     let quote = choose_quote(data);
     text.push(vm, "b")?;
     text.push_char(vm, quote)?;
-    for &byte in data {
+    for (index, &byte) in data.iter().enumerate() {
+        if index.is_multiple_of(PART) {
+            vm.check_stop()?;
+        }
         let character = char::from(byte);
         match byte {
             b'\n' => text.push(vm, "\\n")?,
@@ -803,11 +840,15 @@ pub fn get_item(vm: &mut Vm, bytes: Value, key: Value) -> Result<Value, Raised> 
         let length = len(vm, bytes)?;
         let indices = slice::indices(vm, key, length)?;
         let data = data_of(vm, bytes)?;
+        if indices.step == 1 {
+            let range = indices.range().unwrap_or_default();
+            return copy(vm, data.get(range).unwrap_or_default());
+        }
         let mut part = with_capacity(vm, indices.count)?;
-        let chosen = indices
-            .positions()
-            .filter_map(|position| data.get(position));
-        part.extend(chosen);
+        for position in indices.positions() {
+            vm.check_stop()?;
+            part.extend(data.get(position));
+        }
         return Ok(new(vm, part));
     }
     let position = slice::item_position(vm, bytes, key, &READ)?;
