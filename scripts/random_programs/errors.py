@@ -53,7 +53,6 @@ OPEN = [
     r"type\(.*\)\.__\w+__\(.*nope=1",
     r"staticmethod\(len\).*\n?.*__get__\(.*None\)",  # must be "__get__(None, None) is invalid"
     r"type\('\w*', .*\bNone\b",  # the message must say "not None"
-    r"__format__\(None",
     r"show\('\w*'\(.*\*\*(5|\[)",  # the message names `__build_class__`
     r"del x\.__annotations__",
     r"x\.__(itemsize|basicsize|flags|dictoffset|weakrefoffset)__ = ",  # no error
