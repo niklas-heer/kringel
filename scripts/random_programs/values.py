@@ -14,6 +14,8 @@ def cut(x):
     return x
 def show(x, depth=0):
     if depth > 2: return "..."
+    # Less of the inner ones, so that no program prints megabytes.
+    if type(x) in (list, tuple) and len(x) > 60 // (4 * depth + 1): return len(x), show(x[:60 // (4 * depth + 1)], depth)
     if type(x) is list: return [show(y, depth + 1) for y in x]
     if type(x) is tuple: return tuple([show(y, depth + 1) for y in x])
     if type(x) is dict: return {show(k, depth + 1): show(v, depth + 1) for k, v in x.items()}

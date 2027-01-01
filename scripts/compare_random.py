@@ -51,8 +51,10 @@ KINDS = {
 }
 MIN_USEFUL = 0.8
 PROGRAMS_PER_PROCESS = 25
-# Neither macOS nor the engines limit the memory of a process. No program needs this much.
+# Neither macOS nor the engines limit the memory of a process. No program needs this much. A
+# runner with AddressSanitizer needs more, because that surrounds each object with free space.
 MAX_KILOBYTES = 700_000
+MAX_KILOBYTES_WITH_SANITIZER = 1_500_000
 # AddressSanitizer keeps freed memory for a while to find uses of it. By default 256 MB, and
 # the true size is a multiple of that if the objects are small.
 ASAN_OPTIONS = "quarantine_size_mb=64:detect_leaks=0:detect_stack_use_after_return=0"
@@ -143,13 +145,13 @@ def used_memory(processes):
         yield process, kilobytes
 
 
-def watch_memory():
+def watch_memory(limit):
     while True:
         time.sleep(0.2)
         if not (processes := dict(Engine.running)):
             continue
         for process, kilobytes in used_memory(processes):
-            if kilobytes > MAX_KILOBYTES:
+            if kilobytes > limit:
                 print(f"process {process} needed {kilobytes // 1000} MB and was stopped", flush=True)
                 processes[process].kill()
 
@@ -270,7 +272,8 @@ def main():
     comparison = Comparison(options, options.seconds)
     # Without some statements, a program often does not end.
     quick = comparison if options.runner_is_slow else Comparison(options, 1)
-    threading.Thread(target=watch_memory, daemon=True).start()
+    limit = MAX_KILOBYTES_WITH_SANITIZER if options.runner_is_slow else MAX_KILOBYTES
+    threading.Thread(target=watch_memory, args=[limit], daemon=True).start()
     counts = {kind: collections.Counter() for kind in options.kinds}
     missing, errors, groups = collections.Counter(), collections.Counter(), {}
     starts, end = range(0, options.programs, PROGRAMS_PER_PROCESS), options.programs
