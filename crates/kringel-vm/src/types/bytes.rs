@@ -276,16 +276,24 @@ pub fn from_object(vm: &mut Vm, object: Value) -> Result<Value, Raised> {
     if let Some(bytes) = vm.heap.get::<Bytes>(object) {
         return copy(vm, &bytes.data);
     }
-    let is_iterable =
-        vm.has_special(object, Special::Iter) || vm.has_special(object, Special::GetItem);
-    if vm.heap.str(object).is_some() || !is_iterable {
+    let iterator = if vm.heap.str(object).is_some() {
+        None
+    } else {
+        // CPython also replaces a `TypeError` from `__iter__`.
+        match vm.iter(object) {
+            Ok(iterator) => Some(iterator),
+            Err(error) if error.is(ErrorKind::TypeError) => None,
+            Err(error) => return Err(error),
+        }
+    };
+    let Some(iterator) = iterator else {
         let name = vm.type_name(object);
         return Err(Raised::type_error(format!(
             "cannot convert '{name}' object to bytes"
         )));
-    }
-    let iterator = vm.iter(object)?;
+    };
     vm.with_roots(&[iterator], |vm| {
+        list::ask_for_length(vm, object, 1)?;
         let mut data = Vec::new();
         loop {
             vm.check_stop()?;
@@ -468,8 +476,14 @@ fn join(vm: &mut Vm, args: Args) -> Result<Value, Raised> {
     if !vm.has_special(iterable, Special::Iter) && !vm.has_special(iterable, Special::GetItem) {
         return Err(Raised::type_error("can only join an iterable"));
     }
-    let items = vm.list_from(iterable)?;
-    let items = list::items(vm, items);
+    let items = if list::exact_items(vm, iterable).is_some() {
+        iterable
+    } else {
+        // The list must not ask `iterable` for its length.
+        let iterator = vm.iter(iterable)?;
+        vm.with_roots(&[iterator], |vm| vm.list_from(iterator))?
+    };
+    let items = list::exact_items(vm, items).unwrap_or_default();
     let separator = data_of(vm, args.receiver(vm))?;
     let mut size = separator
         .len()

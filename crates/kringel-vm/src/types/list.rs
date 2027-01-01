@@ -9,7 +9,9 @@ use crate::native::{Args, NativeSpec, Parameters};
 use crate::types::int::IntRef;
 use crate::types::slice::Sequence;
 use crate::types::str::{TextBuilder, repr_with};
-use crate::types::{Comparison, Operator, Special, TypeSpec, iterators, methods, slice};
+use crate::types::{
+    Comparison, Operator, Special, TypeSpec, is_built_in, iterators, methods, slice,
+};
 use crate::value::{MaybeBool, MaybeValue, Value};
 use crate::vm::Vm;
 
@@ -227,10 +229,47 @@ fn fill(vm: &mut Vm, list: Value, iterable: Value) -> Result<Value, Raised> {
         }
         return Ok(list);
     }
-    vm.fold(iterable, list, |vm, list, item| {
+    let step = |vm: &mut Vm, list, item| {
         append(vm, list, item)?;
         Ok(ControlFlow::Continue(list))
+    };
+    if is_built_in(vm.type_of(iterable)) || !vm.has_special(iterable, Special::Len) {
+        return vm.fold(iterable, list, step);
+    }
+    let iterator = vm.iter(iterable)?;
+    vm.with_roots(&[iterator, list], |vm| {
+        ask_for_length(vm, iterable, size_of::<Value>())?;
+        add_items(vm, iterator, list)
     })
+}
+
+/// Adds the items of an iterator. Both values must be roots.
+///
+/// This is [`Vm::fold`] without the call of `__iter__`.
+fn add_items(vm: &mut Vm, iterator: Value, list: Value) -> Result<Value, Raised> {
+    vm.check_stop()?;
+    vm.maybe_collect();
+    while let Some(item) = vm.next_in_registers(iterator)?.into_option() {
+        append(vm, list, item)?;
+        vm.check_stop()?;
+        vm.maybe_collect();
+    }
+    Ok(list)
+}
+
+/// Calls `__len__` of an instance of a Python class, as `CPython` does before it reads all
+/// items. The result only matters if it is an error. `size` is the memory for one item.
+///
+/// **A collection can happen inside.** The value must be a root.
+pub fn ask_for_length(vm: &mut Vm, iterable: Value, size: usize) -> Result<(), Raised> {
+    if is_built_in(vm.type_of(iterable)) || !vm.has_special(iterable, Special::Len) {
+        return Ok(());
+    }
+    match vm.len_in_registers(iterable) {
+        Ok(length) => vm.reserve(length.saturating_mul(size)),
+        Err(raised) if raised.is(ErrorKind::TypeError) => Ok(()),
+        Err(raised) => Err(raised),
+    }
 }
 
 /// The items of an exact `list` or `tuple`. No program can change how it is iterated.

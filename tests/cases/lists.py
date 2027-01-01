@@ -1189,3 +1189,51 @@ x *= [1]
 # raises: TypeError
 x = type(1).__dict__
 x *= [1]
+# ---
+# CPython asks for the length before it reads all items, and keeps some of its errors.
+class A:
+    def __init__(self, length): self.length = length
+    def __iter__(self): print("iter"); return iter([1, 2])
+    def __len__(self): print("len"); return self.length
+def f(*items): return items
+a, x = A(2), [0]
+x.extend(a)
+x += a
+print(x, list(a), tuple(a), sorted(a), [*a], (*a,), f(*a), f(0, *a))
+x[:1] = a
+print(x, {*a}, set(a), list(map(str, a)), [y for y in a])
+print(list(A("text")), tuple(A(1.5)), sum(a), max(a))
+# ---
+# raises: ValueError
+class A:
+    def __iter__(self): return iter([1, 2])
+    def __len__(self): return -1
+print([x for x in A()])
+list(A())
+# ---
+# raises: MemoryError
+class A:
+    def __iter__(self): return iter([1, 2])
+    def __len__(self): return 2**62
+print(set(A()))
+tuple(A())
+# ---
+# raises: OverflowError
+class A:
+    def __iter__(self): return iter([1, 2])
+    def __len__(self): return 2**70
+[*A()]
+# ---
+# raises: ZeroDivisionError
+class A:
+    def __iter__(self): print("iter"); return iter([1, 2])
+    def __len__(self): return 1 // 0
+sorted(A())
+# ---
+# `__len__` changes the list that grows.
+class A:
+    def __iter__(self): x.append("iter"); return iter(x[:])
+    def __len__(self): x.clear(); x.append("len"); return 5
+x = [1]
+x.extend(A())
+print(x)

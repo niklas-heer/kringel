@@ -302,3 +302,30 @@ b"a".decode("utf-8\0")
 class A:
     def __bytes__(self): return 5
 bytes(A())
+# ---
+class A:
+    def __iter__(self): print("iter"); return iter([1, 2])
+    def __len__(self): print("len"); return 2
+print(bytes(A()), int.from_bytes(A()))
+# ---
+# raises: TypeError
+# CPython replaces a `TypeError` of `__iter__`.
+class A:
+    def __iter__(self): return 5
+int.from_bytes(A())
+# ---
+# raises: ZeroDivisionError
+class A:
+    def __iter__(self): return 1 // 0
+bytes(A())
+# ---
+# raises: ValueError
+class A:
+    def __iter__(self): return iter([1, 2])
+    def __len__(self): return -1
+bytes(A())
+# ---
+class A:
+    def __iter__(self): print("iter"); return iter([b"a", b"b"])
+    def __len__(self): print("len"); return 2
+print(b"-".join(A()), b"-".join((b"x",)), b"-".join([b"x", b"y"]))
