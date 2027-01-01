@@ -1062,27 +1062,69 @@ fn count_remaining(
     Ok(total)
 }
 
-/// Streams replacements past `first` directly into `target` without storing further offsets.
+/// Writes all matches in `offsets` from `text` into `target`, returning the byte offset
+/// immediately after the last written match.
+#[inline]
+fn write_offsets(
+    vm: &Vm,
+    target: &mut crate::heap::StrWriter<'_>,
+    text: &str,
+    old_len: usize,
+    new_text: &str,
+    offsets: &[u32],
+) -> Result<usize, Raised> {
+    let mut cursor = 0_usize;
+    let mut until_check: u32 = 256;
+    for &offset in offsets {
+        until_check = until_check.saturating_sub(1);
+        if until_check == 0 {
+            vm.check_stop()?;
+            until_check = 256;
+        }
+        let at = usize::try_from(offset).unwrap_or(0);
+        if at > cursor {
+            write(target, text.get(cursor..at).unwrap_or_default())?;
+        }
+        write(target, new_text)?;
+        cursor = at.saturating_add(old_len);
+    }
+    Ok(cursor)
+}
+
+/// Streams replacements past `first` into `target` in L1-sized batches, reusing `offsets`.
 #[cold]
 #[inline(never)]
 fn write_remaining(
     vm: &Vm,
     target: &mut crate::heap::StrWriter<'_>,
-    rest: &str,
+    mut rest: &str,
     old_text: &str,
     new_text: &str,
-    limit: usize,
+    mut left: usize,
+    offsets: &mut MatchOffsets,
 ) -> Result<(), Raised> {
-    let mut cursor = 0_usize;
-    scan_matches(vm, rest, old_text, limit, |at| {
-        if at > cursor {
-            write(target, rest.get(cursor..at).unwrap_or_default())?;
+    const WRITE_BATCH: usize = 8_192;
+    while left > 0 {
+        let wanted = left.min(WRITE_BATCH);
+        collect_matches_into(vm, rest, old_text, wanted, offsets)?;
+        if offsets.is_empty() {
+            break;
         }
-        write(target, new_text)?;
-        cursor = at.saturating_add(old_text.len());
-        Ok(())
-    })?;
-    write(target, rest.get(cursor..).unwrap_or_default())
+        let cursor = write_offsets(
+            vm,
+            target,
+            rest,
+            old_text.len(),
+            new_text,
+            offsets.as_slice(),
+        )?;
+        rest = rest.get(cursor..).unwrap_or_default();
+        left = left.saturating_sub(offsets.len());
+        if offsets.len() < wanted {
+            break;
+        }
+    }
+    write(target, rest)
 }
 
 fn replaced_length(whole: usize, old: usize, new: usize, count: usize) -> Result<usize, Raised> {
@@ -1197,27 +1239,13 @@ pub fn replace(vm: &mut Vm, args: Args) -> Result<Value, Raised> {
     let bytes = replaced_length(text.len(), old_text.len(), new_text.len(), count)?;
     let chars = replaced_length(whole.char_len(), old.char_len(), new.char_len(), count)?;
     build(vm, bytes, chars, &mut |target| {
-        let mut cursor = 0_usize;
-        let mut until_check: u32 = 256;
-        for &offset in first.as_slice() {
-            until_check = until_check.saturating_sub(1);
-            if until_check == 0 {
-                vm.check_stop()?;
-                until_check = 256;
-            }
-            let at = usize::try_from(offset).unwrap_or(0);
-            if at > cursor {
-                write(target, text.get(cursor..at).unwrap_or_default())?;
-            }
-            write(target, new_text)?;
-            cursor = at.saturating_add(old_text.len());
-        }
+        let cursor = write_offsets(vm, target, text, old_text.len(), new_text, first.as_slice())?;
         let rest = text.get(cursor..).unwrap_or_default();
         let left = limit.saturating_sub(first.len());
         if first.len() < MAX_STORED_MATCHES || left == 0 {
             return write(target, rest);
         }
-        write_remaining(vm, target, rest, old_text, new_text, left)
+        write_remaining(vm, target, rest, old_text, new_text, left, &mut first)
     })
 }
 
@@ -1270,9 +1298,10 @@ mod tests {
             assert!(vm.take_stop_request());
 
             let rest = text.get(end_of_last(&first, needle)..).unwrap_or_default();
+            let mut scratch = MatchOffsets::new();
             vm.interrupt().request_stop();
             let result = build(&vm, text.len(), text.chars().count(), &mut |target| {
-                write_remaining(&vm, target, rest, needle, needle, usize::MAX)
+                write_remaining(&vm, target, rest, needle, needle, usize::MAX, &mut scratch)
             });
             assert_eq!(result, Err(Raised::Stopped), "write_remaining {needle}");
             assert!(vm.take_stop_request());
