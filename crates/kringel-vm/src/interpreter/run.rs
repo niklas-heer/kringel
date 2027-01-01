@@ -678,7 +678,7 @@ handlers! {
     fn op_load_global(vm, st) {
         let ins = st.ins();
         // SAFETY: Global slot is in bounds by rule 1; reading through `globals` stays valid
-        // when Step 4 loads new code.
+        // once an engine can load new code.
         let v = unsafe { *vm.interpreter.globals.get_unchecked(ins.value() as usize) };
         if v == Value::UNSET { return st.tail(vm, fail_missing_global); }
         st.set_next(vm, ins.a, v)

@@ -250,6 +250,8 @@ impl Interpreter {
 
     /// Forgets all frames and reserved registers. They are left over if the output
     /// panicked and the host continued.
+    ///
+    /// The frames of paused generators stay, because their generators can still be alive.
     pub fn reset(&mut self) {
         self.frames.clear();
         self.new_objects.clear();
