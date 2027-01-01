@@ -530,7 +530,9 @@ mod tests {
     #[test]
     fn is_heap_is_exact_for_all_tags() {
         const BOUNDARIES: [usize; 7] = [0, 1, 5, 7, 8, PAYLOAD & !7, PAYLOAD];
-        for tag in 0_usize..=0xFFFF {
+        // Miri is slow, so it sees only some of them.
+        let all = (0_usize..=0xFFFF).step_by(if cfg!(miri) { 251 } else { 1 });
+        for tag in all.chain([1, 2, 0xFFFE, 0xFFFF]) {
             for payload in BOUNDARIES {
                 let address = (tag << PAYLOAD_BITS) | payload;
                 let pointer = ptr::without_provenance_mut(address);
