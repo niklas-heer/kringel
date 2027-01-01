@@ -87,3 +87,20 @@ class Transcripts(unittest.TestCase):
         self.assertIn("outer finally\ncaught ('StopIteration', ('suppressed',),", result.output)
         self.assertEqual(result.error, "")
         self.assertIn("cannot reuse already awaited coroutine", self.results[10].output)
+
+
+class Reproductions(unittest.TestCase):
+    def test_discarded_shrink_candidate_does_not_corrupt_the_next_result(self):
+        # The shrinker can delete an explicit close. Cleanup during collection
+        # then prints between two programs on the runner's protocol stream.
+        source = """def work():
+    try:
+        yield 'ready'
+    finally:
+        print('late cleanup')
+pending = work()
+print(next(pending))
+"""
+        python = Comparison(SimpleNamespace(runner="unused"), 2).isolated
+        self.assertEqual(python.run([source, "print('next program')"]),
+                         [Result("ready\n", ""), Result("next program\n", "")])

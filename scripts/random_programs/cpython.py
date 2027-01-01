@@ -6,8 +6,8 @@ Standard input holds the programs, each after a line with its length in bytes. F
 standard output gets a line with the lengths of the output and of the error, and then both
 texts. crates/kringel-cli/examples/run_many.rs does the same with Kringel.
 
-With `--repair`, the output is the program without most of the statements that fail. There is
-no `try` yet, so a random program would end soon, and the rest would check nothing. The error is
+With `--repair`, the output is the program without most of the statements that fail. Kinds
+that catch their own errors or deliberately end with one skip repair. The error is
 `TimeLimit` if the program needs too long. Then it can be another one on a slower machine.
 """
 import ast
@@ -35,6 +35,7 @@ def end_program(signal_number, frame):
 
 def run(source, seconds):
     output = io.StringIO()
+    previous = sys.stdout
     sys.stdout = output
     error = ""
     # A single long operation does not react to the signal. This ends the process.
@@ -56,7 +57,7 @@ def run(source, seconds):
         text = "".join(frames.format()).rstrip("\n")
         error = text.partition(". Did you mean: ")[0]
     finally:
-        sys.stdout = sys.__stdout__
+        sys.stdout = previous
         faulthandler.cancel_dump_traceback_later()
     return output.getvalue(), error
 
@@ -90,6 +91,9 @@ def main():
     # The programs have as many frames as if each was started on its own.
     sys.setrecursionlimit(sys.getrecursionlimit() + 2)
     source, results = sys.stdin.buffer, sys.stdout.buffer
+    # A reduced program may have lost its explicit close. Cleanup during
+    # collection or shutdown must never write into the protocol stream.
+    sys.stdout = sys.stderr
     while length := source.readline():
         texts = work(source.read(int(length)).decode(), seconds)
         output, error = (text.encode("utf-8", "backslashreplace") for text in texts)
