@@ -329,3 +329,18 @@ class A:
     def __iter__(self): print("iter"); return iter([b"a", b"b"])
     def __len__(self): print("len"); return 2
 print(b"-".join(A()), b"-".join((b"x",)), b"-".join([b"x", b"y"]))
+# ---
+# raises: TypeError
+# `join` replaces a `TypeError` of `__iter__` too.
+class A:
+    def __iter__(self): return len(5)
+b"".join(A())
+# ---
+# raises: ZeroDivisionError
+class A:
+    def __iter__(self): return 1 // 0
+b"".join(A())
+# ---
+# raises: TypeError
+# An error of the iterator itself stays.
+b"".join(map(len, [5]))

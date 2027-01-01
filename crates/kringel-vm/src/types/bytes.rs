@@ -473,14 +473,16 @@ fn split(vm: &mut Vm, args: Args) -> Result<Value, Raised> {
 /// `separator.join(iterable)`
 fn join(vm: &mut Vm, args: Args) -> Result<Value, Raised> {
     let iterable = args.required(vm, 1);
-    if !vm.has_special(iterable, Special::Iter) && !vm.has_special(iterable, Special::GetItem) {
-        return Err(Raised::type_error("can only join an iterable"));
-    }
     let items = if list::exact_items(vm, iterable).is_some() {
         iterable
     } else {
         // The list must not ask `iterable` for its length.
-        let iterator = vm.iter(iterable)?;
+        let iterator = vm.iter(iterable).map_err(|raised| {
+            if raised.is(ErrorKind::TypeError) {
+                return Raised::type_error("can only join an iterable");
+            }
+            raised
+        })?;
         vm.with_roots(&[iterator], |vm| vm.list_from(iterator))?
     };
     let items = list::exact_items(vm, items).unwrap_or_default();
