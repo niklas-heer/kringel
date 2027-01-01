@@ -1140,3 +1140,31 @@ for value in values:
     C.v = value
     first = show(read(x)); second = show(read(x)); C.v = 1; third = read(x); C.v = value; fourth = show(read(x)); fifth = show(read(x))
     print(show(value), first, second, third, fourth, fifth, read(x) is value)
+# ---
+# Read functions through the class, including after a change in the base.
+class Base:
+    def f(self):
+        return 1
+
+
+class Child(Base):
+    pass
+
+
+def read(cls):
+    return cls.f
+
+
+for i in range(3):
+    print(read(Child) is Base.__dict__["f"], read(Child)(Child()))
+Base.f = lambda self: 2
+print(read(Child)(Child()))
+Base.f = list.append
+items = []
+for i in range(3):
+    read(Child)(items, i)
+print(items, read(Child) is list.append)
+Base.f = classmethod(lambda cls: cls.__name__)
+print(read(Child)())
+Child.f = 42
+print(read(Child))

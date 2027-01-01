@@ -329,9 +329,9 @@ impl Vm {
             .then_some((class, position, value))
     }
 
-    /// Finds the attribute that an exact `type` object gets from its own MRO, if that is a plain
-    /// value and `type` has no data descriptor of the same name. Returns the class that has it,
-    /// the position in its table, and the value.
+    /// Finds an attribute that an exact `type` object reads unchanged from its own MRO.
+    /// Functions and method descriptors bind only when read through an instance.
+    /// A data descriptor on `type` still takes precedence.
     #[cold]
     pub fn find_type_class_value(
         &mut self,
@@ -361,9 +361,10 @@ impl Vm {
         let Some(value) = self.class_value(owner, position, name) else {
             return Ok(None);
         };
-        Ok(self
-            .is_plain_class_value(value)
-            .then_some((owner, position, value)))
+        Ok(
+            (self.takes_object(value) || self.is_plain_class_value(value))
+                .then_some((owner, position, value)),
+        )
     }
 
     /// Returns the value at one position in the table of a class, if it still has this name.
