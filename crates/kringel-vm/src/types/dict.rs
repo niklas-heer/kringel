@@ -468,16 +468,18 @@ fn search<T: Hashed>(
             }
             continue;
         }
-        let layout = table.layout();
-        let is_equal = vm.equal(candidate, key)?;
+        let outer = vm.object_mut::<T>(owner)?.table_mut().begin_comparison();
+        let result = vm.equal(candidate, key);
+        let table = vm.object_mut::<T>(owner)?.table_mut();
+        let rebuilt = table.end_comparison(outer);
+        let is_equal = result?;
         if is_equal && trusts_equal {
             return Ok(Some(index));
         }
-        let table = vm.object::<T>(owner)?.table();
         let is_there = table
             .entry(index)
             .is_some_and(|(_, key, _)| key == candidate);
-        if table.layout() != layout || !is_there {
+        if rebuilt || !is_there {
             vm.check_stop()?;
             search = Search::new();
         } else if is_equal {

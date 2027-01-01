@@ -462,3 +462,27 @@ class ClearOnEq:
 d = {ClearOnEq(): 1}
 target = {1: 0}
 target.update(d)
+# ---
+# The key we need moved behind the search during 256 clears. The candidate
+# stayed at index 1. The nested search while inserting it must preserve the change.
+class Key:
+    changed = False
+
+    def __hash__(self):
+        return 1
+
+    def __eq__(self, other):
+        if not self.changed:
+            self.changed = True
+            for i in range(256):
+                d.clear()
+                d[1] = "new"
+                d[self] = "old"
+                for j in range(3, 7):
+                    d[j] = j
+        return False
+
+
+k = Key()
+d = {2: "other", k: "old"}
+print(d.get(1), len(d))

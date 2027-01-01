@@ -37,20 +37,9 @@ const WATCHED: u32 = 1;
 /// always far below [`REMOVED`] and both counts fit in 28 bits.
 const MAX_BYTES: usize = u32::MAX as usize;
 
-/// Mask for the live-entry and free-slot counts. Their upper four bits hold the eight-bit
-/// layout generation so [`Table`] stays 64 bytes (`Dict` and `Set` stay 80 bytes).
-const COUNT_MASK: u32 = (1 << 28) - 1;
-
-/// Identifies the current backing buffers and structural generation of a [`Table`].
-///
-/// Changes whenever the table is rebuilt, cleared or replaced, so a [`Search`] knows whether
-/// it can continue.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Layout {
-    generation: u8,
-    positions: usize,
-    slots: usize,
-}
+/// A table fits in `MAX_BYTES`, so the top bit of the free slot count is spare.
+/// This bit records a rebuild during key comparison without growing the table.
+const REBUILT: u32 = 1 << 31;
 
 /// A hash table that keeps the order in which entries were added.
 ///
@@ -64,11 +53,9 @@ pub struct Table<V> {
     entries: Vec<Entry<V>>,
     /// `None` for a small table. Otherwise the length is a power of two.
     positions: Option<Box<[u32]>>,
-    /// Low 28 bits: live entry count. Top 4 bits: high nibble of the layout generation.
     live: u32,
-    /// Low 28 bits: how many slots in `positions` can still lose their [`EMPTY`] before the
-    /// table must be rebuilt (always non-zero for a small table). Top 4 bits: low nibble of
-    /// the layout generation.
+    /// Number of slots that can still lose their `EMPTY` before a rebuild, plus
+    /// the `REBUILT` bit. Small tables always have a nonzero count.
     free_slots: u32,
     version: u32,
     /// Two for each move that a loop can notice, and [`WATCHED`].
@@ -152,7 +139,7 @@ pub enum ProbeOutcome {
 
 /// Remembers how far a search for one hash has come.
 ///
-/// It is only valid while [`Table::layout`] stays the same.
+/// A rebuild, clear or replacement invalidates the search.
 #[derive(Debug)]
 pub struct Search {
     /// The next entry to look at in a small table.
@@ -231,7 +218,7 @@ impl<V> Table<V> {
 impl<V: Copy> Table<V> {
     #[inline]
     pub const fn len(&self) -> usize {
-        (self.live & COUNT_MASK) as usize
+        self.live as usize
     }
 
     /// Makes room for `more` new entries. This is only faster than letting
@@ -252,7 +239,7 @@ impl<V: Copy> Table<V> {
 
     /// Returns the next entry with this hash, or `None` after the last one.
     ///
-    /// The caller compares the keys. If that changed [`layout`](Self::layout) or the entry
+    /// The caller compares the keys. If that rebuilt the table or changed the entry
     /// at the returned index, the caller must start again with a new [`Search`].
     #[inline]
     pub fn candidate(&self, hash: i64, search: &mut Search) -> Option<(usize, Value)> {
@@ -347,7 +334,7 @@ impl<V: Copy> Table<V> {
     /// the place of another entry.
     #[inline]
     pub const fn has_room(&self) -> bool {
-        self.entries.len() < self.entries.capacity() && (self.free_slots & COUNT_MASK) > 0
+        self.entries.len() < self.entries.capacity() && (self.free_slots & !REBUILT) > 0
     }
 
     /// Adds an entry at the end. The caller knows that no equal key is there.
@@ -500,29 +487,21 @@ impl<V: Copy> Table<V> {
         self.version
     }
 
-    /// Changes when the table is rebuilt, cleared or replaced, so that a [`Search`] is
-    /// outdated.
-    #[inline]
-    pub fn layout(&self) -> Layout {
-        Layout {
-            generation: self.layout_generation(),
-            positions: self
-                .positions
-                .as_ref()
-                .map_or(0, |positions| positions.as_ptr().addr()),
-            slots: self.slots(),
+    /// Save any rebuild seen by an outer comparison, then watch this one.
+    /// A single comparison can rebuild the table arbitrarily often.
+    pub const fn begin_comparison(&mut self) -> bool {
+        let outer = self.free_slots & REBUILT != 0;
+        self.free_slots &= !REBUILT;
+        outer
+    }
+
+    /// Report a rebuild to this search and preserve it for any enclosing search.
+    pub const fn end_comparison(&mut self, outer: bool) -> bool {
+        let rebuilt = self.free_slots & REBUILT != 0;
+        if outer {
+            self.free_slots |= REBUILT;
         }
-    }
-
-    const fn layout_generation(&self) -> u8 {
-        (((self.live >> 24) & 0xF0) | (self.free_slots >> 28)) as u8
-    }
-
-    const fn set_layout_generation(&mut self, generation: u8) {
-        let high = (generation as u32 & 0xF0) << 24;
-        let low = (generation as u32 & 0x0F) << 28;
-        self.live = (self.live & COUNT_MASK) | high;
-        self.free_slots = (self.free_slots & COUNT_MASK) | low;
+        rebuilt
     }
 
     /// Returns a number that changes when entries move and a loop can notice it.
@@ -590,7 +569,7 @@ impl<V: Copy> Table<V> {
 
     /// Removes all entries and frees their memory.
     pub fn clear(&mut self) {
-        let live = self.live & COUNT_MASK;
+        let live = self.live;
         if live > 0 {
             // One more than removing every entry, so that an update can tell the two apart.
             self.version = self.version.wrapping_add(live).wrapping_add(1);
@@ -598,12 +577,10 @@ impl<V: Copy> Table<V> {
         if self.end() > 0 {
             self.moved(0);
         }
-        let next = self.layout_generation().wrapping_add(1);
         self.entries = Vec::new();
         self.positions = None;
         self.live = 0;
-        self.free_slots = SMALL as u32;
-        self.set_layout_generation(next);
+        self.free_slots = SMALL as u32 | REBUILT;
     }
 
     /// Copies the table. Entries keep their indexes.
@@ -640,7 +617,7 @@ impl<V: Copy> Table<V> {
     ///
     /// Fails if there is not enough memory.
     pub fn try_compact_clone(&self) -> Result<Self, TryReserveError> {
-        let live = self.live & COUNT_MASK;
+        let live = self.live;
         if live == 0 {
             return Ok(Self::new());
         }
@@ -669,14 +646,13 @@ impl<V: Copy> Table<V> {
         if self.end() > 0 {
             self.moved(0);
         }
-        let next = self.layout_generation().wrapping_add(1);
         *self = Self {
             version: self.version,
             moves: self.moves,
             history: self.history.take(),
             ..new
         };
-        self.set_layout_generation(next);
+        self.free_slots |= REBUILT;
         self.changed();
     }
 
@@ -709,7 +685,7 @@ impl<V: Copy> Table<V> {
     /// decide, because a new entry can take over a removed slot.
     fn room(&self) -> usize {
         let entries = self.limit().saturating_sub(self.entries.len());
-        entries.min((self.free_slots & COUNT_MASK) as usize)
+        entries.min((self.free_slots & !REBUILT) as usize)
     }
 
     /// Returns how many entries, with gaps, the table can hold at its present size.
@@ -793,14 +769,13 @@ impl<V: Copy> Table<V> {
                 occupy(&mut positions, entry.hash, index as u32);
             }
         }
-        let next = self.layout_generation().wrapping_add(1);
         self.free_slots = if slots > 0 {
-            capacity as u32 - (self.live & COUNT_MASK)
+            capacity as u32 - self.live
         } else {
             SMALL as u32
         };
         self.positions = (slots > 0).then(|| positions.into_boxed_slice());
-        self.set_layout_generation(next);
+        self.free_slots |= REBUILT;
         self.changed();
         Ok(())
     }
@@ -1414,11 +1389,13 @@ mod tests {
         for key in 0..20 {
             add(&mut table, key);
         }
-        let (version, layout) = (table.version(), table.layout());
+        let version = table.version();
+        let outer = table.begin_comparison();
         for more in [usize::MAX, usize::MAX / 24, 1 << 40, MAX_BYTES / 24] {
             assert!(table.try_reserve(more).is_err(), "{more}");
         }
-        assert_eq!((table.version(), table.layout()), (version, layout));
+        assert_eq!(table.version(), version);
+        assert!(!table.end_comparison(outer));
         assert_eq!(keys(&table), (0..20).collect::<Vec<_>>());
     }
 
@@ -1429,46 +1406,44 @@ mod tests {
 
         let mut table = Table::new();
         add(&mut table, 1);
-        let layout = table.layout();
-        // Adding within room and removing do not change the layout.
+        let outer = table.begin_comparison();
         add(&mut table, 2);
-        assert_eq!(table.layout(), layout);
         table.remove(1).unwrap();
-        assert_eq!(table.layout(), layout);
+        assert!(!table.end_comparison(outer));
 
-        // Clearing a one-entry table advances version by live + 1 (2) and advances layout.
         let version = table.version();
-        assert_eq!(table.len(), 1);
+        let outer = table.begin_comparison();
         table.clear();
         assert_eq!(table.version(), version.wrapping_add(2));
-        assert_ne!(table.layout(), layout);
+        let inner = table.begin_comparison();
+        assert!(!table.end_comparison(inner));
+        assert!(table.end_comparison(outer));
 
-        // Clearing an empty table leaves version unchanged and advances layout.
         let version = table.version();
-        let layout = table.layout();
+        let outer = table.begin_comparison();
+        let inner = table.begin_comparison();
         table.clear();
         assert_eq!(table.version(), version);
-        assert_ne!(table.layout(), layout);
+        assert!(table.end_comparison(inner));
+        assert!(table.end_comparison(outer));
 
-        // Growing past SMALL rebuilds and advances layout; replace advances layout too.
-        let layout = table.layout();
+        let outer = table.begin_comparison();
         for key in 0..=i64::try_from(SMALL).unwrap() {
             add(&mut table, key);
         }
-        assert_ne!(table.layout(), layout);
-        let layout = table.layout();
+        assert!(table.end_comparison(outer));
+        let outer = table.begin_comparison();
         table.replace(Table::new());
-        assert_ne!(table.layout(), layout);
+        assert!(table.end_comparison(outer));
 
-        // Wrapping the 8-bit layout generation keeps counts intact.
-        for round in 0..300_i64 {
-            let before = table.layout();
+        let outer = table.begin_comparison();
+        for round in 0..256 {
             add(&mut table, round);
             assert_eq!(table.len(), 1);
             table.clear();
             assert_eq!(table.len(), 0);
-            assert_ne!(table.layout(), before);
         }
+        assert!(table.end_comparison(outer));
     }
 
     #[test]
