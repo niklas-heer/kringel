@@ -5,7 +5,7 @@ use crate::heap::{CellObject, Super, Type, TypeId};
 use crate::native::{Args, NativeSpec, Parameters};
 use crate::types::descriptor::known_instance;
 use crate::types::shape::Symbol;
-use crate::types::{PropertySpec, TypeSpec, attribute, methods};
+use crate::types::{PropertySpec, Special, TypeSpec, attribute, methods};
 use crate::value::Value;
 use crate::vm::Vm;
 
@@ -62,25 +62,25 @@ fn new_super(vm: &mut Vm, args: Args) -> Result<Value, Raised> {
             "super() expected at most 2 arguments, got {count}"
         )));
     }
-    let (class, object) = match args.rest(vm, 0) {
+    let (id, object) = match args.rest(vm, 0) {
         Some(class) => {
+            let Some(id) = vm.heap.get::<Type>(class).map(|class| class.id) else {
+                let given = vm.type_name(class);
+                return Err(Raised::type_error(format!(
+                    "super() argument 1 must be a type, not {given}"
+                )));
+            };
             let object = args.rest(vm, 1).filter(|&object| object != Value::NONE);
-            (class, object.unwrap_or(Value::UNSET))
+            (id, object.unwrap_or(Value::UNSET))
         }
         None => surrounding_class(vm)?,
-    };
-    let Some(id) = vm.heap.get::<Type>(class).map(|class| class.id) else {
-        let given = vm.type_name(class);
-        return Err(Raised::type_error(format!(
-            "super() argument 1 must be a type, not {given}"
-        )));
     };
     vm.new_super(id, object)
 }
 
 /// Finds what `super()` without arguments means: the class around the running method, and
 /// the first argument of that method.
-fn surrounding_class(vm: &Vm) -> Result<(Value, Value), Raised> {
+fn surrounding_class(vm: &Vm) -> Result<(TypeId, Value), Raised> {
     let error = |message: &str| Err(Raised::new(ErrorKind::RuntimeError, message));
     let Some(caller) = vm.interpreter.running_method() else {
         return error("super(): no arguments");
@@ -99,11 +99,11 @@ fn surrounding_class(vm: &Vm) -> Result<(Value, Value), Raised> {
     if class == Value::UNSET {
         return error("super(): empty __class__ cell");
     }
-    if vm.heap.get::<Type>(class).is_none() {
+    let Some(id) = vm.heap.get::<Type>(class).map(|class| class.id) else {
         let given = vm.type_name(class);
         return error(&format!("super(): __class__ is not a type ({given})"));
-    }
-    Ok((class, object))
+    };
+    Ok((id, object))
 }
 
 /// An attribute that `super` has found, before anything is bound.
@@ -140,8 +140,7 @@ impl Vm {
             return Ok(owner);
         }
         // A stand-in for another object can say what it is with `__class__`.
-        let name = self.intern("__class__");
-        if let Some(claimed) = self.find_attr(object, name)?
+        if let Some(claimed) = self.find_attr(object, Special::Class.symbol())?
             && let Some(claimed) = self.heap.get::<Type>(claimed).map(|class| class.id)
             && self.is_subclass(claimed, class)
         {
@@ -174,10 +173,13 @@ impl Vm {
             object_type: owner,
             object,
         } = self.object::<Super>(value)?;
-        if object == Value::UNSET || self.symbol_name(name) == "__class__" {
+        if object == Value::UNSET || name == Special::Class.symbol() {
             return Ok(None);
         }
-        self.ensure_mro_filled(owner)?;
+        let owner_type = self.type_object(owner);
+        if !owner_type.filled || !self.type_object(owner_type.layout).filled {
+            self.ensure_mro_filled(owner)?;
+        }
         let order = self.type_object(owner).mro.iter();
         let mut later = order.skip_while(|&&id| id != class).skip(1);
         let Some(attribute) = later.find_map(|&base| self.type_object(base).attributes.get(name))

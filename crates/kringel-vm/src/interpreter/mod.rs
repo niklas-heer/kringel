@@ -62,6 +62,13 @@ use crate::vm::Vm;
 /// The stack starts with this many registers.
 const FIRST_STACK_SIZE: usize = 128;
 
+/// Precomputed metadata for zero-argument `super()` inside a function.
+#[derive(Clone, Copy)]
+struct SuperMethod {
+    first_in_cell: bool,
+    class_cell_register: Option<u16>,
+}
+
 /// A loaded function. Its instructions refer to the tables of the engine.
 struct Code {
     name: String,
@@ -78,6 +85,9 @@ struct Code {
     keyword_only: u16,
     has_rest: bool,
     has_keywords: bool,
+    is_class_body: bool,
+    /// `None` if zero-argument `super()` has no first parameter in this function.
+    super_method: Option<SuperMethod>,
     registers: u16,
     /// The parameters come first: positional ones, keyword-only ones, `*args`, `**kwargs`.
     locals: Vec<String>,
@@ -111,6 +121,8 @@ impl Code {
             keyword_only: 0,
             has_rest: false,
             has_keywords: false,
+            is_class_body: false,
+            super_method: None,
             registers,
             locals: Vec::new(),
             first_free: 0,

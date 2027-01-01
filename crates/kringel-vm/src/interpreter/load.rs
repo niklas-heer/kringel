@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use kringel_bytecode::{Constant, Function, Instruction, Op, VerifiedProgram};
 
-use super::{Code, Interpreter, Site};
+use super::{Code, Interpreter, Site, SuperMethod};
 use crate::error::{ErrorKind, Raised};
 use crate::heap::Bytes;
 use crate::int::parse_int;
@@ -185,6 +185,30 @@ impl Vm {
             && !function.has_rest
             && !function.has_keywords
             && function.free.is_empty();
+        let is_class_body = function
+            .locals
+            .first()
+            .is_some_and(|name| name == ".namespace");
+        let super_method = if function.positional == 0 || is_class_body {
+            None
+        } else {
+            // The function starts with an instruction for each parameter that needs a cell. It
+            // puts the cell into the register of the parameter.
+            let first_in_cell = function
+                .instructions
+                .iter()
+                .take_while(|instruction| instruction.op == Op::MakeCell)
+                .any(|instruction| instruction.a == 0 && instruction.b != 0);
+            let class_cell_register = function
+                .free
+                .iter()
+                .position(|name| name == "__class__")
+                .and_then(|index| u16::try_from(usize::from(function.first_free) + index).ok());
+            Some(SuperMethod {
+                first_in_cell,
+                class_cell_register,
+            })
+        };
         let instructions = function.instructions.iter();
         let sites = function.sites.iter();
         Ok(Code {
@@ -202,6 +226,8 @@ impl Vm {
             keyword_only: function.keyword_only,
             has_rest: function.has_rest,
             has_keywords: function.has_keywords,
+            is_class_body,
+            super_method,
             registers: function.registers,
             locals: function.locals.clone(),
             first_free: function.first_free,

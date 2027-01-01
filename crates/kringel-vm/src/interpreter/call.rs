@@ -11,7 +11,7 @@
 
 use std::ptr;
 
-use kringel_bytecode::{Instruction, Op};
+use kringel_bytecode::Instruction;
 
 use super::arguments::Given;
 use super::{Code, Frame, FrameKind, Interpreter, PausedFrame, SavedFrame};
@@ -83,23 +83,13 @@ impl Interpreter {
     /// first parameter. The namespace of a class body is none that a program knows.
     pub fn running_method(&self) -> Option<RunningMethod> {
         let frame = self.frames.last()?;
-        let code = frame.code();
-        if code.positional == 0 || code.locals.first().is_some_and(|name| name == ".namespace") {
-            return None;
-        }
-        // The function starts with an instruction for each parameter that needs a cell. It
-        // puts the cell into the register of the parameter.
-        let mut start = code.instructions.iter();
-        let is_first_in_cell = start
-            .by_ref()
-            .take_while(|instruction| instruction.op == Op::MakeCell)
-            .any(|instruction| instruction.a == 0 && instruction.b != 0);
-        let free = code.free.iter().position(|name| name == "__class__");
-        let cell = free.map(|index| frame.base + usize::from(code.first_free) + index);
+        let method = frame.code().super_method?;
         Some(RunningMethod {
             first: self.register(frame.base),
-            is_first_in_cell,
-            class_cell: cell.map(|register| self.register(register)),
+            is_first_in_cell: method.first_in_cell,
+            class_cell: method
+                .class_cell_register
+                .map(|register| self.register(frame.base + usize::from(register))),
         })
     }
 
@@ -108,14 +98,16 @@ impl Interpreter {
     /// namespace.
     pub fn running_namespace(&self) -> Option<Value> {
         let frame = self.frames.last()?;
-        let locals = &frame.code().locals;
-        let is_class = locals.first().is_some_and(|name| name == ".namespace");
+        let code = frame.code();
+        if !code.is_class_body {
+            return None;
+        }
         // The compiler sets this one while a comprehension runs. After an error in the
         // comprehension it stays set, which can only refuse too much.
-        let marker = locals.iter().position(|name| name == ".comprehension");
+        let marker = code.locals.iter().position(|name| name == ".comprehension");
         let is_outside =
             marker.is_none_or(|index| self.register(frame.base + index) != Value::TRUE);
-        (is_class && is_outside).then(|| self.register(frame.base))
+        is_outside.then(|| self.register(frame.base))
     }
 
     /// The number of running functions.
