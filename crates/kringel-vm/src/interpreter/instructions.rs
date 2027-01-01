@@ -399,7 +399,8 @@ impl Vm {
                 "not enough values to unpack (expected {expected}, got {given})"
             )));
         }
-        for (register, item) in (a..).zip(items) {
+        // `a..` would overflow after the last possible register.
+        for (register, item) in (a..=u16::MAX).zip(items) {
             self.interpreter.set_local(register, item);
         }
         Ok(())
@@ -468,7 +469,7 @@ impl Vm {
         self.object_mut::<List>(list)?.items = rest;
         self.heap.grew(size);
         let values = items.into_iter().chain([list]).chain(tail);
-        for (register, value) in (a..).zip(values) {
+        for (register, value) in (a..=u16::MAX).zip(values) {
             self.interpreter.set_local(register, value);
         }
         Ok(())

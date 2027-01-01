@@ -200,7 +200,7 @@ impl Lowering<'_> {
         if let Some(first) = self.neighbouring_locals(targets) {
             // This writes nothing before all items are there.
             self.emit(position, Instruction::abc(Op::Unpack, first, value, count))?;
-            for (local, target) in (first..).zip(targets) {
+            for (local, target) in (first..=u16::MAX).zip(targets) {
                 self.assign_target(target, local)?;
             }
             return Ok(());
@@ -234,7 +234,7 @@ impl Lowering<'_> {
             self.push_register(position)?;
         }
         self.emit(position, instruction)?;
-        for (item, target) in (first..).zip(targets) {
+        for (item, target) in (first..=u16::MAX).zip(targets) {
             let target = match target {
                 Expr::Starred(starred) => &starred.value,
                 _ => target,
