@@ -11,6 +11,12 @@ mod common;
 
 use std::fs;
 use std::io::{self, BufRead, BufReader, Read};
+#[cfg(unix)]
+use std::net::Shutdown;
+#[cfg(unix)]
+use std::os::fd::OwnedFd;
+#[cfg(unix)]
+use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::process::{Command, Output, Stdio};
 
@@ -224,13 +230,28 @@ fn closed_output() {
     assert!(error.ends_with("BrokenPipeError: [Errno 32] Broken pipe\n"));
 }
 
+/// An output that nobody can read.
+///
+/// It is no pipe without a reader. On macOS, another test that starts a program at the same
+/// time could hand the reader to it, and then writing would work. `shutdown` closes the
+/// connection for everyone.
+#[cfg(unix)]
+fn closed_from_the_start() -> Stdio {
+    let (reader, writer) = UnixStream::pair().unwrap();
+    reader.shutdown(Shutdown::Both).unwrap();
+    OwnedFd::from(writer).into()
+}
+
 #[test]
+#[cfg(unix)]
 fn output_that_was_closed_from_the_start() {
     let run = |name: &str, source: &str| {
         let file = compiled(name, source);
-        let (reader, writer) = io::pipe().unwrap();
-        drop(reader);
-        let output = kringel_run().arg(file).stdout(writer).output().unwrap();
+        let output = kringel_run()
+            .arg(file)
+            .stdout(closed_from_the_start())
+            .output()
+            .unwrap();
         assert_fails(&output)
     };
     // So little output is only written at the end.
@@ -245,11 +266,14 @@ fn output_that_was_closed_from_the_start() {
 }
 
 #[test]
+#[cfg(unix)]
 fn closed_error_output() {
     let file = compiled("closed_error_output", "1 // 0\n");
-    let (reader, writer) = io::pipe().unwrap();
-    drop(reader);
-    let status = kringel_run().arg(file).stderr(writer).status().unwrap();
+    let status = kringel_run()
+        .arg(file)
+        .stderr(closed_from_the_start())
+        .status()
+        .unwrap();
     // A panic would end with a signal or with 101.
     assert_eq!(status.code(), Some(1));
 }
