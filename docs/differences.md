@@ -11,7 +11,7 @@ Kringel follows CPython 3.12. If it does not support something yet, it stops wit
 | Integers with more than 2^30 bits | as long as the memory is enough | `MemoryError` | A short program must not take all memory. |
 | `1 << 2**70` | `OverflowError` | `MemoryError` | The same check finds both mistakes. |
 | `nan` from two calculations | two objects, so `x in {y}` is false and the hashes differ | one value, so `x in {y}` is true | A float is stored without an object. |
-| `"%s %s" % (x, y)` | turns `x` into text before it reads `y` | reads `x` and `y` first | You only see it if the `__str__` of `x` changes the variable `y`. |
+| `"%s %s" % (x, y)` with a fixed text | works like `f"{x!s} {y!s}"`: turns `x` into text before it reads `y`, and calls `__str__` of a result whose class is a subclass of `str` | reads `x` and `y` first and takes the result as it is, as CPython does if the text is in a variable | You only see it if a `__str__` or `__repr__` has side effects. |
 | `chr(0xD800)`, half of a surrogate pair | a string with one character | "not supported" | Kringel stores strings as UTF-8, which has no such characters. |
 | `upper`, `isalpha` and similar methods | tables of Unicode 15.0 | newer tables | They come with the Rust compiler. Only letters that are newer than Unicode 15.0 differ. |
 
@@ -35,6 +35,7 @@ Kringel follows CPython 3.12. If it does not support something yet, it stops wit
 | Order of a `set`, also in its text and in `pop` | by hash | by the time of adding | Python promises no order. Kringel uses the same table for both types. |
 | A loop removes an item of a `set` and adds it again | usually goes on | can raise `RuntimeError: Set changed during iteration` | The items have moved, and the loop could miss one. |
 | A loop over a `dict` replaces keys with `popitem` or `del` | sometimes goes on | raises `RuntimeError: dictionary keys changed during iteration` | as above |
+| `x[key] = y` and `del x[key]`, if `x` has no such operation | calls `__index__` of the key first, and raises `IndexError` if the number is larger than 2^63 | raises the `TypeError` at once | The program ends with an error in both. |
 | `__length_hint__` | `list(x)` and others call it | nobody calls it | It only helps to reserve memory. |
 | `f(**x)`, if `x[key]` raises a `KeyError` | `TypeError` about several values for the keyword | the `KeyError` | The message in CPython is wrong. |
 | Two empty tuples | one object | can be two objects | You only see it with `is` and `id`. |
