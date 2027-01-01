@@ -18,10 +18,14 @@ Every program runs a second time with a garbage collection at every possible pla
 
 The [prototype design](../../docs/superpowers/specs/2026-12-31-kringel-prototype-design.md) lists what Kringel must support. This table names one example for normal use, one for an edge case and one for an error. Search for the text in the file to find the program. There are many more programs for each row.
 
-Tests for `with`, generators, `async`, `match` and imports will follow.
+Tests for `yield from`, `async` and imports will follow.
 
 | Part | Normal | Edge | Error |
 |---|---|---|---|
+| Generators | generators.py `The first send starts the body` | generators.py `A handler stays active across a yield` | generators.py `A yield during close` |
+| Generator expressions | generators.py `A generator expression takes the first iterator` | generators.py `The class namespace supplies only the outer iterable` | generators.py `Invalid first iterable` |
+| Context managers | context_managers.py `with Manager() as value` | context_managers.py `Lookup uses the type` | context_managers.py `An exit failure cancels a pending return` |
+| Pattern matching | patterns.py `match subject()` | patterns.py `A false guard keeps its captures` | patterns.py `C.__match_args__ = (3,)` |
 | Exception objects | exceptions: `ZeroDivisionError('x')` | exceptions: `class Combination(ValueError, TypeError)` | exceptions: `class BrokenKey` |
 | Exception handling | handlers: `Two handlers, else and finally` | handlers: `The pending error survives inner handlers` | handlers: `Invalid raises` |
 | Type hints | annotations: `Built-in subscriptions and argument tuples` | annotations: `The first matching member wins` | annotations: `isinstance(1, list[str] \| int)` |

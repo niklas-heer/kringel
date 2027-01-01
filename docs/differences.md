@@ -41,7 +41,6 @@ The random programs do not compare source lines and marks in tracebacks, suggest
 | A loop over a `dict` replaces keys with `popitem` or `del` | sometimes goes on | raises `RuntimeError: dictionary keys changed during iteration` | as above |
 | `x[key] = y` and `del x[key]`, if `x` is a `tuple`, `str`, `bytes`, `range`, `set`, a view of a `dict` or an object of a Python class without this operation | calls `__index__` of the key first. So `del A()[2**70]` raises `IndexError` | raises the `TypeError` at once | The program makes a mistake in both. For other types, such as `5[key] = 2`, both do the same. |
 | `__length_hint__` of a Python class | `list(x)` and others call it | nobody calls it | It only helps to reserve memory. |
-| `f(**x)`, if `x[key]` raises a `KeyError` | `TypeError` about several values for the keyword | the `KeyError` | The message in CPython is wrong. |
 | Two empty tuples | one object | can be two objects | You only see it with `is` and `id`. |
 
 ## Objects and classes
@@ -53,8 +52,13 @@ The random programs do not compare source lines and marks in tracebacks, suggest
 | `type(iter("a"))` | `str_ascii_iterator` | `str_iterator` | There is one iterator for all strings. |
 | `x.__dir__()` of a built-in type | another order | | `dir(x)` sorts the names, so it is the same. |
 | A class that nobody uses any more | goes away | stays until the engine ends | A class is small, and instructions remember where its attributes are. |
-| `next(x)` when `__next__` or a function called by `map` raises `StopIteration` | preserves the exception and the line inside that function | creates a fresh exception at `next(x)` | The iterator protocol currently reports only that the iterator ended. |
 | `super.__new__(super)` | an empty `super` object, which `__init__` fills | does the same as `super()`, so it raises `RuntimeError` outside of a method | Only `super(...)` itself is useful, and it is faster in one step. |
+
+## Generator cleanup
+
+CPython often closes a suspended generator as soon as the last reference disappears. Kringel can wait until garbage collection or `Engine::close`. Call `g.close()` if the timing matters, for example to leave a `with` block before the next statement.
+
+At shutdown, Kringel closes suspended generators even if a global still holds them. If cleanup keeps creating more suspended generators, Kringel stops after 16 rounds and reports an error. A host stop request skips cleanup so that Python code in a `finally` block cannot prevent a stop.
 
 ## Error messages
 

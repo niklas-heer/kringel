@@ -1,6 +1,6 @@
 # Step 3 measurements
 
-Step 3 is in progress. These checks cover the first four tasks in the [plan](../docs/superpowers/plans/2027-01-01-step-3-control-flow.md).
+Step 3 is in progress. These checks cover the first seven tasks in the [plan](../docs/superpowers/plans/2027-01-01-step-3-control-flow.md).
 
 ## Exception objects and bytecode format 3
 
@@ -33,3 +33,19 @@ The [exception benchmark](benchmarks/exceptions.py) raises and catches 50,000 in
 | Kringel | 19.01 ms | 3.8 MB | 282.2 |
 
 We counted instructions separately with `mise run measure -- --instructions --programs exceptions`. The [measurement guide](README.md) gives both commands.
+
+## Generators, context managers and pattern matching
+
+Build `be20418` passed [three consecutive runs](step-3-row-3-runs.json) on the same Mac on 2027-01-01. The runner grew by 16,688 bytes to 1,233,664 bytes. That leaves 266,336 bytes under the limit. The compiler grew by 33,344 bytes to 2,541,136 bytes.
+
+Source and compiled files passed the same 23 of 25 feature checks. The new passes cover generator expressions, `send` and `finally` in a generator. Only `async def` and `import threading` failed. The [case programs](../tests/cases/README.md) also check cleanup when a generator closes inside a `with` block and a `match` guard that suspends the generator.
+
+In [seven alternating trials](step-3-row-3-comparison.json) against the previous build, the median paired time rose by 0.68% for `fib`, 0.40% for `containers` and 1.37% for `churn`. The time for `methods` fell by 2.10%. A 1.22% increase seen when testing `with` alone did not repeat in longer trials or in the combined build.
+
+The three additional programs gave the same output in Kringel, PocketPy and CPython. Times include startup. Each time is the median of seven runs. We counted instructions separately. The [generator loop](benchmarks/generators.py) yields 100,000 values. The [context manager](benchmarks/with.py) enters and exits 50,000 times.
+
+| Program | PocketPy time | Kringel time | PocketPy peak | Kringel peak | PocketPy million instructions | Kringel million instructions |
+|---|---:|---:|---:|---:|---:|---:|
+| Exceptions | 16.14 ms | 18.91 ms | 16.1 MB | 3.8 MB | 160.4 | 283.5 |
+| Generators | 9.33 ms | 6.49 ms | 4.3 MB | 2.5 MB | 103.0 | 71.8 |
+| Context managers | 10.15 ms | 8.29 ms | 4.3 MB | 3.8 MB | 107.0 | 101.2 |
