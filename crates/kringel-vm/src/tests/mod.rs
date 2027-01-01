@@ -23,6 +23,7 @@ mod class_attributes;
 mod classes;
 mod exceptions;
 mod memory;
+mod modules;
 mod protocols;
 mod types_collections;
 mod types_encodings;

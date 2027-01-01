@@ -136,6 +136,10 @@ impl Vm {
                 return self.complete_function(instruction);
             }
             Op::MakeClass => self.make_class(instruction)?,
+            Op::Import => self.import_symbol(name)?,
+            Op::ImportFrom => {
+                self.import_from(self.set_value(b)?, self.set_value(instruction.c)?)?
+            }
             Op::LoadNamespace => self.load_namespace(name)?,
             Op::StoreNamespace => return self.store_namespace(name, a),
             Op::DeleteNamespace => return self.delete_namespace(name),

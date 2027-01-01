@@ -37,11 +37,14 @@ impl ShapeId {
 
     /// Returns the shape of all objects that have exactly this type and no attributes.
     ///
-    /// Classes, functions and `super` keep attributes outside [`Header::shape`] and always
+    /// Classes, modules, functions and `super` keep attributes outside [`Header::shape`] and always
     /// receive [`ShapeId::IN_TABLE`] so attribute caches never match them by shape alone.
     #[allow(clippy::as_conversions, reason = "u16 widens cleanly to u32 in const")]
     pub const fn of_type(id: TypeId) -> Self {
-        if matches!(id, TypeId::TYPE | TypeId::FUNCTION | TypeId::SUPER) {
+        if matches!(
+            id,
+            TypeId::TYPE | TypeId::FUNCTION | TypeId::SUPER | TypeId::MODULE
+        ) {
             return Self::IN_TABLE;
         }
         let number = id.0 as u32;
@@ -603,6 +606,7 @@ mod tests {
         assert_eq!(ShapeId::of_type(TypeId::TYPE), ShapeId::IN_TABLE);
         assert_eq!(ShapeId::of_type(TypeId::FUNCTION), ShapeId::IN_TABLE);
         assert_eq!(ShapeId::of_type(TypeId::SUPER), ShapeId::IN_TABLE);
+        assert_eq!(ShapeId::of_type(TypeId::MODULE), ShapeId::IN_TABLE);
         assert_eq!(ShapeId::of_type(TypeId(255)), ShapeId(255));
         assert_eq!(ShapeId::of_type(TypeId(256)), ShapeId::IN_TABLE);
     }

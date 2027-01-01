@@ -58,7 +58,7 @@ use crate::interpreter::Interpreter;
 use crate::native::{Keywords, NativeSpec};
 use crate::table::Table;
 use crate::types::shape::{Shapes, Symbol};
-use crate::types::{Special, TypeObject, TypeTable};
+use crate::types::{NameTable, Special, TypeObject, TypeTable};
 use crate::value::{MaybeValue, Value};
 
 /// How much of the Rust stack nested calls can use, in bytes. The last call needs some room
@@ -92,6 +92,7 @@ pub struct Vm {
     pub types: TypeTable,
     pub shapes: Shapes,
     pub interpreter: Interpreter,
+    pub modules: NameTable,
     options: Options,
     interrupt: Arc<Interrupt>,
     symbols: Symbols,
@@ -120,6 +121,7 @@ impl Vm {
             types: TypeTable::new(),
             shapes: Shapes::new(),
             interpreter: Interpreter::new(),
+            modules: NameTable::new(),
             options,
             interrupt,
             symbols: Symbols::new(),
@@ -147,6 +149,7 @@ impl Vm {
             types: TypeTable::empty(),
             shapes: Shapes::new(),
             interpreter: Interpreter::new(),
+            modules: NameTable::new(),
             options: Options {
                 output: Box::new(io::sink()),
                 recursion_limit: 16,
@@ -497,6 +500,7 @@ impl Vm {
         let names = self.symbols.values();
         let others = names
             .chain(self.types.values())
+            .chain(self.modules.iter().map(|(_, module)| module))
             .chain(self.active_reprs.iter().copied());
         (&mut self.heap, &mut self.interpreter, others)
     }

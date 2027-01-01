@@ -59,10 +59,19 @@ pub fn program(
     constants: Vec<Constant>,
     functions: Vec<Function>,
 ) -> VerifiedProgram {
+    program_with_names(globals, &[], constants, functions)
+}
+
+pub fn program_with_names(
+    globals: &[&str],
+    names: &[&str],
+    constants: Vec<Constant>,
+    functions: Vec<Function>,
+) -> VerifiedProgram {
     let program = Program {
         file_name: "app.py".to_owned(),
         globals: globals.iter().map(|&name| name.to_owned()).collect(),
-        names: Vec::new(),
+        names: names.iter().map(|&name| name.to_owned()).collect(),
         constants,
         functions,
     };

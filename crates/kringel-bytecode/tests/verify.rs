@@ -191,6 +191,7 @@ fn object_instructions() -> Vec<Instruction> {
         Instruction::abc(Op::GetAttr, 8, 1, 0),
         Instruction::abc(Op::SetAttr, 8, 1, 1),
         Instruction::wide(Op::DeleteAttr, 8, 1),
+        Instruction::wide(Op::Import, 8, 1),
         Instruction::abc(Op::LoadMethod, 8, 1, 2),
         Instruction::abc(Op::CallMethod, 8, 8, 2),
         Instruction::abc(Op::CallKeywords, 8, 8, 3),
@@ -245,7 +246,8 @@ const TWO_REGISTERS: [Op; 20] = [
 ];
 
 /// Instructions that use the registers `a`, `b` and `c`.
-const THREE_REGISTERS: [Op; 40] = [
+const THREE_REGISTERS: [Op; 41] = [
+    Op::ImportFrom,
     Op::CheckExc,
     Op::Add,
     Op::Sub,
@@ -394,7 +396,7 @@ fn valid_program_uses_every_supported_instruction() {
         .map(|instruction| instruction.op)
         .collect();
     for op in Op::ALL {
-        let pending = matches!(op, Op::Delegate | Op::Send | Op::Import | Op::ImportFrom);
+        let pending = matches!(op, Op::Delegate | Op::Send);
         assert!(used.contains(op) || pending, "{op:?} is missing");
     }
 }
@@ -557,6 +559,7 @@ fn registers_are_in_range() {
         Op::MakeCell,
         Op::DeleteCell,
         Op::DeleteAttr,
+        Op::Import,
         Op::Return,
     ];
     let attributes = [Op::GetAttr, Op::SetAttr];
@@ -1077,6 +1080,7 @@ fn indexes_are_in_range() {
         (Op::StoreGlobal, "global", 2),
         (Op::DeleteGlobal, "global", 2),
         (Op::DeleteAttr, "name", 2),
+        (Op::Import, "name", 2),
         (Op::MakeFunction, "function", 4),
     ] {
         for index in [0, length - 1] {

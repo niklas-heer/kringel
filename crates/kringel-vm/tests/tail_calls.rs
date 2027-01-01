@@ -1776,7 +1776,14 @@ fn check_single_op(op: Op, N: i32) {
             setup.extend([wide(Op::LoadInt, R2, 9), abc(Op::Call, R1, R1, 1)]);
             assert_constant_stack(&label, setup, vec![abc(op, R0, R1, 0)], N, false);
         }
-        Op::Raise | Op::Reraise | Op::CheckExc | Op::PopExc | Op::PushNoExc | Op::ExcInfo => {
+        Op::Import
+        | Op::ImportFrom
+        | Op::Raise
+        | Op::Reraise
+        | Op::CheckExc
+        | Op::PopExc
+        | Op::PushNoExc
+        | Op::ExcInfo => {
             // Exercise both an explicit raise and the ordinary failure path.
             let mut code = print_marker(1).to_vec();
             code.push(wide(Op::LoadGlobal, R0, 1));
@@ -1784,11 +1791,15 @@ fn check_single_op(op: Op, N: i32) {
             code.push(wide(Op::LoadInt, R_ONE, 1));
             let start = code.len() as u32;
             code.extend([
-                if op == Op::Raise {
-                    abc(Op::Raise, R0, 1, 0)
-                } else {
-                    abc(Op::RaiseAssertion, 0, 0, 0)
+                match op {
+                    Op::Raise => abc(Op::Raise, R0, 1, 0),
+                    Op::Import => wide(Op::Import, R1, 0),
+                    Op::ImportFrom => abc(Op::ImportFrom, R1, R0, R0),
+                    _ => abc(Op::RaiseAssertion, 0, 0, 0),
                 },
+                // Only an exception can enter Reraise. A successful import would
+                // return before the second stack probe and fail the test.
+                abc(Op::Return, R0, 0, 0),
                 abc(Op::Reraise, 0, 0, 0),
                 abc(Op::ExcInfo, R1, R1, 0),
                 abc(Op::CheckExc, R1, R2, R0),
@@ -1796,21 +1807,26 @@ fn check_single_op(op: Op, N: i32) {
                 abc(Op::PushNoExc, 0, 0, 0),
                 abc(Op::PopExc, 0, 0, 0),
                 abc(Op::Sub, R_I, R_I, R_ONE),
-                wide(Op::JumpIfTrue, R_I, -9),
+                wide(Op::JumpIfTrue, R_I, -10),
             ]);
             code.extend(print_marker(2));
             code.push(abc(Op::Return, R0, 0, 0));
             let mut main = module(MODULE_REGS, code);
-            for index in start..start + 2 {
+            for (index, target) in [(start, start + 2), (start + 2, start + 3)] {
                 main.handlers.push(kringel_bytecode::ExceptionHandler {
                     start: index,
                     end: index + 1,
-                    target: index + 1,
+                    target,
                     exc: R1,
                     keep: 0,
                 });
             }
-            let program = programs::program(&["print", "Exception"], vec![], vec![main]);
+            let program = programs::program_with_names(
+                &["print", "Exception"],
+                &["missing"],
+                vec![],
+                vec![main],
+            );
             assert_program_constant_stack(&label, &program, false);
         }
         Op::Yield => {
@@ -1844,7 +1860,7 @@ fn check_single_op(op: Op, N: i32) {
             assert_program_constant_stack(&label, &program, false);
         }
         // These opcodes have no handler yet. Ensure they never reach dispatch.
-        Op::Delegate | Op::Send | Op::Import | Op::ImportFrom => {
+        Op::Delegate | Op::Send => {
             let code = module(3, vec![abc(op, 0, 0, 0), abc(Op::Return, 0, 0, 0)]);
             let program = Program {
                 file_name: String::new(),

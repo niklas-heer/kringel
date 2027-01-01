@@ -31,6 +31,7 @@ pub mod int;
 pub mod iterators;
 pub mod list;
 pub mod methods;
+pub mod module;
 pub mod none;
 pub mod proxy;
 pub mod range;
@@ -2001,6 +2002,7 @@ crate::error::exceptions!(built_in_types! {
     &annotations::UNION,
     &annotations::GENERIC_ALIAS,
     &generator::TYPE,
+    &module::TYPE,
 });
 
 const _: () = assert!(BUILT_IN_TYPES.len() == TypeId::BUILT_IN_COUNT);

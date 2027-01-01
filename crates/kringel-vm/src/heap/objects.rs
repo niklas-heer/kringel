@@ -346,6 +346,14 @@ heap_type! {
 }
 
 heap_type! {
+    pub struct Module: MODULE {
+        /// The registered name stays the same even if Python changes __name__.
+        pub name: Value,
+        pub namespace: Value,
+    }
+}
+
+heap_type! {
     pub struct ExceptionObject: BASE_EXCEPTION {
         pub args: Value,
         pub cause: Value,

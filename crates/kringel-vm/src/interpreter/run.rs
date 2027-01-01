@@ -1716,7 +1716,7 @@ outlined_handlers! {
             | Op::SetDefaults | Op::SetKeywordDefaults | Op::SetAnnotations | Op::SetClosure
             | Op::MakeClass | Op::LoadNamespace | Op::StoreNamespace | Op::DeleteNamespace
             | Op::GetLen | Op::MatchSequence | Op::MatchMapping | Op::MatchKeys | Op::MatchClass
-            | Op::RaiseAssertion => {
+            | Op::Import | Op::ImportFrom | Op::RaiseAssertion => {
                 check!(vm.execute_other(ins));
                 st.reload_registers(vm);
                 return st.step_next(vm);
@@ -1732,8 +1732,7 @@ outlined_handlers! {
             | Op::LoadMethod | Op::BuildList | Op::BuildTuple | Op::BuildSlice
             | Op::KeywordNames | Op::Yield
             // The verifier also rejects operations whose handlers are not ready.
-            | Op::Delegate | Op::Send
-            | Op::Import | Op::ImportFrom => Err(unknown_instruction()),
+            | Op::Delegate | Op::Send => Err(unknown_instruction()),
         };
         st.finish_result(vm, result, ins.a)
     }

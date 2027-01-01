@@ -5,7 +5,7 @@
 
 use crate::error::{ErrorKind, Raised};
 use crate::heap::{
-    BoundMethod, ClassMethod, Dict, Member, MemberDescriptor, NativeFunction, NativeKind,
+    BoundMethod, ClassMethod, Dict, Member, MemberDescriptor, Module, NativeFunction, NativeKind,
     StaticMethod, Str, Super, Type, TypeId,
 };
 use crate::interpreter::CacheKind;
@@ -15,7 +15,7 @@ use crate::types::descriptor::known_instance;
 use crate::types::function::{is_slot_wrapper, owner_and_name};
 use crate::types::shape::{ShapeId, Symbol};
 use crate::types::super_type::Inherited;
-use crate::types::{Special, TypeFlags, is_built_in, is_missing, proxy};
+use crate::types::{Special, TypeFlags, dict, is_built_in, is_missing, proxy};
 use crate::value::{MaybeValue, Value};
 use crate::vm::Vm;
 
@@ -251,6 +251,11 @@ impl Vm {
                     .bind(attribute, Value::UNSET, class)
                     .map(MaybeValue::some);
             }
+        } else if owner == TypeId::MODULE {
+            let namespace = self.object::<Module>(object)?.namespace;
+            if let Some(value) = dict::get(self, namespace, self.symbol_value(name))? {
+                return Ok(MaybeValue::some(value));
+            }
         } else if let Some(value) = self.own_attribute(object, name) {
             return Ok(MaybeValue::some(value));
         }
@@ -424,7 +429,7 @@ impl Vm {
     pub fn find_method(&mut self, object: Value, name: Symbol) -> Result<FoundMethod, Raised> {
         self.can_collect(&[object]);
         let owner = self.type_of(object);
-        if !self.type_object(owner).flags.has_custom_getattribute() {
+        if owner != TypeId::MODULE && !self.type_object(owner).flags.has_custom_getattribute() {
             if owner == TypeId::SUPER {
                 if let Some(found) = self.find_inherited(object, name)?
                     && found.object != Value::UNSET
@@ -776,6 +781,10 @@ impl Vm {
             self.check_class_attribute(name)?;
             return self.set_class_attribute(class, name, value);
         }
+        if owner == TypeId::MODULE {
+            let namespace = self.object::<Module>(object)?.namespace;
+            return dict::insert(self, namespace, self.symbol_value(name), value).map(drop);
+        }
         if owner == TypeId::FUNCTION {
             self.check_function_name(name, Some(value))?;
             return self.set_function_attribute(object, name, value);
@@ -818,6 +827,9 @@ impl Vm {
             && self.is_data_descriptor(attribute)
         {
             return self.write_descriptor(attribute, object, None);
+        }
+        if owner == TypeId::MODULE {
+            return self.delete_module_attribute(object, self.symbol_value(name));
         }
         if owner == TypeId::FUNCTION {
             self.check_function_name(name, None)?;
@@ -1368,7 +1380,7 @@ impl Vm {
             let flags = vm.type_object(owner).flags;
             if flags.has_getattr()
                 || flags.has_custom_getattribute()
-                || owner == TypeId::BOUND_METHOD
+                || matches!(owner, TypeId::BOUND_METHOD | TypeId::MODULE)
                 || (vm.wrapped_function(object) != Value::UNSET && is_copied_name_text(text))
             {
                 let name = vm.heap.alloc_str(text)?;
@@ -1477,6 +1489,10 @@ impl Vm {
     ) -> Result<MaybeValue, Raised> {
         self.can_collect(&[object, name]);
         let text = self.heap.str(name).map_or("", |text| text.as_str());
+        if owner == TypeId::MODULE {
+            let namespace = self.object::<Module>(object)?.namespace;
+            return Ok(dict::get(self, namespace, name)?.map_or(MaybeValue::NONE, MaybeValue::some));
+        }
         let wrapped = self.wrapped_function(object);
         if wrapped != Value::UNSET && is_copied_name_text(text) {
             let found = self.with_roots(&[wrapped, name], |vm| {
@@ -1522,6 +1538,10 @@ impl Vm {
             return self.set_class_attribute(class, symbol, value);
         }
         let owner = self.type_of(object);
+        if owner == TypeId::MODULE {
+            let namespace = self.object::<Module>(object)?.namespace;
+            return dict::insert(self, namespace, name, value).map(drop);
+        }
         if owner == TypeId::FUNCTION {
             self.check_function_name_text(text, Some(value))?;
             let symbol = self.intern_value(name);
@@ -1546,7 +1566,17 @@ impl Vm {
         if let Some(symbol) = self.find_or_fill_attr_name(object, name)? {
             return self.erase_attr(object, symbol);
         }
+        if self.type_of(object) == TypeId::MODULE {
+            return self.delete_module_attribute(object, name);
+        }
         self.erase_attr_missing(object, name)
+    }
+
+    fn delete_module_attribute(&mut self, object: Value, name: Value) -> Result<(), Raised> {
+        let namespace = self.object::<Module>(object)?.namespace;
+        dict::remove(self, namespace, name)?
+            .map(drop)
+            .ok_or_else(|| self.no_attribute_value(object, name))
     }
 
     #[cold]

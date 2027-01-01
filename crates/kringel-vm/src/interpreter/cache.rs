@@ -18,7 +18,7 @@
 //! | The object already has the attribute that `x.name = value` would add | shape |
 //! | The object got its own attribute with the name of a method | shape |
 //! | The object keeps its attributes in a table now | shape: `IN_TABLE` is never in an entry |
-//! | `x` is a function, `super`, or a class with a custom metaclass | shape: `IN_TABLE` is never matched by shape, and `type`-keyed entries require exact `type` |
+//! | `x` is a module, a function, `super`, or a class with a custom metaclass | shape: `IN_TABLE` is never matched by shape, and `type`-keyed entries require exact `type` |
 //! | `x` is a plain class (`type(x) is type`) | `type`-keyed entry (`TypeClassValue`, `TypeMethod`, `TypeUnboundMethod`) |
 //! | A class or one of its bases gets or loses an attribute | epoch |
 //! | A method, staticmethod, classmethod, or property of a class or a base is replaced | epoch: the old value is one |

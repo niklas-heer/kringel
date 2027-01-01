@@ -174,6 +174,7 @@ fn check_instruction(
             is_right = c == 0;
         }
         Op::CheckExc
+        | Op::ImportFrom
         | Op::MatchKeys
         | Op::Add
         | Op::Sub
@@ -265,7 +266,7 @@ fn check_instruction(
             uses(&[a, a + 1, b]);
             is_right = c < int(function.sites.len()) && used_sites.insert(c);
         }
-        Op::DeleteAttr => {
+        Op::DeleteAttr | Op::Import => {
             uses(&[a]);
             is_right = is_index(program.names.len());
         }
@@ -325,7 +326,7 @@ fn check_instruction(
             uses(&[a + 2, b]);
             is_right = c == 0;
         }
-        Op::Delegate | Op::Send | Op::Import | Op::ImportFrom => {
+        Op::Delegate | Op::Send => {
             return Err("unsupported instruction".into());
         }
         Op::RaiseAssertion => {

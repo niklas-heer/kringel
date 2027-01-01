@@ -57,8 +57,8 @@ pub use objects::{
     Attributes, BoundMethod, Bytes, CellObject, ClassMethod, Dict, DictPart, DictView,
     ExceptionObject, Float, Function, FunctionDetails, Generator, GeneratorState, GenericAlias,
     HeapType, Instance, IteratorObject, IteratorState, List, MappingProxy, Member,
-    MemberDescriptor, NativeFunction, NativeKind, Property, Range, Set, Slice, StaticMethod, Super,
-    Trace, Traceback, Type, Union,
+    MemberDescriptor, Module, NativeFunction, NativeKind, Property, Range, Set, Slice,
+    StaticMethod, Super, Trace, Traceback, Type, Union,
 };
 pub use text::format_small_int;
 pub use text::{Str, StrWriter};
@@ -176,6 +176,7 @@ crate::error::exceptions!(built_in_types! {
     UNION = "UnionType",
     GENERIC_ALIAS = "GenericAlias",
     GENERATOR = "generator",
+    MODULE = "module",
 });
 
 /// Requests to the interpreter, which another thread can make too.
@@ -260,6 +261,7 @@ macro_rules! with_all_kinds {
             Exception: ExceptionObject,
             Traceback: Traceback,
             Generator: Generator,
+            Module: Module,
             Union: Union,
             GenericAlias: GenericAlias,
             // Tests use it to watch and disturb the collector.
@@ -370,6 +372,7 @@ const fn type_matches_kind(type_id: TypeId, kind: Kind) -> bool {
         TypeId::TYPE => Some(Kind::Type),
         TypeId::OBJECT => Some(Kind::Instance),
         TypeId::GENERATOR => Some(Kind::Generator),
+        TypeId::MODULE => Some(Kind::Module),
         TypeId::TRACEBACK => Some(Kind::Traceback),
         TypeId::UNION => Some(Kind::Union),
         TypeId::GENERIC_ALIAS => Some(Kind::GenericAlias),
@@ -1299,9 +1302,8 @@ impl Heap {
     /// the same attribute at each position.
     ///
     /// [`ShapeId::IN_TABLE`] says nothing about a value, so a cache must never match it.
-    /// Classes ([`Type`]), [`Function`]s and [`Super`]s always receive [`ShapeId::IN_TABLE`]
-    /// at allocation time, including subclasses, because their attributes come from the type
-    /// table, [`FunctionDetails::attributes`], or the wrapped object and classes.
+    /// Objects with attributes outside the shape, such as a module's namespace, receive
+    /// [`ShapeId::IN_TABLE`] at allocation time. See [`has_uncacheable_shape`].
     #[inline]
     pub fn shape(&self, value: Value) -> ShapeId {
         if let Some(object) = value.as_heap_pointer() {
@@ -1563,7 +1565,10 @@ impl Heap {
 /// Whether objects of `kind` store attributes outside [`Header::shape`] and must always
 /// carry [`ShapeId::IN_TABLE`].
 const fn has_uncacheable_shape(kind: Kind) -> bool {
-    matches!(kind, Kind::Type | Kind::Function | Kind::Super)
+    matches!(
+        kind,
+        Kind::Type | Kind::Function | Kind::Super | Kind::Module
+    )
 }
 
 /// The type of a value that is not on the heap.
