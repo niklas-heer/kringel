@@ -51,4 +51,4 @@ Exceptions, `with`, generators, `async`, `match` and imports are missing here be
 | `range` | ranges: `Slices of a range are ranges` | ranges: `Equal ranges have the same hash, and it is that of CPython` | ranges: `.index(` |
 | Built-in functions | builtins: `` `max` uses only `>` and `min` only `<` `` | builtins: `The separator comes before the next argument runs any code` | builtins: `` Only an `AttributeError` counts as a missing attribute `` |
 
-Every method of the built-in types that the design asks for, and every built-in function, has at least one program for normal use and one for an error. Errors of methods that do not fit elsewhere are in `methods.py`.
+Every method of the built-in types that the design asks for, and every built-in function, has at least one program for normal use and one for an error. Errors of methods that do not fit elsewhere are in `methods.py`. Longer programs that use many parts together, as everyday code does, are in `everyday.py`.
