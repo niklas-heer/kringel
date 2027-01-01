@@ -340,12 +340,11 @@ fn compare(case: &Case, expected: &Outcome, collect_always: bool) -> Result<(), 
     if !is_same_error || actual.output != expected.output {
         return Err(show_both(expected, &actual));
     }
-    match &case.waits_for {
-        Some(feature) => Err(format!(
+    case.waits_for.as_ref().map_or(Ok(()), |feature| {
+        Err(format!(
             "The line `# waits for: {feature}` is outdated. The program works, so remove the line."
-        )),
-        None => Ok(()),
-    }
+        ))
+    })
 }
 
 fn check(case: &Case, expected: &Outcome) -> Result<(), String> {
