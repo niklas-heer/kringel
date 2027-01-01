@@ -483,6 +483,48 @@ fn search<T: Hashed>(
 }
 
 /// Adds a key, or replaces what the table stores for an equal one and returns that. The old
+/// key stays. For sets (`T::ADD_TRUSTS_EQUAL`), an existing item is kept and `Ok(None)` is
+/// returned without mutating the table.
+#[inline]
+pub fn insert_fast<T: Hashed>(
+    vm: &mut Vm,
+    owner: Value,
+    key: Value,
+    item: T::Item,
+) -> Result<Option<T::Item>, Raised> {
+    let table = vm.object::<T>(owner)?.table();
+    match find_simple(&vm.heap, table, key) {
+        Found::Entry(index) => {
+            if T::ADD_TRUSTS_EQUAL {
+                return Ok(None);
+            }
+            let table = vm.object_mut::<T>(owner)?.table_mut();
+            Ok(table.replace_value(index, item))
+        }
+        Found::Missing(hash) => {
+            insert_new::<T>(vm, owner, hash, key, item)?;
+            Ok(None)
+        }
+        Found::Unknown => insert_slow::<T>(vm, owner, key, item),
+    }
+}
+
+#[cold]
+#[inline(never)]
+pub fn insert_slow<T: Hashed>(
+    vm: &mut Vm,
+    owner: Value,
+    key: Value,
+    item: T::Item,
+) -> Result<Option<T::Item>, Raised> {
+    if key == Value::UNSET {
+        return Err(Raised::unset());
+    }
+    let hash = vm.hash(key)?;
+    insert_entry::<T>(vm, owner, hash, key, item)
+}
+
+/// Adds a key, or replaces what the table stores for an equal one and returns that. The old
 /// key stays.
 pub fn insert_entry<T: Hashed>(
     vm: &mut Vm,
@@ -497,16 +539,15 @@ pub fn insert_entry<T: Hashed>(
     }
     if let Some(index) = search::<T>(vm, owner, hash, key, T::ADD_TRUSTS_EQUAL)? {
         let table = vm.object_mut::<T>(owner)?.table_mut();
-        let old = table.entry(index).map(|(_, _, old)| old);
-        table.set(index, item);
-        return Ok(old);
+        return Ok(table.replace_value(index, item));
     }
     insert_new::<T>(vm, owner, hash, key, item)?;
     Ok(None)
 }
 
-/// Adds a key that [`find`] has just not found.
-fn insert_new<T: Hashed>(
+/// Adds a key that [`find`] or [`find_simple`] has just not found.
+#[inline]
+pub fn insert_new<T: Hashed>(
     vm: &mut Vm,
     owner: Value,
     hash: i64,
@@ -514,14 +555,27 @@ fn insert_new<T: Hashed>(
     item: T::Item,
 ) -> Result<(), Raised> {
     let table = vm.object_mut::<T>(owner)?.table_mut();
-    let added = if table.has_room() {
+    if table.has_room() {
         // This is faster, because the memory stays the same.
-        table.insert_new(hash, key, item)
-    } else {
-        vm.change(owner, |owner: &mut T| {
-            owner.table_mut().insert_new(hash, key, item)
-        })?
-    };
+        return table
+            .insert_new(hash, key, item)
+            .map_err(|_| Raised::memory_error());
+    }
+    insert_new_grow::<T>(vm, owner, hash, key, item)
+}
+
+#[cold]
+#[inline(never)]
+fn insert_new_grow<T: Hashed>(
+    vm: &mut Vm,
+    owner: Value,
+    hash: i64,
+    key: Value,
+    item: T::Item,
+) -> Result<(), Raised> {
+    let added = vm.change(owner, |owner: &mut T| {
+        owner.table_mut().insert_new(hash, key, item)
+    })?;
     added.map_err(|_| Raised::memory_error())
 }
 
@@ -715,8 +769,7 @@ pub fn get(vm: &mut Vm, dict: Value, key: Value) -> Result<Option<Value>, Raised
 /// It counts the new memory of the dictionary. Values in Rust variables are still there
 /// after this, as for every function here without a note.
 pub fn insert(vm: &mut Vm, dict: Value, key: Value, value: Value) -> Result<Option<Value>, Raised> {
-    let hash = vm.hash(key)?;
-    insert_entry::<Dict>(vm, dict, hash, key, value)
+    insert_fast::<Dict>(vm, dict, key, value)
 }
 
 /// `del dict[key]`, which returns the old value, or `None` if the key is missing. No
@@ -1014,10 +1067,18 @@ fn pop_item(vm: &mut Vm, args: Args) -> Result<Value, Raised> {
 fn set_default(vm: &mut Vm, args: Args) -> Result<Value, Raised> {
     let (dict, key) = (args.receiver(vm), args.required(vm, 1));
     let table = &vm.object::<Dict>(dict)?.table;
-    if let Found::Entry(index) = find_simple(&vm.heap, table, key)
-        && let Some((_, _, value)) = table.entry(index)
-    {
-        return Ok(value);
+    match find_simple(&vm.heap, table, key) {
+        Found::Entry(index) => {
+            if let Some((_, _, value)) = table.entry(index) {
+                return Ok(value);
+            }
+        }
+        Found::Missing(hash) => {
+            let value = args.get(vm, 2).unwrap_or(Value::NONE);
+            insert_new::<Dict>(vm, dict, hash, key, value)?;
+            return Ok(value);
+        }
+        Found::Unknown => {}
     }
     let hash = vm.hash(key)?;
     let index = find::<Dict>(vm, dict, hash, key)?;
@@ -1676,5 +1737,36 @@ mod tests {
             .insert_new(t_hash, t_stored, Value::from_i32(4))
             .unwrap();
         assert_eq!(find_simple(&vm.heap, &table, t_equal), Found::Entry(3));
+    }
+
+    #[test]
+    fn insert_and_set_add_handle_unset_and_return_old_value() {
+        let mut vm = test_vm();
+        let dict = new(&vm);
+        assert!(insert(&mut vm, dict, Value::UNSET, Value::from_i32(1)).is_err());
+        assert_eq!(
+            insert(&mut vm, dict, Value::from_i32(1), Value::from_i32(10)).unwrap(),
+            None
+        );
+        assert_eq!(
+            insert(&mut vm, dict, Value::from_i32(1), Value::from_i32(20)).unwrap(),
+            Some(Value::from_i32(10))
+        );
+        let k1 = vm
+            .heap
+            .alloc_tuple(&[Value::from_i32(3), Value::from_i32(4)])
+            .unwrap();
+        let k2 = vm
+            .heap
+            .alloc_tuple(&[Value::from_i32(3), Value::from_i32(4)])
+            .unwrap();
+        assert_eq!(
+            insert(&mut vm, dict, k1, Value::from_i32(30)).unwrap(),
+            None
+        );
+        assert_eq!(
+            insert(&mut vm, dict, k2, Value::from_i32(40)).unwrap(),
+            Some(Value::from_i32(30))
+        );
     }
 }

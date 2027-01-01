@@ -372,6 +372,16 @@ impl<V: Copy> Table<V> {
         }
     }
 
+    /// Replaces the value of a live entry and returns its old value in one lookup.
+    #[inline]
+    pub fn replace_value(&mut self, index: usize, value: V) -> Option<V> {
+        let entry = self
+            .entries
+            .get_mut(index)
+            .filter(|entry| entry.is_live())?;
+        Some(std::mem::replace(&mut entry.value, value))
+    }
+
     /// Removes an entry and returns its key and value. Other entries do not move.
     ///
     /// This leaves a gap, except for the entry at the very end. So a key that comes and goes
@@ -1651,6 +1661,18 @@ mod tests {
             );
             assert_eq!(seen.last(), Some(&int(1)));
         }
+    }
+
+    #[test]
+    fn replace_value_updates_live_entry_and_ignores_gaps() {
+        let mut table = Table::new();
+        add(&mut table, 1);
+        add(&mut table, 2);
+        assert_eq!(table.replace_value(0, 100), Some(-1));
+        assert_eq!(table.entry(0), Some((1, int(1), 100)));
+        table.remove(0);
+        assert_eq!(table.replace_value(0, 200), None);
+        assert_eq!(table.replace_value(99, 200), None);
     }
 
     #[test]

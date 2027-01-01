@@ -156,3 +156,131 @@ class K:
 
 d = {K(1): "one", 1.5: "half", None: "none", True: "true"}
 print(d[K(1)], d[1.5], d[None], d[True], d[1])
+# ---
+# Fast insert in dict/set displays, comprehensions, set.add, and dict.setdefault.
+d = {i: i * 2 for i in range(25)}
+d_dup = {i % 5: i for i in range(25)}
+s = {i for i in range(25)}
+s_dup = {i % 5 for i in range(25)}
+print(len(d), d[0], d[24], d_dup, len(s), sorted(s_dup))
+
+d_disp = {"a": 1, "b": 2, "a": 3, (1, "x"): 4, (1, "x"): 5, -1: 6, -2: 7}
+s_disp = {"a", "b", "a", (1, "x"), (1, "x"), -1, -2}
+print(d_disp, len(s_disp), -1 in s_disp, -2 in s_disp, (1, "x") in s_disp)
+
+s2 = set()
+for i in range(30):
+    s2.add(i % 10)
+    s2.add("s" + str(i % 10))
+    s2.add((i % 5, "t" + str(i % 5)))
+print(len(s2))
+
+d_sd = {}
+out = []
+for k in (1, 1, "a", "a", (2, "b"), (2, "b"), True, 1.0):
+    out.append(d_sd.setdefault(k, ("init", k)))
+out.append(d_sd.setdefault("default_none"))
+print(out, d_sd)
+# ---
+# Displays, comprehensions, set.add, and setdefault keep the first equal key for bool/float/subclasses.
+d_bool = {True: "first", 1: "second", 1.0: "third"}
+print(d_bool, [type(k).__name__ for k in d_bool])
+d_int = {1: "first", True: "second", 1.0: "third"}
+print(d_int, [type(k).__name__ for k in d_int])
+d_comp = {k: i for i, k in enumerate([True, 1, 1.0, (False, "a"), (0, "a")])}
+print(d_comp, [(type(k).__name__, k) for k in d_comp])
+
+s_bool = {True, 1, 1.0}
+print([type(x).__name__ for x in s_bool])
+s_int = {1, True, 1.0}
+print([type(x).__name__ for x in s_int])
+s_comp = {k for k in [True, 1, 1.0, (0.0, 2), (0, 2)]}
+print(len(s_comp), sorted([(type(x).__name__, str(x)) for x in s_comp]))
+
+class S(str):
+    pass
+
+s_sub = set()
+s_sub.add(S("x"))
+s_sub.add("x")
+print(len(s_sub), [type(x).__name__ for x in s_sub])
+# ---
+# Subclasses of dict and set work with fast insert and setdefault.
+class MyDict(dict):
+    def __setitem__(self, k, v):
+        print("setitem", k, v)
+        super().__setitem__(k, v)
+
+md = MyDict()
+md[1] = "one"
+md[(2, "a")] = "two"
+print(md.setdefault(3, "three"), md.setdefault(3, "ignored"), md)
+
+class MySet(set):
+    pass
+
+ms = MySet()
+ms.add(1)
+ms.add("a")
+ms.add((1, "a"))
+ms.add((1, "a"))
+print(len(ms), (1, "a") in ms)
+# ---
+# __eq__ mutating dict or set during comprehension / display / set.add / setdefault.
+log = []
+
+class MutDictKey:
+    def __init__(self, tag):
+        self.tag = tag
+    def __hash__(self):
+        return 1
+    def __eq__(self, other):
+        log.append((self.tag, other))
+        d.clear()
+        return False
+
+d = {MutDictKey("m"): "orig"}
+d[1] = "new"
+print(d, log)
+
+log2 = []
+class MutSetKey:
+    def __init__(self, tag):
+        self.tag = tag
+    def __hash__(self):
+        return 2
+    def __eq__(self, other):
+        log2.append((self.tag, other))
+        s.clear()
+        return False
+
+s = {MutSetKey("m")}
+s.add(2)
+print(len(s), 2 in s, log2)
+
+log3 = []
+class MutSetDefaultKey:
+    def __hash__(self):
+        return 3
+    def __eq__(self, other):
+        log3.append(other)
+        d3.clear()
+        return False
+
+d3 = {MutSetDefaultKey(): "orig"}
+print(d3.setdefault(3, "added"), d3, log3)
+# ---
+# raises: TypeError
+{x: x for x in [[1]]}
+# ---
+# raises: TypeError
+{x for x in [[1]]}
+# ---
+# raises: TypeError
+set().add([1])
+# ---
+# raises: TypeError
+set().add(set())
+# ---
+# raises: TypeError
+{}.setdefault([], 1)

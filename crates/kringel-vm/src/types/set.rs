@@ -248,8 +248,7 @@ pub fn new(vm: &Vm) -> Value {
 
 /// `set.add(item)`. An equal item stays in the set, and the new one is dropped.
 pub fn add(vm: &mut Vm, set: Value, item: Value) -> Result<(), Raised> {
-    let hash = vm.hash(item)?;
-    insert_entry::<Set>(vm, set, hash, item, ()).map(drop)
+    dict::insert_fast::<Set>(vm, set, item, ()).map(drop)
 }
 
 /// `set.update(iterable)`

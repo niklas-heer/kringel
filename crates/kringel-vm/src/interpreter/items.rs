@@ -167,28 +167,20 @@ impl Vm {
         check_set(key)?;
         check_set(value)?;
         if let Some(dict) = self.heap.get_exact::<Dict>(object) {
-            let found = find_simple(&self.heap, &dict.table, key);
-            if let Some(dict) = self.heap.get_exact_mut::<Dict>(object) {
-                let table = &mut dict.table;
-                match found {
-                    Found::Entry(index) => {
-                        table.set(index, value);
+            match find_simple(&self.heap, &dict.table, key) {
+                Found::Entry(index) => {
+                    if let Some(dict) = self.heap.get_exact_mut::<Dict>(object) {
+                        dict.table.set(index, value);
                         return Ok(object);
                     }
-                    Found::Missing(hash) => {
-                        if table.has_room() {
-                            // This is faster, because the memory stays the same.
-                            let added = table.insert_new(hash, key, value);
-                            added.map_err(|_| Raised::memory_error())?;
-                            return Ok(object);
-                        }
-                        let before = table.owned_bytes();
-                        let added = table.insert_new(hash, key, value);
-                        let grown = table.owned_bytes().saturating_sub(before);
-                        self.heap.grew(grown);
-                        return added.map_or_else(|_| Err(Raised::memory_error()), |()| Ok(object));
-                    }
-                    Found::Unknown => {}
+                }
+                Found::Missing(hash) => {
+                    dict::insert_new::<Dict>(self, object, hash, key, value)?;
+                    return Ok(object);
+                }
+                Found::Unknown => {
+                    dict::insert_slow::<Dict>(self, object, key, value)?;
+                    return Ok(object);
                 }
             }
         }
