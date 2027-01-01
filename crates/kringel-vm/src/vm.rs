@@ -34,6 +34,8 @@ use std::alloc::{Layout, handle_alloc_error};
 use std::cell::{Cell, OnceCell};
 #[cfg(not(miri))]
 use std::hint::black_box;
+#[cfg(kringel_tail_calls)]
+use std::io;
 use std::io::Write;
 use std::mem;
 use std::ops::ControlFlow;
@@ -127,6 +129,29 @@ impl Vm {
             handle_alloc_error(Layout::new::<Self>());
         }
         vm
+    }
+
+    /// Creates an engine without built-in types or functions for the startup tail-call check.
+    #[cfg(kringel_tail_calls)]
+    pub fn new_bare() -> Self {
+        let interrupt = Arc::new(Interrupt::new());
+        Self {
+            heap: Heap::new(Arc::clone(&interrupt)),
+            types: TypeTable::empty(),
+            shapes: Shapes::new(),
+            interpreter: Interpreter::new(),
+            options: Options {
+                output: Box::new(io::sink()),
+                recursion_limit: 16,
+                collect_always: false,
+            },
+            interrupt,
+            symbols: Symbols::new(),
+            no_collection: 0,
+            collection_is_due: false,
+            stack_start: stack_address(),
+            active_reprs: Vec::new(),
+        }
     }
 
     fn set_up(&mut self) -> Result<(), Raised> {

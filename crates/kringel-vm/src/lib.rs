@@ -112,8 +112,18 @@ impl EngineBuilder {
         self
     }
 
+    /// Creates an [`Engine`] with the chosen settings.
+    ///
+    /// # Panics
+    ///
+    /// Panics on the first call in a process if `kringel-vm` was compiled with tail-call
+    /// dispatch enabled but the final binary dropped the tail calls (for example, when a
+    /// host crate builds with `opt-level = 0` and LTO enabled, which overrides this crate's
+    /// optimization level). Build the host with `opt-level = 1` or higher, or disable tail
+    /// calls with `RUSTFLAGS="--cfg kringel_no_tail_calls"`.
     #[must_use]
     pub fn build(self) -> Engine {
+        interpreter::verify_tail_calls();
         Engine(Vm::new(self.0))
     }
 }

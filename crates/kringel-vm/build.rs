@@ -20,18 +20,30 @@ fn main() {
     let opt_ok = matches!(opt_level.as_str(), "2" | "3" | "s" | "z");
     let no_debug_assertions = env::var_os("CARGO_CFG_DEBUG_ASSERTIONS").is_none();
     let no_miri = env::var_os("CARGO_CFG_MIRI").is_none();
-    let no_sanitizer = env::var_os("CARGO_CFG_SANITIZE").is_none()
-        && !env::var("CARGO_ENCODED_RUSTFLAGS").is_ok_and(|flags| flags.contains("sanitizer="));
+    let rustflags = env::var("CARGO_ENCODED_RUSTFLAGS").unwrap_or_default();
+    let blocked_by_flags = env::var_os("CARGO_CFG_SANITIZE").is_some()
+        || rustflags.contains("sanitizer=")
+        || rustflags.contains("opt-level")
+        || rustflags.contains("no-prepopulate-passes");
     let not_disabled = env::var_os("CARGO_CFG_KRINGEL_NO_TAIL_CALLS").is_none();
 
-    if arch_ok
+    let enabled = arch_ok
         && not_windows
         && opt_ok
         && no_debug_assertions
         && no_miri
-        && no_sanitizer
-        && not_disabled
-    {
+        && !blocked_by_flags
+        && not_disabled;
+
+    println!(
+        "cargo::rustc-env=KRINGEL_TAIL_CALLS_BLOCKED_BY_FLAGS={}",
+        u8::from(blocked_by_flags)
+    );
+    println!(
+        "cargo::rustc-env=KRINGEL_TAIL_CALLS_EXPECTED={}",
+        u8::from(enabled)
+    );
+    if enabled {
         println!("cargo::rustc-cfg=kringel_tail_calls");
     }
 }

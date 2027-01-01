@@ -50,6 +50,7 @@ use std::sync::Arc;
 use kringel_bytecode::{Instruction, LineEntry};
 
 pub use load::CodeId;
+pub use run::verify_tail_calls;
 
 use crate::heap::TypeId;
 use crate::types::NameTable;

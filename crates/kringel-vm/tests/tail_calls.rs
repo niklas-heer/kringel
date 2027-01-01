@@ -664,19 +664,149 @@ fn assert_program_constant_stack(label: &str, program: &VerifiedProgram, collect
 #[test]
 fn tail_calls_cfg_matches_build_settings() {
     let opt_level = env!("KRINGEL_OPT_LEVEL");
+    let blocked_by_flags = env!("KRINGEL_TAIL_CALLS_BLOCKED_BY_FLAGS") == "1";
+    let from_build = env!("KRINGEL_TAIL_CALLS_EXPECTED") == "1";
     let expected = cfg!(any(target_arch = "aarch64", target_arch = "x86_64"))
         && !cfg!(target_os = "windows")
         && matches!(opt_level, "2" | "3" | "s" | "z")
         && !cfg!(debug_assertions)
         && !cfg!(miri)
-        && !cfg!(kringel_no_tail_calls);
+        && !cfg!(kringel_no_tail_calls)
+        && !blocked_by_flags;
     let actual = cfg!(kringel_tail_calls);
-    let has_sanitizer = option_env!("RUSTFLAGS").is_some_and(|flags| flags.contains("sanitizer="));
-    // Under a sanitizer build, `build.rs` disables tail calls even when `opt_level != 0`.
     assert_eq!(
-        actual,
-        expected && !has_sanitizer,
-        "kringel_tail_calls mismatch (opt_level={opt_level:?}, has_sanitizer={has_sanitizer})"
+        actual, from_build,
+        "kringel_tail_calls cfg disagrees with build.rs decision"
+    );
+    assert_eq!(
+        actual, expected,
+        "kringel_tail_calls mismatch (opt_level={opt_level:?}, blocked_by_flags={blocked_by_flags})"
+    );
+}
+
+/// Verifies that a host crate compiled with `opt-level = 0` and `lto = "fat"` while
+/// `kringel-vm` compiles with `opt-level = "z"` panics cleanly on first engine creation
+/// (even on a 256 KiB thread stack) instead of overflowing the stack, and succeeds when
+/// rebuilt with `--cfg kringel_no_tail_calls`.
+///
+/// Too slow for every check run because it compiles a separate host crate with LTO. Run with:
+/// `cargo test --locked -p kringel-vm --test tail_calls host_opt_0_with_fat_lto_panics_on_first_engine -- --ignored`
+#[test]
+#[ignore = "builds a separate host crate with fat LTO; run with --ignored"]
+fn host_opt_0_with_fat_lto_panics_on_first_engine() {
+    use std::fs;
+    use std::path::{Path, PathBuf};
+    use std::process::Command;
+
+    struct RemoveOnDrop(PathBuf);
+    impl Drop for RemoveOnDrop {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    let vm_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let workspace_lock = vm_dir.join("../../Cargo.lock");
+    let root = std::env::temp_dir().join(format!(
+        "kringel-host-lto-check-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _cleanup = RemoveOnDrop(root.clone());
+    fs::create_dir_all(root.join("src")).unwrap();
+    if workspace_lock.exists() {
+        fs::copy(&workspace_lock, root.join("Cargo.lock")).unwrap();
+    }
+
+    let manifest = format!(
+        "[package]\n\
+         name = \"kringel-host-lto-check\"\n\
+         version = \"0.0.0\"\n\
+         edition = \"2024\"\n\
+         \n\
+         [dependencies]\n\
+         kringel-vm = {{ path = {:?} }}\n\
+         \n\
+         [profile.release]\n\
+         opt-level = 0\n\
+         lto = \"fat\"\n\
+         codegen-units = 1\n\
+         \n\
+         [profile.release.package.kringel-vm]\n\
+         opt-level = \"z\"\n",
+        vm_dir.to_str().unwrap()
+    );
+    fs::write(root.join("Cargo.toml"), manifest).unwrap();
+    fs::write(
+        root.join("src/main.rs"),
+        "fn main() {\n\
+         \x20   let handle = std::thread::Builder::new()\n\
+         \x20       .stack_size(256 * 1024)\n\
+         \x20       .spawn(|| {\n\
+         \x20           let _engine = kringel_vm::Engine::builder().build();\n\
+         \x20       })\n\
+         \x20       .unwrap();\n\
+         \x20   if let Err(payload) = handle.join() {\n\
+         \x20       std::panic::resume_unwind(payload);\n\
+         \x20   }\n\
+         }\n",
+    )
+    .unwrap();
+
+    let cargo = env!("CARGO");
+    let build = Command::new(cargo)
+        .current_dir(&root)
+        .env("CARGO_TARGET_DIR", root.join("target-broken"))
+        .env_remove("RUSTFLAGS")
+        .env_remove("CARGO_ENCODED_RUSTFLAGS")
+        .args(["build", "--release", "--offline"])
+        .output()
+        .unwrap();
+    assert!(
+        build.status.success(),
+        "host build failed:\n{}",
+        String::from_utf8_lossy(&build.stderr)
+    );
+
+    let bin = root.join("target-broken/release/kringel-host-lto-check");
+    let run = Command::new(&bin).output().unwrap();
+    let stderr = String::from_utf8_lossy(&run.stderr);
+    assert!(
+        !run.status.success() && run.status.code().is_some(),
+        "expected a clean panic (exit code), got status={:?}\nstderr:\n{stderr}",
+        run.status
+    );
+    assert!(
+        stderr.contains("did not emit tail calls")
+            && stderr.contains("opt-level = 1")
+            && stderr.contains("kringel_no_tail_calls"),
+        "panic message missing expected guidance:\n{stderr}"
+    );
+
+    // Rebuilding with `--cfg kringel_no_tail_calls` must succeed without panicking.
+    let build_safe = Command::new(cargo)
+        .current_dir(&root)
+        .env("CARGO_TARGET_DIR", root.join("target-safe"))
+        .env("RUSTFLAGS", "--cfg kringel_no_tail_calls")
+        .env_remove("CARGO_ENCODED_RUSTFLAGS")
+        .args(["build", "--release", "--offline"])
+        .output()
+        .unwrap();
+    assert!(
+        build_safe.status.success(),
+        "safe host build failed:\n{}",
+        String::from_utf8_lossy(&build_safe.stderr)
+    );
+    let run_safe = Command::new(root.join("target-safe/release/kringel-host-lto-check"))
+        .output()
+        .unwrap();
+    assert!(
+        run_safe.status.success(),
+        "host with --cfg kringel_no_tail_calls failed:\n{}",
+        String::from_utf8_lossy(&run_safe.stderr)
     );
 }
 

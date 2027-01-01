@@ -7,10 +7,16 @@
 //! loops never grow the Rust call stack.
 //!
 //! `crates/kringel-vm/build.rs` sets `kringel_tail_calls` only when targeting `aarch64` or
-//! `x86_64` (excluding Windows), `OPT_LEVEL` is `2`, `3`, `s` or `z`, and debug assertions,
-//! Miri and sanitizers are all off. `OPT_LEVEL` `0` and `1` stay on the trampoline loop
-//! because `opt-level = 1` with `lto = "fat"` missed sibling tail calls. A host program can
-//! force the trampoline loop on any target by compiling with `--cfg kringel_no_tail_calls`.
+//! `x86_64` (excluding Windows), `OPT_LEVEL` is `2`, `3`, `s` or `z`, debug assertions,
+//! Miri and sanitizers are all off, and `CARGO_ENCODED_RUSTFLAGS` does not contain
+//! `opt-level` or `no-prepopulate-passes`. `OPT_LEVEL` `0` and `1` stay on the trampoline
+//! loop because `opt-level = 1` with `lto = "fat"` missed sibling tail calls. A host program
+//! can force the trampoline loop on any target by compiling with `--cfg kringel_no_tail_calls`.
+//!
+//! With fat or thin LTO, a host crate's own `opt-level = 0` can still override this crate's
+//! optimization level and drop tail calls without `build.rs` seeing it. [`verify_tail_calls`]
+//! therefore runs a short stack-growth check once per process on the first engine creation
+//! and panics early instead of letting a later loop overflow the host stack.
 
 #![allow(
     unsafe_code,
@@ -1386,4 +1392,204 @@ impl Vm {
             ),
         )
     }
+}
+
+/// Checks once per process that the compiled binary actually emits sibling tail calls.
+///
+/// With LTO, a host crate compiled at `opt-level = 0` overrides `kringel-vm`'s optimization
+/// level even though `build.rs` only saw `kringel-vm`'s `OPT_LEVEL`. This check runs a small
+/// loop covering fast handlers, a slow binary handler, `op_other`, a plain call, and a return,
+/// bails out as soon as stack drift reaches 16 KiB (safe on a 256 KiB stack), and panics if
+/// tail calls are missing.
+#[cfg(kringel_tail_calls)]
+pub fn verify_tail_calls() {
+    use std::sync::OnceLock;
+
+    static WORKING: OnceLock<bool> = OnceLock::new();
+    assert!(
+        *WORKING.get_or_init(check_tail_calls),
+        "Kringel was built with tail-call dispatch, but the compiler did not emit tail calls \
+         (for example, a host crate built without optimization and with LTO). Build the host \
+         with opt-level = 1 or more, or pass --cfg kringel_no_tail_calls."
+    );
+}
+
+#[cfg(not(kringel_tail_calls))]
+pub const fn verify_tail_calls() {}
+
+#[cfg(kringel_tail_calls)]
+#[inline(never)]
+fn probe_stack_address() -> usize {
+    let marker = 0_u8;
+    ptr::from_ref(std::hint::black_box(&marker)).addr()
+}
+
+/// Probe handler used only during [`check_tail_calls`].
+///
+/// `ins.a` stores the baseline stack address (masked to 46 bits), `ins.b` holds the round
+/// counter, and `ins.c` is `0` inside the loop and `1` after the loop ends.
+#[cfg(kringel_tail_calls)]
+#[inline(never)]
+fn op_probe(
+    vm: &mut Vm,
+    next: *const Instruction,
+    registers: *mut Value,
+    sites: *const Site,
+    table: Table,
+    error: *mut Option<Raised>,
+) -> dispatch::Step {
+    const MASK: usize = (1 << 46) - 1;
+    const EARLY_BAIL_BYTES: usize = 16 * 1024;
+    const FINAL_LIMIT_BYTES: usize = 4096;
+
+    let st = State {
+        next,
+        registers,
+        sites,
+        table,
+        error,
+    };
+    let ins = st.ins();
+    let sp = probe_stack_address() & MASK;
+    let baseline = st.get(ins.a);
+    if ins.c != 0 {
+        let Some(start) = baseline
+            .as_small_int()
+            .and_then(|v| usize::try_from(v).ok())
+        else {
+            return dispatch::done(Value::FALSE);
+        };
+        let diff = (sp.wrapping_sub(start) & MASK).min(start.wrapping_sub(sp) & MASK);
+        return dispatch::done(Value::bool(diff < FINAL_LIMIT_BYTES));
+    }
+    let round = st.get(ins.b).as_small_int().unwrap_or(0);
+    if round == 1 {
+        let encoded = i64::try_from(sp)
+            .ok()
+            .and_then(Value::small_int)
+            .unwrap_or(Value::UNSET);
+        st.set(ins.a, encoded);
+    } else if round > 1 {
+        let Some(start) = baseline
+            .as_small_int()
+            .and_then(|v| usize::try_from(v).ok())
+        else {
+            return dispatch::done(Value::FALSE);
+        };
+        let diff = (sp.wrapping_sub(start) & MASK).min(start.wrapping_sub(sp) & MASK);
+        if diff >= EARLY_BAIL_BYTES {
+            return dispatch::done(Value::FALSE);
+        }
+    }
+    st.step_next(vm)
+}
+
+#[cfg(kringel_tail_calls)]
+#[allow(
+    clippy::indexing_slicing,
+    reason = "registers, codes, and HANDLERS indices are fixed constants in bounds"
+)]
+#[cold]
+#[inline(never)]
+fn check_tail_calls() -> bool {
+    use std::sync::Arc;
+
+    use super::CodeId;
+
+    const ROUNDS: i32 = 1000;
+    const R_I: u16 = 0;
+    const R_LIMIT: u16 = 1;
+    const R_ONE: u16 = 2;
+    const R_CALLEE: u16 = 3;
+    const R_ARG: u16 = 4;
+    const R_F1: u16 = 5;
+    const R_F2: u16 = 6;
+    const R_PROBE_SP: u16 = 7;
+    const R_TMP: u16 = 8;
+    const R_COND: u16 = 9;
+
+    const MAIN_CODE: [Instruction; 11] = [
+        Instruction::abc(Op::KeywordNames, R_PROBE_SP, R_I, 0),
+        Instruction::abc(Op::Move, R_ARG, R_I, 0),
+        Instruction::abc(Op::Call, R_TMP, R_CALLEE, 1),
+        Instruction::abc(Op::Add, R_TMP, R_F1, R_F2),
+        Instruction::abc(Op::TrueDiv, R_TMP, R_I, R_ONE),
+        Instruction::abc(Op::Sub, R_TMP, R_I, R_ONE),
+        Instruction::abc(Op::Add, R_I, R_I, R_ONE),
+        Instruction::abc(Op::Lt, R_COND, R_I, R_LIMIT),
+        Instruction::wide(Op::JumpIfFalse, R_COND, 1),
+        Instruction::wide(Op::Jump, 0, -10),
+        Instruction::abc(Op::KeywordNames, R_PROBE_SP, R_LIMIT, 1),
+    ];
+
+    let empty_file: Arc<str> = Arc::from("");
+    let make_code = |plain_count, registers, instructions| {
+        Box::new(Code {
+            name: String::new(),
+            qualified_name: String::new(),
+            doc: Value::NONE,
+            file: Arc::clone(&empty_file),
+            plain_count,
+            positional_only: 0,
+            positional: 0,
+            keyword_only: 0,
+            has_rest: false,
+            has_keywords: false,
+            registers,
+            locals: Vec::new(),
+            first_free: 0,
+            free: Vec::new(),
+            sites: Vec::new(),
+            instructions,
+            lines: Vec::new(),
+        })
+    };
+
+    let mut vm = Vm::new_bare();
+    vm.interpreter
+        .codes
+        .push(make_code(1, 1, vec![Instruction::abc(Op::Return, 0, 0, 0)]));
+    vm.interpreter
+        .codes
+        .push(make_code(0, 10, MAIN_CODE.to_vec()));
+
+    let callee = vm.heap.alloc(Function {
+        code: CodeId(0),
+        defaults: Value::UNSET,
+        keyword_defaults: Value::UNSET,
+        closure: Box::default(),
+        details: None,
+    });
+    vm.interpreter.stack[usize::from(R_I)] = Value::from_i32(0);
+    vm.interpreter.stack[usize::from(R_LIMIT)] = Value::from_i32(ROUNDS);
+    vm.interpreter.stack[usize::from(R_ONE)] = Value::from_i32(1);
+    vm.interpreter.stack[usize::from(R_CALLEE)] = callee;
+    vm.interpreter.stack[usize::from(R_ARG)] = Value::from_i32(0);
+    vm.interpreter.stack[usize::from(R_F1)] = Value::float(1.5);
+    vm.interpreter.stack[usize::from(R_F2)] = Value::float(2.5);
+
+    let main_ptr = ptr::from_ref(&*vm.interpreter.codes[1]);
+    let next = vm.interpreter.codes[1].instructions.as_ptr();
+    let sites = vm.interpreter.codes[1].sites.as_ptr();
+    vm.interpreter.frames.reserve(4);
+    vm.interpreter.frames.push(Frame {
+        next,
+        code: main_ptr,
+        base: 0,
+        result: 0,
+        kind: FrameKind::Entry,
+    });
+
+    let mut table = HANDLERS;
+    table[Op::KeywordNames as usize] = op_probe;
+    let mut error: Option<Raised> = None;
+    let state = State {
+        next,
+        registers: vm.interpreter.stack.as_mut_ptr(),
+        sites,
+        table: Table(std::hint::black_box(&table).as_ptr()),
+        error: &raw mut error,
+    };
+    let result = dispatch::run(&mut vm, state);
+    error.is_none() && result == Value::TRUE
 }

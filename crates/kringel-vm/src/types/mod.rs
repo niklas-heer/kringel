@@ -1106,6 +1106,16 @@ impl TypeTable {
         }
     }
 
+    /// Creates an empty table for the startup tail-call check, which touches no types.
+    #[cfg(kringel_tail_calls)]
+    pub const fn empty() -> Self {
+        Self {
+            types: Vec::new(),
+            values: Vec::new(),
+            class_epoch: 1,
+        }
+    }
+
     /// Monotonic counter that changes when class mutations can invalidate attribute caches.
     #[inline]
     pub const fn class_epoch(&self) -> u64 {
