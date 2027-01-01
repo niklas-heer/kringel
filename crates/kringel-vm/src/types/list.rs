@@ -393,11 +393,33 @@ impl Vm {
         key: Option<Value>,
         reverse: bool,
     ) -> Result<Vec<Value>, Raised> {
-        if key.is_none() && sort_items(self, &mut items, reverse)? {
+        if key.is_none() && sort_items(self, &mut items, reverse) {
             return Ok(items);
         }
         let items = new(self, items);
         sort_hidden(self, items, key, reverse)
+    }
+}
+
+/// Restores `list`'s items from `hidden` if `sort_hidden` unwinds on a host output panic.
+struct SortRestore<'a> {
+    vm: &'a mut Vm,
+    list: Value,
+    hidden: Value,
+    done: bool,
+}
+
+impl Drop for SortRestore<'_> {
+    fn drop(&mut self) {
+        if !self.done
+            && let Ok(hidden) = items_mut(self.vm, self.hidden)
+        {
+            let all = mem::take(hidden);
+            if let Ok(object) = self.vm.object_mut::<List>(self.list) {
+                object.is_sorting = false;
+                object.items = all;
+            }
+        }
     }
 }
 
@@ -414,22 +436,21 @@ fn sort(vm: &mut Vm, args: Args) -> Result<Value, Raised> {
         return Ok(Value::NONE);
     }
     let mut all = mem::take(&mut object.items);
-    if key.is_none() {
-        match sort_items(vm, &mut all, reverse) {
-            Ok(true) => {
-                vm.object_mut::<List>(list)?.items = all;
-                return Ok(Value::NONE);
-            }
-            Ok(false) => {}
-            Err(raised) => {
-                vm.object_mut::<List>(list)?.items = all;
-                return Err(raised);
-            }
-        }
+    if key.is_none() && sort_items(vm, &mut all, reverse) {
+        vm.object_mut::<List>(list)?.items = all;
+        return Ok(Value::NONE);
     }
     vm.object_mut::<List>(list)?.is_sorting = true;
     let hidden = new(vm, all);
-    let result = sort_hidden(vm, hidden, key, reverse);
+    let mut restore = SortRestore {
+        vm,
+        list,
+        hidden,
+        done: false,
+    };
+    let result = sort_hidden(restore.vm, hidden, key, reverse);
+    restore.done = true;
+    drop(restore);
     // No collection has happened since the end of the sort, so `hidden` is still there.
     let (all, result) = match result {
         Ok(sorted) => (sorted, Ok(Value::NONE)),
@@ -479,28 +500,14 @@ fn sort_pairs(
     let (keys, all) = (items(vm, keys), items(vm, hidden));
     let mut pairs: Vec<Pair> = vec_with(all.len())?;
     pairs.extend(keys.iter().copied().zip(all.iter().copied()));
-    if pairs.len() >= 2 {
-        if pairs.iter().all(|&(key, _)| key.as_small_int().is_some()) {
-            sort_pure(vm, &mut pairs, reverse, |pair| {
-                pair.0.as_small_int().unwrap_or_default()
-            })?;
-        } else if pairs
-            .iter()
-            .all(|&(key, _)| vm.heap.str_exact(key).is_some())
-        {
-            let heap = &vm.heap;
-            sort_pure(vm, &mut pairs, reverse, |pair| {
-                heap.str_exact(pair.0).map_or("", Str::as_str)
-            })?;
-        } else {
-            // Equal items must keep their order after the second change of direction.
-            if reverse {
-                pairs.reverse();
-            }
-            merge_sort(vm, &mut pairs)?;
-            if reverse {
-                pairs.reverse();
-            }
+    if !sort_known_pairs(vm, &mut pairs, reverse) {
+        // Equal items must keep their order after the second change of direction.
+        if reverse {
+            pairs.reverse();
+        }
+        merge_sort(vm, &mut pairs)?;
+        if reverse {
+            pairs.reverse();
         }
     }
     let mut sorted = vec_for(vm, pairs.len())?;
@@ -508,174 +515,73 @@ fn sort_pairs(
     Ok(sorted)
 }
 
-/// Sorts items that are all small integers (with the single standard sort copy) or all
-/// exact strings (in place with [`sort_pure`]). Returns `Ok(false)` for other items.
-fn sort_items(vm: &Vm, items: &mut [Value], reverse: bool) -> Result<bool, Raised> {
-    if items.len() < 2 {
-        return Ok(true);
-    }
-    if items.iter().all(|item| item.as_small_int().is_some()) {
-        if reverse {
-            items.reverse();
-        }
-        items.sort_by_key(|item| item.as_small_int().unwrap_or_default());
-        if reverse {
-            items.reverse();
-        }
-        return Ok(true);
-    }
-    if items.iter().all(|&item| vm.heap.str_exact(item).is_some()) {
-        let heap = &vm.heap;
-        sort_pure(vm, items, reverse, |value| {
-            heap.str_exact(value).map_or("", Str::as_str)
-        })?;
-        return Ok(true);
-    }
-    Ok(false)
-}
-
-/// Stable bottom-up ping-pong merge sort for comparisons that cannot fail or run Python code.
+/// Sorts items that are all small integers, or all exact strings, in place with Rust's
+/// standard sort. Returns `false` for other items.
 ///
-/// Extracts keys once per element advance so heap lookups (such as `Str::as_str`) stay in
-/// registers across consecutive comparisons in the merge loop.
-fn sort_pure<T: Copy, K: Copy + Ord>(
-    vm: &Vm,
-    entries: &mut [T],
-    reverse: bool,
-    key_of: impl Fn(T) -> K,
-) -> Result<(), Raised> {
-    const RUN: usize = 16;
-
-    let mut scratch: Vec<T> = if entries.len() > RUN {
-        vec_with(entries.len())?
+/// Small integers keep their own copy of the standard sort so random integer lists do not
+/// pay a per-comparison kind branch. A stop request waits for the end of this sort.
+fn sort_items(vm: &Vm, items: &mut [Value], reverse: bool) -> bool {
+    if items.len() < 2 {
+        return true;
+    }
+    let are_numbers = items.iter().all(|item| item.as_small_int().is_some());
+    if !are_numbers && !items.iter().all(|&item| vm.heap.str_exact(item).is_some()) {
+        return false;
+    }
+    if reverse {
+        items.reverse();
+    }
+    if are_numbers {
+        items.sort_by_key(|item| item.as_small_int().unwrap_or_default());
     } else {
-        Vec::new()
-    };
-    // Equal items must keep their order after the second change of direction.
-    if reverse {
-        entries.reverse();
-    }
-    for chunk in entries.chunks_mut(RUN) {
-        for index in 1..chunk.len() {
-            let Some(&item) = chunk.get(index) else {
-                break;
-            };
-            let item_key = key_of(item);
-            let mut pos = index;
-            while let Some(prev_pos) = pos.checked_sub(1) {
-                let Some(&prev) = chunk.get(prev_pos) else {
-                    break;
-                };
-                if item_key >= key_of(prev) {
-                    break;
-                }
-                if let Some(slot) = chunk.get_mut(pos) {
-                    *slot = prev;
-                }
-                pos = prev_pos;
-            }
-            if pos != index
-                && let Some(slot) = chunk.get_mut(pos)
-            {
-                *slot = item;
-            }
-        }
-    }
-    if entries.len() > RUN {
-        scratch.extend_from_slice(entries);
-        let mut width = RUN;
-        let mut to_scratch = true;
-        while width < entries.len() {
-            vm.check_stop()?;
-            let (src, dst): (&[T], &mut [T]) = if to_scratch {
-                (entries, &mut scratch)
-            } else {
-                (&scratch, entries)
-            };
-            let span = width.saturating_mul(2);
-            for (in_pair, out_pair) in src.chunks(span).zip(dst.chunks_mut(span)) {
-                if let Some((left, right)) = in_pair.split_at_checked(width) {
-                    merge_pure(left, right, out_pair, &key_of);
-                } else {
-                    out_pair.copy_from_slice(in_pair);
-                }
-            }
-            to_scratch = !to_scratch;
-            width = span;
-        }
-        if !to_scratch {
-            entries.copy_from_slice(&scratch);
-        }
+        let heap = &vm.heap;
+        items.sort_by(|&left, &right| {
+            let left = heap.str_exact(left).map_or("", Str::as_str);
+            let right = heap.str_exact(right).map_or("", Str::as_str);
+            left.cmp(right)
+        });
     }
     if reverse {
-        entries.reverse();
+        items.reverse();
     }
-    Ok(())
+    true
 }
 
-/// Stable merge of two sorted slices `left` and `right` into `out` (`out.len() == left.len() + right.len()`).
-#[inline]
-fn merge_pure<T: Copy, K: Copy + Ord>(
-    left: &[T],
-    right: &[T],
-    mut out: &mut [T],
-    key_of: &impl Fn(T) -> K,
-) {
-    if let (Some(&l_last), Some(&r_first)) = (left.last(), right.first())
-        && key_of(r_first) >= key_of(l_last)
+/// Sorts `(key, item)` pairs whose keys are all small integers, or all exact strings,
+/// with one copy of Rust's standard sort over `[Pair]`. Returns `false` for other keys.
+///
+/// A stop request waits for the end of this sort.
+fn sort_known_pairs(vm: &Vm, pairs: &mut [Pair], reverse: bool) -> bool {
+    if pairs.len() < 2 {
+        return true;
+    }
+    let are_numbers = pairs.iter().all(|&(key, _)| key.as_small_int().is_some());
+    if !are_numbers
+        && !pairs
+            .iter()
+            .all(|&(key, _)| vm.heap.str_exact(key).is_some())
     {
-        if let Some((out_left, out_right)) = out.split_at_mut_checked(left.len()) {
-            out_left.copy_from_slice(left);
-            out_right.copy_from_slice(right);
-        }
-        return;
+        return false;
     }
-    let (Some((&l_head, mut l_tail)), Some((&r_head, mut r_tail))) =
-        (left.split_first(), right.split_first())
-    else {
-        let tail = if left.is_empty() { right } else { left };
-        if let Some(dest) = out.get_mut(..tail.len()) {
-            dest.copy_from_slice(tail);
-        }
-        return;
-    };
-    let (mut l, mut l_key) = (l_head, key_of(l_head));
-    let (mut r, mut r_key) = (r_head, key_of(r_head));
-    loop {
-        let Some((slot, out_rest)) = out.split_first_mut() else {
-            return;
-        };
-        out = out_rest;
-        if r_key < l_key {
-            *slot = r;
-            let Some((&next, rest)) = r_tail.split_first() else {
-                if let Some((first, rest)) = out.split_first_mut() {
-                    *first = l;
-                    if let Some(dest) = rest.get_mut(..l_tail.len()) {
-                        dest.copy_from_slice(l_tail);
-                    }
-                }
-                return;
-            };
-            r = next;
-            r_key = key_of(next);
-            r_tail = rest;
+    if reverse {
+        pairs.reverse();
+    }
+    let heap = &vm.heap;
+    pairs.sort_by(|&(left, _), &(right, _)| {
+        if are_numbers {
+            left.as_small_int()
+                .unwrap_or_default()
+                .cmp(&right.as_small_int().unwrap_or_default())
         } else {
-            *slot = l;
-            let Some((&next, rest)) = l_tail.split_first() else {
-                if let Some((first, rest)) = out.split_first_mut() {
-                    *first = r;
-                    if let Some(dest) = rest.get_mut(..r_tail.len()) {
-                        dest.copy_from_slice(r_tail);
-                    }
-                }
-                return;
-            };
-            l = next;
-            l_key = key_of(next);
-            l_tail = rest;
+            let left = heap.str_exact(left).map_or("", Str::as_str);
+            let right = heap.str_exact(right).map_or("", Str::as_str);
+            left.cmp(right)
         }
+    });
+    if reverse {
+        pairs.reverse();
     }
+    true
 }
 
 /// Whether the key of `left` is smaller. A collection can happen before the comparison.

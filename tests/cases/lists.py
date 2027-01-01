@@ -828,6 +828,24 @@ print(sorted(x, key=lambda pair: pair[0]))
 print(sorted(x, key=lambda pair: pair[0], reverse=True))
 print(sorted([1.0, True, 1, 0, False, 0.0]), sorted([1.0, True, 1, 0, False, 0.0], reverse=True))
 # ---
+# Stability across all three sort paths (integer key, text key, Python comparison), in both directions.
+class Key:
+    def __init__(self, value):
+        self.value = value
+
+    def __lt__(self, other):
+        return self.value < other.value
+
+
+want_asc = [i for r in range(3) for i in range(r, 70, 3)]
+want_desc = [i for r in (2, 1, 0) for i in range(r, 70, 3)]
+for make_key in (lambda i: i % 3, lambda i: str(i % 3), lambda i: Key(i % 3)):
+    a = [(make_key(i), i) for i in range(70)]
+    a.sort(key=lambda p: p[0])
+    b = [(make_key(i), i) for i in range(70)]
+    b.sort(key=lambda p: p[0], reverse=True)
+    print([p[1] for p in a] == want_asc, [p[1] for p in b] == want_desc)
+# ---
 # Keys of all kinds.
 x = ["ccc", "a", "BB", "dddd", ""]
 x.sort(key=len)

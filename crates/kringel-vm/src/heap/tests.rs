@@ -1747,6 +1747,69 @@ fn output_panic_inside_without_collection_does_not_lose_collection_request() {
     );
 }
 
+/// If host output panics inside a `list.sort` key function, the list must recover its
+/// original items instead of remaining empty for later runs.
+#[test]
+fn output_panic_inside_list_sort_key_restores_list_items() {
+    use std::io::{self, Write};
+
+    use crate::heap::{NativeFunction, NativeKind};
+    use crate::native::{NativeSpec, Parameters};
+    use crate::types::{dict, list};
+    use crate::vm::{Options, Vm};
+
+    struct PanickingOutput;
+
+    impl Write for PanickingOutput {
+        #[allow(
+            clippy::panic_in_result_fn,
+            reason = "test simulates a host writer that panics"
+        )]
+        fn write(&mut self, _buf: &[u8]) -> io::Result<usize> {
+            panic!("expected output panic");
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    static KEY: NativeSpec = NativeSpec::new("key", Parameters::positional(&["item"]), |vm, _| {
+        let _ = vm.output().write(b"boom");
+        Ok(Value::from_i32(0))
+    });
+
+    let mut vm = Vm::new(Options {
+        output: Box::new(PanickingOutput),
+        recursion_limit: 1000,
+        collect_always: false,
+    });
+    let original = [Value::from_i32(3), Value::from_i32(1), Value::from_i32(2)];
+    let target = list::new(&vm, original.to_vec());
+    let key_fn = vm.heap.alloc(NativeFunction {
+        function: &KEY,
+        kind: NativeKind::Function,
+    });
+    let sort_name = vm.intern("sort");
+    let sort_fn = vm
+        .lookup_type(TypeId::LIST, sort_name)
+        .unwrap()
+        .into_option()
+        .unwrap();
+    let kwargs = dict::new(&vm);
+    let key_name = vm.heap.alloc_str("key").unwrap();
+    dict::set_item(&mut vm, kwargs, key_name, key_fn).unwrap();
+
+    let panicked = panic::catch_unwind(AssertUnwindSafe(|| {
+        let _ = vm.call_keywords(sort_fn, &[target], kwargs);
+    }));
+    assert!(panicked.is_err());
+
+    vm.reset();
+    assert_eq!(list::items(&vm, target), &original);
+    assert!(!vm.heap.get::<List>(target).unwrap().is_sorting);
+}
+
 /// Draining surviving objects one slab at a time must amortize free-list walks instead
 /// of rescanning the entire free list on every empty slab.
 #[test]
