@@ -1708,8 +1708,6 @@ fn op_probe(
 #[cold]
 #[inline(never)]
 fn check_tail_calls() -> bool {
-    use std::sync::Arc;
-
     use super::CodeId;
 
     const ROUNDS: i32 = 1000;
@@ -1738,36 +1736,15 @@ fn check_tail_calls() -> bool {
         Instruction::abc(Op::KeywordNames, R_PROBE_SP, R_LIMIT, 1),
     ];
 
-    let empty_file: Arc<str> = Arc::from("");
-    let make_code = |plain_count, registers, instructions| {
-        Box::new(Code {
-            name: String::new(),
-            qualified_name: String::new(),
-            doc: Value::NONE,
-            file: Arc::clone(&empty_file),
-            plain_count,
-            positional_only: 0,
-            positional: 0,
-            keyword_only: 0,
-            has_rest: false,
-            has_keywords: false,
-            registers,
-            locals: Vec::new(),
-            first_free: 0,
-            free: Vec::new(),
-            sites: Vec::new(),
-            instructions,
-            lines: Vec::new(),
-        })
-    };
-
     let mut vm = Vm::new_bare();
+    vm.interpreter.codes.push(Code::without_names(
+        1,
+        1,
+        vec![Instruction::abc(Op::Return, 0, 0, 0)],
+    ));
     vm.interpreter
         .codes
-        .push(make_code(1, 1, vec![Instruction::abc(Op::Return, 0, 0, 0)]));
-    vm.interpreter
-        .codes
-        .push(make_code(0, 10, MAIN_CODE.to_vec()));
+        .push(Code::without_names(0, 10, MAIN_CODE.to_vec()));
 
     let callee = vm.heap.alloc(Function {
         code: CodeId(0),

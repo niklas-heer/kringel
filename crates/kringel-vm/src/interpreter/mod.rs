@@ -92,6 +92,34 @@ struct Code {
 impl Code {
     /// No call has this many arguments, because an operand has 16 bits.
     const NEVER_PLAIN: u32 = u32::MAX;
+
+    /// Code that no program contains. The check of the tail calls runs it.
+    #[cfg(kringel_tail_calls)]
+    fn without_names(
+        plain_count: u32,
+        registers: u16,
+        instructions: Vec<Instruction>,
+    ) -> Box<Self> {
+        Box::new(Self {
+            name: String::new(),
+            qualified_name: String::new(),
+            doc: Value::NONE,
+            file: Arc::from(""),
+            plain_count,
+            positional_only: 0,
+            positional: 0,
+            keyword_only: 0,
+            has_rest: false,
+            has_keywords: false,
+            registers,
+            locals: Vec::new(),
+            first_free: 0,
+            free: Vec::new(),
+            sites: Vec::new(),
+            instructions,
+            lines: Vec::new(),
+        })
+    }
 }
 
 /// What kind of entry a [`Site`] has. The slot of the attribute is in [`Site::slot`].
