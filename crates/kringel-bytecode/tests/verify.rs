@@ -381,9 +381,13 @@ fn valid_program_uses_every_supported_instruction() {
         kind: FunctionKind::Generator,
         ..function(
             "g",
-            1,
+            3,
             vec![
-                Instruction::abc(Op::Yield, 0, 0, 0),
+                Instruction::abc(Op::Delegate, 1, 0, 0),
+                Instruction::abc(Op::Send, 0, 1, 2),
+                Instruction::wide(Op::Jump, 0, 2),
+                Instruction::abc(Op::Yield, 0, 2, 0),
+                Instruction::wide(Op::Jump, 0, -4),
                 Instruction::abc(Op::Return, 0, 0, 0),
             ],
         )
@@ -396,8 +400,7 @@ fn valid_program_uses_every_supported_instruction() {
         .map(|instruction| instruction.op)
         .collect();
     for op in Op::ALL {
-        let pending = matches!(op, Op::Delegate | Op::Send);
-        assert!(used.contains(op) || pending, "{op:?} is missing");
+        assert!(used.contains(op), "{op:?} is missing");
     }
 }
 
@@ -1307,11 +1310,7 @@ fn unsupported_function_metadata_cannot_reach_the_vm() {
         assert_rejected(&program, "class body cannot resume");
         let mut program = valid();
         program.functions[1].kind = kind;
-        if kind == FunctionKind::Coroutine {
-            assert_rejected(&program, "coroutines are not supported");
-        } else {
-            assert_accepted(&program);
-        }
+        assert_accepted(&program);
     }
     let ret = Instruction::abc(Op::Return, 0, 0, 0);
     let mut program = with_instructions(vec![Instruction::wide(Op::LoadInt, 0, 0), ret, ret]);

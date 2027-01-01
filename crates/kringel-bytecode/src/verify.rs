@@ -75,19 +75,6 @@ impl Program {
     /// Returns [`LoadError::Invalid`] for the first broken rule.
     pub fn verify(self) -> Result<VerifiedProgram, LoadError> {
         check_program(&self).map_err(LoadError::Invalid)?;
-        // The format is ahead of the interpreter. Never pass an unsupported
-        // feature to either dispatch loop, even in unreachable code.
-        for function in &self.functions {
-            if let Some(ins) = function.instructions.iter().find(|ins| {
-                matches!(ins.op, Op::Delegate | Op::Send)
-                    || (ins.op == Op::BindSpecial && ins.c > 1)
-            }) {
-                return Err(LoadError::Invalid(format!("{:?} is not supported", ins.op)));
-            }
-            if function.kind == FunctionKind::Coroutine {
-                return Err(LoadError::Invalid("coroutines are not supported".into()));
-            }
-        }
         Ok(VerifiedProgram(self))
     }
 }

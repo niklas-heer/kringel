@@ -19,6 +19,11 @@ found.update((name, cls) for name, cls in vars(__builtins__).items()
 found["traceback"] = types.TracebackType
 found["generator"] = types.GeneratorType
 found["module"] = types.ModuleType
+found["coroutine"] = types.CoroutineType
+async def task(): pass
+coroutine = task()
+found["coroutine_wrapper"] = type(coroutine.__await__())
+coroutine.close()
 values = [
     None, C.__getitem__, len, ..., NotImplemented, {}.keys(), {}.values(), {}.items(),
     iter([]), reversed([]), iter(()), iter(range(1)), iter(range(1 << 70)), iter(b""),

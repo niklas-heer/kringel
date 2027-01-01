@@ -70,7 +70,7 @@ impl Lowering<'_> {
             Stmt::Global(_) | Stmt::Nonlocal(_) | Stmt::Pass(_) => return Ok(()),
             Stmt::TypeAlias(_) => "a type alias",
             Stmt::For(_) => "async for",
-            Stmt::With(node) if node.is_async => "async with",
+            Stmt::With(node) if node.is_async && !self.is_coroutine() => "async with",
             Stmt::With(node) => return self.with_statement(node),
             Stmt::Match(node) => return self.match_statement(node),
             Stmt::Raise(node) => return self.raise_statement(node),
@@ -329,6 +329,9 @@ impl Lowering<'_> {
         let mut finder = SuspensionFinder::default();
         finder.visit_expr(annotation);
         finder.found.map_or(Ok(()), |(position, feature)| {
+            if feature == "await" && self.is_coroutine() {
+                return Ok(());
+            }
             Err(self.module.source.unsupported(position, feature))
         })
     }
@@ -697,7 +700,6 @@ impl Visitor<'_> for SuspensionFinder {
 
     fn visit_expr(&mut self, expression: &Expr) {
         let feature = match expression {
-            Expr::YieldFrom(_) => "yield from",
             Expr::Await(_) => "await",
             // The other parts of these two belong to functions of their own.
             Expr::Lambda(lambda) => {

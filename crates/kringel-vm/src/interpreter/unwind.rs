@@ -1,11 +1,11 @@
 //! Handled exceptions and transfers to a handler or the nearest Rust entry.
 
-use kringel_bytecode::{ExceptionHandler, Op};
+use kringel_bytecode::{ExceptionHandler, FunctionKind, Op};
 
 use super::items::check_set;
 use super::{Code, Interpreter, LinkedInstruction};
 use crate::error::{ErrorKind, Raised};
-use crate::heap::{ExceptionObject, Traceback, Type, TypeId};
+use crate::heap::{ExceptionObject, Generator, Traceback, Type, TypeId};
 use crate::value::Value;
 use crate::vm::Vm;
 
@@ -198,6 +198,16 @@ impl Vm {
         while let Some(frame) = self.interpreter.frames.last() {
             let code = frame.code();
             let instruction = code.failure_index(after.take().unwrap_or(frame.next));
+            if frame.kind.is_generator()
+                && let Some(&owner) = self.interpreter.running.last()
+                && let Some(g) = self.heap.get_mut::<Generator>(owner)
+                && g.delegate_pc == Some(instruction)
+            {
+                let closing = g.clear_delegate();
+                if closing != Value::UNSET && self.is_instance(exc, TypeId::GENERATOR_EXIT) {
+                    exc = closing;
+                }
+            }
             if !reraised && let Some(object) = self.heap.get::<ExceptionObject>(exc) {
                 let traceback = self.heap.alloc(Traceback {
                     code: code.id,
@@ -216,12 +226,17 @@ impl Vm {
                 };
             }
             let kind = frame.kind;
+            let coroutine = code.kind == FunctionKind::Coroutine;
             self.interpreter.pop_frame();
             if kind.is_generator() {
                 self.release_running();
                 if self.is_instance(exc, TypeId::STOP_ITERATION) {
-                    let failure =
-                        Raised::new(ErrorKind::RuntimeError, "generator raised StopIteration");
+                    let message = if coroutine {
+                        "coroutine raised StopIteration"
+                    } else {
+                        "generator raised StopIteration"
+                    };
+                    let failure = Raised::new(ErrorKind::RuntimeError, message);
                     let converted = match self.materialize(failure) {
                         Ok(value) => value,
                         Err(error) if kind.is_entry() => return Transfer::Escaped(error),

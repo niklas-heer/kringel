@@ -23,10 +23,17 @@ impl Lowering<'_> {
         // enter call and every temporary register used by the body.
         let manager = self.push(&item.context_expr)?;
         let enter = self.push_register(pos)?;
-        self.emit(pos, Instruction::abc(Op::BindSpecial, enter, manager, 0))?;
+        let mode = if node.is_async { 2 } else { 0 };
+        self.emit(pos, Instruction::abc(Op::BindSpecial, enter, manager, mode))?;
         let exit = manager;
-        self.emit(pos, Instruction::abc(Op::BindSpecial, exit, manager, 1))?;
+        self.emit(
+            pos,
+            Instruction::abc(Op::BindSpecial, exit, manager, mode | 1),
+        )?;
         self.emit(pos, Instruction::abc(Op::Call, enter, enter, 0))?;
+        if node.is_async {
+            self.delegate(pos, enter, enter)?;
+        }
 
         self.begin_cleanup(pos)?;
         if let Some(target) = &item.optional_vars {
@@ -39,7 +46,7 @@ impl Lowering<'_> {
         // handled slot live until both the call and truth test succeed.
         let mut suppressed = Label::default();
         let mut end = Label::default();
-        self.call_exit(pos, exit, Some(cleanup.result))?;
+        self.call_exit(pos, node.is_async, exit, Some(cleanup.result))?;
         self.jump(pos, Op::JumpIfTrue, exit, &mut suppressed)?;
         self.reraise(pos)?;
         self.bind(pos, &mut suppressed)?;
@@ -47,14 +54,20 @@ impl Lowering<'_> {
         self.jump(pos, Op::Jump, 0, &mut end)?;
 
         self.bind(pos, &mut cleanup.entry)?;
-        self.call_exit(pos, exit, None)?;
+        self.call_exit(pos, node.is_async, exit, None)?;
         self.finish_cleanup(pos, &cleanup)?;
         self.bind(pos, &mut end)?;
         self.body.next_register = mark;
         Ok(())
     }
 
-    fn call_exit(&mut self, pos: TextSize, exit: u16, error: Option<u16>) -> Lowered {
+    fn call_exit(
+        &mut self,
+        pos: TextSize,
+        asynchronous: bool,
+        exit: u16,
+        error: Option<u16>,
+    ) -> Lowered {
         let mark = self.body.next_register;
         // Call can overwrite the callee and all higher registers. Copy
         // the method above the pending return value and the exit reason.
@@ -72,6 +85,9 @@ impl Lowering<'_> {
             }
         }
         self.emit(pos, Instruction::abc(Op::Call, exit, callee, 3))?;
+        if asynchronous {
+            self.delegate(pos, exit, exit)?;
+        }
         self.body.next_register = mark;
         Ok(())
     }

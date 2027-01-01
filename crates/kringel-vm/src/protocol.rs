@@ -276,7 +276,7 @@ impl Vm {
                 dict::view_iter(self, value)
             }
             TypeId::MAPPING_PROXY => proxy::proxy_iter(self, value),
-            TypeId::GENERATOR => Ok(value),
+            TypeId::GENERATOR | TypeId::COROUTINE_WRAPPER => Ok(value),
             _ if iterators::is_iterator(id) => Ok(value),
             _ => return Ok(MaybeValue::NONE),
         };

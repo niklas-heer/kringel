@@ -21,9 +21,6 @@ type Waiting = (TextSize, u16);
 impl Lowering<'_> {
     pub fn function(&mut self, function: &StmtFunctionDef) -> Lowered {
         let position = self.keyword_position("def", &function.name);
-        if function.is_async {
-            return Err(self.module.source.unsupported(position, "async def"));
-        }
         if let Some(parameters) = &function.type_params {
             return Err(self.unsupported(&**parameters, "a type parameter"));
         }
@@ -35,6 +32,12 @@ impl Lowering<'_> {
         let additions = self.additions(position, &function.parameters, returns)?;
 
         let scope = self.scope_of(function)?;
+        if function.is_async && self.module.scopes.get(scope).generator {
+            return Err(self
+                .module
+                .source
+                .unsupported(position, "an asynchronous generator"));
+        }
         self.enter_scope(position, scope)?;
         self.body.doc = doc_string(&function.body).map(|doc| doc.value.to_str().to_owned());
         self.statements(&function.body)?;

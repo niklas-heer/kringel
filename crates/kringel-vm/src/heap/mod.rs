@@ -54,9 +54,9 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use num_bigint::BigInt;
 
 pub use objects::{
-    Attributes, BoundMethod, Bytes, CellObject, ClassMethod, Dict, DictPart, DictView,
-    ExceptionObject, Float, Function, FunctionDetails, Generator, GeneratorState, GenericAlias,
-    HeapType, Instance, IteratorObject, IteratorState, List, MappingProxy, Member,
+    Attributes, BoundMethod, Bytes, CellObject, ClassMethod, CoroutineWrapper, Dict, DictPart,
+    DictView, ExceptionObject, Float, Function, FunctionDetails, Generator, GeneratorState,
+    GenericAlias, HeapType, Instance, IteratorObject, IteratorState, List, MappingProxy, Member,
     MemberDescriptor, Module, NativeFunction, NativeKind, Property, Range, Set, Slice,
     StaticMethod, Super, Trace, Traceback, Type, Union,
 };
@@ -177,6 +177,8 @@ crate::error::exceptions!(built_in_types! {
     GENERIC_ALIAS = "GenericAlias",
     GENERATOR = "generator",
     MODULE = "module",
+    COROUTINE = "coroutine",
+    COROUTINE_WRAPPER = "coroutine_wrapper",
 });
 
 /// Requests to the interpreter, which another thread can make too.
@@ -262,6 +264,7 @@ macro_rules! with_all_kinds {
             Traceback: Traceback,
             Generator: Generator,
             Module: Module,
+            CoroutineWrapper: CoroutineWrapper,
             Union: Union,
             GenericAlias: GenericAlias,
             // Tests use it to watch and disturb the collector.
@@ -371,8 +374,9 @@ const fn type_matches_kind(type_id: TypeId, kind: Kind) -> bool {
         }
         TypeId::TYPE => Some(Kind::Type),
         TypeId::OBJECT => Some(Kind::Instance),
-        TypeId::GENERATOR => Some(Kind::Generator),
         TypeId::MODULE => Some(Kind::Module),
+        TypeId::GENERATOR | TypeId::COROUTINE => Some(Kind::Generator),
+        TypeId::COROUTINE_WRAPPER => Some(Kind::CoroutineWrapper),
         TypeId::TRACEBACK => Some(Kind::Traceback),
         TypeId::UNION => Some(Kind::Union),
         TypeId::GENERIC_ALIAS => Some(Kind::GenericAlias),
@@ -1434,8 +1438,8 @@ impl Heap {
         self.is_collecting = false;
     }
 
-    pub fn alloc_generator(&mut self, generator: Generator) -> Value {
-        let owner = self.alloc(generator);
+    pub fn alloc_generator(&mut self, generator: Generator, id: TypeId) -> Value {
+        let owner = self.alloc_with_type(generator, id);
         self.generators.push(owner);
         owner
     }

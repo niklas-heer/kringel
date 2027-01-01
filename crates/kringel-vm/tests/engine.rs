@@ -1526,3 +1526,60 @@ fn dropping_a_generator_engine_does_not_run_cleanup() {
     drop(vm);
     assert_eq!(output.take(), "");
 }
+
+#[test]
+fn stored_delegation_survives_stack_growth_and_collection() {
+    // The delegate yields None, then returns 42. The parent yields both.
+    let mut child = function(
+        "child",
+        0,
+        &[],
+        1024,
+        vec![
+            wide(Op::LoadSpecial, 0, NONE),
+            abc(Op::Yield, 0, 1, 0),
+            wide(Op::LoadInt, 0, 42),
+            abc(Op::Return, 0, 0, 0),
+        ],
+    );
+    child.kind = kringel_bytecode::FunctionKind::Generator;
+    let mut parent = function(
+        "parent",
+        0,
+        &[],
+        3,
+        vec![
+            wide(Op::MakeFunction, 0, 2),
+            abc(Op::Call, 0, 0, 0),
+            abc(Op::Delegate, 0, 0, 0),
+            wide(Op::LoadSpecial, 1, NONE),
+            abc(Op::Send, 2, 0, 1),
+            wide(Op::Jump, 0, 2),
+            abc(Op::Yield, 2, 1, 0),
+            wide(Op::Jump, 0, -4),
+            abc(Op::Yield, 2, 1, 0),
+            abc(Op::Return, 1, 0, 0),
+        ],
+    );
+    parent.kind = kringel_bytecode::FunctionKind::Generator;
+    let main = module(
+        3,
+        vec![
+            wide(Op::LoadGlobal, 0, 0),
+            wide(Op::LoadGlobal, 1, 1),
+            wide(Op::MakeFunction, 2, 1),
+            abc(Op::Call, 2, 2, 0),
+            abc(Op::Call, 1, 1, 1),
+            abc(Op::Call, 0, 0, 1),
+            abc(Op::Return, 0, 0, 0),
+        ],
+    );
+    let code = program(&["print", "list"], vec![], vec![main, parent, child]);
+    let output = Output::default();
+    let mut vm = Engine::builder()
+        .collect_always(true)
+        .output(output.clone())
+        .build();
+    vm.run(&code).unwrap();
+    assert_eq!(output.take(), "[None, 42]\n");
+}

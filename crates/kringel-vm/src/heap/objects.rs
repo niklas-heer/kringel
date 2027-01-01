@@ -304,6 +304,12 @@ pub enum GeneratorState {
 }
 
 heap_type! {
+    pub struct CoroutineWrapper: COROUTINE_WRAPPER {
+        pub owner: Value,
+    }
+}
+
+heap_type! {
     /// No pointers into the interpreter stack survive a yield.
     pub struct Generator: GENERATOR {
         pub function: Value,
@@ -314,6 +320,8 @@ heap_type! {
         pub handled: Vec<Value>,
         pub delegate: Value,
         pub delegate_pc: Option<u32>,
+        /// The outer `GeneratorExit` while a delegate handles its own close.
+        pub closing: Value,
         pub state: GeneratorState,
         pub needs_cleanup: bool,
         pub finalized: bool,
@@ -321,13 +329,26 @@ heap_type! {
 }
 
 impl Generator {
+    pub fn suspended_delegate(&self) -> Value {
+        if self.state == GeneratorState::Suspended && self.delegate_pc.is_some() {
+            self.delegate
+        } else {
+            Value::NONE
+        }
+    }
+
+    pub const fn clear_delegate(&mut self) -> Value {
+        self.delegate = Value::UNSET;
+        self.delegate_pc = None;
+        std::mem::replace(&mut self.closing, Value::UNSET)
+    }
+
     pub fn release(&mut self) {
         self.state = GeneratorState::Closed;
         self.function = Value::UNSET;
         self.registers = Box::default();
         self.handled = Vec::new();
-        self.delegate = Value::UNSET;
-        self.delegate_pc = None;
+        self.clear_delegate();
         self.needs_cleanup = false;
     }
 }

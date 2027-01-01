@@ -371,7 +371,8 @@ impl<'source> Lowering<'source> {
         let body = Body::new(self.module.scopes, scope, name);
         self.outer.push(std::mem::replace(&mut self.body, body));
         self.prepare(position, scope)?;
-        if self.module.scopes.get(scope).generator && self.body.instructions.is_empty() {
+        let info = self.module.scopes.get(scope);
+        if (info.generator || info.coroutine) && self.body.instructions.is_empty() {
             // A throw before first resume needs the definition line. Initial
             // MakeCell instructions already carry it and must stay first for super().
             self.emit(position, Instruction::wide(Op::Jump, 0, 0))?;
@@ -415,7 +416,9 @@ impl<'source> Lowering<'source> {
             name: scope.name.to_owned(),
             qualified_name: body.qualified_name,
             doc: body.doc,
-            kind: if scope.generator {
+            kind: if scope.coroutine {
+                kringel_bytecode::FunctionKind::Coroutine
+            } else if scope.generator {
                 kringel_bytecode::FunctionKind::Generator
             } else {
                 kringel_bytecode::FunctionKind::Plain
@@ -503,6 +506,10 @@ impl<'source> Lowering<'source> {
             ScopeKind::Class => format!("{qualified_name}.{name}"),
             _ => format!("{qualified_name}.<locals>.{name}"),
         }
+    }
+
+    fn is_coroutine(&self) -> bool {
+        self.module.scopes.get(self.body.scope).coroutine
     }
 
     /// Returns true for the body of a function, but not of a class.

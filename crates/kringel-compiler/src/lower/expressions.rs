@@ -154,9 +154,14 @@ impl Lowering<'_> {
             | Expr::NoneLiteral(_)
             | Expr::EllipsisLiteral(_) => "this literal",
             Expr::Generator(node) => return self.generator_expression(expression, node, target),
+            Expr::Await(node) if self.is_coroutine() => {
+                return self.delegate_expression(position, &node.value, target);
+            }
             Expr::Await(_) => "await",
             Expr::Yield(node) => return self.suspend(position, node.value.as_deref(), target),
-            Expr::YieldFrom(_) => "yield from",
+            Expr::YieldFrom(node) => {
+                return self.delegate_expression(position, &node.value, target);
+            }
             Expr::TString(_) => "a t-string",
             Expr::IpyEscapeCommand(_) => "an IPython command",
         };

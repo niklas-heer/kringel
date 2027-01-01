@@ -443,8 +443,8 @@ fn syntax_errors_are_the_same_as_in_cpython() {
 #[test]
 fn what_is_missing_is_named() {
     for (source, line, feature) in [
-        ("async def f(): pass", 1, "async def"),
-        ("@d\nasync def f(): pass", 2, "async def"),
+        ("async def f(): yield 1", 1, "an asynchronous generator"),
+        ("@d\nasync def f(): yield 1", 2, "an asynchronous generator"),
         ("def f[T](): pass", 1, "a type parameter"),
     ] {
         let error = error(source);

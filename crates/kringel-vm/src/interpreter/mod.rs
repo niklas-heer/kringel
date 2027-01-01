@@ -33,6 +33,7 @@ mod cache;
 mod call;
 mod collect;
 mod context;
+mod delegate;
 mod finalize;
 mod instructions;
 mod items;
@@ -221,6 +222,8 @@ enum FrameKind {
     Entry,
     /// A loop resumes the owner directly in dispatch.
     Generator,
+    /// A Send instruction resumes a child in the same dispatch loop.
+    Delegate,
     /// Rust resumes the owner in a nested dispatch loop.
     GeneratorEntry,
 }
@@ -231,7 +234,10 @@ impl FrameKind {
     }
 
     const fn is_generator(self) -> bool {
-        matches!(self, Self::Generator | Self::GeneratorEntry)
+        matches!(
+            self,
+            Self::Generator | Self::Delegate | Self::GeneratorEntry
+        )
     }
 }
 

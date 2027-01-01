@@ -28,6 +28,9 @@ impl Lowering<'_> {
             _ => return Err(self.unsupported(expression, "this comprehension")),
         };
         if generators.iter().any(|generator| generator.is_async) {
+            if self.is_coroutine() {
+                return Err(self.unsupported(expression, "an asynchronous comprehension"));
+            }
             let message = "asynchronous comprehension outside of an asynchronous function";
             return Err(self.syntax(expression, message));
         }

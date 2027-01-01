@@ -205,6 +205,7 @@ impl<'ast> Collector<'ast> {
             self.visit_expr(annotation);
         }
         self.enter(ScopeKind::Function, &function.name, function, |inner| {
+            inner.scopes.get_mut(inner.current).coroutine = function.is_async;
             inner.parameters(&function.parameters);
             inner.visit_body(&function.body);
         });
@@ -459,12 +460,17 @@ impl<'ast> Visitor<'ast> for Collector<'ast> {
                 }
                 ExprContext::Invalid => {}
             },
-            Expr::Yield(_) => {
+            Expr::Yield(_) | Expr::YieldFrom(_) => {
                 let scope = self.scopes.get_mut(self.current);
                 match scope.kind {
                     ScopeKind::Function => scope.generator = true,
                     ScopeKind::Class | ScopeKind::Module => {
-                        self.fail(expression.start(), "'yield' outside function");
+                        let message = if matches!(expression, Expr::YieldFrom(_)) {
+                            "'yield from' outside function"
+                        } else {
+                            "'yield' outside function"
+                        };
+                        self.fail(expression.start(), message);
                     }
                     ScopeKind::Comprehension | ScopeKind::Generator => {
                         let name = match scope.name {

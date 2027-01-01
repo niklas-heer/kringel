@@ -21,6 +21,7 @@ pub mod bool;
 pub mod build;
 pub mod bytes;
 pub mod class;
+mod coroutine;
 pub mod descriptor;
 pub mod dict;
 pub mod exception;
@@ -90,6 +91,7 @@ specials! {
     Exit = "__exit__",
     AEnter = "__aenter__",
     AExit = "__aexit__",
+    Await = "__await__",
     Class = "__class__",
     Repr = "__repr__",
     Str = "__str__",
@@ -223,6 +225,7 @@ const SORTED_SPECIALS: [Special; Special::COUNT] = [
     Special::AEnter,
     Special::AExit,
     Special::And,
+    Special::Await,
     Special::Bool,
     Special::Bytes,
     Special::Call,
@@ -2003,6 +2006,8 @@ crate::error::exceptions!(built_in_types! {
     &annotations::GENERIC_ALIAS,
     &generator::TYPE,
     &module::TYPE,
+    &coroutine::TYPE,
+    &coroutine::WRAPPER,
 });
 
 const _: () = assert!(BUILT_IN_TYPES.len() == TypeId::BUILT_IN_COUNT);

@@ -341,7 +341,7 @@ fn delegation_has_two_successors_and_an_exact_resume_loop() {
 }
 
 #[test]
-fn the_production_gate_also_covers_well_formed_unreachable_instructions() {
+fn loads_well_formed_unreachable_control_flow_and_imports() {
     for mode in 2..=3 {
         let p = program(vec![
             RETURN,
@@ -349,7 +349,7 @@ fn the_production_gate_also_covers_well_formed_unreachable_instructions() {
             RETURN,
         ]);
         check_program(&p).unwrap();
-        assert!(crate::load(&p.to_bytes()).is_err());
+        crate::load(&p.to_bytes()).unwrap();
     }
     for op in [
         Op::Yield,
@@ -368,15 +368,7 @@ fn the_production_gate_also_covers_well_formed_unreachable_instructions() {
             _ => {}
         }
         check_program(&p).unwrap();
-        if matches!(op, Op::Yield | Op::Import | Op::ImportFrom) {
-            crate::load(&p.to_bytes()).unwrap();
-            continue;
-        }
-        let err = crate::load(&p.to_bytes()).unwrap_err();
-        assert_eq!(
-            err,
-            crate::LoadError::Invalid(format!("{op:?} is not supported"))
-        );
+        crate::load(&p.to_bytes()).unwrap();
     }
 }
 

@@ -479,9 +479,7 @@ fn an_annotation_that_is_not_evaluated_can_make_a_function_a_generator() {
             }
             Err(error) => {
                 assert!(
-                    source.contains("yield from")
-                        || source.contains("await")
-                        || source.contains("async"),
+                    source.contains("await") || source.contains("async"),
                     "{source}"
                 );
                 assert_eq!(error.kind, CompileErrorKind::Unsupported);
@@ -490,6 +488,7 @@ fn an_annotation_that_is_not_evaluated_can_make_a_function_a_generator() {
     }
     for source in [
         "yield 1",
+        "yield from x",
         "class C: yield",
         "def f(): [(yield) for x in y]",
         "def f(): ((yield) for x in y)",

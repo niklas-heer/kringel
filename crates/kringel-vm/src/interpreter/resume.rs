@@ -12,10 +12,11 @@ use crate::vm::Vm;
 #[derive(Clone, Copy)]
 pub enum ResumeInput {
     Send(Value),
-    Throw(Value),
+    Throw(Value, [Value; 3]),
     Close,
 }
 
+#[derive(Clone, Copy)]
 pub enum ResumeResult {
     Yielded(Value),
     Returned(Value),
@@ -36,23 +37,32 @@ impl Vm {
             .ok_or_else(Raised::unset)?;
         let registers = Box::from(&*slots);
         slots.fill(Value::UNSET);
-        Ok(self.heap.alloc_generator(Generator {
-            function,
-            code: code.id,
-            pc: 0,
-            send_reg: 0,
-            registers,
-            handled: Vec::new(),
-            delegate: Value::UNSET,
-            delegate_pc: None,
-            state: GeneratorState::Created,
-            needs_cleanup: false,
-            finalized: false,
-        }))
+        let id = if code.kind == kringel_bytecode::FunctionKind::Coroutine {
+            TypeId::COROUTINE
+        } else {
+            TypeId::GENERATOR
+        };
+        Ok(self.heap.alloc_generator(
+            Generator {
+                function,
+                code: code.id,
+                pc: 0,
+                send_reg: 0,
+                registers,
+                handled: Vec::new(),
+                delegate: Value::UNSET,
+                delegate_pc: None,
+                closing: Value::UNSET,
+                state: GeneratorState::Created,
+                needs_cleanup: false,
+                finalized: false,
+            },
+            id,
+        ))
     }
 
     /// Check every limit before moving values or changing the owner's state.
-    fn activate(
+    pub(super) fn activate(
         &mut self,
         owner: Value,
         result: u16,
@@ -60,12 +70,14 @@ impl Vm {
         sent: Option<Value>,
     ) -> Result<*const LinkedInstruction, Raised> {
         let limit = self.recursion_limit();
+        let coroutine = self.type_of(owner) == TypeId::COROUTINE;
         let g = self
             .heap
             .get_mut::<Generator>(owner)
             .ok_or_else(Raised::unset)?;
         if g.state == GeneratorState::Running {
-            return Err(Raised::value_error("generator already executing"));
+            let name = if coroutine { "coroutine" } else { "generator" };
+            return Err(Raised::value_error(format!("{name} already executing")));
         }
         let stack = &mut self.interpreter;
         if stack.frames.len() >= limit {
@@ -183,22 +195,31 @@ impl Vm {
         input: ResumeInput,
     ) -> Result<ResumeResult, Raised> {
         let g = self.object::<Generator>(owner)?;
+        let name = self.type_name(owner);
         match (g.state, input) {
-            (GeneratorState::Running, _) => {
-                return Err(Raised::value_error("generator already executing"));
+            (GeneratorState::Closed, ResumeInput::Close) => {
+                return Ok(ResumeResult::Returned(Value::NONE));
             }
-            (GeneratorState::Closed, ResumeInput::Throw(exc)) => return Err(self.raise_object(exc)),
+            (GeneratorState::Closed, _) if self.type_of(owner) == TypeId::COROUTINE => {
+                return Err(Self::coroutine_reuse());
+            }
+            (GeneratorState::Running, _) => {
+                return Err(Raised::value_error(format!("{name} already executing")));
+            }
+            (GeneratorState::Closed, ResumeInput::Throw(exc, _)) => {
+                return Err(self.raise_object(exc));
+            }
             (GeneratorState::Closed, _) => return Ok(ResumeResult::Returned(Value::NONE)),
             (GeneratorState::Created, ResumeInput::Send(v)) if v != Value::NONE => {
-                return Err(Raised::type_error(
-                    "can't send non-None value to a just-started generator",
-                ));
+                return Err(Raised::type_error(format!(
+                    "can't send non-None value to a just-started {name}",
+                )));
             }
             (GeneratorState::Created, ResumeInput::Close) => {
                 self.object_mut::<Generator>(owner)?.release();
                 return Ok(ResumeResult::Returned(Value::NONE));
             }
-            (GeneratorState::Created, ResumeInput::Throw(exc)) => {
+            (GeneratorState::Created, ResumeInput::Throw(exc, _)) => {
                 let code = g.code;
                 let next = self.object::<ExceptionObject>(exc)?.traceback;
                 let tb = self.heap.alloc(Traceback {
@@ -223,14 +244,8 @@ impl Vm {
     fn run_generator(&mut self, owner: Value, input: ResumeInput) -> Result<ResumeResult, Raised> {
         let (sent, thrown) = match input {
             ResumeInput::Send(value) => (Some(value), None),
-            ResumeInput::Throw(exc) => (None, Some(exc)),
-            ResumeInput::Close => {
-                let args = self.heap.alloc_tuple(&[])?;
-                (
-                    None,
-                    Some(self.alloc_as(ExceptionObject::new(args), TypeId::GENERATOR_EXIT)),
-                )
-            }
+            ResumeInput::Throw(exc, _) => (None, Some(exc)),
+            ResumeInput::Close => (None, Some(self.generator_exit()?)),
         };
         let closing = matches!(input, ResumeInput::Close);
         let outer = self.interpreter.handled.len();
@@ -248,8 +263,11 @@ impl Vm {
             {
                 self.attach_context(exc);
             }
-            let error = self.raise_object(exc);
-            match self.unwind(error, after, false) {
+            let args = match input {
+                ResumeInput::Throw(_, args) => args,
+                _ => [Value::UNSET; 3],
+            };
+            match self.forward_exception(owner, exc, args, after) {
                 Transfer::Caught => self.execute(),
                 Transfer::Escaped(error) => Err(error),
             }
@@ -265,7 +283,7 @@ impl Vm {
                 if closing {
                     Err(Raised::new(
                         ErrorKind::RuntimeError,
-                        "generator ignored GeneratorExit",
+                        format!("{} ignored GeneratorExit", self.type_name(owner)),
                     ))
                 } else {
                     Ok(ResumeResult::Yielded(value))

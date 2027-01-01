@@ -1829,7 +1829,7 @@ fn check_single_op(op: Op, N: i32) {
             );
             assert_program_constant_stack(&label, &program, false);
         }
-        Op::Yield => {
+        Op::Yield | Op::Delegate | Op::Send => {
             let mut main = print_marker(1).to_vec();
             main.extend([
                 wide(Op::MakeFunction, R1, 1),
@@ -1856,23 +1856,31 @@ fn check_single_op(op: Op, N: i32) {
                 ],
             );
             g.kind = kringel_bytecode::FunctionKind::Generator;
-            let program = programs::program(GLOBALS, vec![], vec![module(MODULE_REGS, main), g]);
+            let mut functions = vec![module(MODULE_REGS, main)];
+            if op != Op::Yield {
+                let mut parent = programs::function(
+                    "parent",
+                    0,
+                    &[],
+                    3,
+                    vec![
+                        wide(Op::MakeFunction, 0, 2),
+                        abc(Op::Call, 0, 0, 0),
+                        abc(Op::Delegate, 0, 0, 0),
+                        wide(Op::LoadSpecial, 1, NONE),
+                        abc(Op::Send, 2, 0, 1),
+                        wide(Op::Jump, 0, 2),
+                        abc(Op::Yield, 2, 1, 0),
+                        wide(Op::Jump, 0, -4),
+                        abc(Op::Return, 2, 0, 0),
+                    ],
+                );
+                parent.kind = kringel_bytecode::FunctionKind::Generator;
+                functions.push(parent);
+            }
+            functions.push(g);
+            let program = programs::program(GLOBALS, vec![], functions);
             assert_program_constant_stack(&label, &program, false);
-        }
-        // These opcodes have no handler yet. Ensure they never reach dispatch.
-        Op::Delegate | Op::Send => {
-            let code = module(3, vec![abc(op, 0, 0, 0), abc(Op::Return, 0, 0, 0)]);
-            let program = Program {
-                file_name: String::new(),
-                globals: vec![],
-                names: vec!["module".into()],
-                constants: vec![],
-                functions: vec![code],
-            };
-            assert!(
-                kringel_bytecode::load(&program.to_bytes()).is_err(),
-                "{op:?}"
-            );
         }
         Op::RaiseAssertion => {
             // With no handler the assertion escapes the program.

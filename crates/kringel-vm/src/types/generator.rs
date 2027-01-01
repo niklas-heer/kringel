@@ -9,26 +9,7 @@ use crate::value::Value;
 use crate::vm::Vm;
 
 pub static TYPE: TypeSpec = TypeSpec {
-    methods: &[
-        &methods::ITER,
-        &NativeSpec::new("__next__", Parameters::SELF, |vm, args| {
-            send(vm, args, Value::NONE)
-        }),
-        &NativeSpec::new(
-            "send",
-            Parameters::positional(&["self", "value"]),
-            |vm, args| send(vm, args, args.required(vm, 1)),
-        ),
-        &NativeSpec::new(
-            "throw",
-            Parameters::positional(&["self", "type", "value", "traceback"]).optional(2),
-            throw,
-        ),
-        &NativeSpec::new("close", Parameters::SELF, |vm, args| {
-            vm.resume(args.receiver(vm), ResumeInput::Close)?;
-            Ok(Value::NONE)
-        }),
-    ],
+    methods: &[&methods::ITER, &NEXT, &SEND, &THROW, &CLOSE],
     properties: &[
         PropertySpec::member("gi_running", |vm, args| {
             Ok(Value::bool(
@@ -41,12 +22,8 @@ pub static TYPE: TypeSpec = TypeSpec {
             ))
         }),
         PropertySpec::member("gi_yieldfrom", |vm, args| {
-            let delegate = vm.object::<Generator>(args.receiver(vm))?.delegate;
-            Ok(if delegate == Value::UNSET {
-                Value::NONE
-            } else {
-                delegate
-            })
+            let g = vm.object::<Generator>(args.receiver(vm))?;
+            Ok(g.suspended_delegate())
         }),
         PropertySpec::member("__name__", |vm, args| {
             let code = vm.object::<Generator>(args.receiver(vm))?.code;
@@ -61,8 +38,35 @@ pub static TYPE: TypeSpec = TypeSpec {
     ..TypeSpec::built_in(TypeId::GENERATOR)
 };
 
-fn send(vm: &mut Vm, args: Args, value: Value) -> Result<Value, Raised> {
-    advance(vm, args.receiver(vm), ResumeInput::Send(value))
+pub(super) static NEXT: NativeSpec = NativeSpec::new("__next__", Parameters::SELF, |vm, args| {
+    advance(vm, receiver(vm, args), ResumeInput::Send(Value::NONE))
+});
+pub(super) static SEND: NativeSpec = NativeSpec::new(
+    "send",
+    Parameters::positional(&["self", "value"]),
+    |vm, args| {
+        advance(
+            vm,
+            receiver(vm, args),
+            ResumeInput::Send(args.required(vm, 1)),
+        )
+    },
+);
+pub(super) static THROW: NativeSpec = NativeSpec::new(
+    "throw",
+    Parameters::positional(&["self", "type", "value", "traceback"]).optional(2),
+    throw,
+);
+pub(super) static CLOSE: NativeSpec = NativeSpec::new("close", Parameters::SELF, |vm, args| {
+    vm.resume(receiver(vm, args), ResumeInput::Close)?;
+    Ok(Value::NONE)
+});
+
+fn receiver(vm: &Vm, args: Args) -> Value {
+    let value = args.receiver(vm);
+    vm.heap
+        .get::<crate::heap::CoroutineWrapper>(value)
+        .map_or(value, |wrapper| wrapper.owner)
 }
 
 fn advance(vm: &mut Vm, owner: Value, input: ResumeInput) -> Result<Value, Raised> {
@@ -73,7 +77,7 @@ fn advance(vm: &mut Vm, owner: Value, input: ResumeInput) -> Result<Value, Raise
 }
 
 fn throw(vm: &mut Vm, args: Args) -> Result<Value, Raised> {
-    let owner = args.receiver(vm);
+    let owner = receiver(vm, args);
     let kind = args.required(vm, 1);
     let value = args.get(vm, 2).unwrap_or(Value::NONE);
     let traceback = args.get(vm, 3).unwrap_or(Value::NONE);
@@ -119,5 +123,10 @@ fn throw(vm: &mut Vm, args: Args) -> Result<Value, Raised> {
     if traceback != Value::NONE {
         vm.object_mut::<ExceptionObject>(exc)?.traceback = traceback;
     }
-    advance(vm, owner, ResumeInput::Throw(exc))
+    let original = [
+        kind,
+        args.get(vm, 2).unwrap_or(Value::UNSET),
+        args.get(vm, 3).unwrap_or(Value::UNSET),
+    ];
+    advance(vm, owner, ResumeInput::Throw(exc, original))
 }

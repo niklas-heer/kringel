@@ -8,6 +8,36 @@ use super::{Lowered, Lowering};
 use crate::literals::NONE;
 
 impl Lowering<'_> {
+    pub(super) fn delegate_expression(
+        &mut self,
+        pos: TextSize,
+        expr: &Expr,
+        target: u16,
+    ) -> Lowered {
+        let mark = self.body.next_register;
+        let source = self.operand(expr)?;
+        self.body.next_register = mark;
+        self.delegate(pos, source, target)
+    }
+
+    pub(super) fn delegate(&mut self, pos: TextSize, source: u16, target: u16) -> Lowered {
+        let mark = self.body.next_register;
+        let iterator = self.push_register(pos)?;
+        let sent = self.push_register(pos)?;
+        // A yield must not overwrite an assignment target. Only commit the
+        // result after the delegate has returned successfully.
+        let result = self.push_register(pos)?;
+        let mode = u16::from(self.is_coroutine());
+        self.emit(pos, Instruction::abc(Op::Delegate, iterator, source, mode))?;
+        self.emit(pos, Instruction::wide(Op::LoadSpecial, sent, NONE))?;
+        self.emit(pos, Instruction::abc(Op::Send, result, iterator, sent))?;
+        self.emit(pos, Instruction::wide(Op::Jump, 0, 2))?;
+        self.emit(pos, Instruction::abc(Op::Yield, result, sent, 0))?;
+        self.emit(pos, Instruction::wide(Op::Jump, 0, -4))?;
+        self.body.next_register = mark;
+        self.emit(pos, Instruction::abc(Op::Move, target, result, 0))
+    }
+
     pub(super) fn suspend(
         &mut self,
         position: TextSize,

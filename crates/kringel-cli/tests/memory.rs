@@ -1307,3 +1307,98 @@ next(saved)
     };
     assert_eq!(error.message, "generator cleanup did not finish");
 }
+
+#[test]
+fn deep_delegation_uses_vm_frames_for_send_throw_and_close() {
+    let source = r"
+def leaf():
+    try:
+        try:
+            print((yield 'start'))
+            yield 'middle'
+        except LookupError:
+            return (3, 4)
+    finally:
+        print('closed')
+
+def layer(inner):
+    return (yield from inner)
+
+class Pause:
+    def __await__(self):
+        return leaf()
+
+async def task(inner):
+    return await inner
+
+for asynchronous in [False, True]:
+    for close in [False, True]:
+        g = Pause() if asynchronous else leaf()
+        for i in range(600):
+            g = task(g) if asynchronous else layer(g)
+        print(g.send(None), g.send(7))
+        if close:
+            print(g.close())
+        else:
+            try:
+                g.throw(LookupError)
+            except StopIteration as e:
+                print(e.value)
+";
+    let capture = Capture::default();
+    let mut engine = Engine::builder().output(capture.clone()).build();
+    engine.run(&compile(source, "chain.py").unwrap()).unwrap();
+    engine.close().unwrap();
+    assert_eq!(
+        &*capture.0.lock().unwrap(),
+        b"7\nstart middle\nclosed\n(3, 4)\n7\nstart middle\nclosed\nNone\n"
+            .repeat(2)
+            .as_slice()
+    );
+}
+
+#[test]
+fn rejected_delegation_preserves_the_unentered_child() {
+    let source = r"
+def child():
+    try:
+        yield 'ready'
+        yield 'resumed'
+    finally:
+        print('closed')
+
+def wrap(g):
+    yield from g
+
+def deeper(g, action):
+    try:
+        if action == 'throw':
+            g.throw(KeyError)
+        elif action == 'close':
+            g.close()
+        else:
+            next(g)
+    except RecursionError:
+        print('limit')
+
+for action in ['send', 'throw', 'close']:
+    inner = child()
+    outer = wrap(wrap(inner))
+    print(next(outer))
+    deeper(outer, action)
+    print(next(inner))
+    inner.close()
+";
+    let capture = Capture::default();
+    let mut engine = Engine::builder()
+        .collect_always(true)
+        .recursion_limit(4)
+        .output(capture.clone())
+        .build();
+    engine.run(&compile(source, "limit.py").unwrap()).unwrap();
+    engine.close().unwrap();
+    assert_eq!(
+        &*capture.0.lock().unwrap(),
+        b"ready\nlimit\nresumed\nclosed\n".repeat(3).as_slice()
+    );
+}

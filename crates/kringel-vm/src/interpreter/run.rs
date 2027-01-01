@@ -65,7 +65,7 @@ use super::arguments::Given;
 use super::instructions::unknown_instruction;
 use super::items::check_set;
 use super::unwind::Transfer;
-use super::{Code, Frame, FrameKind, LinkedInstruction, Site, numbers};
+use super::{Code, Frame, FrameKind, LinkedInstruction, ResumeResult, Site, numbers};
 use crate::builtins::BUILT_INS;
 use crate::error::{ErrorKind, Raised, RunError};
 use crate::heap::{
@@ -301,6 +301,17 @@ impl State {
     }
 
     #[inline(always)]
+    fn finish_delegate(&mut self, vm: &mut Vm, result: u16, step: ResumeResult) -> dispatch::Step {
+        if let Err(error) = vm.finish_send(result, step) {
+            self.reload_frame(vm);
+            let transfer = vm.unwind(error, self.next, false);
+            return self.resume_unwind(vm, transfer);
+        }
+        self.reload_frame(vm);
+        self.next(vm)
+    }
+
+    #[inline(always)]
     fn save_continuation(&self, vm: &mut Vm) {
         vm.set_next(self.next.wrapping_add(1));
     }
@@ -527,6 +538,7 @@ macro_rules! dispatch_ops {
             Op::Return => $emit!(op_return),
             Op::ForIter => $emit!(op_for_iter),
             Op::Yield => $emit!(op_yield),
+            Op::Send => $emit!(op_send),
             Op::GetItem => $emit!(op_get_item),
             Op::SetItem => $emit!(op_set_item),
             Op::GetAttr => $emit!(op_get_attr),
@@ -605,7 +617,6 @@ macro_rules! dispatch_ops {
             | Op::BindSpecial
             | Op::ExcInfo
             | Op::Delegate
-            | Op::Send
             | Op::Import
             | Op::ImportFrom => $emit!(op_other),
         }
@@ -1310,9 +1321,13 @@ split_handlers! {
             let frame = unsafe { vm.interpreter.pop_frame().unwrap_unchecked() };
             return st.resume_caller(vm, frame.result, object);
         }
-        vm.interpreter.pop_frame();
+        let popped = vm.interpreter.pop_frame();
         if kind.is_generator() {
             vm.release_running();
+            if kind == FrameKind::Delegate {
+                let Some(frame) = popped else { return st.tail(vm, fail_unset); };
+                return st.finish_delegate(vm, frame.result, ResumeResult::Returned(value));
+            }
             if kind == FrameKind::Generator {
                 st.reload_frame(vm);
                 return st.next(vm);
@@ -1324,6 +1339,15 @@ split_handlers! {
         }
         dispatch::done(value)
     }
+    fn op_send(vm, st) {
+        let ins = st.ins();
+        st.save_continuation(vm);
+        if let Err(error) = vm.send_delegate(ins, st.get(ins.b), st.get(ins.c)) {
+            return st.fail(vm, error);
+        }
+        st.reload_frame(vm);
+        st.check_interrupts_next(vm)
+    }
     fn op_yield(vm, st) {
         let ins = st.ins();
         let value = st.get(ins.a);
@@ -1334,6 +1358,9 @@ split_handlers! {
         };
         if frame.kind.is_entry() {
             return dispatch::done(value);
+        }
+        if frame.kind == FrameKind::Delegate {
+            return st.finish_delegate(vm, frame.result, ResumeResult::Yielded(value));
         }
         st.reload_frame(vm);
         st.set(frame.result, value);
@@ -1698,6 +1725,7 @@ outlined_handlers! {
                 return st.finish_call(vm, after, result, ins.a);
             }
             Op::GetIter => vm.get_iter(st.get(ins.b)),
+            Op::Delegate => vm.prepare_delegate(st.get(ins.b), ins.c),
             Op::LoadCell => return st.fail(vm, vm.no_cell_value(ins.b)),
             Op::StoreCell => return st.fail(vm, vm.no_store(ins)),
             Op::Unpack => {
@@ -1730,9 +1758,7 @@ outlined_handlers! {
             | Op::Is | Op::IsNot | Op::Jump | Op::JumpIfSet | Op::Call | Op::CallMethod
             | Op::Return | Op::ForIter | Op::GetItem | Op::SetItem | Op::GetAttr | Op::SetAttr
             | Op::LoadMethod | Op::BuildList | Op::BuildTuple | Op::BuildSlice
-            | Op::KeywordNames | Op::Yield
-            // The verifier also rejects operations whose handlers are not ready.
-            | Op::Delegate | Op::Send => Err(unknown_instruction()),
+            | Op::KeywordNames | Op::Yield | Op::Send => Err(unknown_instruction()),
         };
         st.finish_result(vm, result, ins.a)
     }

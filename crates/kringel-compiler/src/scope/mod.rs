@@ -153,6 +153,7 @@ struct Symbol<'ast> {
 pub struct Scope<'ast> {
     pub kind: ScopeKind,
     pub generator: bool,
+    pub coroutine: bool,
     pub name: &'ast str,
     pub signature: Signature,
     /// The scope around this one. The module is its own parent.
@@ -195,6 +196,7 @@ impl<'ast> Scope<'ast> {
         Self {
             kind,
             generator: kind == ScopeKind::Generator,
+            coroutine: false,
             name,
             signature: Signature::default(),
             parent: ScopeId::MODULE,

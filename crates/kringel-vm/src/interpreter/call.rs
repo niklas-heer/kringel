@@ -607,7 +607,7 @@ impl Vm {
         // SAFETY: By rule 2 the code lives as long as the engine and does not move.
         let known = unsafe { &*code };
         self.bind_arguments(function, known, given, base)?;
-        if known.kind == kringel_bytecode::FunctionKind::Generator {
+        if known.kind != kringel_bytecode::FunctionKind::Plain {
             return self
                 .new_generator(function, known, base)
                 .map(Started::Immediate);

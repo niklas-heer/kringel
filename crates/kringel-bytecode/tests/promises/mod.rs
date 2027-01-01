@@ -55,8 +55,7 @@ fn parameters(function: &Function) -> i64 {
 fn check_function(program: &Program, function: &Function) -> Result<(), String> {
     ensure(
         function.kind == FunctionKind::Plain
-            || (function.kind == FunctionKind::Generator
-                && function.locals.first().is_none_or(|s| s != ".namespace")),
+            || function.locals.first().is_none_or(|s| s != ".namespace"),
         "unsupported function metadata",
     )?;
     let locals = int(function.locals.len());
@@ -316,18 +315,38 @@ fn check_instruction(
         }
         Op::Yield => {
             uses(&[a, b]);
-            is_right = function.kind == FunctionKind::Generator && c == 0;
+            is_right = c == 0
+                && (function.kind == FunctionKind::Generator
+                    || (function.kind == FunctionKind::Coroutine
+                        && op_at(index - 2) == Some(Op::Send)));
         }
         Op::BindSpecial => {
             uses(&[a, b]);
-            is_right = c <= 1;
+            is_right = c <= 3;
         }
         Op::ExcInfo => {
             uses(&[a + 2, b]);
             is_right = c == 0;
         }
-        Op::Delegate | Op::Send => {
-            return Err("unsupported instruction".into());
+        Op::Delegate => {
+            uses(&[a, b]);
+            is_right = matches!(
+                (function.kind, c),
+                (FunctionKind::Generator, 0) | (FunctionKind::Coroutine, 1)
+            );
+        }
+        Op::Send => {
+            uses(&[a, b, c]);
+            next = [Some(index + 1), Some(index + 2)];
+            is_right = function.kind != FunctionKind::Plain
+                && a != b
+                && b != c
+                && a != c
+                && op_at(index + 1) == Some(Op::Jump)
+                && at(index + 2).is_some_and(|ins| {
+                    ins.op == Op::Yield && ins.a == instruction.a && ins.b == instruction.c
+                })
+                && at(index + 3).is_some_and(|ins| ins.op == Op::Jump && ins.value() == -4);
         }
         Op::RaiseAssertion => {
             if b == 1 {
