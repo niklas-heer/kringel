@@ -193,6 +193,7 @@ pub fn items_mut(vm: &mut Vm, list: Value) -> Result<&mut Vec<Value>, Raised> {
 /// **A collection can happen inside.** Values that only a Rust variable holds are lost after
 /// this. Both arguments must be roots.
 pub fn extend(vm: &mut Vm, list: Value, iterable: Value) -> Result<(), Raised> {
+    vm.can_collect(&[list, iterable]);
     fill(vm, list, iterable).map(drop)
 }
 
@@ -273,6 +274,7 @@ fn object_behind(vm: &Vm, iterator: Value) -> Option<Value> {
 ///
 /// **A collection can happen inside.** The value must be a root.
 pub fn ask_for_length(vm: &mut Vm, iterable: Value, size: usize) -> Result<(), Raised> {
+    vm.can_collect(&[iterable]);
     let iterable = object_behind(vm, iterable).unwrap_or(iterable);
     if is_built_in(vm.type_of(iterable)) || !vm.has_special(iterable, Special::Len) {
         return Ok(());
@@ -297,6 +299,7 @@ impl Vm {
     /// **A collection can happen inside.** Values that only a Rust variable holds are lost
     /// after this, except for the result. The iterable must be a root.
     pub fn list_from(&mut self, iterable: Value) -> Result<Value, Raised> {
+        self.can_collect(&[iterable]);
         let list = new(self, Vec::new());
         fill(self, list, iterable)
     }
@@ -787,6 +790,7 @@ pub fn compare_items(
     right: Value,
     items: ReadItems,
 ) -> Result<bool, Raised> {
+    vm.can_collect(&[left, right]);
     let pair = |vm: &Vm, index: usize| {
         let left = items(vm, left).get(index)?;
         Some((*left, *items(vm, right).get(index)?))
@@ -876,6 +880,7 @@ fn find(
     /// After so many items, this looks for a request to stop.
     const PART: usize = 4096;
 
+    vm.can_collect(&[container, item]);
     let mut index = range.start;
     loop {
         vm.check_stop()?;
@@ -1192,6 +1197,7 @@ fn set_slice(vm: &mut Vm, list: Value, key: Value, iterable: Value) -> Result<()
 /// this, also those that the caller still needs. `iterable` must be a root. Only Rust holds
 /// the items of the result, so put them into a list before the next collection.
 fn read_new_items(vm: &mut Vm, iterable: Value) -> Result<Vec<Value>, Raised> {
+    vm.can_collect(&[iterable]);
     if let Some(items) = exact_items(vm, iterable) {
         return joined(vm, items, &[]);
     }

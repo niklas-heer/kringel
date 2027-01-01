@@ -5,13 +5,17 @@
 //!
 //! - Built-in code calls the one with the short name, such as [`Vm::len`]. No collection
 //!   happens while it runs, so the caller can hold any values.
-//! - The main loop calls the one with `_in_registers`. A collection can happen inside, so
+//! - The main loop calls the one with `_in_registers`. **A collection can happen inside**, so
 //!   the operands must be in registers. It is only for an instruction that makes one such
-//!   call, or that keeps everything it needs in registers.
+//!   call, or that keeps everything it needs in registers. Two operands are needed again
+//!   after the first of two calls, as in `x + y`. Copying them for each operation would cost
+//!   time, so this is left to the caller. The functions that do not need their operands
+//!   again say so with [`Vm::can_collect_but_keeps`].
 //!
 //! Exact built-in types come first: a `match` calls the function in the file of the type.
-//! These functions get only values that the caller keeps alive. All other types have a
-//! table of special methods.
+//! These functions get only values that the caller keeps alive, because **a collection can
+//! happen inside** of many of them. The same is true for the functions here whose name starts
+//! with `built_in_`. All other types have a table of special methods.
 
 use std::fmt::Write;
 
@@ -115,6 +119,7 @@ impl Vm {
     }
 
     pub fn truth_in_registers(&mut self, value: Value) -> Result<Truth, Raised> {
+        self.can_collect_but_keeps(&[value]);
         let id = self.type_of(value);
         if is_built_in(id) {
             return self.built_in_truth(id, value);
@@ -162,6 +167,7 @@ impl Vm {
     }
 
     pub fn len_in_registers(&mut self, value: Value) -> Result<usize, Raised> {
+        self.can_collect_but_keeps(&[value]);
         let id = self.type_of(value);
         let length = if is_built_in(id) {
             self.built_in_len(id, value)?
@@ -218,6 +224,7 @@ impl Vm {
     }
 
     pub fn iter_in_registers(&mut self, value: Value) -> Result<Value, Raised> {
+        self.can_collect_but_keeps(&[value]);
         let id = self.type_of(value);
         if is_built_in(id) {
             let iterator = self.built_in_iter(id, value)?;
@@ -279,6 +286,7 @@ impl Vm {
     }
 
     pub fn next_in_registers(&mut self, iterator: Value) -> Result<MaybeValue, Raised> {
+        self.can_collect(&[iterator]);
         let id = self.type_of(iterator);
         if iterators::is_iterator(id) {
             return self.built_in_next(id, iterator);
@@ -298,6 +306,7 @@ impl Vm {
         Raised::type_error(format!("'{name}' object is not an iterator"))
     }
 
+    /// **A collection can happen inside.** The iterator must be a root.
     pub fn built_in_next(&mut self, id: TypeId, iterator: Value) -> Result<MaybeValue, Raised> {
         let item = if iterators::can_nest(id) {
             match self.with_stack(|vm| iterators::next(vm, iterator)) {
@@ -316,6 +325,7 @@ impl Vm {
         container: Value,
         item: Value,
     ) -> Result<Truth, Raised> {
+        self.can_collect(&[container, item]);
         let id = self.type_of(container);
         // The most common search. The search in other types needs a larger frame.
         let known = match id {
@@ -350,6 +360,7 @@ impl Vm {
         Raised::type_error(format!("'{name}' object is not a container"))
     }
 
+    /// **A collection can happen inside.** Both values must be roots.
     pub fn built_in_contains(
         &mut self,
         id: TypeId,
@@ -427,6 +438,7 @@ impl Vm {
         left: Value,
         right: Value,
     ) -> Result<Value, Raised> {
+        self.can_collect(&[left, right]);
         let left_type = self.type_of(left);
         let right_type = self.type_of(right);
         let answer = if is_built_in(left_type) && is_built_in(right_type) {
@@ -459,6 +471,8 @@ impl Vm {
 
     /// Compares two objects if the type of the left one knows how. [`MaybeBool::NONE`]
     /// stands for `NotImplemented`.
+    ///
+    /// **A collection can happen inside.** Both values must be roots.
     pub fn built_in_compare(
         &mut self,
         id: TypeId,
@@ -539,6 +553,7 @@ impl Vm {
     }
 
     pub fn hash_in_registers(&mut self, value: Value) -> Result<i64, Raised> {
+        self.can_collect_but_keeps(&[value]);
         let id = self.type_of(value);
         if is_built_in(id) {
             return self.built_in_hash(id, value);
@@ -623,6 +638,7 @@ pub fn identity_hash(value: Value) -> i64 {
 /// Text.
 impl Vm {
     pub fn repr_in_registers(&mut self, value: Value) -> Result<Value, Raised> {
+        self.can_collect(&[value]);
         let id = self.type_of(value);
         if is_built_in(id) {
             return self.built_in_repr(id, value);
@@ -630,6 +646,7 @@ impl Vm {
         self.call_for_text(value, Special::Repr, "__repr__")
     }
 
+    /// **A collection can happen inside.** The value must be a root.
     pub fn built_in_repr(&mut self, id: TypeId, value: Value) -> Result<Value, Raised> {
         match id {
             TypeId::UNSET => Err(Raised::unset()),
@@ -678,6 +695,7 @@ impl Vm {
     }
 
     pub fn str_in_registers(&mut self, value: Value) -> Result<Value, Raised> {
+        self.can_collect(&[value]);
         let id = self.type_of(value);
         if id == TypeId::STR {
             return Ok(value);
@@ -787,6 +805,7 @@ impl Vm {
 /// Items.
 impl Vm {
     pub fn get_item_in_registers(&mut self, object: Value, key: Value) -> Result<Value, Raised> {
+        self.can_collect_but_keeps(&[object, key]);
         let id = self.type_of(object);
         if is_built_in(id)
             && let Some(item) = self.built_in_get_item(id, object, key)?.into_option()
@@ -826,6 +845,8 @@ impl Vm {
         Raised::type_error(format!("type '{name}' is not subscriptable"))
     }
 
+    /// **A collection can happen inside**, in `__missing__` of a dictionary. The values need no
+    /// roots, but are lost afterwards.
     pub fn built_in_get_item(
         &mut self,
         id: TypeId,
@@ -851,6 +872,7 @@ impl Vm {
         key: Value,
         value: Value,
     ) -> Result<(), Raised> {
+        self.can_collect(&[object, key, value]);
         let id = self.type_of(object);
         if self.built_in_set_item(id, object, key, value)?.as_bool() {
             return Ok(());
@@ -863,6 +885,8 @@ impl Vm {
     }
 
     /// Returns [`Truth::FALSE`] if the type does not support this.
+    ///
+    /// **A collection can happen inside.** All values must be roots.
     pub fn built_in_set_item(
         &mut self,
         id: TypeId,
@@ -878,6 +902,7 @@ impl Vm {
     }
 
     pub fn delete_item_in_registers(&mut self, object: Value, key: Value) -> Result<(), Raised> {
+        self.can_collect_but_keeps(&[object, key]);
         let id = self.type_of(object);
         if self.built_in_delete_item(id, object, key)?.as_bool() {
             return Ok(());
@@ -984,6 +1009,7 @@ impl Vm {
         left: Value,
         right: Value,
     ) -> Result<Value, Raised> {
+        self.can_collect(&[left, right]);
         let left_type = self.type_of(left);
         let right_type = self.type_of(right);
         self.binary_or_error(op, left, right, left_type, right_type, op.symbol())
@@ -995,6 +1021,7 @@ impl Vm {
         left: Value,
         right: Value,
     ) -> Result<Value, Raised> {
+        self.can_collect(&[left, right]);
         let left_type = self.type_of(left);
         let right_type = self.type_of(right);
         let symbol = op.in_place_symbol();
@@ -1157,6 +1184,8 @@ impl Vm {
     /// Evaluates an operator if one of the operands has this type, and the type knows
     /// what to do. The operands are always in the order of the program. [`MaybeValue::NONE`]
     /// stands for `NotImplemented`.
+    ///
+    /// **A collection can happen inside.** Both operands must be roots.
     pub fn built_in_binary(
         &mut self,
         id: TypeId,
@@ -1180,6 +1209,8 @@ impl Vm {
     }
 
     /// Changes `left` itself if its type can do that.
+    ///
+    /// **A collection can happen inside.** Both operands must be roots.
     pub fn built_in_in_place(
         &mut self,
         id: TypeId,
@@ -1315,6 +1346,7 @@ impl Vm {
     }
 
     pub fn unary_in_registers(&mut self, op: UnaryOperator, value: Value) -> Result<Value, Raised> {
+        self.can_collect_but_keeps(&[value]);
         let id = self.type_of(value);
         let answer = if is_built_in(id) {
             self.built_in_unary(id, op, value)?
@@ -1486,6 +1518,7 @@ impl Vm {
     }
 
     fn index_in_registers(&mut self, value: Value) -> Result<Value, Raised> {
+        self.can_collect_but_keeps(&[value]);
         if let Some(number) = self.exact_int(value) {
             return Ok(number);
         }

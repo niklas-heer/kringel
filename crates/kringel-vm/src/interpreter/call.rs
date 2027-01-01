@@ -310,8 +310,9 @@ impl Vm {
     }
 }
 
-/// Calls. None of these raises the counter that forbids collections. The public methods in
-/// `vm.rs` do.
+/// Calls. **A collection can happen inside of all of these**, unlike in [`Vm::call`] and
+/// [`Vm::call_special`]. Each one keeps its arguments alive during the call, or takes them from
+/// registers.
 impl Vm {
     /// Calls with arguments that Rust code has. `first` comes before the others.
     pub fn call_values(
@@ -330,6 +331,7 @@ impl Vm {
             let (start, outer) = self.reserve_registers(count + 1, &[callee], arguments);
             (count, start, outer)
         };
+        self.can_collect(&[]);
         let result = self.call_registers(start, count, keywords);
         self.interpreter.reserved_end = outer;
         result
@@ -346,6 +348,7 @@ impl Vm {
     ) -> Result<Value, Raised> {
         let count = arguments.len() + 1;
         let (start, outer) = self.reserve_registers(count, &[receiver], arguments);
+        self.can_collect_but_keeps(&[entry]);
         let result = if self.heap.get::<Function>(entry).is_some() {
             let given = Given {
                 start,
@@ -389,7 +392,8 @@ impl Vm {
     }
 
     /// Calls `callee` with the `count` registers from `start` on. The caller keeps the
-    /// arguments alive, but maybe not `callee`: a bound method can give up its place.
+    /// arguments and the names or the dictionary of `keywords` alive, but maybe not `callee`: a
+    /// bound method can give up its place.
     pub fn call_with(
         &mut self,
         callee: Value,
@@ -397,6 +401,7 @@ impl Vm {
         count: usize,
         keywords: Keywords,
     ) -> Result<Value, Raised> {
+        self.can_collect_in_call(callee, keywords);
         if let Some(function) = self.heap.get::<NativeFunction>(callee) {
             let (function, kind) = (function.function, function.kind);
             // With `__repr__ = object.__str__`, a class calls only built-in functions, and

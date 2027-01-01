@@ -973,13 +973,13 @@ fn dir(vm: &mut Vm, args: Args) -> Result<Value, Raised> {
 /// `object.__dir__`
 pub fn dir_of_object(vm: &mut Vm, args: Args) -> Result<Value, Raised> {
     let names = attribute_names(vm, args.receiver(vm), false)?;
-    vm.list_from(names)
+    vm.with_roots(&[names], |vm| vm.list_from(names))
 }
 
 /// `type.__dir__`
 pub fn dir_of_class(vm: &mut Vm, args: Args) -> Result<Value, Raised> {
     let names = attribute_names(vm, args.receiver(vm), true)?;
-    vm.list_from(names)
+    vm.with_roots(&[names], |vm| vm.list_from(names))
 }
 
 /// Returns a dictionary with the names of the attributes as keys. `type` finds the names in

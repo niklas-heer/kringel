@@ -6,27 +6,29 @@
 //! # Values in Rust variables
 //!
 //! A collection frees every object that it cannot find, and it does not see the
-//! variables of Rust code. It can happen only in these places:
+//! variables of Rust code. It happens in only two places: in the main loop, while a Python
+//! function runs, and in [`Vm::maybe_collect`]. But nearly everything can lead there, because
+//! a class can have a Python function for every operation.
 //!
-//! - in the main loop, while a Python function runs,
-//! - in [`Vm::maybe_collect`],
-//! - in [`Vm::fold`], between two items.
+//! These functions forbid collections while they run. So built-in code can hold any values
+//! while it calls them:
 //!
-//! [`Vm::call`], [`Vm::call_keywords`], [`Vm::call_special`] and every function in
-//! `protocol.rs` forbid collections while they run. So built-in code can hold any values
-//! while it calls those.
+//! - [`Vm::call`] and [`Vm::call_special`],
+//! - the functions of `protocol.rs` with short names, such as [`Vm::len`] and [`Vm::equal`],
+//! - [`Vm::get_attr`], [`Vm::find_attr`], [`Vm::set_attr`] and [`Vm::delete_attr`].
 //!
-//! Only `maybe_collect` and `fold` need care, and also a Rust function that uses one of
-//! them, such as `Vm::list_from`, when you call it directly. Such a function says so in its
-//! documentation. After these, use only the following values:
+//! Every other function that runs code of a program, or that goes through many items, can
+//! collect. Among them are [`Vm::fold`], `Vm::list_from`, `Vm::bind`, the functions in
+//! `interpreter/call.rs`, and all whose name ends in `_in_registers` or starts with
+//! `built_in_`. Each says so in its documentation, and also whether its caller must keep the
+//! arguments alive. Most of them begin with [`Vm::can_collect`] or
+//! [`Vm::can_collect_but_keeps`], which find a wrong caller in tests. After such a function,
+//! use only the following values:
 //!
 //! - the arguments, read again with [`Args::get`](crate::native::Args::get),
 //! - the values given to [`Vm::with_roots`], inside its body,
 //! - the result of `fold`,
 //! - and everything that one of these holds.
-//!
-//! Functions whose name ends in `_in_registers` allow collections too. They are for the
-//! main loop.
 
 use std::alloc::{Layout, handle_alloc_error};
 use std::cell::{Cell, OnceCell};
@@ -227,6 +229,8 @@ impl Vm {
     }
 
     /// Like [`Vm::call_special_in_registers`], when the caller already computed `owner`.
+    ///
+    /// **A collection can happen inside**, with the same rule.
     #[inline]
     pub(crate) fn call_special_with_type(
         &mut self,
@@ -247,6 +251,8 @@ impl Vm {
     }
 
     /// Calls a special method entry that the caller has already looked up on `owner`.
+    ///
+    /// **A collection can happen inside**, with the rule of [`Vm::call_special_in_registers`].
     #[inline(never)]
     pub(crate) fn call_special_entry(
         &mut self,
@@ -368,6 +374,61 @@ impl Vm {
     pub fn maybe_collect(&mut self) {
         if self.interrupt.is_collection_requested() {
             self.collect_or_wait();
+        }
+    }
+
+    /// Every function that can collect calls this or [`Vm::can_collect_but_keeps`] first, also
+    /// if only a few values or classes lead to a collection. `needed` are the values that it
+    /// uses after that, so **its caller must keep them alive**.
+    ///
+    /// This does something only in a debug build with `collect_always`: it collects, and it
+    /// panics if a value in `needed` is no root. So a caller that forgets a root fails in every
+    /// test that reaches it. Without this, it fails only if the test has a class that runs code
+    /// at this place and a value that nothing else holds.
+    #[inline]
+    pub fn can_collect(&mut self, needed: &[Value]) {
+        if cfg!(debug_assertions) && self.options.collect_always {
+            self.collect_for_tests(needed, &[]);
+        }
+    }
+
+    /// Like [`Vm::can_collect`], for a function that keeps its values alive itself as long as it
+    /// needs them. Its caller can have them in Rust variables only, but must not use them
+    /// afterwards.
+    #[inline]
+    pub fn can_collect_but_keeps(&mut self, kept: &[Value]) {
+        if cfg!(debug_assertions) && self.options.collect_always {
+            self.collect_for_tests(&[], kept);
+        }
+    }
+
+    /// Both of these, for a function that keeps only some of its values alive.
+    #[inline]
+    pub fn can_collect_with(&mut self, needed: &[Value], kept: &[Value]) {
+        if cfg!(debug_assertions) && self.options.collect_always {
+            self.collect_for_tests(needed, kept);
+        }
+    }
+
+    /// Like [`Vm::can_collect_but_keeps`] for `callee`. The names or the dictionary of
+    /// `keywords` must be alive.
+    #[inline]
+    pub fn can_collect_in_call(&mut self, callee: Value, keywords: Keywords) {
+        if cfg!(debug_assertions) && self.options.collect_always {
+            match keywords {
+                Keywords::None => self.collect_for_tests(&[], &[callee]),
+                Keywords::Dict(value) | Keywords::Named { names: value, .. } => {
+                    self.collect_for_tests(&[value], &[callee]);
+                }
+            }
+        }
+    }
+
+    #[cold]
+    fn collect_for_tests(&mut self, needed: &[Value], kept: &[Value]) {
+        if self.no_collection == 0 {
+            self.collect_and_check(needed, kept);
+            self.interrupt.request_collection();
         }
     }
 

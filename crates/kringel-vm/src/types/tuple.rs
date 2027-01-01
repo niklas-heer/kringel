@@ -69,6 +69,7 @@ pub fn new(vm: &Vm, items: &[Value], class: TypeId) -> Result<Value, Raised> {
 /// **A collection can happen inside.** Values that only a Rust variable holds are lost after
 /// this, except for the result. The iterable must be a root.
 pub fn from_iterable(vm: &mut Vm, iterable: Value, class: TypeId) -> Result<Value, Raised> {
+    vm.can_collect(&[iterable]);
     if class == TypeId::TUPLE && vm.heap.tuple_exact(iterable).is_some() {
         return Ok(iterable);
     }

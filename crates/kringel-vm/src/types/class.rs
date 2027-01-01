@@ -328,6 +328,8 @@ fn class_tuple(vm: &Vm, classes: &[TypeId]) -> Result<Value, Raised> {
 impl Vm {
     /// Calls a class with the `count` arguments after the register at `position`. That
     /// register is free for the call, which can also change the arguments.
+    ///
+    /// **A collection can happen inside.** The registers keep the arguments alive.
     pub fn instantiate(
         &mut self,
         id: TypeId,
@@ -335,6 +337,7 @@ impl Vm {
         count: usize,
         keywords: Keywords,
     ) -> Result<Value, Raised> {
+        self.can_collect(&[]);
         let (object, needs_init) = self.create(id, position, count, keywords)?;
         if !needs_init {
             return Ok(object);
@@ -344,6 +347,9 @@ impl Vm {
 
     /// Creates an object like [`Vm::instantiate`], and returns whether its `__init__` must
     /// run now. The arguments are still there then.
+    ///
+    /// **A collection can happen inside.** The registers keep the arguments alive, but nothing keeps
+    /// the new object afterwards.
     pub fn create(
         &mut self,
         id: TypeId,
@@ -415,6 +421,8 @@ impl Vm {
 
     /// Returns the function to create an object, from the entry `__new__` of a class. It is
     /// called with the class as its first argument.
+    ///
+    /// **A collection can happen inside**, in `__get__`.
     pub fn constructor(&mut self, id: TypeId, new: Value) -> Result<Value, Raised> {
         if self.type_of(new) == TypeId::STATIC_METHOD {
             // This is the usual way, because every function in a class becomes one.
@@ -424,6 +432,8 @@ impl Vm {
     }
 
     /// Calls `__init__` with the `count` arguments after the register at `position`.
+    ///
+    /// **A collection can happen inside.** This function keeps the object alive during the call.
     pub fn initialize(
         &mut self,
         object: Value,

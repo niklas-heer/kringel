@@ -109,6 +109,7 @@ impl Vm {
 impl Vm {
     /// Like [`Vm::get_attr`], but allows collections. The object must be in a register.
     pub fn get_attr_in_registers(&mut self, object: Value, name: Symbol) -> Result<Value, Raised> {
+        self.can_collect(&[object]);
         let owner = self.type_of(object);
         let flags = self.type_object(owner).flags;
         let found = if flags.has_getattr() || flags.has_custom_getattribute() {
@@ -133,6 +134,8 @@ impl Vm {
 
     /// Reads an attribute of an object whose class has `__getattribute__` or `__getattr__`,
     /// passing `name_value` directly without interning unknown names.
+    ///
+    /// Can collect. The caller keeps `object` alive, and this function `name_value`.
     #[inline(never)]
     fn ask_class_value(
         &mut self,
@@ -141,6 +144,7 @@ impl Vm {
         symbol: Option<Symbol>,
         owner: TypeId,
     ) -> Result<MaybeValue, Raised> {
+        self.can_collect_with(&[object], &[name_value]);
         // Reading can replace this method, and `CPython` calls the old one then.
         let fallback = self.special_value_of(owner, Special::GetAttr)?;
         self.with_roots(&[fallback, name_value], |vm| {
@@ -169,6 +173,7 @@ impl Vm {
         object: Value,
         name: Symbol,
     ) -> Result<MaybeValue, Raised> {
+        self.can_collect(&[object]);
         let flags = self.type_object(self.type_of(object)).flags;
         let found = if flags.has_getattr() || flags.has_custom_getattribute() {
             self.get_attr_in_registers(object, name)
@@ -185,6 +190,8 @@ impl Vm {
 
     /// Reads an attribute as the type of the object does it, without asking methods of the
     /// program.
+    ///
+    /// **A collection can happen inside**, for example in a property. The object must be a root.
     pub fn read_attr(&mut self, object: Value, name: Symbol) -> Result<MaybeValue, Raised> {
         let owner = self.type_of(object);
         if owner == TypeId::SUPER
@@ -331,7 +338,10 @@ impl Vm {
     ///
     /// This finds the same as [`Vm::get_attr_in_registers`], but creates no method object
     /// that only the call would use.
+    ///
+    /// **A collection can happen inside.** The object must be a root.
     pub fn find_method(&mut self, object: Value, name: Symbol) -> Result<FoundMethod, Raised> {
+        self.can_collect(&[object]);
         let owner = self.type_of(object);
         if !self.type_object(owner).flags.has_custom_getattribute()
             && let Some(function) = self.find_function(object, name, owner)?
@@ -434,12 +444,16 @@ impl Vm {
     ///
     /// `object` is [`Value::UNSET`] if the attribute was read from the class. `owner` is the
     /// class of the object, or the class itself.
+    ///
+    /// **A collection can happen inside**, in `__get__`. This function keeps its arguments alive as
+    /// long as it needs them, but no others.
     pub fn bind(
         &mut self,
         attribute: Value,
         object: Value,
         owner: TypeId,
     ) -> Result<Value, Raised> {
+        self.can_collect_but_keeps(&[attribute, object]);
         match self.type_of(attribute) {
             TypeId::FUNCTION | TypeId::METHOD_DESCRIPTOR if object == Value::UNSET => Ok(attribute),
             TypeId::FUNCTION => Ok(self.bound_method(attribute, object)),
@@ -490,12 +504,15 @@ impl Vm {
     }
 
     /// Asks the attribute itself with `__get__`.
+    ///
+    /// **A collection can happen inside**, with the rule of [`Vm::bind`].
     pub fn bind_values(
         &mut self,
         attribute: Value,
         object: Value,
         class: Value,
     ) -> Result<Value, Raised> {
+        self.can_collect_but_keeps(&[attribute, object, class]);
         let get = self.special_value_of(self.type_of(attribute), Special::Get)?;
         if get == Value::UNSET {
             return Ok(attribute);
@@ -542,13 +559,15 @@ fn object_of(vm: &Vm, object: Value, owner: TypeId) -> Value {
 
 /// Changing.
 impl Vm {
-    /// Like [`Vm::set_attr`], but allows collections. The values must be in registers.
+    /// Like [`Vm::set_attr`], but a collection can happen inside. This function keeps the values
+    /// alive as long as it needs them.
     pub fn set_attr_in_registers(
         &mut self,
         object: Value,
         name: Symbol,
         value: Value,
     ) -> Result<(), Raised> {
+        self.can_collect_but_keeps(&[object, value]);
         let owner = self.type_of(object);
         if self.type_object(owner).flags.has_custom_setattr() {
             let name = self.symbol_value(name);
@@ -588,8 +607,10 @@ impl Vm {
         Err(self.no_change(object, name, attribute.is_some()))
     }
 
-    /// Like [`Vm::delete_attr`], but allows collections. The object must be in a register.
+    /// Like [`Vm::delete_attr`], but a collection can happen inside. This function keeps the
+    /// object alive as long as it needs it.
     pub fn delete_attr_in_registers(&mut self, object: Value, name: Symbol) -> Result<(), Raised> {
+        self.can_collect_but_keeps(&[object]);
         let owner = self.type_of(object);
         if self.type_object(owner).flags.has_custom_delattr() {
             let name = self.symbol_value(name);
@@ -1203,12 +1224,14 @@ impl Vm {
         self.without_collection(|vm| vm.write_attr_value(object, name, value))
     }
 
+    /// Can collect. The caller keeps the arguments alive.
     fn read_value_in_registers(
         &mut self,
         object: Value,
         name: Value,
         symbol: Option<Symbol>,
     ) -> Result<Value, Raised> {
+        self.can_collect(&[object, name]);
         let owner = self.type_of(object);
         let flags = self.type_object(owner).flags;
         let found = if flags.has_getattr() || flags.has_custom_getattribute() {
@@ -1226,12 +1249,14 @@ impl Vm {
         })
     }
 
+    /// Can collect. The caller keeps the arguments alive.
     fn find_value_in_registers(
         &mut self,
         object: Value,
         name: Value,
         symbol: Option<Symbol>,
     ) -> Result<MaybeValue, Raised> {
+        self.can_collect(&[object, name]);
         let owner = self.type_of(object);
         let flags = self.type_object(owner).flags;
         let found = if flags.has_getattr() || flags.has_custom_getattribute() {
@@ -1244,12 +1269,15 @@ impl Vm {
         catch_attribute_error(found)
     }
 
+    /// Reads an attribute whose name has no symbol. Can collect. The caller keeps the
+    /// arguments alive.
     fn read_missing_attr_value(
         &mut self,
         object: Value,
         name: Value,
         owner: TypeId,
     ) -> Result<MaybeValue, Raised> {
+        self.can_collect(&[object, name]);
         let text = self.heap.str(name).map_or("", |text| text.as_str());
         let wrapped = self.wrapped_function(object);
         if wrapped != Value::UNSET && is_copied_name_text(text) {
@@ -1282,7 +1310,9 @@ impl Vm {
         Ok(MaybeValue::NONE)
     }
 
+    /// Can collect, but does not need its arguments after that.
     fn write_attr_value(&mut self, object: Value, name: Value, value: Value) -> Result<(), Raised> {
+        self.can_collect_but_keeps(&[object, name, value]);
         if let Some(symbol) = self.find_or_fill_attr_name(object, name)? {
             return self.write_attr(object, symbol, value);
         }
@@ -1312,7 +1342,9 @@ impl Vm {
         Err(self.no_change_text(object, text, false))
     }
 
+    /// Can collect, but does not need its arguments after that.
     fn erase_attr_value(&mut self, object: Value, name: Value) -> Result<(), Raised> {
+        self.can_collect_but_keeps(&[object, name]);
         if let Some(symbol) = self.find_or_fill_attr_name(object, name)? {
             return self.erase_attr(object, symbol);
         }

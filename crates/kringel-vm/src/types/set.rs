@@ -257,6 +257,7 @@ pub fn add(vm: &mut Vm, set: Value, item: Value) -> Result<(), Raised> {
 /// **A collection can happen inside.** Values that only a Rust variable holds are lost after
 /// this. Both arguments must be roots.
 pub fn update(vm: &mut Vm, set: Value, iterable: Value) -> Result<(), Raised> {
+    vm.can_collect(&[set, iterable]);
     if is_set(vm, iterable) {
         if set == iterable {
             return Ok(());
@@ -285,6 +286,7 @@ pub fn update(vm: &mut Vm, set: Value, iterable: Value) -> Result<(), Raised> {
 
 /// `set.difference_update(iterable)`. The rules about collections are those of [`update`].
 pub fn remove_all(vm: &mut Vm, set: Value, iterable: Value) -> Result<(), Raised> {
+    vm.can_collect(&[set, iterable]);
     if set == iterable {
         return clear(vm, set);
     }
@@ -310,6 +312,7 @@ pub fn remove_all(vm: &mut Vm, set: Value, iterable: Value) -> Result<(), Raised
 /// `set.symmetric_difference_update(iterable)`: removes the items that the set has, and adds
 /// the others. The rules about collections are those of [`update`].
 pub fn toggle_all(vm: &mut Vm, set: Value, iterable: Value) -> Result<(), Raised> {
+    vm.can_collect(&[set, iterable]);
     if set == iterable {
         return clear(vm, set);
     }
@@ -385,6 +388,7 @@ fn by_size(vm: &Vm, left: Value, right: Value) -> Result<(Value, Value), Raised>
 ///
 /// **A collection can happen inside** if `other` is no set. Both arguments must be roots.
 pub fn intersection(vm: &mut Vm, set: Value, other: Value) -> Result<Value, Raised> {
+    vm.can_collect(&[set, other]);
     if set == other {
         return duplicate(vm, set);
     }
@@ -600,7 +604,7 @@ pub fn binary(vm: &mut Vm, op: Operator, left: Value, right: Value) -> Result<Ma
         Operator::Or => {
             let result = duplicate(vm, left)?;
             if left != right {
-                update(vm, result, right)?;
+                vm.with_roots(&[result], |vm| update(vm, result, right))?;
             }
             result
         }

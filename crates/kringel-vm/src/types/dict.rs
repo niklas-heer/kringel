@@ -556,6 +556,7 @@ pub fn each_item(
     iterable: Value,
     visit: &mut dyn FnMut(&mut Vm, Value) -> Result<bool, Raised>,
 ) -> Result<(), Raised> {
+    vm.can_collect(&[iterable]);
     let iterator = vm.iter(iterable)?;
     vm.with_roots(&[iterator], |vm| each_next(vm, iterator, visit))
 }
@@ -566,6 +567,7 @@ pub fn each_next(
     iterator: Value,
     visit: &mut dyn FnMut(&mut Vm, Value) -> Result<bool, Raised>,
 ) -> Result<(), Raised> {
+    vm.can_collect(&[iterator]);
     while let Some(item) = vm.next_in_registers(iterator)?.into_option() {
         vm.check_stop()?;
         if !vm.without_collection(|vm| visit(vm, item))? {
@@ -613,6 +615,7 @@ pub fn remove(vm: &mut Vm, dict: Value, key: Value) -> Result<Option<Value>, Rai
 ///
 /// **A collection can happen inside.** The dictionary must be a root.
 fn copy(vm: &mut Vm, dict: Value) -> Result<Value, Raised> {
+    vm.can_collect(&[dict]);
     if len(vm, dict)? == 0 {
         return Ok(new(vm));
     }
@@ -646,6 +649,7 @@ fn merge_entries<const UNIQUE: bool>(
     dict: Value,
     mapping: Value,
 ) -> Result<Option<Value>, Raised> {
+    vm.can_collect(&[dict, mapping]);
     if is_plain(vm, mapping) {
         return merge_dict::<UNIQUE>(vm, dict, mapping);
     }
@@ -668,6 +672,7 @@ fn merge_entries<const UNIQUE: bool>(
 /// copy, so its later changes matter. A collection can happen inside, and the mapping must be
 /// a root.
 fn keys_of(vm: &mut Vm, mapping: Value) -> Result<Value, Raised> {
+    vm.can_collect(&[mapping]);
     let name = vm.intern("keys");
     let method = vm.get_attr(mapping, name)?;
     let keys = vm.call(method, &[])?;
@@ -767,6 +772,7 @@ const fn progress(table: &Table<Value>) -> (usize, u32) {
 /// **A collection can happen inside.** Values that only a Rust variable holds are lost after
 /// this. Both arguments must be roots.
 pub fn update(vm: &mut Vm, dict: Value, other: Value) -> Result<(), Raised> {
+    vm.can_collect(&[dict, other]);
     let keys = vm.intern("keys");
     if is_plain(vm, other) || vm.find_attr(other, keys)?.is_some() {
         return merge(vm, dict, other);

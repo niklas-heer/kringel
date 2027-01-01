@@ -126,27 +126,31 @@ fn a_star_in_a_display_has_its_own_error() {
     let items = list::new(&vm, vec![]);
     let table = dict::new(&vm);
     let members = set::new(&vm);
-    let result = list::extend_display(&mut vm, items, int(5));
-    assert_eq!(
-        failure(&mut vm, result),
-        "TypeError: Value after * must be an iterable, not int"
-    );
-    let result = dict::merge_display(&mut vm, table, int(5));
-    assert_eq!(
-        failure(&mut vm, result),
-        "TypeError: 'int' object is not a mapping"
-    );
-    let result = set::update(&mut vm, members, int(5));
-    assert_eq!(
-        failure(&mut vm, result),
-        "TypeError: 'int' object is not iterable"
-    );
-    // An error of the iterable itself stays as it is.
     let fail = native!("__iter__", ANY, |_, _| Err(Raised::type_error("no items")));
     let fail = method(&vm, fail);
     let broken = object(&mut vm, &[("__iter__", fail)]);
-    let result = list::extend_display(&mut vm, items, broken);
-    assert_eq!(failure(&mut vm, result), "TypeError: no items");
+    let result = rooted(&mut vm, &[items, table, members, broken], |vm| {
+        let result = list::extend_display(vm, items, int(5));
+        assert_eq!(
+            failure(vm, result),
+            "TypeError: Value after * must be an iterable, not int"
+        );
+        let result = dict::merge_display(vm, table, int(5));
+        assert_eq!(
+            failure(vm, result),
+            "TypeError: 'int' object is not a mapping"
+        );
+        let result = set::update(vm, members, int(5));
+        assert_eq!(
+            failure(vm, result),
+            "TypeError: 'int' object is not iterable"
+        );
+        // An error of the iterable itself stays as it is.
+        let result = list::extend_display(vm, items, broken);
+        assert_eq!(failure(vm, result), "TypeError: no items");
+        Ok(())
+    });
+    assert_eq!(result, Ok(()));
 }
 
 #[test]
@@ -299,12 +303,15 @@ fn a_mapping_gives_its_entries() {
         dict::merge(vm, table, mapping)?;
         dict::merge_display(vm, table, other)?;
         dict::merge(vm, table, table)?;
+        let empty = dict::new(vm);
+        vm.with_roots(&[empty], |vm| {
+            assert_eq!(dict::merge_unique(vm, empty, table), Ok(None));
+            assert_eq!(vm.equal(empty, table), Ok(true));
+            Ok(())
+        })?;
         Ok(repr(vm, table))
     });
     assert_eq!(result.unwrap(), "{'a': \"'a'\", 5: 7, 'b': \"'b'\", 8: 9}");
-    let empty = dict::new(&vm);
-    assert_eq!(dict::merge_unique(&mut vm, empty, table), Ok(None));
-    assert_eq!(vm.equal(empty, table), Ok(true));
     assert_at_rest(&vm);
 }
 

@@ -62,9 +62,11 @@ fn call(vm: &mut Vm, function: Value, count: i64, names: &[&str]) -> String {
         .chain(arguments.iter().copied())
         .chain(entries.iter().map(|&(_, value)| value))
         .collect();
-    let by_tuple = vm.with_registers(values.len(), &values, |vm, position| {
-        let first = position.strict_add(arguments.len()).strict_add(1);
-        vm.call_registers(position, arguments.len(), Keywords::Named { names, first })
+    let by_tuple = vm.with_roots(&[function, names], |vm| {
+        vm.with_registers(values.len(), &values, |vm, position| {
+            let first = position.strict_add(arguments.len()).strict_add(1);
+            vm.call_registers(position, arguments.len(), Keywords::Named { names, first })
+        })
     });
     assert_eq!(show(vm, by_tuple), by_dict);
     if entries.is_empty() {

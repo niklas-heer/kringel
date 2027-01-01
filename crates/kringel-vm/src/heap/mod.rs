@@ -1344,6 +1344,36 @@ impl Heap {
         unsafe { self.finish_collect(marker) };
     }
 
+    /// Like [`Heap::collect`], but first panics if `roots` do not reach one of `needed`.
+    ///
+    /// # Safety
+    ///
+    /// As for [`Heap::collect`]. Objects in `needed` must not be freed yet.
+    ///
+    /// # Panics
+    ///
+    /// If the collection would free an object in `needed`.
+    pub unsafe fn collect_and_check(
+        &mut self,
+        roots: impl Iterator<Item = Value>,
+        needed: &[Value],
+    ) {
+        let mut marker = self.begin_collect();
+        for root in roots {
+            marker.mark(root);
+        }
+        // SAFETY: As in `finish_collect`, which has nothing left to trace after this.
+        unsafe { marker.drain() };
+        for &value in needed {
+            assert!(
+                marker.has_marked(value),
+                "only a Rust variable holds a value that is needed after a collection"
+            );
+        }
+        // SAFETY: As in `collect`.
+        unsafe { self.finish_collect(marker) };
+    }
+
     #[inline(never)]
     fn begin_collect(&mut self) -> Marker {
         self.collection_requested.set(false);
@@ -1509,6 +1539,15 @@ struct Marker {
 }
 
 impl Marker {
+    /// Whether an earlier call of [`Marker::mark`] or [`Marker::drain`] has reached this value.
+    /// It is true for values without an object.
+    fn has_marked(&self, value: Value) -> bool {
+        value.as_heap_pointer().is_none_or(|object| {
+            // SAFETY: The caller of `collect_and_check` passes only objects that are not freed.
+            unsafe { (*object.cast::<Header>()).flags & MARK_BIT == self.mark_bit }
+        })
+    }
+
     /// Marks the object behind `value`, unless it is marked already or `value` is not on
     /// the heap.
     #[inline]

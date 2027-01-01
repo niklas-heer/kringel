@@ -311,7 +311,11 @@ fn changed_property(vm: &mut Vm, args: Args, changed: [Option<Value>; 3]) -> Res
 
 impl Vm {
     /// Reads a property for an object, or returns the property itself for a class.
+    ///
+    /// **A collection can happen inside.** This function keeps its arguments alive as long as it
+    /// needs them.
     pub fn read_property(&mut self, property: Value, object: Value) -> Result<Value, Raised> {
+        self.can_collect_but_keeps(&[property, object]);
         if object == Value::UNSET {
             return Ok(property);
         }
@@ -323,12 +327,16 @@ impl Vm {
     }
 
     /// Changes what a property stands for, or deletes it without a value.
+    ///
+    /// **A collection can happen inside.** This function keeps its arguments alive as long as it
+    /// needs them.
     pub fn write_property(
         &mut self,
         property: Value,
         object: Value,
         value: Option<Value>,
     ) -> Result<(), Raised> {
+        self.can_collect_but_keeps(&[property, object, value.unwrap_or(Value::UNSET)]);
         let known = self.object::<Property>(property)?;
         let (accessor, kind) = match value {
             Some(_) => (known.setter, "setter"),
@@ -369,7 +377,11 @@ impl Vm {
     }
 
     /// Returns what a class method with this function gives for a class.
+    ///
+    /// **A collection can happen inside.** This function keeps its arguments alive as long as it
+    /// needs them.
     pub fn bind_class_method(&mut self, function: Value, class: Value) -> Result<Value, Raised> {
+        self.can_collect_but_keeps(&[function, class]);
         let function = initialized(function, "classmethod")?;
         match self.type_of(function) {
             // The other built-in types with `__get__` need no class.

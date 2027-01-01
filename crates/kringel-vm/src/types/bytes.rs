@@ -267,6 +267,7 @@ fn from_source(vm: &mut Vm, source: Value) -> Result<Value, Raised> {
 ///
 /// **A collection can happen inside.** The object must be a root.
 pub fn from_object(vm: &mut Vm, object: Value) -> Result<Value, Raised> {
+    vm.can_collect(&[object]);
     if vm.heap.get_exact::<Bytes>(object).is_some() {
         return Ok(object);
     }

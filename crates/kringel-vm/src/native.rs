@@ -371,6 +371,8 @@ impl Keywords {
 
 impl Vm {
     /// Calls a built-in function with the `count` registers from `start` on.
+    ///
+    /// **A collection can happen inside.** The registers keep the arguments alive.
     pub fn call_native(
         &mut self,
         function: &'static NativeSpec,
@@ -379,6 +381,7 @@ impl Vm {
         count: usize,
         keywords: Keywords,
     ) -> Result<Value, Raised> {
+        self.can_collect(&[]);
         if let NativeKind::Method(id) = kind {
             self.check_receiver(function, id, start, count)?;
         }
