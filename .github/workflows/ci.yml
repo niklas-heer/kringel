@@ -21,7 +21,8 @@ jobs:
   linux:
     name: ${{ matrix.name }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    # The full Miri suite can spend over 45 minutes on a hosted runner.
+    timeout-minutes: ${{ matrix.function == 'miri' && 75 || 45 }}
     strategy:
       fail-fast: false
       matrix:
