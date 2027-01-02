@@ -28,6 +28,11 @@ impl Vm {
         self.collect();
         let result = self.drain(Cleanup::Collect);
         self.interpreter.reset();
+        // Keep ordinary scratch space between calls. A single large argument
+        // list should not pin a large register buffer after an explicit collection.
+        if self.interpreter.stack.len() > 4096 {
+            self.interpreter.shrink_stack();
+        }
         result
     }
 

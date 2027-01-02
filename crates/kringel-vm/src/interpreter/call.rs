@@ -94,8 +94,8 @@ impl Interpreter {
         self.frames.is_empty() && self.new_objects.is_empty() && self.reserved_end == 0
     }
 
-    /// Makes the next larger frame move the stack again.
-    #[cfg(test)]
+    /// Returns an idle stack to its initial size. No frame or reserved
+    /// register may refer to this buffer when it moves.
     pub fn shrink_stack(&mut self) {
         self.stack.truncate(super::FIRST_STACK_SIZE);
         self.stack.shrink_to_fit();

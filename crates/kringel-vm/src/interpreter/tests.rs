@@ -734,3 +734,14 @@ fn repeated_class_creation_consumes_ids_even_for_the_same_program() {
     assert!(TypeId::from_index(65_535).is_ok());
     assert!(TypeId::from_index(65_536).is_err());
 }
+
+#[test]
+fn explicit_collection_releases_an_oversized_idle_stack() {
+    let (mut vm, output) = new_vm(false);
+    vm.interpreter.make_room(8192);
+    vm.collect_idle().unwrap();
+    assert_eq!(vm.interpreter.stack.len(), FIRST_STACK_SIZE);
+    assert_eq!(vm.interpreter.stack.capacity(), FIRST_STACK_SIZE);
+    vm.run(&fib(3)).unwrap();
+    assert_eq!(output.take(), "2\n");
+}
