@@ -2,7 +2,7 @@
 
 use std::{env, error::Error, fs, hint::black_box, time::Instant};
 
-use kringel::{Engine, HostError, load};
+use kringel::{Engine, HostError, Module, load};
 
 type Rows = Vec<(u64, (bool, String))>;
 
@@ -25,6 +25,9 @@ fn main() -> Result<(), Box<dyn Error>> {
     let path = env::args().nth(1).ok_or("missing compiled host_calls.py")?;
     let program = load(&fs::read(path)?)?;
     let mut vm = Engine::builder().build();
+    let mut tools = Module::new("tools");
+    tools.function("add_one", |n: u64| n.saturating_add(1))?;
+    let module = vm.register(tools)?;
     vm.run(&program)?;
     let handle = vm.get("increment")?;
     if vm.call::<u64>("increment", (41,))? != 42 || vm.call_handle::<u64>(&handle, (41,))? != 42 {
@@ -45,6 +48,14 @@ fn main() -> Result<(), Box<dyn Error>> {
         .collect::<Result<Vec<_>, _>>()?;
     measure("collect_10000", 100, || Ok(vm.collect()?))?;
     drop(handles);
+    vm.run_in(&module, &program)?;
+    for name in ["main_global", "module_global", "rust_callback"] {
+        let function = vm.get(name)?;
+        if vm.call_handle::<u64>(&function, (41,))? != 42 {
+            return Err(format!("wrong result for {name}").into());
+        }
+        measure(name, 100_000, || vm.call_handle::<u64>(&function, (41,)))?;
+    }
     vm.close()?;
     Ok(())
 }

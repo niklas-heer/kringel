@@ -42,7 +42,9 @@ target/release/kringel compile evidence/host_calls.py target/host_calls.kr
 target/release/examples/host_calls target/host_calls.kr
 ```
 
-The example checks the results before timing. Each workload gets one warm-up call. Divide total nanoseconds by the iteration count to get the mean per operation. The first two workloads call the same Python function by name and by handle. The third copies an existing list of 1,000 nested tuples into Rust and drops it each time. The last two measure explicit collection with one live handle and with 10,000 more handles to the same function.
+The example checks the results before timing. Each workload gets one warm-up call. Divide total nanoseconds by the iteration count to get the mean per operation. The first two workloads call the same Python function by name and by handle. The third copies an existing list of 1,000 nested tuples into Rust and drops it each time. The next two measure explicit collection with one live handle and with 10,000 more handles to the same function.
+
+The host then runs the same program in the `tools` module. The last three workloads call a Python wrapper by handle. It calls a function in the main namespace, a function in `tools` or a Rust callback in `tools`. Both Python functions read their own global `offset`. The module timings include the attribute lookup.
 
 ## Comparing Kringel with PocketPy
 
