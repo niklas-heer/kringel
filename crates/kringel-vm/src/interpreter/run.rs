@@ -173,7 +173,7 @@ type Handler = fn(&mut Vm, &mut State) -> dispatch::Step;
 /// Loop pointers grouped inside a handler so the safety rules of `interpreter/mod.rs`
 /// (rules 1 to 5) live in one place: `next` points into the current frame's instructions
 /// (rules 1 and 5), `registers` to its base in `stack` (rule 3), `sites` to its `Code::sites`
-/// (rule 2), `table` to [`HANDLERS`], and `error` to [`Vm::execute`]'s stack slot.
+/// (rule 2), `table` to a table of `HANDLER_COUNT` handlers, and `error` to [`Vm::execute`]'s stack slot.
 ///
 /// Without tail calls, `State` is intentionally not `Copy`: handlers mutate it in place behind
 /// `&mut State`, so a helper taking `State` by value cannot silently discard updates.
@@ -230,7 +230,7 @@ impl State {
     #[cfg(kringel_tail_calls)]
     #[inline(always)]
     const fn handler(&self, op: usize) -> Handler {
-        // SAFETY: `table` points to `HANDLERS` and every `Op` discriminant is `< HANDLER_COUNT`.
+        // SAFETY: Every dispatch table has HANDLER_COUNT entries and every Op fits.
         unsafe { *self.table.0.add(op) }
     }
 
@@ -255,6 +255,7 @@ impl State {
     #[inline(always)]
     fn next(&self, vm: &mut Vm) -> dispatch::Step {
         // Slow paths reached through tail() continue the same instruction.
+        #[cfg(not(kringel_tail_calls))]
         if let Err(error) = vm.charge_step() {
             // SAFETY: As in resume_unwind, execute owns the live error slot.
             unsafe { *self.error = Some(error) };
@@ -634,8 +635,14 @@ mod dispatch {
     pub(super) type Step = Value;
 
     #[inline(always)]
-    pub(super) fn table() -> Table {
-        Table(HANDLERS.as_ptr())
+    pub(super) fn table(vm: &Vm) -> Table {
+        // Select once per entry. Unlimited programs keep their direct dispatch.
+        static METERED: [Handler; super::HANDLER_COUNT] = [super::op_meter; super::HANDLER_COUNT];
+        Table(if vm.has_step_budget() {
+            METERED.as_ptr()
+        } else {
+            HANDLERS.as_ptr()
+        })
     }
 
     #[inline(always)]
@@ -942,6 +949,23 @@ macro_rules! outlined_handlers {
     ($($(#[$meta:meta])* fn $name:ident($vm:ident, $st:ident) $body:block)*) => {
         $(def_handler! { $(#[$meta])* #[inline(never)] fn $name($vm, $st) $body })*
     };
+}
+
+// The metered table passes each instruction through this handler once.
+// Internal continuations use tail() and bypass the table.
+#[cfg(kringel_tail_calls)]
+def_handler! {
+    #[inline(never)]
+    #[allow(clippy::indexing_slicing, reason = "HANDLERS has one entry for every Op")]
+    fn op_meter(vm, st) {
+        if let Err(error) = vm.charge_step() {
+            // SAFETY: execute owns the live error slot throughout dispatch.
+            unsafe { *st.error = Some(error) };
+            return dispatch::done_error();
+        }
+        let handler = HANDLERS[st.op() as usize];
+        st.tail(vm, handler)
+    }
 }
 
 macro_rules! define_binary_op {
@@ -1783,7 +1807,8 @@ impl Vm {
         };
         let next = frame.next;
         let sites = frame.code().sites.as_ptr();
-        // State::next charges subsequent instructions in both dispatch modes.
+        // The switch loop enters its first instruction without State::next.
+        #[cfg(not(kringel_tail_calls))]
         self.charge_step()?;
         // SAFETY: Checked `frames.last()` above.
         let registers = unsafe { self.current_registers() };
@@ -1793,7 +1818,7 @@ impl Vm {
             registers,
             sites,
             #[cfg(kringel_tail_calls)]
-            table: dispatch::table(),
+            table: dispatch::table(self),
             error: &raw mut error,
         };
         let value = dispatch::run(self, &state);

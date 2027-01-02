@@ -893,3 +893,19 @@ fn shutdown_charges_the_finalizer_and_its_handler() {
         assert_eq!(output.take(), expected);
     }
 }
+
+#[test]
+fn metered_backward_jumps_stay_on_a_fixed_stack() {
+    let rounds = if cfg!(miri) { 2 } else { 20_000 };
+    let code = big_loop(rounds);
+    let (mut vm, output) = new_vm(false);
+    // Two initial loads, eight operations per iteration, three for the
+    // last loop test, then load, move, print and return.
+    let budget = 9 + 8 * u64::try_from(rounds).unwrap();
+    vm.step_limit = Some(budget - 2);
+    assert_eq!(vm.run(&code), Err(RunError::Limit(crate::Limit::Steps)));
+    assert_eq!(output.take(), "");
+    vm.step_limit = Some(budget);
+    vm.run(&code).unwrap();
+    assert_eq!(output.take(), big_loop_output(rounds));
+}

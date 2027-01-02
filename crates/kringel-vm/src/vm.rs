@@ -234,6 +234,11 @@ impl Vm {
         result
     }
 
+    #[cfg(kringel_tail_calls)]
+    pub(crate) const fn has_step_budget(&self) -> bool {
+        self.remaining_steps.is_some()
+    }
+
     /// One charge per operation, before it can have any side effects.
     #[inline]
     pub(crate) fn charge_step(&mut self) -> Result<(), Raised> {
