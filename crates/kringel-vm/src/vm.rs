@@ -147,7 +147,7 @@ impl Vm {
             Interpreter::try_new(memory).map_err(|_| RunError::Limit(Limit::Memory))?;
         let mut vm = Self {
             heap: Heap::new(Arc::clone(&interrupt)),
-            types: TypeTable::new(),
+            types: TypeTable::new(&interrupt).map_err(|_| RunError::Limit(Limit::Memory))?,
             shapes: Shapes::new(),
             interpreter,
             modules: NameTable::new(),

@@ -49,10 +49,11 @@ pub use int::{binary, testing};
 
 use std::borrow::Cow;
 use std::cell::Cell;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 use crate::error::{ErrorKind, Raised};
-use crate::heap::{Member, MemberDescriptor, NativeFunction, NativeKind, Type, TypeId};
+use crate::heap::{Interrupt, Member, MemberDescriptor, NativeFunction, NativeKind, Type, TypeId};
+use crate::memory::Memory;
 use crate::native::{NativeCode, NativeSpec, Parameters};
 use crate::table::{Search, Table};
 use crate::value::{MaybeValue, Value};
@@ -1050,6 +1051,7 @@ fn compute_built_in_table() -> BuiltInTable {
 
 /// The types of one engine. A [`TypeId`] is an index into this table.
 pub struct TypeTable {
+    memory: Memory,
     #[cfg(test)]
     pub(crate) class_limit: usize,
     types: Vec<TypeObject>,
@@ -1063,17 +1065,29 @@ pub struct TypeTable {
 impl TypeTable {
     /// Creates a table with the built-in types, without allocating their method tables or
     /// unnamed `type` objects.
-    pub fn new() -> Self {
+    pub fn new(account: &Arc<Interrupt>) -> Result<Self, Raised> {
         let table = built_in_table();
-        let mut types = Vec::with_capacity(TypeId::BUILT_IN_COUNT);
+        let mut result = Self::empty();
+        result.memory.attach(account)?;
+        result
+            .memory
+            .reserve(&mut result.types, TypeId::BUILT_IN_COUNT)?;
+        result
+            .memory
+            .reserve(&mut result.values, TypeId::BUILT_IN_COUNT)?;
         for (spec, meta) in BUILT_IN_TYPES.iter().zip(table.meta.iter()) {
-            types.push(TypeObject {
+            let mut subclasses = Vec::new();
+            result
+                .memory
+                .reserve(&mut subclasses, meta.subclasses.len())?;
+            subclasses.extend_from_slice(&meta.subclasses);
+            result.types.push(TypeObject {
                 name: Cow::Borrowed(spec.name),
                 qualified_name: None,
                 bases: Cow::Borrowed(meta.bases()),
                 base: spec.base.unwrap_or(TypeId::UNSET),
                 mro: Cow::Borrowed(&meta.mro),
-                subclasses: meta.subclasses.clone(),
+                subclasses,
                 attributes: NameTable::new(),
                 layout: spec.id,
                 root_shape: None,
@@ -1085,20 +1099,15 @@ impl TypeTable {
                 has_special: meta.has_special,
                 specials: None,
             });
+            result.values.push(Cell::new(Value::UNSET));
         }
-        Self {
-            types,
-            values: vec![Cell::new(Value::UNSET); TypeId::BUILT_IN_COUNT],
-            #[cfg(test)]
-            class_limit: usize::MAX,
-            class_epoch: 1,
-        }
+        Ok(result)
     }
 
-    /// Creates an empty table for the startup tail-call check, which touches no types.
-    #[cfg(kringel_tail_calls)]
+    /// The startup tail-call check touches no types.
     pub const fn empty() -> Self {
         Self {
+            memory: Memory::new(usize::MAX),
             types: Vec::new(),
             values: Vec::new(),
             #[cfg(test)]
@@ -1117,6 +1126,18 @@ impl TypeTable {
         self.class_epoch = self.class_epoch.wrapping_add(1).max(1);
     }
 
+    /// Bases are distinct. Reserve every link before adding the first one.
+    fn reserve_class(&mut self, bases: &[TypeId]) -> Result<(), Raised> {
+        self.memory.reserve(&mut self.types, 1)?;
+        self.memory.reserve(&mut self.values, 1)?;
+        for &base in bases {
+            if let Some(parent) = self.types.get_mut(index_of(base)) {
+                self.memory.reserve(&mut parent.subclasses, 1)?;
+            }
+        }
+        Ok(())
+    }
+
     #[cfg(test)]
     fn add_built_in(&mut self, spec: &'static TypeSpec) {
         let mro = match spec.base {
@@ -1132,6 +1153,15 @@ impl TypeTable {
             }
         };
         let bases = spec.base.map_or_else(Vec::new, |base| vec![base]);
+        self.reserve_class(&bases).unwrap();
+        self.memory
+            .charge(
+                bases
+                    .capacity()
+                    .strict_add(mro.capacity())
+                    .strict_mul(size_of::<TypeId>()),
+            )
+            .unwrap();
         let object = TypeObject::new(
             Cow::Borrowed(spec.name),
             Cow::Owned(bases),
@@ -1187,20 +1217,28 @@ impl TypeTable {
         }
     }
 
-    /// Changes the name of a class. The qualified name stays.
-    pub fn rename(&mut self, id: TypeId, name: String) {
-        if let Some(object) = self.get_mut(id) {
-            let old = std::mem::replace(&mut object.name, Cow::Owned(name));
-            object
-                .qualified_name
-                .get_or_insert_with(|| old.into_owned());
+    /// On the first rename the original name becomes the qualified name.
+    fn rename(&mut self, id: TypeId, name: &str) -> Result<(), Raised> {
+        let object = self.types.get_mut(index_of(id)).ok_or_else(Raised::unset)?;
+        let Cow::Owned(current) = &mut object.name else {
+            return Err(Raised::unset());
+        };
+        let old = std::mem::replace(current, copy_name(&mut self.memory, name)?);
+        if object.qualified_name.is_none() {
+            object.qualified_name = Some(old);
+        } else {
+            self.memory.release(old.capacity());
         }
+        Ok(())
     }
 
-    pub fn set_qualified_name(&mut self, id: TypeId, name: Option<String>) {
-        if let Some(object) = self.get_mut(id) {
-            object.qualified_name = name;
+    fn set_qualified_name(&mut self, id: TypeId, name: &str) -> Result<(), Raised> {
+        let object = self.types.get_mut(index_of(id)).ok_or_else(Raised::unset)?;
+        let name = copy_name(&mut self.memory, name)?;
+        if let Some(old) = object.qualified_name.replace(name) {
+            self.memory.release(old.capacity());
         }
+        Ok(())
     }
 
     /// Returns an attribute that the type has or inherits, without binding it.
@@ -1374,7 +1412,29 @@ impl TypeTable {
     }
 }
 
-/// A class that [`Vm::add_class`] creates.
+/// Keep the fixed-size lookup table so dispatch can use a single pointer.
+fn empty_specials(memory: &mut Memory) -> Result<Box<[Value; Special::COUNT]>, Raised> {
+    let mut specials = Vec::new();
+    memory.reserve(&mut specials, Special::COUNT)?;
+    // Avoid an infallible shrinking allocation when converting to a box.
+    if specials.capacity() != Special::COUNT {
+        return Err(Raised::memory_error());
+    }
+    specials.resize(Special::COUNT, Value::UNSET);
+    specials
+        .into_boxed_slice()
+        .try_into()
+        .map_err(|_| Raised::unset())
+}
+
+fn copy_name(memory: &mut Memory, name: &str) -> Result<String, Raised> {
+    let mut bytes = Vec::new();
+    memory.reserve(&mut bytes, name.len())?;
+    bytes.extend_from_slice(name.as_bytes());
+    String::from_utf8(bytes).map_err(|_| Raised::unset())
+}
+
+/// A class that [`Vm::publish_class`] creates.
 pub struct NewClass {
     pub name: String,
     pub bases: Vec<TypeId>,
@@ -1389,10 +1449,12 @@ impl Vm {
     /// Registers the named built-in types in Python. Their attribute tables and the
     /// remaining built-in `type` objects are created lazily on first use.
     pub fn set_up_types(&mut self) -> Result<(), Raised> {
+        self.shapes
+            .prepare(&Arc::clone(self.interrupt()), ErrorKind::ALL.len())?;
         for &kind in ErrorKind::ALL {
             let id = kind.type_id();
             if let Some(class) = self.types.get_mut(id) {
-                class.root_shape = Some(self.shapes.add_root());
+                class.root_shape = Some(self.shapes.push_root());
             }
         }
         for &id in NAMED_TYPES {
@@ -1512,7 +1574,8 @@ impl Vm {
         // The functions in the files of the types do not know this one.
         self.types.get_mut(spec.id).unwrap().layout = TypeId::OBJECT;
         self.ensure_mro_filled(spec.id).unwrap();
-        self.find_specials(spec.id);
+        let specials = empty_specials(&mut self.types.memory).unwrap();
+        self.find_specials(spec.id, specials);
         let value = self.try_type_value(spec.id).unwrap();
         let name = self.intern(spec.name).unwrap();
         self.interpreter.set_built_in(name, value).unwrap();
@@ -1590,11 +1653,24 @@ impl Vm {
         self.heap.try_alloc(MemberDescriptor { class, member })
     }
 
-    /// Creates a class.
-    ///
-    /// `class.mro` is the order in which Python searches the bases, without the new class.
-    /// This does not check it. `class.rs` computes it for a `class` statement.
+    /// Test fixtures supply buffers that did not come from the class builder.
+    #[cfg(test)]
     pub fn add_class(&mut self, class: NewClass) -> Result<TypeId, Raised> {
+        let mut pending = self.types.memory.staging();
+        pending.charge(class.name.capacity())?;
+        pending.charge(class.bases.capacity().strict_mul(size_of::<TypeId>()))?;
+        pending.charge(class.mro.capacity().strict_mul(size_of::<TypeId>()))?;
+        self.publish_class(class, None, pending)
+    }
+
+    /// The builder has checked the bases and staged the owned names, bases and MRO.
+    /// Keep charges for spare table slots even when a later allocation fails.
+    fn publish_class(
+        &mut self,
+        class: NewClass,
+        qualified_name: Option<String>,
+        mut pending: Memory,
+    ) -> Result<TypeId, Raised> {
         let id = self.types.next_id()?;
         let base = self.best_base(&class.bases)?;
         // Filling a base can fail while interning its names. Do it before publishing
@@ -1603,14 +1679,21 @@ impl Vm {
             self.fill_built_in(ancestor)?;
         }
         let TypeObject { layout, solid, .. } = *self.types.get(base);
+        let mut mro = class.mro;
+        pending.reserve(&mut mro, 1)?;
+        mro.insert(0, id);
+        let specials = empty_specials(&mut pending)?;
+        self.types.reserve_class(&class.bases)?;
+        self.shapes.reserve_root()?;
         let value = self.try_alloc_as(Type { id }, class.metaclass)?;
+        self.types.memory.commit(pending)?;
+
+        // No fallible work remains. Publish the ID, root shape and subclass links together.
         for &base in &class.bases {
             if let Some(base) = self.types.get_mut(base) {
                 base.subclasses.push(id);
             }
         }
-        let mut mro = class.mro;
-        mro.insert(0, id);
         let object = TypeObject::new(
             Cow::Owned(class.name),
             Cow::Owned(class.bases),
@@ -1619,14 +1702,15 @@ impl Vm {
         );
         self.types.types.push(TypeObject {
             attributes: class.attributes,
+            qualified_name,
             base,
             solid,
-            root_shape: Some(self.shapes.add_root()),
+            root_shape: Some(self.shapes.push_root()),
             filled: true,
             ..object
         });
         self.types.values.push(Cell::new(value));
-        self.find_specials(id);
+        self.find_specials(id, specials);
         Ok(id)
     }
 
@@ -1751,9 +1835,8 @@ impl Vm {
     }
 
     /// Fills the boxed special-method table of a new user class.
-    fn find_specials(&mut self, id: TypeId) {
+    fn find_specials(&mut self, id: TypeId, mut specials: Box<[Value; Special::COUNT]>) {
         let object = self.types.get(id);
-        let mut specials = Box::new([Value::UNSET; Special::COUNT]);
         // The classes in front of the list win, so they come last.
         for &class in object.mro.iter().rev() {
             for (name, value) in self.types.get(class).attributes.iter() {
@@ -2054,3 +2137,135 @@ const NAMED_TYPES: &[TypeId] = &[
     TypeId::STATIC_METHOD,
     TypeId::SUPER,
 ];
+
+#[cfg(test)]
+mod class_budget {
+    use super::*;
+    use crate::Engine;
+
+    fn table_bytes(table: &TypeTable) -> usize {
+        let links: usize = table
+            .types
+            .iter()
+            .map(|class| class.subclasses.capacity())
+            .sum();
+        table
+            .types
+            .capacity()
+            .strict_mul(size_of::<TypeObject>())
+            .strict_add(table.values.capacity().strict_mul(size_of::<Cell<Value>>()))
+            .strict_add(links.strict_mul(size_of::<TypeId>()))
+    }
+
+    fn simple_class(name: &str) -> NewClass {
+        NewClass {
+            name: name.into(),
+            bases: vec![TypeId::OBJECT],
+            mro: vec![TypeId::OBJECT],
+            metaclass: TypeId::TYPE,
+            attributes: NameTable::new(),
+        }
+    }
+
+    #[test]
+    fn setup_charges_each_engine_for_its_tables_and_subclass_lists() {
+        let account = Arc::new(Interrupt::with_memory_limit(usize::MAX - 1));
+        let table = TypeTable::new(&account).unwrap();
+        let bytes = table_bytes(&table);
+        assert_eq!(account.retained(), bytes);
+        let short = Arc::new(Interrupt::with_memory_limit(bytes.checked_sub(1).unwrap()));
+        assert!(matches!(TypeTable::new(&short), Err(Raised::Stopped)));
+        assert_eq!(short.retained(), 0);
+        assert_eq!(account.retained(), bytes);
+        drop(table);
+        assert_eq!(account.retained(), 0);
+    }
+
+    #[test]
+    fn denied_table_growth_refunds_staged_class_and_keeps_id_and_links() {
+        let limit = 1 << 24;
+        let mut vm = Vm::try_new(Engine::builder().options, limit).unwrap();
+        vm.ensure_mro_filled(TypeId::OBJECT).unwrap();
+        let account = Arc::clone(vm.interrupt());
+        let next = vm.types.next_id().unwrap();
+        let before = account.retained();
+        // Enough to stage the class, too little to grow the full table.
+        let held = limit
+            .strict_sub(before)
+            .strict_sub(size_of::<[Value; Special::COUNT]>() + 64);
+        account.charge_memory(held).unwrap();
+        assert_eq!(vm.add_class(simple_class("C")), Err(Raised::Stopped));
+        assert!(account.take_memory_denial());
+        account.release_memory(held);
+        assert_eq!(account.retained(), before);
+        assert_eq!(vm.types.next_id(), Ok(next));
+        assert!(!vm.types.get(TypeId::OBJECT).subclasses.contains(&next));
+        assert_eq!(vm.add_class(simple_class("C")), Ok(next));
+        assert_eq!(vm.types.get(TypeId::OBJECT).subclasses.last(), Some(&next));
+
+        // A one-byte name, one base, two MRO slots and the special-method table.
+        let owned = 1 + 3 * size_of::<TypeId>() + size_of::<[Value; Special::COUNT]>();
+        assert_eq!(vm.types.memory.used(), table_bytes(&vm.types) + owned);
+    }
+
+    #[test]
+    fn denied_second_link_keeps_only_the_first_lists_spare_capacity() {
+        let limit = 1 << 24;
+        let mut vm = Vm::try_new(Engine::builder().options, limit).unwrap();
+        let first = vm.add_class(simple_class("A")).unwrap();
+        let second = vm.add_class(simple_class("B")).unwrap();
+        let next = vm.types.next_id().unwrap();
+        let child = || {
+            let mut mro = Vec::with_capacity(4);
+            mro.extend([first, second, TypeId::OBJECT]);
+            NewClass {
+                name: "C".into(),
+                bases: vec![first, second],
+                mro,
+                metaclass: TypeId::TYPE,
+                attributes: NameTable::new(),
+            }
+        };
+        let account = Arc::clone(vm.interrupt());
+        let before = account.retained();
+        // Two bases, four MRO slots and room for one subclass link.
+        let available = 1 + 7 * size_of::<TypeId>() + size_of::<[Value; Special::COUNT]>();
+        let held = limit.strict_sub(before).strict_sub(available);
+        account.charge_memory(held).unwrap();
+        assert_eq!(vm.add_class(child()), Err(Raised::Stopped));
+        assert!(account.take_memory_denial());
+        account.release_memory(held);
+        assert_eq!(account.retained(), before + size_of::<TypeId>());
+        assert_eq!(vm.types.get(first).subclasses.capacity(), 1);
+        assert_eq!(vm.types.get(second).subclasses.capacity(), 0);
+        assert_eq!(vm.types.get(first).subclasses, []);
+        assert_eq!(vm.add_class(child()), Ok(next));
+        for parent in [first, second] {
+            assert_eq!(vm.types.get(parent).subclasses, [next]);
+        }
+    }
+
+    #[test]
+    fn rename_keeps_the_original_qualified_name_and_refunds_replaced_buffers() {
+        let limit = 1 << 24;
+        let mut vm = Vm::try_new(Engine::builder().options, limit).unwrap();
+        let id = vm.add_class(simple_class("Old")).unwrap();
+        let account = Arc::clone(vm.interrupt());
+        let before = account.retained();
+        vm.types.rename(id, "First").unwrap();
+        assert_eq!(vm.types.get(id).qualified_name(), "Old");
+        assert_eq!(account.retained(), before + 5);
+        let held = limit.strict_sub(account.retained()).strict_sub(2);
+        account.charge_memory(held).unwrap();
+        assert_eq!(vm.types.rename(id, "New"), Err(Raised::Stopped));
+        assert!(account.take_memory_denial());
+        assert_eq!(vm.types.get(id).name, "First");
+        assert_eq!(vm.types.set_qualified_name(id, "New"), Err(Raised::Stopped));
+        assert!(account.take_memory_denial());
+        assert_eq!(vm.types.get(id).qualified_name(), "Old");
+        account.release_memory(held);
+        vm.types.rename(id, "New").unwrap();
+        vm.types.set_qualified_name(id, "Q").unwrap();
+        assert_eq!(account.retained(), before + 1);
+    }
+}

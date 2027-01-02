@@ -176,16 +176,7 @@ pub static TYPE: TypeSpec = TypeSpec {
                 let class = vm.object::<Type>(args.receiver(vm))?.id;
                 vm.heap.alloc_str(&vm.type_object(class).name)
             },
-            Some(|vm, args| {
-                let (class, name) = new_name(vm, args, "__name__")?;
-                if name.contains('\0') {
-                    return Err(Raised::value_error(
-                        "type name must not contain null characters",
-                    ));
-                }
-                vm.types.rename(class, name);
-                Ok(Value::NONE)
-            }),
+            Some(|vm, args| set_name(vm, args, "__name__")),
         ),
         PropertySpec::new(
             "__qualname__",
@@ -193,11 +184,7 @@ pub static TYPE: TypeSpec = TypeSpec {
                 let class = vm.object::<Type>(args.receiver(vm))?.id;
                 vm.heap.alloc_str(vm.type_object(class).qualified_name())
             },
-            Some(|vm, args| {
-                let (class, name) = new_name(vm, args, "__qualname__")?;
-                vm.types.set_qualified_name(class, Some(name));
-                Ok(Value::NONE)
-            }),
+            Some(|vm, args| set_name(vm, args, "__qualname__")),
         ),
         PropertySpec::new(
             "__bases__",
@@ -315,8 +302,7 @@ fn read_annotations(vm: &mut Vm, args: Args) -> Result<Value, Raised> {
     Ok(new)
 }
 
-/// Returns a class and its new name.
-fn new_name(vm: &mut Vm, args: Args, attribute: &str) -> Result<(TypeId, String), Raised> {
+fn set_name(vm: &mut Vm, args: Args, attribute: &str) -> Result<Value, Raised> {
     let class = vm.object::<Type>(args.receiver(vm))?.id;
     let symbol = vm.intern(attribute)?;
     vm.check_mutable(class, symbol)?;
@@ -327,7 +313,18 @@ fn new_name(vm: &mut Vm, args: Args, attribute: &str) -> Result<(TypeId, String)
             "can only assign string to {class}.{attribute}, not '{given}'"
         )));
     };
-    Ok((class, name.as_str().to_owned()))
+    let name = name.as_str();
+    if attribute == "__name__" {
+        if name.contains('\0') {
+            return Err(Raised::value_error(
+                "type name must not contain null characters",
+            ));
+        }
+        vm.types.rename(class, name)?;
+    } else {
+        vm.types.set_qualified_name(class, name)?;
+    }
+    Ok(Value::NONE)
 }
 
 fn class_tuple(vm: &Vm, classes: &[TypeId]) -> Result<Value, Raised> {

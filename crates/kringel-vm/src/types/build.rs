@@ -7,10 +7,11 @@
 
 use crate::error::{ErrorKind, Raised};
 use crate::heap::{CellObject, ClassMethod, Dict, Property, StaticMethod, Type, TypeId};
+use crate::memory::Memory;
 use crate::native::{Args, Keywords};
 use crate::types::shape::Symbol;
 use crate::types::{
-    InstanceParts, NameTable, NewClass, PropertySpec, Special, class, dict, proxy, tuple,
+    InstanceParts, NameTable, NewClass, PropertySpec, Special, class, copy_name, dict, proxy, tuple,
 };
 use crate::value::{MaybeValue, Value};
 use crate::vm::Vm;
@@ -326,17 +327,21 @@ impl Vm {
     }
 
     /// The ids of the bases, which are `object` if there are none.
-    fn base_ids(&self, bases: Value) -> Result<Vec<TypeId>, Raised> {
+    fn base_ids(&self, bases: Value, pending: &mut Memory) -> Result<Vec<TypeId>, Raised> {
         let bases = self.tuple(bases).unwrap_or_default();
+        let mut ids = Vec::new();
+        pending.reserve(&mut ids, bases.len().max(1))?;
         if bases.is_empty() {
-            return Ok(vec![TypeId::OBJECT]);
+            ids.push(TypeId::OBJECT);
         }
-        let ids = bases.iter().map(|&base| {
-            let base = self.heap.get::<Type>(base);
-            base.map(|base| base.id)
-                .ok_or_else(|| Raised::type_error("bases must be types"))
-        });
-        ids.collect()
+        for &base in bases {
+            let base = self
+                .heap
+                .get::<Type>(base)
+                .ok_or_else(|| Raised::type_error("bases must be types"))?;
+            ids.push(base.id);
+        }
+        Ok(ids)
     }
 
     fn class_from(
@@ -346,22 +351,23 @@ impl Vm {
         bases: Value,
         namespace: Value,
     ) -> Result<TypeId, Raised> {
-        let bases = self.base_ids(bases)?;
+        let mut pending = self.types.memory.staging();
+        let bases = self.base_ids(bases, &mut pending)?;
         let base = self.best_base(&bases)?;
         self.check_metaclass(metaclass)?;
         let name = self.heap.str(name).map_or("", |name| name.as_str());
-        let name = name.to_owned();
         if name.contains('\0') {
             return Err(Raised::value_error(
                 "type name must not contain null characters",
             ));
         }
+        let name = copy_name(&mut pending, name)?;
         let additions = self.additions(&name, base, &bases, namespace)?;
-        let mut entries = self.entries_from(namespace)?;
+        let mut entries = self.entries_from(namespace, &mut pending)?;
         for &parent in &bases {
             self.charge_items(self.type_object(parent).mro.len())?;
         }
-        let mro = self.resolution_order(&bases)?;
+        let mro = self.resolution_order(&bases, &mut pending)?;
         // Some entries belong to one class, so they need its number before it is there. The
         // iterator of `__slots__` can create classes, so this must come after it.
         let id = self.types.next_id()?;
@@ -396,19 +402,22 @@ impl Vm {
                 "another class appeared while this one was created",
             ));
         }
-        self.add_class(NewClass {
-            name,
-            bases,
-            mro,
-            metaclass,
-            attributes: entries.attributes,
-        })?;
+        self.publish_class(
+            NewClass {
+                name,
+                bases,
+                mro,
+                metaclass,
+                attributes: entries.attributes,
+            },
+            entries.qualified_name,
+            pending,
+        )?;
         let parts = InstanceParts {
             has_dict: known.has_dict || additions.has_dict,
             has_weakref: known.has_weakref || additions.has_weakref,
         };
         self.types.set_parts(id, parts, !additions.slots.is_empty());
-        self.types.set_qualified_name(id, entries.qualified_name);
         if let Some(cell) = entries.cell {
             let class = self.try_type_value(id)?;
             self.object_mut::<CellObject>(cell)?.value = class;
@@ -430,7 +439,7 @@ impl Vm {
     }
 
     /// Copies the entries of a namespace that become attributes.
-    fn entries_from(&mut self, namespace: Value) -> Result<Entries, Raised> {
+    fn entries_from(&mut self, namespace: Value, pending: &mut Memory) -> Result<Entries, Raised> {
         let mut entries = Entries {
             attributes: NameTable::new(),
             qualified_name: None,
@@ -453,7 +462,10 @@ impl Vm {
             has_module |= symbol == module;
             let value = match text.as_str() {
                 "__qualname__" => {
-                    entries.qualified_name = Some(self.checked_name(entry.item)?);
+                    let name = self.checked_name(entry.item, pending)?;
+                    if let Some(old) = entries.qualified_name.replace(name) {
+                        pending.release(old.capacity());
+                    }
                     continue;
                 }
                 "__classcell__" => {
@@ -476,14 +488,14 @@ impl Vm {
         Ok(entries)
     }
 
-    fn checked_name(&self, name: Value) -> Result<String, Raised> {
+    fn checked_name(&self, name: Value, pending: &mut Memory) -> Result<String, Raised> {
         let Some(text) = self.heap.str(name) else {
             let given = self.type_name(name);
             return Err(Raised::type_error(format!(
                 "type __qualname__ must be a str, not {given}"
             )));
         };
-        Ok(text.as_str().to_owned())
+        copy_name(pending, text.as_str())
     }
 
     fn checked_cell(&mut self, cell: Value) -> Result<Value, Raised> {
@@ -723,7 +735,11 @@ impl Vm {
     /// Computes the order in which attributes are searched, without the class itself. This
     /// is the C3 algorithm: every class comes before its bases, and the order of the bases
     /// stays in each class.
-    pub fn resolution_order(&self, bases: &[TypeId]) -> Result<Vec<TypeId>, Raised> {
+    fn resolution_order(
+        &self,
+        bases: &[TypeId],
+        pending: &mut Memory,
+    ) -> Result<Vec<TypeId>, Raised> {
         let duplicate = bases.iter().enumerate().find(|&(index, base)| {
             let later = bases.iter().skip(index.saturating_add(1));
             later.into_iter().any(|other| other == base)
@@ -732,15 +748,24 @@ impl Vm {
             let name = &self.type_object(base).name;
             return Err(Raised::type_error(format!("duplicate base class {name}")));
         }
-        let mut lists: Vec<&[TypeId]> = bases
-            .iter()
-            .map(|&base| self.type_object(base).mro.as_ref())
-            .collect();
-        if let &[only] = lists.as_slice() {
-            return Ok(only.to_vec());
-        }
-        lists.push(bases);
+        // Leave one slot for the new class. Its ID is assigned after running user code.
         let mut order = Vec::new();
+        if let &[base] = bases {
+            let inherited = &self.type_object(base).mro;
+            pending.reserve(&mut order, inherited.len().saturating_add(1))?;
+            order.extend_from_slice(inherited);
+            return Ok(order);
+        }
+        let mut lists = Vec::new();
+        lists
+            .try_reserve_exact(bases.len().saturating_add(1))
+            .map_err(|_| Raised::memory_error())?;
+        lists.extend(
+            bases
+                .iter()
+                .map(|&base| self.type_object(base).mro.as_ref()),
+        );
+        lists.push(bases);
         loop {
             lists.retain(|list| !list.is_empty());
             if lists.is_empty() {
@@ -761,6 +786,7 @@ impl Vm {
                     *list = rest;
                 }
             }
+            pending.reserve(&mut order, 2)?;
             order.push(next);
         }
     }
@@ -792,4 +818,52 @@ const fn is_later_base(id: TypeId) -> bool {
             | TypeId::FILTER
             | TypeId::REVERSED
     )
+}
+
+#[cfg(test)]
+mod class_budget {
+    use super::*;
+    use crate::Engine;
+
+    #[test]
+    fn denied_qualified_name_leaves_the_namespace_and_cell_ready_for_retry() {
+        let limit = 1 << 24;
+        let mut vm = Vm::try_new(Engine::builder().options, limit).unwrap();
+        let name = vm.heap.alloc_str("C").unwrap();
+        let bases = vm.heap.alloc_tuple(&[]).unwrap();
+        let namespace = dict::try_new(&vm).unwrap();
+        let key = vm.heap.alloc_str("__qualname__").unwrap();
+        let text = "Outer.".repeat(2048);
+        let qualified = vm.heap.alloc_str(&text).unwrap();
+        let cell_key = vm.heap.alloc_str("__classcell__").unwrap();
+        let cell = vm
+            .heap
+            .try_alloc(CellObject {
+                value: Value::UNSET,
+            })
+            .unwrap();
+        dict::insert(&mut vm, namespace, cell_key, cell).unwrap();
+        dict::insert(&mut vm, namespace, key, qualified).unwrap();
+        let next = vm.types.next_id().unwrap();
+        let held = limit
+            .strict_sub(vm.interrupt().retained())
+            .strict_sub(text.len());
+        vm.interrupt().charge_memory(held).unwrap();
+        let create = |vm: &mut Vm| {
+            vm.without_collection(|vm| vm.class_from(TypeId::TYPE, name, bases, namespace))
+        };
+        assert_eq!(create(&mut vm), Err(Raised::Stopped));
+        assert!(vm.interrupt().take_memory_denial());
+        vm.interrupt().release_memory(held);
+        assert_eq!(vm.types.next_id(), Ok(next));
+        assert_eq!(dict::get(&mut vm, namespace, key), Ok(Some(qualified)));
+        assert_eq!(dict::get(&mut vm, namespace, cell_key), Ok(Some(cell)));
+        assert_eq!(vm.heap.get::<CellObject>(cell).unwrap().value, Value::UNSET);
+        assert_eq!(create(&mut vm), Ok(next));
+        assert_eq!(vm.types.get(next).qualified_name(), text);
+        assert_eq!(
+            vm.heap.get::<CellObject>(cell).unwrap().value,
+            vm.type_value(next)
+        );
+    }
 }

@@ -11,8 +11,11 @@
 //! Programs can use an object like a dictionary, with ever new names. They would fill
 //! the memory with shapes, so such an object gets a table of its own instead.
 
+use std::sync::Arc;
+
 use crate::error::Raised;
-use crate::heap::{Attributes, TypeId};
+use crate::heap::{Attributes, Interrupt, TypeId};
+use crate::memory::Memory;
 use crate::value::Value;
 
 /// A name that the engine has numbered. Equal names have equal numbers.
@@ -81,11 +84,32 @@ struct Shape {
 }
 
 /// All shapes of one engine.
-pub struct Shapes(Vec<Shape>);
+pub struct Shapes {
+    nodes: Vec<Shape>,
+    memory: Memory,
+}
 
 impl Shapes {
     pub const fn new() -> Self {
-        Self(Vec::new())
+        Self {
+            nodes: Vec::new(),
+            memory: Memory::new(usize::MAX),
+        }
+    }
+
+    pub(super) fn prepare(&mut self, account: &Arc<Interrupt>, roots: usize) -> Result<(), Raised> {
+        self.memory.attach(account)?;
+        self.memory.reserve(&mut self.nodes, roots)
+    }
+
+    pub(super) fn reserve_root(&mut self) -> Result<(), Raised> {
+        self.memory.reserve(&mut self.nodes, 1)
+    }
+
+    #[cfg(test)]
+    pub fn add_root(&mut self) -> ShapeId {
+        self.reserve_root().unwrap();
+        self.push_root()
     }
 
     /// Creates the shape of new instances of one class.
@@ -94,7 +118,7 @@ impl Shapes {
     /// the same shape have the same class, so they also have the same layout in memory, and
     /// `heap/cached.rs` reads their attributes without looking at the type. An object whose
     /// class changes therefore needs a shape from the tree of its new class.
-    pub fn add_root(&mut self) -> ShapeId {
+    pub(super) fn push_root(&mut self) -> ShapeId {
         self.push(Shape {
             parent: ShapeId::NONE,
             name: Symbol(0),
@@ -108,14 +132,15 @@ impl Shapes {
     }
 
     fn push(&mut self, shape: Shape) -> Option<ShapeId> {
-        let number = u32::try_from(self.0.len())
+        let number = u32::try_from(self.nodes.len())
             .ok()?
             .checked_add(ShapeId::FIRST)?;
         let id = ShapeId(number);
         if id == ShapeId::IN_TABLE {
             return None;
         }
-        self.0.push(shape);
+        debug_assert!(self.nodes.len() < self.nodes.capacity());
+        self.nodes.push(shape);
         Some(id)
     }
 
@@ -124,11 +149,11 @@ impl Shapes {
     }
 
     fn get(&self, id: ShapeId) -> Option<&Shape> {
-        self.0.get(Self::index(id)?)
+        self.nodes.get(Self::index(id)?)
     }
 
     fn get_mut(&mut self, id: ShapeId) -> Option<&mut Shape> {
-        self.0.get_mut(Self::index(id)?)
+        self.nodes.get_mut(Self::index(id)?)
     }
 
     /// The shape itself, then its parent, and so on up to the root.
@@ -152,42 +177,52 @@ impl Shapes {
         None
     }
 
+    #[cfg(test)]
+    pub fn with_name(&mut self, id: ShapeId, name: Symbol) -> Option<ShapeId> {
+        self.try_with_name(id, name).unwrap()
+    }
+
     /// Returns the shape that has one more name at the end. The shape must not have
     /// this name yet.
     ///
     /// The new shape is in the same tree, so it belongs to the same class. Unsafe code relies on
-    /// that, see [`Shapes::add_root`], and on `len` being the number of attributes.
+    /// that, see [`Shapes::push_root`], and on `len` being the number of attributes.
     ///
     /// Returns `None` if the instance should get a table instead.
-    pub fn with_name(&mut self, id: ShapeId, name: Symbol) -> Option<ShapeId> {
-        let parent = self.get(id)?;
+    fn try_with_name(&mut self, id: ShapeId, name: Symbol) -> Result<Option<ShapeId>, Raised> {
+        let Some(parent) = self.get(id) else {
+            return Ok(None);
+        };
         let (len, first_child) = (parent.len, parent.first_child);
         let mut child = first_child;
         while let Some(shape) = self.get(child) {
             if shape.name == name {
-                return Some(child);
+                return Ok(Some(child));
             }
             child = shape.next_sibling;
         }
         if len >= MAX_ATTRIBUTES {
-            return None;
+            return Ok(None);
         }
-        let (root, _) = self.ancestors(id).last()?;
-        let root = self.get_mut(root)?;
-        if root.descendants >= MAX_SHAPES_PER_CLASS {
-            return None;
+        let (root, info) = self.ancestors(id).last().ok_or_else(Raised::unset)?;
+        if info.descendants >= MAX_SHAPES_PER_CLASS {
+            return Ok(None);
         }
-        root.descendants = root.descendants.saturating_add(1);
-        let child = self.push(Shape {
+        self.memory.reserve(&mut self.nodes, 1)?;
+        let Some(child) = self.push(Shape {
             parent: id,
             name,
             len: len.saturating_add(1),
             first_child: ShapeId::NONE,
             next_sibling: first_child,
             descendants: 0,
-        })?;
-        self.get_mut(id)?.first_child = child;
-        Some(child)
+        }) else {
+            return Ok(None);
+        };
+        let root = self.get_mut(root).ok_or_else(Raised::unset)?;
+        root.descendants = root.descendants.saturating_add(1);
+        self.get_mut(id).ok_or_else(Raised::unset)?.first_child = child;
+        Ok(Some(child))
     }
 
     /// Returns the position of a name that is the only difference between a shape and the
@@ -202,16 +237,26 @@ impl Shapes {
     /// Returns the shape without the name at one position. The later names move down.
     ///
     /// Returns `None` if the instance should get a table instead.
-    fn without_position(&mut self, id: ShapeId, position: usize) -> Option<ShapeId> {
-        let (root, _) = self.ancestors(id).last()?;
+    fn without_position(
+        &mut self,
+        id: ShapeId,
+        position: usize,
+    ) -> Result<Option<ShapeId>, Raised> {
+        let Some((mut current, _)) = self.ancestors(id).last() else {
+            return Ok(None);
+        };
         let mut names = self.names(id);
         if position >= names.len() {
-            return None;
+            return Ok(None);
         }
         names.remove(position);
-        names
-            .into_iter()
-            .try_fold(root, |shape, name| self.with_name(shape, name))
+        for name in names {
+            let Some(next) = self.try_with_name(current, name)? else {
+                return Ok(None);
+            };
+            current = next;
+        }
+        Ok(Some(current))
     }
 
     /// Returns all names in the order of their positions.
@@ -257,7 +302,7 @@ impl Attributes {
                 self.set_slot(position, value);
                 return Ok(0);
             }
-            if let Some(next_shape) = shapes.with_name(*shape, name) {
+            if let Some(next_shape) = shapes.try_with_name(*shape, name)? {
                 let growth = self.push(value)?;
                 *shape = next_shape;
                 return Ok(growth);
@@ -288,7 +333,7 @@ impl Attributes {
             let Some(position) = shapes.position(*shape, name) else {
                 return Ok((None, 0));
             };
-            if let Some(next_shape) = shapes.without_position(*shape, position) {
+            if let Some(next_shape) = shapes.without_position(*shape, position)? {
                 let value = self.slot(position);
                 self.remove_slot(position);
                 *shape = next_shape;
@@ -395,6 +440,42 @@ mod tests {
         for &name in names {
             assert!(traced.contains(&int(name.0)), "{name:?} is not traced");
         }
+    }
+
+    #[test]
+    fn class_budget_denies_shape_growth_without_changing_slots_or_links() {
+        let bytes = size_of::<Shape>();
+        let account = Arc::new(Interrupt::with_memory_limit(12 * bytes));
+        let mut shapes = Shapes::new();
+        shapes.prepare(&account, 4).unwrap();
+        let root = shapes.push_root();
+        let mut holder = Standalone::new(root);
+        set_all(&mut holder, &mut shapes, [A, B, C]);
+        let original = holder.shape;
+        assert_eq!(account.retained(), 4 * bytes);
+        // Growing from four to eight requires both buffers until the copy completes.
+        account.charge_memory(1).unwrap();
+        assert_eq!(holder.remove(&mut shapes, A), Err(Raised::Stopped));
+        assert!(account.take_memory_denial());
+        assert_eq!(holder.shape, original);
+        assert_has(&holder, &shapes, &[A, B, C]);
+        assert_eq!(shapes.get(root).unwrap().descendants, 3);
+        assert_eq!(
+            holder.set(&mut shapes, Symbol(4), Value::NONE),
+            Err(Raised::Stopped)
+        );
+        assert!(account.take_memory_denial());
+        assert_eq!(holder.shape, original);
+        assert_eq!(shapes.get(original).unwrap().first_child, ShapeId::NONE);
+        let mut other = Standalone::new(root);
+        set_all(&mut other, &mut shapes, [A, B, C]);
+        assert_eq!(other.shape, original);
+        account.release_memory(1);
+        assert_eq!(holder.remove(&mut shapes, A), Ok(Some(int(0))));
+        assert_has(&holder, &shapes, &[B, C]);
+        assert_eq!(account.retained(), 8 * bytes);
+        drop(shapes);
+        assert_eq!(account.retained(), 0);
     }
 
     #[test]
@@ -547,7 +628,7 @@ mod tests {
         }
         assert_eq!(last.shape, ShapeId::IN_TABLE);
         let limit = usize::try_from(MAX_SHAPES_PER_CLASS).unwrap();
-        assert_eq!(shapes.0.len(), limit + 1);
+        assert_eq!(shapes.nodes.len(), limit + 1);
 
         // Known shapes still work, and so do other classes.
         let mut known = Standalone::new(root);
