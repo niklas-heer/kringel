@@ -31,8 +31,29 @@ pub fn file_error(command: &str, file: &OsStr, problem: &str) -> String {
 /// Returns the traceback if the program fails, or an error if the output cannot
 /// be written.
 pub fn run(command: &str, program: &VerifiedProgram) -> Result<(), String> {
+    run_with_limits(command, program, None)
+}
+
+/// Runs a stored program with optional limits on steps and retained bytes.
+///
+/// # Errors
+///
+/// Reports setup failures, execution errors and output errors.
+pub fn run_with_limits(
+    command: &str,
+    program: &VerifiedProgram,
+    limits: Option<(u64, usize)>,
+) -> Result<(), String> {
     let output = Output::new();
-    let mut engine = Engine::builder().output(output.clone()).build();
+    let builder = Engine::builder().output(output.clone());
+    let mut engine = match limits {
+        Some((steps, bytes)) => builder
+            .step_limit(steps)
+            .memory_limit(bytes)
+            .build()
+            .map_err(|error| error.to_string())?,
+        None => builder.build(),
+    };
     let result = engine.run(program);
     let shutdown = engine.close();
     // The caller prints the error, which must come after the output.

@@ -2,6 +2,7 @@
 
 Usage: python3.12 evidence/measure.py [--pocketpy PATH] [--runner PATH]
                                       [--compiler PATH] [--wait SECONDS]
+                                      [--limits STEPS BYTES]
                                       [--runs FILE] [--instructions [--programs LIST]]
 
 One run measures all seven programs with benchmark.py --require-idle. The same
@@ -14,6 +15,9 @@ at most --wait seconds in total.
 
 PocketPy must come from build_pocketpy.sh. The script checks the record that it
 leaves next to the program, and decides nothing without it.
+
+Pass --limits STEPS BYTES to run the same binary with both engine limits enabled.
+Runs with different limits are stored separately.
 
 Every run is kept in the --runs file, separately for each build. A build here is
 the three programs together with benchmark.py and the benchmarks. A later call
@@ -170,6 +174,9 @@ def wait_for_run(measure, deadline, clock=time.monotonic, sleep=time.sleep, say=
 def engine_commands(options):
     """Return the commands of both engines in the form that benchmark.py takes."""
     quoted = {name: shlex.quote(str(getattr(options, name))) for name in BUILT}
+    if options.limits:
+        steps, memory = options.limits
+        quoted["runner"] += f" --limits {steps} {memory}"
     return {
         "pocketpy": quoted["pocketpy"],
         "kringel": f"{quoted['runner']}|{quoted['compiler']} compile {{source}} {{output}}",
@@ -287,7 +294,10 @@ def fingerprints(options):
     files = {name: getattr(options, name) for name in BUILT}
     benchmarks = [f"benchmarks/{program}.py" for program in benchmark.PROGRAMS]
     files |= {name: EVIDENCE / name for name in ["benchmark.py", *benchmarks]}
-    return {name: sha256(file) for name, file in files.items()}
+    build = {name: sha256(file) for name, file in files.items()}
+    if options.limits:
+        build["limits"] = options.limits
+    return build
 
 
 class SavedRuns:
@@ -328,11 +338,14 @@ def parse_arguments():
     parser.add_argument("--pocketpy", type=Path, default=EVIDENCE / "build/pocketpy")
     parser.add_argument("--runner", type=Path, default=REPOSITORY / "target/release/kringel-run")
     parser.add_argument("--compiler", type=Path, default=REPOSITORY / "target/release/kringel")
+    parser.add_argument("--limits", nargs=2, type=int, metavar=("STEPS", "BYTES"))
     parser.add_argument("--wait", type=float, default=540)
     parser.add_argument("--runs", type=Path, default=EVIDENCE / "build/runs.json")
     parser.add_argument("--instructions", action="store_true")
     parser.add_argument("--programs", type=benchmark.program_list)
     options = parser.parse_args()
+    if options.limits and any(n < 0 or n >= 2**64 for n in options.limits):
+        parser.error("--limits needs two unsigned 64-bit integers")
     if options.programs is not None and not options.instructions:
         parser.error("--programs requires --instructions")
     if options.programs is None:
@@ -358,7 +371,10 @@ def main():
     build = fingerprints(options)
     size = options.runner.stat().st_size
     for name, fingerprint in build.items():
-        print(f"{name:<19} SHA-256 {fingerprint}")
+        if name == "limits":
+            print(f"Kringel limits     {fingerprint[0]} steps, {fingerprint[1]} bytes")
+        else:
+            print(f"{name:<19} SHA-256 {fingerprint}")
     saved = SavedRuns(options.runs, build)
     runs = saved.runs
     for number, run in enumerate(runs, start=1):

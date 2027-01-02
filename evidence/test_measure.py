@@ -361,16 +361,27 @@ class Saving(unittest.TestCase):
         for path in paths.values():
             path.write_text("")
         self.assertEqual(
-            set(measure.fingerprints(mock.Mock(**paths))),
+            set(measure.fingerprints(mock.Mock(limits=None, **paths))),
             {"pocketpy", "runner", "compiler", "benchmark.py"}
             | {f"benchmarks/{program}.py" for program in POCKETPY},
         )
+
+    def test_limits_change_the_run_key_and_only_the_runner_command(self):
+        paths = {name: self.folder / name for name in measure.BUILT}
+        for path in paths.values():
+            path.write_text("")
+        default = mock.Mock(limits=None, **paths)
+        limited = mock.Mock(limits=[10, 200], **paths)
+        self.assertNotEqual(measure.fingerprints(default), measure.fingerprints(limited))
+        commands = measure.engine_commands(default)
+        commands["kringel"] = commands["kringel"].replace("|", " --limits 10 200|")
+        self.assertEqual(measure.engine_commands(limited), commands)
 
     def test_the_benchmark_gets_the_runner_and_refuses_a_busy_machine(self):
         paths = {name: Path(f"/a folder/{name}") for name in measure.BUILT}
         process = mock.Mock(stdout='{"busy": true}')
         with mock.patch.object(measure.subprocess, "run", return_value=process) as start:
-            self.assertEqual(measure.run_benchmark(mock.Mock(**paths)), {"busy": True})
+            self.assertEqual(measure.run_benchmark(mock.Mock(limits=None, **paths)), {"busy": True})
         self.assertEqual(
             start.call_args.args[0],
             [
