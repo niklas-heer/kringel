@@ -77,6 +77,7 @@ impl<C: CompilerProvider> ConfiguredEngine<C> {
                 recursion_limit: 1000,
                 collect_always: false,
             },
+            step_limit: None,
             program_limit: 4096,
             stack_budget: vm::STACK_BUDGET,
         }
@@ -144,15 +145,16 @@ impl<C: CompilerProvider> ConfiguredEngine<C> {
 }
 
 /// Settings for a new [`Engine`].
-pub struct ConfiguredBuilder<C, const HAS_MODULES: bool = false> {
+pub struct ConfiguredBuilder<C, const FALLIBLE: bool = false> {
     modules: Vec<Module>,
     provider: PhantomData<C>,
     options: Options,
+    step_limit: Option<u64>,
     program_limit: usize,
     stack_budget: usize,
 }
 
-impl<C: CompilerProvider, const HAS_MODULES: bool> ConfiguredBuilder<C, HAS_MODULES> {
+impl<C: CompilerProvider, const FALLIBLE: bool> ConfiguredBuilder<C, FALLIBLE> {
     /// Sets where `print` writes to. The default is standard output.
     #[must_use]
     pub fn output(mut self, output: impl Write + Send + 'static) -> Self {
@@ -204,10 +206,29 @@ impl<C: CompilerProvider, const HAS_MODULES: bool> ConfiguredBuilder<C, HAS_MODU
     #[must_use]
     pub fn module(mut self, module: Module) -> ConfiguredBuilder<C, true> {
         self.modules.push(module);
+        self.fallible()
+    }
+
+    /// Limits each entry from Rust to this many execution steps. The counter
+    /// starts fresh on the next entry. A callback that calls Python shares
+    /// its caller's budget. A blocking callback must check for stops itself.
+    ///
+    /// Each instruction, handler transfer, native iteration and finalizer
+    /// costs one step. Zero rejects the first step. Exceeding the limit
+    /// returns [`RunError::Limit`] with [`Limit::Steps`]. Python cannot catch it.
+    /// After this call, `build` returns a result.
+    #[must_use]
+    pub fn step_limit(mut self, steps: u64) -> ConfiguredBuilder<C, true> {
+        self.step_limit = Some(steps);
+        self.fallible()
+    }
+
+    fn fallible(self) -> ConfiguredBuilder<C, true> {
         ConfiguredBuilder {
             modules: self.modules,
             provider: self.provider,
             options: self.options,
+            step_limit: self.step_limit,
             program_limit: self.program_limit,
             stack_budget: self.stack_budget,
         }
@@ -218,6 +239,7 @@ impl<C: CompilerProvider, const HAS_MODULES: bool> ConfiguredBuilder<C, HAS_MODU
         let mut vm = Vm::new(self.options);
         vm.interpreter.program_limit = self.program_limit;
         vm.stack_budget = self.stack_budget;
+        vm.step_limit = self.step_limit;
         vm.compiler = C::COMPILER;
         ConfiguredEngine(vm, PhantomData)
     }
