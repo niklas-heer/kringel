@@ -2,6 +2,8 @@
 from bisect import bisect_left, bisect_right, insort_left
 from contextlib import contextmanager, closing, suppress
 from heapq import heapify, heappop, heappushpop, nlargest
+import csv
+import io
 import json
 from itertools import chain, count, islice, cycle, repeat
 
@@ -89,5 +91,26 @@ else:
 circular = []
 circular.append(circular)
 expect(ValueError, json.dumps, circular)
+
+
+output = io.StringIO()
+writer = csv.DictWriter(output, ["id", "name"])
+writer.writeheader()
+writer.writerow({"id": 1, "name": 'a,"quoted"\nlabel'})
+expect(ValueError, writer.writerow, {"extra": "no"})
+output.seek(0)
+assert list(csv.DictReader(output)) == [{"id": "1", "name": 'a,"quoted"\nlabel'}]
+assert list(csv.reader(['"a";""', "", ";"], delimiter=";")) == [["a", ""], [], ["", ""]]
+expect(csv.Error, list, csv.reader(['"unfinished'], strict=True))
+assert list(csv.DictReader(["a,b", "1", "2,3,4"])) == [
+    {"a": "1", "b": None}, {"a": "2", "b": "3", None: ["4"]},
+]
+with io.BytesIO(b"abc") as buffer:
+    buffer.seek(1)
+    buffer.write(b"Z")
+    buffer.seek(5)
+    buffer.write(b"!")
+    assert buffer.getvalue() == b"aZc\0\0!"
+expect(ValueError, buffer.tell)
 
 print("library checks passed")

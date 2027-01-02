@@ -19,7 +19,9 @@ const MODULES: &[(&str, &[u8])] = &[
     ("argparse", bundled!("argparse")),
     ("bisect", bundled!("bisect")),
     ("contextlib", bundled!("contextlib")),
+    ("csv", bundled!("csv")),
     ("heapq", bundled!("heapq")),
+    ("io", bundled!("io")),
     ("itertools", bundled!("itertools")),
     ("json", bundled!("json")),
 ];
