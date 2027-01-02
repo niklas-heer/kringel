@@ -1,0 +1,623 @@
+{
+  "builds": {
+    "row-2": {
+      "commit": "8bff19c3f5bab3e8eec520b252f6422ee0c329ec",
+      "runner": {
+        "bytes": 1283328,
+        "sha256": "813fc6e4fe1066b48be702384ff2e07be3e204771a4229ee83bc2b83bddbf0b2"
+      },
+      "compiler": {
+        "bytes": 2590816,
+        "sha256": "93249ca3b6ce688cbe6e372df4d9a9ff8cb299ad7bb55fa35f846b36feaf30e8"
+      }
+    },
+    "steps": {
+      "commit": "237d6f29b29057a528ec768def3e00b1df2a92ec",
+      "runner": {
+        "bytes": 1283360,
+        "sha256": "16b74cc87643119857cf043da97d52adabd48b71912c2394c0661cf2bafe191e"
+      },
+      "compiler": {
+        "bytes": 2590848,
+        "sha256": "40b02b0f0ed82a70bf2b7dd75b23ee2aefc1c566870cc5679760492b487986e6"
+      }
+    },
+    "steps-table": {
+      "commit": "0f73fafb5e1f6cf57b44ee5f9cf896bd2b8d7b39",
+      "runner": {
+        "bytes": 1266816,
+        "sha256": "0f297f8c58f3f355fb2f3687728a056a830635f0e9d9a9c96f45170561c4dce0"
+      },
+      "compiler": {
+        "bytes": 2590848,
+        "sha256": "8a15cf1ca89f7fb5686aec6d5daf40a40004421aaa72296d1993f029a79615cf"
+      }
+    }
+  },
+  "comparisons": [
+    {
+      "before": "row-2",
+      "after": "steps",
+      "trials": [
+        {
+          "load_average": 4.27685546875,
+          "cores": 12,
+          "busy": false,
+          "programs": {
+            "fib": {
+              "row-2": {
+                "milliseconds": 11.176666943356395,
+                "peak_megabytes": 2.4576
+              },
+              "steps": {
+                "milliseconds": 12.85600010305643,
+                "peak_megabytes": 2.473984
+              }
+            },
+            "loop": {
+              "row-2": {
+                "milliseconds": 12.983625056222081,
+                "peak_megabytes": 2.441216
+              },
+              "steps": {
+                "milliseconds": 15.68970805965364,
+                "peak_megabytes": 2.4576
+              }
+            },
+            "methods": {
+              "row-2": {
+                "milliseconds": 8.196833077818155,
+                "peak_megabytes": 2.654208
+              },
+              "steps": {
+                "milliseconds": 8.176417089998722,
+                "peak_megabytes": 2.686976
+              }
+            }
+          },
+          "load_average_at_end": 4.27685546875
+        },
+        {
+          "load_average": 4.27685546875,
+          "cores": 12,
+          "busy": false,
+          "programs": {
+            "fib": {
+              "steps": {
+                "milliseconds": 12.80120899900794,
+                "peak_megabytes": 2.473984
+              },
+              "row-2": {
+                "milliseconds": 11.260791914537549,
+                "peak_megabytes": 2.490368
+              }
+            },
+            "loop": {
+              "steps": {
+                "milliseconds": 15.57945809327066,
+                "peak_megabytes": 2.4576
+              },
+              "row-2": {
+                "milliseconds": 12.904542032629251,
+                "peak_megabytes": 2.441216
+              }
+            },
+            "methods": {
+              "steps": {
+                "milliseconds": 8.198000025004148,
+                "peak_megabytes": 2.670592
+              },
+              "row-2": {
+                "milliseconds": 8.153999922797084,
+                "peak_megabytes": 2.654208
+              }
+            }
+          },
+          "load_average_at_end": 4.73486328125
+        },
+        {
+          "load_average": 4.73486328125,
+          "cores": 12,
+          "busy": false,
+          "programs": {
+            "fib": {
+              "row-2": {
+                "milliseconds": 11.117041809484363,
+                "peak_megabytes": 2.4576
+              },
+              "steps": {
+                "milliseconds": 12.759957928210497,
+                "peak_megabytes": 2.473984
+              }
+            },
+            "loop": {
+              "row-2": {
+                "milliseconds": 12.946957955136895,
+                "peak_megabytes": 2.441216
+              },
+              "steps": {
+                "milliseconds": 15.820249915122986,
+                "peak_megabytes": 2.4576
+              }
+            },
+            "methods": {
+              "row-2": {
+                "milliseconds": 8.03974992595613,
+                "peak_megabytes": 2.654208
+              },
+              "steps": {
+                "milliseconds": 8.190541993826628,
+                "peak_megabytes": 2.670592
+              }
+            }
+          },
+          "load_average_at_end": 4.73486328125
+        },
+        {
+          "load_average": 4.73486328125,
+          "cores": 12,
+          "busy": false,
+          "programs": {
+            "fib": {
+              "steps": {
+                "milliseconds": 12.933499878272414,
+                "peak_megabytes": 2.473984
+              },
+              "row-2": {
+                "milliseconds": 11.342832818627357,
+                "peak_megabytes": 2.490368
+              }
+            },
+            "loop": {
+              "steps": {
+                "milliseconds": 15.78070898540318,
+                "peak_megabytes": 2.4576
+              },
+              "row-2": {
+                "milliseconds": 13.118540868163109,
+                "peak_megabytes": 2.441216
+              }
+            },
+            "methods": {
+              "steps": {
+                "milliseconds": 8.18312494084239,
+                "peak_megabytes": 2.670592
+              },
+              "row-2": {
+                "milliseconds": 7.882167119532824,
+                "peak_megabytes": 2.654208
+              }
+            }
+          },
+          "load_average_at_end": 4.73486328125
+        },
+        {
+          "load_average": 4.73486328125,
+          "cores": 12,
+          "busy": false,
+          "programs": {
+            "fib": {
+              "row-2": {
+                "milliseconds": 11.244000168517232,
+                "peak_megabytes": 2.4576
+              },
+              "steps": {
+                "milliseconds": 12.968291994184256,
+                "peak_megabytes": 2.473984
+              }
+            },
+            "loop": {
+              "row-2": {
+                "milliseconds": 12.665333924815059,
+                "peak_megabytes": 2.441216
+              },
+              "steps": {
+                "milliseconds": 15.528874937444925,
+                "peak_megabytes": 2.4576
+              }
+            },
+            "methods": {
+              "row-2": {
+                "milliseconds": 7.918250048533082,
+                "peak_megabytes": 2.654208
+              },
+              "steps": {
+                "milliseconds": 8.149625035002828,
+                "peak_megabytes": 2.670592
+              }
+            }
+          },
+          "load_average_at_end": 4.73486328125
+        },
+        {
+          "load_average": 4.73486328125,
+          "cores": 12,
+          "busy": false,
+          "programs": {
+            "fib": {
+              "steps": {
+                "milliseconds": 12.513041961938143,
+                "peak_megabytes": 2.473984
+              },
+              "row-2": {
+                "milliseconds": 11.009458918124437,
+                "peak_megabytes": 2.473984
+              }
+            },
+            "loop": {
+              "steps": {
+                "milliseconds": 15.298000071197748,
+                "peak_megabytes": 2.4576
+              },
+              "row-2": {
+                "milliseconds": 12.739290948957205,
+                "peak_megabytes": 2.441216
+              }
+            },
+            "methods": {
+              "steps": {
+                "milliseconds": 8.328083902597427,
+                "peak_megabytes": 2.670592
+              },
+              "row-2": {
+                "milliseconds": 7.976333843544126,
+                "peak_megabytes": 2.686976
+              }
+            }
+          },
+          "load_average_at_end": 4.73486328125
+        },
+        {
+          "load_average": 4.73486328125,
+          "cores": 12,
+          "busy": false,
+          "programs": {
+            "fib": {
+              "row-2": {
+                "milliseconds": 11.236374964937568,
+                "peak_megabytes": 2.490368
+              },
+              "steps": {
+                "milliseconds": 12.913165846839547,
+                "peak_megabytes": 2.473984
+              }
+            },
+            "loop": {
+              "row-2": {
+                "milliseconds": 12.83499994315207,
+                "peak_megabytes": 2.441216
+              },
+              "steps": {
+                "milliseconds": 15.502584166824818,
+                "peak_megabytes": 2.4576
+              }
+            },
+            "methods": {
+              "row-2": {
+                "milliseconds": 7.965959142893553,
+                "peak_megabytes": 2.654208
+              },
+              "steps": {
+                "milliseconds": 8.194374851882458,
+                "peak_megabytes": 2.670592
+              }
+            }
+          },
+          "load_average_at_end": 5.15625
+        }
+      ]
+    },
+    {
+      "before": "row-2",
+      "after": "steps-table",
+      "trials": [
+        {
+          "load_average": 5.41162109375,
+          "cores": 12,
+          "busy": false,
+          "programs": {
+            "fib": {
+              "steps-table": {
+                "milliseconds": 13.06329108774662,
+                "peak_megabytes": 2.441216
+              },
+              "row-2": {
+                "milliseconds": 12.691250070929527,
+                "peak_megabytes": 2.490368
+              }
+            },
+            "loop": {
+              "steps-table": {
+                "milliseconds": 15.116540947929025,
+                "peak_megabytes": 2.408448
+              },
+              "row-2": {
+                "milliseconds": 15.723124844953418,
+                "peak_megabytes": 2.4576
+              }
+            },
+            "methods": {
+              "steps-table": {
+                "milliseconds": 12.64012511819601,
+                "peak_megabytes": 2.62144
+              },
+              "row-2": {
+                "milliseconds": 14.494749950245023,
+                "peak_megabytes": 2.654208
+              }
+            }
+          },
+          "load_average_at_end": 5.41162109375
+        },
+        {
+          "load_average": 5.41162109375,
+          "cores": 12,
+          "busy": false,
+          "programs": {
+            "fib": {
+              "row-2": {
+                "milliseconds": 14.385374961420894,
+                "peak_megabytes": 2.473984
+              },
+              "steps-table": {
+                "milliseconds": 14.713000040501356,
+                "peak_megabytes": 2.441216
+              }
+            },
+            "loop": {
+              "row-2": {
+                "milliseconds": 17.471709055826068,
+                "peak_megabytes": 2.473984
+              },
+              "steps-table": {
+                "milliseconds": 16.75845915451646,
+                "peak_megabytes": 2.408448
+              }
+            },
+            "methods": {
+              "row-2": {
+                "milliseconds": 11.176542146131396,
+                "peak_megabytes": 2.686976
+              },
+              "steps-table": {
+                "milliseconds": 11.45454216748476,
+                "peak_megabytes": 2.62144
+              }
+            }
+          },
+          "load_average_at_end": 5.41162109375
+        },
+        {
+          "load_average": 5.41162109375,
+          "cores": 12,
+          "busy": false,
+          "programs": {
+            "fib": {
+              "steps-table": {
+                "milliseconds": 17.7518748678267,
+                "peak_megabytes": 2.441216
+              },
+              "row-2": {
+                "milliseconds": 18.177791964262724,
+                "peak_megabytes": 2.490368
+              }
+            },
+            "loop": {
+              "steps-table": {
+                "milliseconds": 17.629083013162017,
+                "peak_megabytes": 2.424832
+              },
+              "row-2": {
+                "milliseconds": 17.974040936678648,
+                "peak_megabytes": 2.441216
+              }
+            },
+            "methods": {
+              "steps-table": {
+                "milliseconds": 12.002416886389256,
+                "peak_megabytes": 2.62144
+              },
+              "row-2": {
+                "milliseconds": 13.117457972839475,
+                "peak_megabytes": 2.686976
+              }
+            }
+          },
+          "load_average_at_end": 5.41162109375
+        },
+        {
+          "load_average": 5.41162109375,
+          "cores": 12,
+          "busy": false,
+          "programs": {
+            "fib": {
+              "row-2": {
+                "milliseconds": 16.53291704133153,
+                "peak_megabytes": 2.490368
+              },
+              "steps-table": {
+                "milliseconds": 15.58854104951024,
+                "peak_megabytes": 2.424832
+              }
+            },
+            "loop": {
+              "row-2": {
+                "milliseconds": 18.23270902968943,
+                "peak_megabytes": 2.473984
+              },
+              "steps-table": {
+                "milliseconds": 17.86025008186698,
+                "peak_megabytes": 2.408448
+              }
+            },
+            "methods": {
+              "row-2": {
+                "milliseconds": 12.068958021700382,
+                "peak_megabytes": 2.686976
+              },
+              "steps-table": {
+                "milliseconds": 12.017375091090798,
+                "peak_megabytes": 2.62144
+              }
+            }
+          },
+          "load_average_at_end": 5.85888671875
+        },
+        {
+          "load_average": 5.85888671875,
+          "cores": 12,
+          "busy": false,
+          "programs": {
+            "fib": {
+              "steps-table": {
+                "milliseconds": 15.562833053991199,
+                "peak_megabytes": 2.441216
+              },
+              "row-2": {
+                "milliseconds": 16.85854187235236,
+                "peak_megabytes": 2.473984
+              }
+            },
+            "loop": {
+              "steps-table": {
+                "milliseconds": 19.7699589189142,
+                "peak_megabytes": 2.424832
+              },
+              "row-2": {
+                "milliseconds": 19.613416865468025,
+                "peak_megabytes": 2.4576
+              }
+            },
+            "methods": {
+              "steps-table": {
+                "milliseconds": 11.70137501321733,
+                "peak_megabytes": 2.637824
+              },
+              "row-2": {
+                "milliseconds": 12.858707923442125,
+                "peak_megabytes": 2.686976
+              }
+            }
+          },
+          "load_average_at_end": 5.85888671875
+        },
+        {
+          "load_average": 5.85888671875,
+          "cores": 12,
+          "busy": false,
+          "programs": {
+            "fib": {
+              "row-2": {
+                "milliseconds": 21.42024994827807,
+                "peak_megabytes": 2.490368
+              },
+              "steps-table": {
+                "milliseconds": 21.979834185913205,
+                "peak_megabytes": 2.441216
+              }
+            },
+            "loop": {
+              "row-2": {
+                "milliseconds": 23.013707948848605,
+                "peak_megabytes": 2.4576
+              },
+              "steps-table": {
+                "milliseconds": 22.539667086675763,
+                "peak_megabytes": 2.424832
+              }
+            },
+            "methods": {
+              "row-2": {
+                "milliseconds": 16.6873331181705,
+                "peak_megabytes": 2.670592
+              },
+              "steps-table": {
+                "milliseconds": 16.17154199630022,
+                "peak_megabytes": 2.637824
+              }
+            }
+          },
+          "load_average_at_end": 5.85888671875
+        },
+        {
+          "load_average": 4.6962890625,
+          "cores": 12,
+          "busy": false,
+          "programs": {
+            "fib": {
+              "steps-table": {
+                "milliseconds": 11.081792181357741,
+                "peak_megabytes": 2.424832
+              },
+              "row-2": {
+                "milliseconds": 11.079999851062894,
+                "peak_megabytes": 2.4576
+              }
+            },
+            "loop": {
+              "steps-table": {
+                "milliseconds": 12.499833013862371,
+                "peak_megabytes": 2.408448
+              },
+              "row-2": {
+                "milliseconds": 12.697292026132345,
+                "peak_megabytes": 2.441216
+              }
+            },
+            "methods": {
+              "steps-table": {
+                "milliseconds": 8.075083140283823,
+                "peak_megabytes": 2.62144
+              },
+              "row-2": {
+                "milliseconds": 8.200749987736344,
+                "peak_megabytes": 2.654208
+              }
+            }
+          },
+          "load_average_at_end": 4.6962890625
+        }
+      ]
+    }
+  ],
+  "discarded_steps_table": [
+    {
+      "load_average": 5.30908203125,
+      "cores": 12,
+      "busy": false,
+      "programs": {
+        "fib": {
+          "row-2": {
+            "milliseconds": 11.984208831563592,
+            "peak_megabytes": 2.4576
+          },
+          "steps-table": {
+            "milliseconds": 12.470250017940998,
+            "peak_megabytes": 2.424832
+          }
+        },
+        "loop": {
+          "row-2": {
+            "milliseconds": 13.708833139389753,
+            "peak_megabytes": 2.441216
+          },
+          "steps-table": {
+            "milliseconds": 13.632999965921044,
+            "peak_megabytes": 2.424832
+          }
+        },
+        "methods": {
+          "row-2": {
+            "milliseconds": 17.690707929432392,
+            "peak_megabytes": 2.670592
+          },
+          "steps-table": {
+            "milliseconds": 15.986040933057666,
+            "peak_megabytes": 2.637824
+          }
+        }
+      },
+      "load_average_at_end": 6.0048828125
+    }
+  ]
+}

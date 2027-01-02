@@ -57,3 +57,17 @@ At `8bff19c`, calling a Python function that adds one to an integer took 107 ns 
 The runner stayed at 1,283,328 bytes. The CLI with the compiler grew by 16 bytes to 2,590,816. These binaries do not call the new generic Rust methods. The separate host example exercises them.
 
 Seven paired runner trials alternated the order of `9606194` and `8bff19c`. The median change was −0.005 ms on hello and +0.26% on fib. The [raw data](step-4-row-2-comparison.json) includes the host timings, runner trials and file hashes.
+
+## Cost of the step counter when disabled
+
+The first implementation checked the step counter on every instruction. That slowed down both fib and loop even with no budget set. The revised version selects the dispatch table once when the interpreter starts executing a frame from Rust. In the tail-call build, only engines with a budget pass through the counting handler.
+
+| Build | Runner bytes | CLI bytes | fib | loop | methods |
+|---|---:|---:|---:|---:|---:|
+| Before step counting, `8bff19c` | 1,283,328 | 2,590,816 | | | |
+| Check each instruction, `237d6f2` | 1,283,360 | 2,590,848 | +14.78% | +20.78% | +2.87% |
+| Select the table once, `0f73faf` | 1,266,816 | 2,590,848 | +0.02% | −2.04% | −3.09% |
+
+Each percentage is the median change in elapsed time from the first row over seven paired trials on the Apple Silicon Mac. The builds alternated which ran first. The revised build also includes the optional compiler interface. The first pair for that build ended at a load of 6.005. We kept it in the [raw data](step-4-step-counting.json) and repeated it below 6.
+
+The revised build showed no consistent slowdown. Trial times varied, especially on methods. These runs used the default settings. The cost of enforcing a budget still needs a separate measurement.
