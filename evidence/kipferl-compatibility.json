@@ -381,6 +381,9 @@
       "skipped": 0
     }
   },
+  "pathlib_passed_with_file_access": 40,
   "generate_report_matches": true,
-  "csv_summary_matches": true
+  "csv_summary_matches": true,
+  "repository_summary_matches": true,
+  "repository_symlinks_tested": true
 }

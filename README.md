@@ -6,7 +6,7 @@ The stripped runner is 1.37 MB on Apple Silicon. In the [latest measurements](ev
 
 The [prototype design](docs/superpowers/specs/2026-12-31-kringel-prototype-design.md) sets the limits. The [initial measurements](evidence/README.md), [step 1](evidence/step-1-results.md), [step 2](evidence/step-2-results.md) and [step 3](evidence/step-3-results.md) show how we chose and tested them.
 
-The [experimental script host](evidence/kipferl.md) runs two example scripts from [Kipferl](https://github.com/niklas-heer/kipferl), which turns Python command-line scripts into single executables. PocketPy remains Kipferl’s default.
+The [experimental script host](evidence/kipferl.md) runs three example scripts from [Kipferl](https://github.com/niklas-heer/kipferl), which turns Python command-line scripts into single executables. PocketPy remains Kipferl’s default.
 
 A *Kringel* is a ring-shaped pastry in German, and also a coil or squiggle.
 

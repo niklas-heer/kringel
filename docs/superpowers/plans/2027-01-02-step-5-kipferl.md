@@ -10,11 +10,11 @@ Kipferl's compatibility command can select the host through `KIPFERL_TEST_RUNTIM
 
 ## 2. Add the libraries that scripts use
 
-Start with the unmodified report and CSV recipes. Compare stdout, stderr and generated files with CPython. Rerun all module suites after each change. Record missing imports, failed assertions and process errors separately when investigating a gap.
+The report, CSV and repository summary recipes now [match CPython](../../../evidence/kipferl.md). The host enables directory listing, path resolution and file access only with `--allow-files`. Keep the default comparison separate from checks that grant this access.
 
-Next, run the repository summary recipe. It needs `os.listdir`, path joining, path resolution, directory and file tests, and suffixes. Use a temporary directory with nested files, ignored directories and a symlink cycle where supported. Compare the JSON counts with CPython. Keep filesystem access explicit.
+Rerun all module suites after each change. Record missing imports, failed assertions and process errors separately when investigating a gap.
 
-Then test the API client against a local fixture. Add networking only to hosts that opt in. Track the six Kipferl libraries separately. The CPython comparison excludes `ansi`, `tui`, `input`, `term`, `args` and `path`.
+Next, test the API client against a local fixture. Add networking only to hosts that opt in. Track the six Kipferl libraries separately. The CPython comparison excludes `ansi`, `tui`, `input`, `term`, `args` and `path`.
 
 ## 3. Test an optional packaged command
 
