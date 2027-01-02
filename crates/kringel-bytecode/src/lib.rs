@@ -121,8 +121,9 @@ pub struct Function {
 
 const COMPREHENSION_PREFIX: &str = ".comp:";
 
-/// Keep inlined scopes in the existing local name table. The leading dot
-/// cannot collide with a Python identifier. A `while` test is emitted twice,
+/// Keep inlined scopes in the existing local name table.
+///
+/// The leading dot cannot collide with a Python identifier. A `while` test is emitted twice,
 /// so a single target can have more than one instruction range.
 #[must_use]
 pub fn comprehension_local(local: &str, start: usize, end: usize) -> String {
