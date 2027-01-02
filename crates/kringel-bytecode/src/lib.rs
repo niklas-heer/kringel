@@ -4,6 +4,7 @@
 //! reads it with [`load`], which also checks it, and runs only a [`VerifiedProgram`].
 
 mod built_ins;
+mod compile;
 mod decode;
 mod encode;
 mod verify;
@@ -12,6 +13,7 @@ use std::error::Error;
 use std::fmt;
 
 pub use built_ins::is_missing_built_in;
+pub use compile::{CompileError, CompileErrorKind, CompileMode};
 pub use verify::{ProgramIdentity, VerifiedProgram, load};
 
 /// The null byte is there because Python source cannot contain one. So no script

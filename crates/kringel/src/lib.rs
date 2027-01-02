@@ -11,7 +11,22 @@ pub use kringel_bytecode::{LoadError, VerifiedProgram, load};
 #[cfg(feature = "compiler")]
 pub use kringel_compiler::{CompileError, CompileErrorKind, compile};
 pub use kringel_vm::{
-    Arguments, Bytes, ChainLink, ChainedError, ConversionError, EmptyTuple, Engine, EngineBuilder,
-    ErrorKind, FromPython, Handle, HostError, IntoPython, Limit, PythonError, RunError, StopHandle,
-    TraceEntry,
+    Arguments, Bytes, ChainLink, ChainedError, ConversionError, EmptyTuple, ErrorKind, FromPython,
+    Handle, HostError, IntoPython, Limit, PythonError, RunError, StopHandle, TraceEntry,
 };
+
+/// Selects the compiler for engines built through this crate.
+#[doc(hidden)]
+pub struct Features;
+
+impl kringel_vm::CompilerProvider for Features {
+    #[cfg(feature = "compiler")]
+    const COMPILER: Option<kringel_vm::Compiler> = Some(kringel_compiler::compile_with_mode);
+    #[cfg(not(feature = "compiler"))]
+    const COMPILER: Option<kringel_vm::Compiler> = None;
+}
+
+/// Runs verified programs and retains their globals between calls.
+pub type Engine = kringel_vm::ConfiguredEngine<Features>;
+/// Settings for a new [`Engine`].
+pub type EngineBuilder = kringel_vm::ConfiguredBuilder<Features>;

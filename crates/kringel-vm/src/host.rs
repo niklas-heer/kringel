@@ -6,7 +6,7 @@ use crate::native::Keywords;
 use crate::types::dict;
 use crate::value::Value;
 use crate::vm::Vm;
-use crate::{Engine, Handle, HostError, RunError};
+use crate::{ConfiguredEngine, Handle, HostError, RunError};
 
 impl From<RunError> for HostError {
     fn from(error: RunError) -> Self {
@@ -14,7 +14,7 @@ impl From<RunError> for HostError {
     }
 }
 
-impl Engine {
+impl<C> ConfiguredEngine<C> {
     /// Calls a function in the main namespace. Pass a tuple of arguments, or
     /// `()` for no arguments. The return type selects the result conversion.
     /// The stack requirements of [`Self::run`] apply.

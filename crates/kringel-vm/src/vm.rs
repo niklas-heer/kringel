@@ -92,6 +92,7 @@ pub struct Vm {
     pub shapes: Shapes,
     pub interpreter: Interpreter,
     pub modules: NameTable,
+    pub compiler: Option<crate::Compiler>,
     /// Only the outer host entry consumes a stop. A callback can reenter
     /// the interpreter and ignore its result.
     in_entry: bool,
@@ -131,6 +132,7 @@ impl Vm {
             shapes: Shapes::new(),
             interpreter: Interpreter::new(),
             modules: NameTable::new(),
+            compiler: None,
             in_entry: false,
             step_limit: None,
             remaining_steps: None,
@@ -164,6 +166,7 @@ impl Vm {
             shapes: Shapes::new(),
             interpreter: Interpreter::new(),
             modules: NameTable::new(),
+            compiler: None,
             in_entry: false,
             step_limit: None,
             remaining_steps: None,

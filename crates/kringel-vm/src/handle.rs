@@ -7,7 +7,7 @@ use std::sync::{Arc, Weak};
 use crate::error::{ErrorKind, Raised, RunError};
 use crate::memory::Memory;
 use crate::value::Value;
-use crate::{ConversionError, Engine};
+use crate::{ConfiguredEngine, ConversionError};
 
 /// Keeps an object alive in its engine. Cloning a handle keeps the same object.
 ///
@@ -22,7 +22,7 @@ pub struct Handle {
 impl Handle {
     /// Returns whether this engine owns the object.
     #[must_use]
-    pub fn belongs_to(&self, engine: &Engine) -> bool {
+    pub fn belongs_to<C>(&self, engine: &ConfiguredEngine<C>) -> bool {
         engine.0.interpreter.handles.resolve(self).is_ok()
     }
 }
@@ -81,7 +81,7 @@ impl crate::vm::Vm {
     }
 }
 
-impl Engine {
+impl<C> ConfiguredEngine<C> {
     /// Retains a global from the main module, falling back to built-ins.
     /// Later assignments to that name do not change the retained object.
     ///

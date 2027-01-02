@@ -24,7 +24,7 @@ use kringel_bytecode::{
     Constant, Function, Instruction, LineEntry, Op, Program, is_missing_built_in,
 };
 use ruff_python_ast::visitor::{Visitor, walk_expr};
-use ruff_python_ast::{Expr, ExprContext, Stmt};
+use ruff_python_ast::{Expr, ExprContext, Mod, Stmt, StmtExpr};
 use ruff_text_size::{Ranged, TextRange, TextSize};
 
 use crate::literals::{Literal, NONE, TRUE, special_constant};
@@ -32,12 +32,31 @@ use crate::scope::{Place, Preparation, ScopeId, ScopeKind, Scopes, too_many_regi
 use crate::{CompileError, CompileErrorKind, Source};
 use statements::Loop;
 
-pub fn lower(source: &Source<'_>, body: &[Stmt]) -> Result<Program, CompileError> {
+pub fn lower(source: &Source<'_>, syntax: Mod) -> Result<Program, CompileError> {
+    // Scope analysis and assignment tracking both walk a suite. Give them the
+    // original expression at its original offsets, then return it instead of
+    // discarding it as an expression statement.
+    let statement;
+    let (body, result) = match syntax {
+        Mod::Module(ref module) => (module.body.as_slice(), None),
+        Mod::Expression(expression) => {
+            statement = Stmt::Expr(StmtExpr {
+                node_index: expression.node_index,
+                range: expression.range,
+                value: expression.body,
+            });
+            (std::slice::from_ref(&statement), statement.as_expr_stmt())
+        }
+    };
     let scopes = Scopes::new(source, body)?;
     let mut lowering = Lowering::new(source, &scopes, body);
-    lowering.create_annotations(TextSize::new(0), body)?;
-    lowering.statements(body)?;
-    lowering.body.doc = functions::doc_string(body).map(|doc| doc.value.to_str().to_owned());
+    if let Some(node) = result {
+        lowering.return_value(node.value.start(), Some(&node.value))?;
+    } else {
+        lowering.create_annotations(TextSize::new(0), body)?;
+        lowering.statements(body)?;
+        lowering.body.doc = functions::doc_string(body).map(|doc| doc.value.to_str().to_owned());
+    }
     let end = body.last().map_or(TextSize::new(0), Ranged::start);
     let main = lowering.finish_scope(end)?;
     let mut module = lowering.module;

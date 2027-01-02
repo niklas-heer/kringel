@@ -21,15 +21,33 @@ mod vm;
 mod tests;
 
 use std::io::{self, Write};
+use std::marker::PhantomData;
 use std::sync::Arc;
 
-use kringel_bytecode::VerifiedProgram;
+use kringel_bytecode::{CompileError, CompileMode, VerifiedProgram};
 
 pub use convert::{Arguments, Bytes, ConversionError, EmptyTuple, FromPython, IntoPython};
 pub use error::{ChainLink, ChainedError, ErrorKind, Limit, PythonError, RunError, TraceEntry};
 pub use handle::{Handle, HostError};
 use heap::Interrupt;
 use vm::{Options, Vm};
+
+/// A compiler accepts source text, a filename and a grammar.
+pub type Compiler = fn(&str, &str, CompileMode) -> Result<VerifiedProgram, CompileError>;
+
+/// The public crate selects the compiler when it names its engine type.
+/// Only construction depends on that choice. The VM stores a function pointer.
+pub trait CompilerProvider {
+    const COMPILER: Option<Compiler>;
+}
+
+impl CompilerProvider for () {
+    const COMPILER: Option<Compiler> = None;
+}
+
+/// An engine built directly from the VM has no compiler.
+pub type Engine = ConfiguredEngine<()>;
+pub type EngineBuilder = ConfiguredBuilder<()>;
 
 /// Runs programs, one after another.
 ///
@@ -40,12 +58,13 @@ use vm::{Options, Vm};
 ///
 /// Several engines share nothing. An engine can move to another thread, but only one thread can use it
 /// at a time.
-pub struct Engine(Vm);
+pub struct ConfiguredEngine<C>(Vm, PhantomData<C>);
 
-impl Engine {
+impl<C: CompilerProvider> ConfiguredEngine<C> {
     #[must_use]
-    pub fn builder() -> EngineBuilder {
-        EngineBuilder {
+    pub fn builder() -> ConfiguredBuilder<C> {
+        ConfiguredBuilder {
+            provider: PhantomData,
             options: Options {
                 output: Box::new(io::stdout()),
                 // The default of CPython.
@@ -55,6 +74,13 @@ impl Engine {
             program_limit: 4096,
             stack_budget: vm::STACK_BUDGET,
         }
+    }
+
+    /// Exposes the installed compiler for tests in the public crate.
+    #[doc(hidden)]
+    #[must_use]
+    pub const fn compiler(&self) -> Option<Compiler> {
+        self.0.compiler
     }
 
     /// Runs a program to its end.
@@ -112,13 +138,14 @@ impl Engine {
 }
 
 /// Settings for a new [`Engine`].
-pub struct EngineBuilder {
+pub struct ConfiguredBuilder<C> {
+    provider: PhantomData<C>,
     options: Options,
     program_limit: usize,
     stack_budget: usize,
 }
 
-impl EngineBuilder {
+impl<C: CompilerProvider> ConfiguredBuilder<C> {
     /// Sets where `print` writes to. The default is standard output.
     #[must_use]
     pub fn output(mut self, output: impl Write + Send + 'static) -> Self {
@@ -175,12 +202,13 @@ impl EngineBuilder {
     /// optimization level). Build the host with `opt-level = 1` or higher, or disable tail
     /// calls with `RUSTFLAGS="--cfg kringel_no_tail_calls"`.
     #[must_use]
-    pub fn build(self) -> Engine {
+    pub fn build(self) -> ConfiguredEngine<C> {
         interpreter::verify_tail_calls();
         let mut vm = Vm::new(self.options);
         vm.interpreter.program_limit = self.program_limit;
         vm.stack_budget = self.stack_budget;
-        Engine(vm)
+        vm.compiler = C::COMPILER;
+        ConfiguredEngine(vm, PhantomData)
     }
 }
 
