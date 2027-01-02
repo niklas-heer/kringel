@@ -1,0 +1,890 @@
+{
+  "commit": "b7f02922dc66cc4e97fe5a25e912171a323ec528",
+  "binaries": {
+    "compiler": {
+      "bytes": 2657408,
+      "sha256": "0785afbd5af8d4189e4ed991771b00a65e7cde8d1ac03f7757c7fb69a6222ea8"
+    },
+    "runner": {
+      "bytes": 1366336,
+      "sha256": "a5c12bd1ae6e0a26f10a882978796b68d5cc75d1b8d9d77a2281f2e63eeb7eb9"
+    },
+    "micropython": {
+      "bytes": 685224,
+      "sha256": "fc238279f1e451b376192780b44e542fd2f5fc96a9af49e539baf6a60183b099",
+      "commit": "8901e00870844386bdd15d3f724379e282b470d1"
+    }
+  },
+  "features": {
+    "default": [
+      "pass  generator expression",
+      "pass  non-literal default",
+      "pass  keyword-only argument",
+      "pass  positional-only argument",
+      "pass  implicit line continuation",
+      "pass  raise from",
+      "pass  assignment expression",
+      "pass  async def compiles",
+      "pass  starred unpacking",
+      "pass  dict unpacking in display",
+      "pass  lambda default",
+      "pass  metaclass keyword",
+      "pass  big integers",
+      "pass  multiple inheritance",
+      "pass  descriptor __get__",
+      "pass  __getattr__ hook",
+      "pass  three-argument type()",
+      "pass  __init_subclass__",
+      "pass  generator send",
+      "pass  subclass dict",
+      "pass  __set_name__",
+      "FAIL  import threading             ModuleNotFoundError: No module named 'threading'",
+      "pass  finally in generator",
+      "pass  __slots__",
+      "pass  exception __context__",
+      "24 of 25"
+    ],
+    "limited": [
+      "pass  generator expression",
+      "pass  non-literal default",
+      "pass  keyword-only argument",
+      "pass  positional-only argument",
+      "pass  implicit line continuation",
+      "pass  raise from",
+      "pass  assignment expression",
+      "pass  async def compiles",
+      "pass  starred unpacking",
+      "pass  dict unpacking in display",
+      "pass  lambda default",
+      "pass  metaclass keyword",
+      "pass  big integers",
+      "pass  multiple inheritance",
+      "pass  descriptor __get__",
+      "pass  __getattr__ hook",
+      "pass  three-argument type()",
+      "pass  __init_subclass__",
+      "pass  generator send",
+      "pass  subclass dict",
+      "pass  __set_name__",
+      "FAIL  import threading             ModuleNotFoundError: No module named 'threading'",
+      "pass  finally in generator",
+      "pass  __slots__",
+      "pass  exception __context__",
+      "24 of 25"
+    ],
+    "source": [
+      "pass  generator expression",
+      "pass  non-literal default",
+      "pass  keyword-only argument",
+      "pass  positional-only argument",
+      "pass  implicit line continuation",
+      "pass  raise from",
+      "pass  assignment expression",
+      "pass  async def compiles",
+      "pass  starred unpacking",
+      "pass  dict unpacking in display",
+      "pass  lambda default",
+      "pass  metaclass keyword",
+      "pass  big integers",
+      "pass  multiple inheritance",
+      "pass  descriptor __get__",
+      "pass  __getattr__ hook",
+      "pass  three-argument type()",
+      "pass  __init_subclass__",
+      "pass  generator send",
+      "pass  subclass dict",
+      "pass  __set_name__",
+      "FAIL  import threading             ModuleNotFoundError: No module named 'threading'",
+      "pass  finally in generator",
+      "pass  __slots__",
+      "pass  exception __context__",
+      "24 of 25"
+    ],
+    "micro": [
+      "pass  generator expression",
+      "pass  non-literal default",
+      "pass  keyword-only argument",
+      "pass  positional-only argument",
+      "pass  implicit line continuation",
+      "pass  raise from",
+      "pass  assignment expression",
+      "pass  async def compiles",
+      "pass  starred unpacking",
+      "FAIL  dict unpacking in display    SyntaxError: invalid syntax",
+      "pass  lambda default",
+      "FAIL  metaclass keyword            TypeError: function doesn't take keyword arguments",
+      "pass  big integers",
+      "pass  multiple inheritance",
+      "pass  descriptor __get__",
+      "pass  __getattr__ hook",
+      "pass  three-argument type()",
+      "FAIL  __init_subclass__            no output",
+      "pass  generator send",
+      "pass  subclass dict",
+      "pass  __set_name__",
+      "FAIL  import threading             ImportError: no module named 'threading'",
+      "pass  finally in generator",
+      "pass  __slots__",
+      "FAIL  exception __context__        AttributeError: 'ValueError' object has no attribute '__context__'",
+      "20 of 25"
+    ]
+  },
+  "instructions": {
+    "default": [
+      "                      million instructions                million cycles             peak memory in MB",
+      "program       PocketPy   Kringel     ratio  PocketPy   Kringel     ratio  PocketPy   Kringel     ratio",
+      "hello             18.5      16.7     0.903       7.3       6.5     0.886       4.3       2.5     0.581",
+      "fib              436.0     139.2     0.319     104.7      32.4     0.309       4.3       2.5     0.582",
+      "loop             568.5     157.4     0.277     159.4      35.8     0.225       4.3       2.5     0.586",
+      "containers       870.4     163.4     0.188     178.8      43.7     0.244      15.8       5.3     0.337",
+      "methods          339.3      96.2     0.283      71.8      21.2     0.296       4.3       2.7     0.637",
+      "strings          286.7     145.3     0.507      68.6      31.6     0.460      16.4      16.8     1.025",
+      "churn            619.5     313.1     0.505     142.0      54.4     0.383      29.0       3.9     0.135",
+      "note: cycles need a fairly quiet machine"
+    ],
+    "limited": [
+      "                      million instructions                million cycles             peak memory in MB",
+      "program       PocketPy   Kringel     ratio  PocketPy   Kringel     ratio  PocketPy   Kringel     ratio",
+      "hello             18.5      16.7     0.903       7.9       6.8     0.866       4.3       2.5     0.572",
+      "fib              435.7     198.6     0.456     104.9      49.9     0.475       4.2       2.5     0.591",
+      "loop             568.5     271.1     0.477     159.8      61.7     0.386       4.2       2.5     0.593",
+      "containers       870.0     235.6     0.271     179.2      57.2     0.319      15.8       6.6     0.415",
+      "methods          339.5     186.5     0.549      73.9      33.8     0.457       4.3       2.7     0.637",
+      "strings          286.8     175.7     0.613      70.2      36.4     0.519      16.4      17.0     1.035",
+      "churn            622.6     408.4     0.656     144.7      77.6     0.537      29.0       3.9     0.135",
+      "note: cycles need a fairly quiet machine"
+    ],
+    "default-extra": [
+      "                      million instructions                million cycles             peak memory in MB",
+      "program       PocketPy   Kringel     ratio  PocketPy   Kringel     ratio  PocketPy   Kringel     ratio",
+      "exceptions       160.1     305.5     1.908      43.9      60.2     1.370      16.0       3.9     0.244",
+      "generators       103.0      81.4     0.791      25.2      17.8     0.708       4.2       2.6     0.614",
+      "with             107.4     111.5     1.039      28.1      23.2     0.827       4.2       3.9     0.907",
+      "note: cycles need a fairly quiet machine"
+    ],
+    "limited-extra": [
+      "                      million instructions                million cycles             peak memory in MB",
+      "program       PocketPy   Kringel     ratio  PocketPy   Kringel     ratio  PocketPy   Kringel     ratio",
+      "exceptions       160.5     331.4     2.065      50.7      64.9     1.280      16.1       3.9     0.243",
+      "generators       102.9     107.1     1.040      25.2      21.2     0.841       4.3       2.6     0.612",
+      "with             108.2     136.6     1.263      27.3      27.8     1.019       4.3       3.9     0.904",
+      "note: cycles need a fairly quiet machine"
+    ]
+  },
+  "control_flow": {
+    "load_average": 4.68310546875,
+    "cores": 12,
+    "busy": false,
+    "programs": {
+      "exceptions": {
+        "pocketpy": {
+          "milliseconds": 18.102209083735943,
+          "peak_megabytes": 17.170432
+        },
+        "kringel": {
+          "milliseconds": 20.674915984272957,
+          "peak_megabytes": 3.93216
+        },
+        "limited": {
+          "milliseconds": 22.62570895254612,
+          "peak_megabytes": 3.915776
+        }
+      },
+      "generators": {
+        "pocketpy": {
+          "milliseconds": 9.951458079740405,
+          "peak_megabytes": 4.308992
+        },
+        "kringel": {
+          "milliseconds": 7.550625130534172,
+          "peak_megabytes": 2.605056
+        },
+        "limited": {
+          "milliseconds": 8.191624889150262,
+          "peak_megabytes": 2.605056
+        }
+      },
+      "with": {
+        "pocketpy": {
+          "milliseconds": 11.259583057835698,
+          "peak_megabytes": 4.276224
+        },
+        "kringel": {
+          "milliseconds": 9.242000058293343,
+          "peak_megabytes": 3.85024
+        },
+        "limited": {
+          "milliseconds": 10.775333037599921,
+          "peak_megabytes": 3.85024
+        }
+      }
+    },
+    "load_average_at_end": 4.68310546875
+  },
+  "fallback": {
+    "load_average": 4.86767578125,
+    "cores": 12,
+    "busy": false,
+    "programs": {
+      "hello": {
+        "pocketpy": {
+          "milliseconds": 3.572625108063221,
+          "peak_megabytes": 4.325376
+        },
+        "kringel": {
+          "milliseconds": 3.296084003522992,
+          "peak_megabytes": 2.473984
+        },
+        "micropython": {
+          "milliseconds": 3.5694579128175974,
+          "peak_megabytes": 3.162112
+        }
+      },
+      "fib": {
+        "pocketpy": {
+          "milliseconds": 37.302833050489426,
+          "peak_megabytes": 4.276224
+        },
+        "kringel": {
+          "milliseconds": 12.84558279439807,
+          "peak_megabytes": 2.523136
+        },
+        "micropython": {
+          "milliseconds": 44.99516705982387,
+          "peak_megabytes": 3.162112
+        }
+      },
+      "loop": {
+        "pocketpy": {
+          "milliseconds": 51.59337492659688,
+          "peak_megabytes": 4.292608
+        },
+        "kringel": {
+          "milliseconds": 13.554834062233567,
+          "peak_megabytes": 2.506752
+        },
+        "micropython": {
+          "milliseconds": 42.47525008395314,
+          "peak_megabytes": 3.178496
+        }
+      },
+      "containers": {
+        "pocketpy": {
+          "milliseconds": 60.24133390747011,
+          "peak_megabytes": 15.794176
+        },
+        "kringel": {
+          "milliseconds": 16.378666972741485,
+          "peak_megabytes": 5.357568
+        },
+        "micropython": {
+          "milliseconds": 39.308583829551935,
+          "peak_megabytes": 5.308416
+        }
+      },
+      "methods": {
+        "pocketpy": {
+          "milliseconds": 30.451499857008457,
+          "peak_megabytes": 4.325376
+        },
+        "kringel": {
+          "milliseconds": 10.84833312779665,
+          "peak_megabytes": 2.736128
+        },
+        "micropython": {
+          "milliseconds": 36.686958046630025,
+          "peak_megabytes": 3.162112
+        }
+      },
+      "strings": {
+        "pocketpy": {
+          "milliseconds": 25.628458010032773,
+          "peak_megabytes": 16.95744
+        },
+        "kringel": {
+          "milliseconds": 15.239709056913853,
+          "peak_megabytes": 16.859136
+        },
+        "micropython": {
+          "milliseconds": 131.57850014977157,
+          "peak_megabytes": 25.542656
+        }
+      },
+      "churn": {
+        "pocketpy": {
+          "milliseconds": 46.96170799434185,
+          "peak_megabytes": 32.079872
+        },
+        "kringel": {
+          "milliseconds": 19.595667021349072,
+          "peak_megabytes": 3.948544
+        },
+        "micropython": {
+          "milliseconds": 64.07791585661471,
+          "peak_megabytes": 28.75392
+        }
+      }
+    },
+    "load_average_at_end": 4.73388671875
+  },
+  "rejected": [],
+  "before_review": {
+    "commit": "23f2c9d5c5403a7f59dee976e7cf9cc171c45251",
+    "runner": {
+      "bytes": 1349824,
+      "sha256": "035da9cae8de5e713f33bf01a3b6a92c9a66c63c842f5e74a814785cde7daa03"
+    },
+    "compiler": {
+      "bytes": 2657392,
+      "sha256": "890bfaac0e842b98059a2c0118cceb6895319cf8ce5d5f6c34d370f0268d87c0"
+    }
+  },
+  "review_trials": [
+    {
+      "load_average": 5.06982421875,
+      "cores": 12,
+      "busy": false,
+      "programs": {
+        "hello": {
+          "row-4b": {
+            "milliseconds": 3.9923330768942833,
+            "peak_megabytes": 2.441216
+          },
+          "accept-b7f0292": {
+            "milliseconds": 4.119625082239509,
+            "peak_megabytes": 2.490368
+          }
+        },
+        "fib": {
+          "row-4b": {
+            "milliseconds": 12.940417043864727,
+            "peak_megabytes": 2.523136
+          },
+          "accept-b7f0292": {
+            "milliseconds": 12.860124930739403,
+            "peak_megabytes": 2.506752
+          }
+        },
+        "loop": {
+          "row-4b": {
+            "milliseconds": 14.218667056411505,
+            "peak_megabytes": 2.473984
+          },
+          "accept-b7f0292": {
+            "milliseconds": 14.369250042364001,
+            "peak_megabytes": 2.506752
+          }
+        },
+        "containers": {
+          "row-4b": {
+            "milliseconds": 17.003457993268967,
+            "peak_megabytes": 5.275648
+          },
+          "accept-b7f0292": {
+            "milliseconds": 17.10716704837978,
+            "peak_megabytes": 5.3248
+          }
+        },
+        "methods": {
+          "row-4b": {
+            "milliseconds": 9.312332840636373,
+            "peak_megabytes": 2.736128
+          },
+          "accept-b7f0292": {
+            "milliseconds": 9.442958049476147,
+            "peak_megabytes": 2.736128
+          }
+        },
+        "strings": {
+          "row-4b": {
+            "milliseconds": 13.791250064969063,
+            "peak_megabytes": 16.777216
+          },
+          "accept-b7f0292": {
+            "milliseconds": 13.614333001896739,
+            "peak_megabytes": 16.826368
+          }
+        },
+        "churn": {
+          "row-4b": {
+            "milliseconds": 19.866417162120342,
+            "peak_megabytes": 3.93216
+          },
+          "accept-b7f0292": {
+            "milliseconds": 19.733875058591366,
+            "peak_megabytes": 3.948544
+          }
+        }
+      },
+      "load_average_at_end": 5.06982421875
+    },
+    {
+      "load_average": 5.06982421875,
+      "cores": 12,
+      "busy": false,
+      "programs": {
+        "hello": {
+          "accept-b7f0292": {
+            "milliseconds": 4.061915911734104,
+            "peak_megabytes": 2.473984
+          },
+          "row-4b": {
+            "milliseconds": 4.0154168382287025,
+            "peak_megabytes": 2.473984
+          }
+        },
+        "fib": {
+          "accept-b7f0292": {
+            "milliseconds": 12.886499986052513,
+            "peak_megabytes": 2.506752
+          },
+          "row-4b": {
+            "milliseconds": 12.87045911885798,
+            "peak_megabytes": 2.523136
+          }
+        },
+        "loop": {
+          "accept-b7f0292": {
+            "milliseconds": 14.39199992455542,
+            "peak_megabytes": 2.506752
+          },
+          "row-4b": {
+            "milliseconds": 14.286749996244907,
+            "peak_megabytes": 2.473984
+          }
+        },
+        "containers": {
+          "accept-b7f0292": {
+            "milliseconds": 16.989167081192136,
+            "peak_megabytes": 5.3248
+          },
+          "row-4b": {
+            "milliseconds": 17.089624889194965,
+            "peak_megabytes": 5.259264
+          }
+        },
+        "methods": {
+          "accept-b7f0292": {
+            "milliseconds": 9.409915888682008,
+            "peak_megabytes": 2.719744
+          },
+          "row-4b": {
+            "milliseconds": 9.442750131711364,
+            "peak_megabytes": 2.752512
+          }
+        },
+        "strings": {
+          "accept-b7f0292": {
+            "milliseconds": 13.313959119841456,
+            "peak_megabytes": 16.842752
+          },
+          "row-4b": {
+            "milliseconds": 13.841624837368727,
+            "peak_megabytes": 16.826368
+          }
+        },
+        "churn": {
+          "accept-b7f0292": {
+            "milliseconds": 19.864416914060712,
+            "peak_megabytes": 3.915776
+          },
+          "row-4b": {
+            "milliseconds": 19.828916992992163,
+            "peak_megabytes": 3.915776
+          }
+        }
+      },
+      "load_average_at_end": 5.22412109375
+    },
+    {
+      "load_average": 5.22412109375,
+      "cores": 12,
+      "busy": false,
+      "programs": {
+        "hello": {
+          "row-4b": {
+            "milliseconds": 4.120291909202933,
+            "peak_megabytes": 2.4576
+          },
+          "accept-b7f0292": {
+            "milliseconds": 4.030833952128887,
+            "peak_megabytes": 2.473984
+          }
+        },
+        "fib": {
+          "row-4b": {
+            "milliseconds": 12.852584011852741,
+            "peak_megabytes": 2.490368
+          },
+          "accept-b7f0292": {
+            "milliseconds": 12.696916935965419,
+            "peak_megabytes": 2.506752
+          }
+        },
+        "loop": {
+          "row-4b": {
+            "milliseconds": 14.32900014333427,
+            "peak_megabytes": 2.473984
+          },
+          "accept-b7f0292": {
+            "milliseconds": 14.287917176261544,
+            "peak_megabytes": 2.506752
+          }
+        },
+        "containers": {
+          "row-4b": {
+            "milliseconds": 16.750625101849437,
+            "peak_megabytes": 5.275648
+          },
+          "accept-b7f0292": {
+            "milliseconds": 16.829208005219698,
+            "peak_megabytes": 5.341184
+          }
+        },
+        "methods": {
+          "row-4b": {
+            "milliseconds": 9.352833032608032,
+            "peak_megabytes": 2.736128
+          },
+          "accept-b7f0292": {
+            "milliseconds": 9.538084035739303,
+            "peak_megabytes": 2.736128
+          }
+        },
+        "strings": {
+          "row-4b": {
+            "milliseconds": 13.44316708855331,
+            "peak_megabytes": 16.809984
+          },
+          "accept-b7f0292": {
+            "milliseconds": 13.76912510022521,
+            "peak_megabytes": 16.842752
+          }
+        },
+        "churn": {
+          "row-4b": {
+            "milliseconds": 19.926375010982156,
+            "peak_megabytes": 3.915776
+          },
+          "accept-b7f0292": {
+            "milliseconds": 19.661500118672848,
+            "peak_megabytes": 3.915776
+          }
+        }
+      },
+      "load_average_at_end": 5.22412109375
+    },
+    {
+      "load_average": 5.22412109375,
+      "cores": 12,
+      "busy": false,
+      "programs": {
+        "hello": {
+          "accept-b7f0292": {
+            "milliseconds": 3.869582898914814,
+            "peak_megabytes": 2.473984
+          },
+          "row-4b": {
+            "milliseconds": 3.919667098671198,
+            "peak_megabytes": 2.441216
+          }
+        },
+        "fib": {
+          "accept-b7f0292": {
+            "milliseconds": 12.915415922179818,
+            "peak_megabytes": 2.506752
+          },
+          "row-4b": {
+            "milliseconds": 12.965083122253418,
+            "peak_megabytes": 2.490368
+          }
+        },
+        "loop": {
+          "accept-b7f0292": {
+            "milliseconds": 14.153916854411364,
+            "peak_megabytes": 2.506752
+          },
+          "row-4b": {
+            "milliseconds": 14.34670900925994,
+            "peak_megabytes": 2.473984
+          }
+        },
+        "containers": {
+          "accept-b7f0292": {
+            "milliseconds": 17.13312487117946,
+            "peak_megabytes": 5.3248
+          },
+          "row-4b": {
+            "milliseconds": 17.158915987238288,
+            "peak_megabytes": 5.259264
+          }
+        },
+        "methods": {
+          "accept-b7f0292": {
+            "milliseconds": 9.598040953278542,
+            "peak_megabytes": 2.736128
+          },
+          "row-4b": {
+            "milliseconds": 9.57849994301796,
+            "peak_megabytes": 2.736128
+          }
+        },
+        "strings": {
+          "accept-b7f0292": {
+            "milliseconds": 13.643291080370545,
+            "peak_megabytes": 16.859136
+          },
+          "row-4b": {
+            "milliseconds": 13.708666898310184,
+            "peak_megabytes": 16.809984
+          }
+        },
+        "churn": {
+          "accept-b7f0292": {
+            "milliseconds": 20.531458081677556,
+            "peak_megabytes": 3.948544
+          },
+          "row-4b": {
+            "milliseconds": 20.164042012766004,
+            "peak_megabytes": 3.915776
+          }
+        }
+      },
+      "load_average_at_end": 5.5263671875
+    },
+    {
+      "load_average": 5.5263671875,
+      "cores": 12,
+      "busy": false,
+      "programs": {
+        "hello": {
+          "row-4b": {
+            "milliseconds": 4.141249926760793,
+            "peak_megabytes": 2.4576
+          },
+          "accept-b7f0292": {
+            "milliseconds": 4.0629159193485975,
+            "peak_megabytes": 2.490368
+          }
+        },
+        "fib": {
+          "row-4b": {
+            "milliseconds": 13.037499971687794,
+            "peak_megabytes": 2.490368
+          },
+          "accept-b7f0292": {
+            "milliseconds": 12.771999929100275,
+            "peak_megabytes": 2.506752
+          }
+        },
+        "loop": {
+          "row-4b": {
+            "milliseconds": 14.297875110059977,
+            "peak_megabytes": 2.490368
+          },
+          "accept-b7f0292": {
+            "milliseconds": 14.286208897829056,
+            "peak_megabytes": 2.506752
+          }
+        },
+        "containers": {
+          "row-4b": {
+            "milliseconds": 17.019541934132576,
+            "peak_megabytes": 5.292032
+          },
+          "accept-b7f0292": {
+            "milliseconds": 17.014166805893183,
+            "peak_megabytes": 5.3248
+          }
+        },
+        "methods": {
+          "row-4b": {
+            "milliseconds": 9.448207914829254,
+            "peak_megabytes": 2.752512
+          },
+          "accept-b7f0292": {
+            "milliseconds": 9.394874796271324,
+            "peak_megabytes": 2.736128
+          }
+        },
+        "strings": {
+          "row-4b": {
+            "milliseconds": 14.037959044799209,
+            "peak_megabytes": 16.809984
+          },
+          "accept-b7f0292": {
+            "milliseconds": 13.428749982267618,
+            "peak_megabytes": 16.809984
+          }
+        },
+        "churn": {
+          "row-4b": {
+            "milliseconds": 19.997459137812257,
+            "peak_megabytes": 3.899392
+          },
+          "accept-b7f0292": {
+            "milliseconds": 20.18470806069672,
+            "peak_megabytes": 3.915776
+          }
+        }
+      },
+      "load_average_at_end": 5.5263671875
+    },
+    {
+      "load_average": 5.5263671875,
+      "cores": 12,
+      "busy": false,
+      "programs": {
+        "hello": {
+          "accept-b7f0292": {
+            "milliseconds": 4.0905841160565615,
+            "peak_megabytes": 2.473984
+          },
+          "row-4b": {
+            "milliseconds": 4.074500175192952,
+            "peak_megabytes": 2.4576
+          }
+        },
+        "fib": {
+          "accept-b7f0292": {
+            "milliseconds": 12.677333084866405,
+            "peak_megabytes": 2.506752
+          },
+          "row-4b": {
+            "milliseconds": 13.11858301050961,
+            "peak_megabytes": 2.490368
+          }
+        },
+        "loop": {
+          "accept-b7f0292": {
+            "milliseconds": 14.31325008161366,
+            "peak_megabytes": 2.523136
+          },
+          "row-4b": {
+            "milliseconds": 14.059499837458134,
+            "peak_megabytes": 2.473984
+          }
+        },
+        "containers": {
+          "accept-b7f0292": {
+            "milliseconds": 17.12908293120563,
+            "peak_megabytes": 5.3248
+          },
+          "row-4b": {
+            "milliseconds": 17.302624881267548,
+            "peak_megabytes": 5.259264
+          }
+        },
+        "methods": {
+          "accept-b7f0292": {
+            "milliseconds": 9.289250010624528,
+            "peak_megabytes": 2.736128
+          },
+          "row-4b": {
+            "milliseconds": 9.583957958966494,
+            "peak_megabytes": 2.736128
+          }
+        },
+        "strings": {
+          "accept-b7f0292": {
+            "milliseconds": 13.728999998420477,
+            "peak_megabytes": 16.842752
+          },
+          "row-4b": {
+            "milliseconds": 13.42362491413951,
+            "peak_megabytes": 16.809984
+          }
+        },
+        "churn": {
+          "accept-b7f0292": {
+            "milliseconds": 19.98179219663143,
+            "peak_megabytes": 3.915776
+          },
+          "row-4b": {
+            "milliseconds": 19.55608301796019,
+            "peak_megabytes": 3.915776
+          }
+        }
+      },
+      "load_average_at_end": 5.72412109375
+    },
+    {
+      "load_average": 5.72412109375,
+      "cores": 12,
+      "busy": false,
+      "programs": {
+        "hello": {
+          "row-4b": {
+            "milliseconds": 4.009915981441736,
+            "peak_megabytes": 2.4576
+          },
+          "accept-b7f0292": {
+            "milliseconds": 4.052708158269525,
+            "peak_megabytes": 2.473984
+          }
+        },
+        "fib": {
+          "row-4b": {
+            "milliseconds": 13.192957965657115,
+            "peak_megabytes": 2.490368
+          },
+          "accept-b7f0292": {
+            "milliseconds": 12.839041883125901,
+            "peak_megabytes": 2.523136
+          }
+        },
+        "loop": {
+          "row-4b": {
+            "milliseconds": 14.271500054746866,
+            "peak_megabytes": 2.473984
+          },
+          "accept-b7f0292": {
+            "milliseconds": 14.245499856770039,
+            "peak_megabytes": 2.506752
+          }
+        },
+        "containers": {
+          "row-4b": {
+            "milliseconds": 16.993417171761394,
+            "peak_megabytes": 5.259264
+          },
+          "accept-b7f0292": {
+            "milliseconds": 17.016125144436955,
+            "peak_megabytes": 5.3248
+          }
+        },
+        "methods": {
+          "row-4b": {
+            "milliseconds": 9.549584006890655,
+            "peak_megabytes": 2.736128
+          },
+          "accept-b7f0292": {
+            "milliseconds": 9.436208056285977,
+            "peak_megabytes": 2.736128
+          }
+        },
+        "strings": {
+          "row-4b": {
+            "milliseconds": 13.607083819806576,
+            "peak_megabytes": 16.809984
+          },
+          "accept-b7f0292": {
+            "milliseconds": 14.013624982908368,
+            "peak_megabytes": 16.859136
+          }
+        },
+        "churn": {
+          "row-4b": {
+            "milliseconds": 19.8166249319911,
+            "peak_megabytes": 3.915776
+          },
+          "accept-b7f0292": {
+            "milliseconds": 19.85308318398893,
+            "peak_megabytes": 3.964928
+          }
+        }
+      },
+      "load_average_at_end": 5.72412109375
+    }
+  ]
+}

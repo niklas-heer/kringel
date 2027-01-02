@@ -1,0 +1,69 @@
+{
+  "commit": "b7f02922dc66cc4e97fe5a25e912171a323ec528",
+  "target": "aarch64-unknown-linux-musl",
+  "emulator": "qemu-aarch64 version 11.1.4 (qemu-11.1.4-1.fc45)",
+  "binaries": {
+    "kringel-run": {
+      "bytes": 1508048,
+      "sha256": "3a00f87a396442e6f488c4c51d5a591af698b7dfca79641698eae4182263f71b",
+      "checks": [
+        "pass  generator expression",
+        "pass  non-literal default",
+        "pass  keyword-only argument",
+        "pass  positional-only argument",
+        "pass  implicit line continuation",
+        "pass  raise from",
+        "pass  assignment expression",
+        "pass  async def compiles",
+        "pass  starred unpacking",
+        "pass  dict unpacking in display",
+        "pass  lambda default",
+        "pass  metaclass keyword",
+        "pass  big integers",
+        "pass  multiple inheritance",
+        "pass  descriptor __get__",
+        "pass  __getattr__ hook",
+        "pass  three-argument type()",
+        "pass  __init_subclass__",
+        "pass  generator send",
+        "pass  subclass dict",
+        "pass  __set_name__",
+        "FAIL  import threading             ModuleNotFoundError: No module named 'threading'",
+        "pass  finally in generator",
+        "pass  __slots__",
+        "pass  exception __context__"
+      ]
+    },
+    "kringel": {
+      "bytes": 2882344,
+      "sha256": "5091e29b1903b3cf785ef5300ecee31506b84f7d8fa6982a258c649c678d2155",
+      "checks": [
+        "pass  generator expression",
+        "pass  non-literal default",
+        "pass  keyword-only argument",
+        "pass  positional-only argument",
+        "pass  implicit line continuation",
+        "pass  raise from",
+        "pass  assignment expression",
+        "pass  async def compiles",
+        "pass  starred unpacking",
+        "pass  dict unpacking in display",
+        "pass  lambda default",
+        "pass  metaclass keyword",
+        "pass  big integers",
+        "pass  multiple inheritance",
+        "pass  descriptor __get__",
+        "pass  __getattr__ hook",
+        "pass  three-argument type()",
+        "pass  __init_subclass__",
+        "pass  generator send",
+        "pass  subclass dict",
+        "pass  __set_name__",
+        "FAIL  import threading             ModuleNotFoundError: No module named 'threading'",
+        "pass  finally in generator",
+        "pass  __slots__",
+        "pass  exception __context__"
+      ]
+    }
+  }
+}
