@@ -84,6 +84,13 @@ struct SuperMethod {
     class_cell_register: Option<u16>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Scope {
+    Module,
+    Class,
+    Function,
+}
+
 /// A loaded function. Its instructions refer to the tables of the engine.
 struct Code {
     id: CodeId,
@@ -105,7 +112,7 @@ struct Code {
     keyword_only: u16,
     has_rest: bool,
     has_keywords: bool,
-    is_class_body: bool,
+    scope: Scope,
     /// `None` if zero-argument `super()` has no first parameter in this function.
     super_method: Option<SuperMethod>,
     registers: u16,
@@ -275,6 +282,8 @@ pub struct Interpreter {
     reserved_end: usize,
     /// The running functions. The innermost one is last.
     frames: Vec<Frame>,
+    /// Only frames that use dynamic execution need a locals mapping.
+    local_maps: Vec<(usize, Value)>,
     /// The object of each frame of the kind [`FrameKind::Init`], in the same order. A
     /// register cannot keep it: `__init__` can assign to `self`, and the functions that it
     /// calls use the registers after its own.
@@ -328,6 +337,7 @@ impl Interpreter {
             stack,
             reserved_end: 0,
             frames: Vec::new(),
+            local_maps: Vec::new(),
             new_objects: Vec::new(),
             handled: Vec::new(),
             error_roots: crate::error::ErrorRoots::default(),
@@ -353,6 +363,7 @@ impl Interpreter {
     /// panicked and the host continued.
     pub fn reset(&mut self) {
         self.frames.clear();
+        self.local_maps.clear();
         self.running.clear();
         self.interrupted.clear();
         self.draining = false;
@@ -432,6 +443,24 @@ impl Interpreter {
         }
     }
 
+    fn local_mapping(&self) -> Option<Value> {
+        self.local_maps
+            .last()
+            .filter(|(depth, _)| *depth == self.frames.len())
+            .map(|&(_, value)| value)
+    }
+
+    #[inline]
+    fn forget_locals(&mut self) {
+        if self
+            .local_maps
+            .last()
+            .is_some_and(|(depth, _)| *depth > self.frames.len())
+        {
+            self.local_maps.pop();
+        }
+    }
+
     /// Every value that the program can still reach from here.
     fn roots(&mut self) -> impl Iterator<Item = Value> {
         self.error_roots
@@ -449,6 +478,8 @@ impl Interpreter {
             .chain(&self.globals)
             .chain([&self.class_cell])
             .copied()
+            .chain(self.local_maps.iter().map(|&(_, value)| value))
+            .chain(self.programs.iter().map(|link| link.module))
             .chain(self.built_ins.iter().map(|(_, value)| value))
             .chain(self.error_roots.live())
             .chain(self.handles.live(&mut self.memory))

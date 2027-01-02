@@ -32,7 +32,7 @@ use crate::scope::{Place, Preparation, ScopeId, ScopeKind, Scopes, too_many_regi
 use crate::{CompileError, CompileErrorKind, Source};
 use statements::Loop;
 
-pub fn lower(source: &Source<'_>, syntax: Mod) -> Result<Program, CompileError> {
+pub fn lower(source: &Source<'_>, syntax: Mod, dynamic: bool) -> Result<Program, CompileError> {
     // Scope analysis and assignment tracking both walk a suite. Give them the
     // original expression at its original offsets, then return it instead of
     // discarding it as an expression statement.
@@ -50,6 +50,7 @@ pub fn lower(source: &Source<'_>, syntax: Mod) -> Result<Program, CompileError> 
     };
     let scopes = Scopes::new(source, body)?;
     let mut lowering = Lowering::new(source, &scopes, body);
+    lowering.dynamic = dynamic;
     if let Some(node) = result {
         lowering.return_value(node.value.start(), Some(&node.value))?;
     } else {
@@ -60,7 +61,10 @@ pub fn lower(source: &Source<'_>, syntax: Mod) -> Result<Program, CompileError> 
     let end = body.last().map_or(TextSize::new(0), Ranged::start);
     let main = lowering.finish_scope(end)?;
     let mut module = lowering.module;
-    module.check_built_ins()?;
+    // A caller can supply any name through the two mappings.
+    if !dynamic {
+        module.check_built_ins()?;
+    }
     let mut functions = vec![main];
     functions.append(&mut module.functions);
     Ok(Program {
@@ -305,6 +309,7 @@ struct Body {
 
 /// Creates the instructions of a program.
 struct Lowering<'source> {
+    dynamic: bool,
     module: Module<'source>,
     body: Body,
     /// The functions around the current one. The innermost comes last.
@@ -320,6 +325,7 @@ impl<'source> Lowering<'source> {
     ) -> Self {
         let name = scopes.get(ScopeId::MODULE).name;
         Self {
+            dynamic: false,
             module: Module {
                 source,
                 scopes,
@@ -701,7 +707,17 @@ impl Lowering<'_> {
 /// All of these take names as they are in the source and mangle them.
 impl Lowering<'_> {
     fn place(&self, name: &str) -> Place {
-        self.module.scopes.place(self.body.scope, name)
+        let place = self.module.scopes.place(self.body.scope, name);
+        // A dynamically executed suite looks in its local mapping first.
+        // Nested functions and explicit global declarations bypass it.
+        if self.dynamic
+            && self.body.scope == ScopeId::MODULE
+            && matches!(place, Place::Global)
+            && !self.module.scopes.is_declared_global(self.body.scope, name)
+        {
+            return Place::ClassLocal;
+        }
+        place
     }
 
     /// Returns `_C__x` for the name `__x` in the class `C`, and other names as they are.

@@ -588,7 +588,7 @@ impl Vm {
     /// defining module on the code so a resumed frame needs no special setup.
     fn module_global(&mut self, instruction: Instruction) -> Result<(), Raised> {
         let frame = self.interpreter.frames.last().ok_or_else(Raised::unset)?;
-        let namespace = self.object::<Module>(frame.code().module)?.namespace;
+        let namespace = self.globals_mapping(frame.code().module);
         let name = Symbol(u32::try_from(!instruction.value()).map_err(|_| Raised::unset())?);
         let key = self.symbol_value(name)?;
         match instruction.op {
@@ -620,6 +620,10 @@ impl Vm {
     /// `DeleteGlobal`. A built-in value of the same name comes back.
     fn delete_global(&mut self, instruction: Instruction) -> Result<(), Raised> {
         let slot = usize::try_from(instruction.value()).unwrap_or(usize::MAX);
+        self.delete_slot(slot)
+    }
+
+    fn delete_slot(&mut self, slot: usize) -> Result<(), Raised> {
         let interpreter = &mut self.interpreter;
         let Some((name, built_in)) = interpreter.built_ins.entry(slot) else {
             return Err(Raised::unset());
@@ -678,9 +682,28 @@ impl Vm {
         self.unbound_local(register)
     }
 
-    /// Returns the namespace of the running class body, and whether it is an ordinary
-    /// dictionary. `__prepare__` of a metaclass can return any other mapping.
+    /// A defining scope can be the main module, a registered module or
+    /// the globals dictionary supplied to eval or exec.
+    pub(super) fn globals_mapping(&self, module: Value) -> Value {
+        self.heap
+            .get::<Module>(module)
+            .map_or(module, |object| object.namespace)
+    }
+
+    /// A class uses its first register. A dynamic module uses the caller's
+    /// mapping. UNSET denotes the main module's indexed globals.
     fn namespace(&self) -> Result<(Value, bool), Raised> {
+        let frame = self.interpreter.frames.last().ok_or_else(Raised::unset)?;
+        if frame.code().scope == super::Scope::Module {
+            let namespace = self
+                .interpreter
+                .local_mapping()
+                .unwrap_or_else(|| self.globals_mapping(frame.code().module));
+            return Ok((
+                namespace,
+                namespace == Value::UNSET || self.type_of(namespace) == TypeId::DICT,
+            ));
+        }
         let namespace = self.interpreter.local(0);
         if namespace == Value::UNSET {
             return Err(self.unexpected(namespace, "namespace"));
@@ -691,6 +714,9 @@ impl Vm {
     /// `LoadNamespace`. Returns an unset value if the name is missing.
     fn load_namespace(&mut self, name: Symbol) -> Result<Value, Raised> {
         let (namespace, is_dict) = self.namespace()?;
+        if namespace == Value::UNSET {
+            return Ok(self.interpreter.global(name));
+        }
         let key = self.symbol_value(name)?;
         if is_dict {
             let found = self.find_name(namespace, key);
@@ -706,8 +732,13 @@ impl Vm {
     fn store_namespace(&mut self, name: Symbol, register: u16) -> Result<(), Raised> {
         let (namespace, is_dict) = self.namespace()?;
         let value = self.set_value(register)?;
+        if namespace == Value::UNSET {
+            return self.interpreter.set_global(name, value);
+        }
         let key = self.symbol_value(name)?;
-        if self.symbol_name(name) == "__classcell__" {
+        if self.symbol_name(name) == "__classcell__"
+            && self.interpreter.running_namespace().is_some()
+        {
             // `CPython` returns the cell from the class body. A mapping can lose it.
             self.interpreter.replace_class_cell(value);
         }
@@ -722,6 +753,14 @@ impl Vm {
     /// `DeleteNamespace`
     fn delete_namespace(&mut self, name: Symbol) -> Result<(), Raised> {
         let (namespace, is_dict) = self.namespace()?;
+        if namespace == Value::UNSET {
+            let slot = self
+                .interpreter
+                .built_ins
+                .position(name)
+                .ok_or_else(|| self.name_error(name))?;
+            return self.delete_slot(slot);
+        }
         let key = self.symbol_value(name)?;
         if !is_dict {
             let deleted = self.without_collection(|vm| vm.delete_item(namespace, key));

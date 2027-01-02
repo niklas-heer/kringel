@@ -411,12 +411,12 @@ ops! {
     /// `r[a] =` a new class. `r[b]` is the function with its body, `r[b + 1]` its name,
     /// `r[b + 2]` the tuple of its bases, and `r[b + 3]` a dictionary of keywords if `c = 1`.
     MakeClass = 93,
-    /// `r[a] = r[0][names[value]]` in a class body. `r[a]` becomes unset if the name is
-    /// missing.
+    /// Reads a local name into `r[a]`, or unsets it when missing. A class
+    /// body uses the mapping in `r[0]`. A module uses the caller's locals.
     LoadNamespace = 94,
-    /// `r[0][names[value]] = r[a]` in a class body
+    /// Stores `r[a]` under `names[value]` in the same local mapping.
     StoreNamespace = 95,
-    /// `del r[0][names[value]]` in a class body
+    /// Deletes `names[value]` from the local mapping.
     DeleteNamespace = 96,
     /// Jumps by `value` unless `r[a]` is unset.
     JumpIfSet = 97,

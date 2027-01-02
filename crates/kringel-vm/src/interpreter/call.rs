@@ -128,7 +128,7 @@ impl Interpreter {
     pub fn running_namespace(&self) -> Option<Value> {
         let frame = self.frames.last()?;
         let code = frame.code();
-        if !code.is_class_body {
+        if code.scope != super::Scope::Class {
             return None;
         }
         // The compiler clears the marker on normal and exceptional exits.
@@ -192,6 +192,7 @@ impl Interpreter {
     /// Removes the innermost frame.
     pub(super) fn pop_frame(&mut self) -> Option<Frame> {
         let frame = self.frames.pop()?;
+        self.forget_locals();
         self.handled.truncate(frame.exception_base());
         if frame.kind == FrameKind::Init {
             self.new_objects.pop();

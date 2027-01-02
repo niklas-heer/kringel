@@ -1569,6 +1569,7 @@ handlers! {
         if kind != FrameKind::Call { return st.tail(vm, op_return_other); }
         // SAFETY: Checked `frames` is non-empty above.
         let frame = unsafe { vm.interpreter.frames.pop().unwrap_unchecked() };
+        vm.interpreter.forget_locals();
         vm.interpreter.handled.truncate(frame.exc_base as usize);
         st.resume_caller(vm, frame.result, value)
     }

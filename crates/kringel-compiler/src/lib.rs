@@ -33,10 +33,11 @@ const STACK_SIZE: usize = 16 * 1024 * 1024;
 /// Returns an error if the source is not valid Python 3.12, or if it uses a
 /// feature that Kringel does not support yet.
 pub fn compile(source: &str, file_name: &str) -> Result<VerifiedProgram, CompileError> {
-    compile_with_mode(source, file_name, CompileMode::Statements)
+    compile_on_stack(source, file_name, CompileMode::Statements, false)
 }
 
-/// Compiles a Python expression or a suite of statements on the compiler stack.
+/// Compiles a Python expression or a suite for `eval`, `exec` or `compile`.
+/// The caller can supply separate local and global namespaces at run time.
 ///
 /// # Errors
 ///
@@ -45,6 +46,15 @@ pub fn compile_with_mode(
     source: &str,
     file_name: &str,
     mode: CompileMode,
+) -> Result<VerifiedProgram, CompileError> {
+    compile_on_stack(source, file_name, mode, true)
+}
+
+fn compile_on_stack(
+    source: &str,
+    file_name: &str,
+    mode: CompileMode,
+    dynamic: bool,
 ) -> Result<VerifiedProgram, CompileError> {
     let failure = |message: String| CompileError {
         file: file_name.to_owned(),
@@ -56,7 +66,7 @@ pub fn compile_with_mode(
         thread::Builder::new()
             .name("kringel-compiler".to_owned())
             .stack_size(STACK_SIZE)
-            .spawn_scoped(scope, || compile_here(source, file_name, mode))
+            .spawn_scoped(scope, || compile_here(source, file_name, mode, dynamic))
             .map_err(|error| failure(format!("the compiler thread cannot start: {error}")))?
             .join()
             // This only helps in debug builds. In the release profile, a panic
@@ -74,6 +84,7 @@ fn compile_here(
     source: &str,
     file_name: &str,
     mode: CompileMode,
+    dynamic: bool,
 ) -> Result<VerifiedProgram, CompileError> {
     let source = Source::new(source, file_name);
     let grammar = match mode {
@@ -81,7 +92,7 @@ fn compile_here(
         CompileMode::Statements => Mode::Module,
     };
     let parsed = parse(&source, grammar)?;
-    lower::lower(&source, parsed.into_syntax())?
+    lower::lower(&source, parsed.into_syntax(), dynamic)?
         .verify()
         .map_err(|error| {
             source.error(

@@ -621,7 +621,16 @@ impl InstructionChecker<'_> {
             self.function.kind == FunctionKind::Plain,
             "a class body cannot resume",
         )?;
-        // The namespace is the only argument, so it is in register 0.
+        // An eval or exec body uses a mapping supplied by its caller.
+        // Only a class body receives it as the sole positional argument.
+        if self
+            .program
+            .functions
+            .first()
+            .is_some_and(|body| std::ptr::eq(body, self.function))
+        {
+            return self.name(index);
+        }
         ensure(
             self.function.positional == 1 && parameter_count(self.function) == 1,
             "the function is not a class body",

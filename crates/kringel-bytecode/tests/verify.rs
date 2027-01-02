@@ -1074,6 +1074,19 @@ fn only_class_bodies_have_a_namespace() {
 }
 
 #[test]
+fn dynamic_module_names_are_checked_without_a_class_parameter() {
+    for op in [Op::LoadNamespace, Op::StoreNamespace, Op::DeleteNamespace] {
+        let mut program = with_instruction(Instruction::abc(Op::Return, 0, 0, 0));
+        program.functions[0]
+            .instructions
+            .insert(0, Instruction::wide(op, 0, 0));
+        assert_accepted(&program);
+        program.functions[0].instructions[0] = Instruction::wide(op, 0, -1);
+        assert_rejected(&program, "name -1 is out of range");
+    }
+}
+
+#[test]
 fn namespace_operands_are_in_range() {
     for op in [Op::LoadNamespace, Op::StoreNamespace, Op::DeleteNamespace] {
         assert_accepted(&class_body(Instruction::wide(op, REGISTERS - 1, 1)));

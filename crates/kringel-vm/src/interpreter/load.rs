@@ -144,7 +144,7 @@ impl From<Raised> for StartError {
 
 pub(super) struct LinkedProgram {
     identity: ProgramIdentity,
-    module: Value,
+    pub(super) module: Value,
     body: usize,
     doc_slot: usize,
 }
@@ -431,7 +431,13 @@ impl Vm {
             keyword_only: function.keyword_only,
             has_rest: function.has_rest,
             has_keywords: function.has_keywords,
-            is_class_body,
+            scope: if self.interpreter.codes.len() == tables.first_code {
+                super::Scope::Module
+            } else if is_class_body {
+                super::Scope::Class
+            } else {
+                super::Scope::Function
+            },
             super_method,
             registers: function.registers,
             locals: copy_names(memory, &function.locals)?,

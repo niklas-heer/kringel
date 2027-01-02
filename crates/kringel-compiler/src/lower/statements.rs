@@ -406,8 +406,8 @@ impl Lowering<'_> {
         let mark = self.body.next_register;
         let annotations = self.push_register(position)?;
         let mut end = Label::default();
-        if self.module.scopes.get(self.body.scope).kind == ScopeKind::Class {
-            // A metaclass can already have put it there.
+        if self.module.scopes.get(self.body.scope).kind == ScopeKind::Class || self.dynamic {
+            // A metaclass or the caller of exec may have supplied it.
             let index = self.name_index(ANNOTATIONS);
             self.emit_index(position, Op::LoadNamespace, annotations, index)?;
             self.jump(position, Op::JumpIfSet, annotations, &mut end)?;

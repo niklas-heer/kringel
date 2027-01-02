@@ -110,6 +110,10 @@ fn check_instruction(
     );
     let value = i64::from(instruction.value());
     let is_index = |length: usize| (0..int(length)).contains(&value);
+    let is_module = program
+        .functions
+        .first()
+        .is_some_and(|body| std::ptr::eq(body, function));
     let is_class_body = function.kind == FunctionKind::Plain
         && parameters(function) == 1
         && function.positional == 1;
@@ -294,11 +298,13 @@ fn check_instruction(
         }
         Op::LoadNamespace | Op::StoreNamespace => {
             uses(&[0, a]);
-            is_right = is_class_body && is_index(program.names.len());
+            is_right = (is_class_body || is_module) && is_index(program.names.len());
         }
         Op::DeleteNamespace => {
-            uses(&[0]);
-            is_right = is_class_body && is_index(program.names.len());
+            if !is_module {
+                uses(&[0]);
+            }
+            is_right = (is_class_body || is_module) && is_index(program.names.len());
         }
         Op::Raise => {
             is_right = c == 0 && b <= 2 && (b != 0 || a == 0);
