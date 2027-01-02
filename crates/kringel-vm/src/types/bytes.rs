@@ -210,6 +210,11 @@ fn limit_argument(vm: &mut Vm, value: Option<Value>) -> Result<usize, Raised> {
 fn create(vm: &mut Vm, args: Args) -> Result<Value, Raised> {
     let class = args.class(vm, TypeId::BYTES)?;
     let source = args.get(vm, 1);
+    if args.get(vm, 2).is_some()
+        && let Some(text) = source.and_then(|source| vm.heap.str(source))
+    {
+        vm.charge_items(text.char_len())?;
+    }
     let encoding = codec_argument(vm, "bytes", "encoding", args.get(vm, 2))?;
     let errors = codec_argument(vm, "bytes", "errors", args.get(vm, 3))?;
     let text = source.and_then(|source| vm.heap.str(source));
@@ -268,6 +273,8 @@ fn from_source(vm: &mut Vm, source: Value) -> Result<Value, Raised> {
         Err(raised) => return Err(raised),
     };
     let size = usize::try_from(size).map_err(|_| Raised::value_error("negative count"))?;
+    vm.reserve(size)?;
+    vm.charge_items(size)?;
     let mut data = with_capacity(vm, size)?;
     data.resize(size, 0);
     try_new(vm, data)
@@ -329,6 +336,7 @@ pub fn from_object(vm: &mut Vm, object: Value) -> Result<Value, Raised> {
 
 /// `bytes.decode(encoding='utf-8', errors='strict')`
 fn decode(vm: &mut Vm, args: Args) -> Result<Value, Raised> {
+    vm.charge_items(len(vm, args.receiver(vm))?)?;
     let encoding = codec_argument(vm, "decode", "encoding", args.get(vm, 1))?;
     let errors = codec_argument(vm, "decode", "errors", args.get(vm, 2))?;
     encoding::decode(vm, args.receiver(vm), encoding, errors)
@@ -349,12 +357,14 @@ fn has_affix(
     let part = range.and_then(|range| data.get(range));
     let is_found = |affix: &[u8]| part.is_some_and(|part| test(part, affix));
     if let Some(affixes) = vm.tuple(affix) {
-        for &affix in affixes {
+        for (index, &affix) in affixes.iter().enumerate() {
             vm.check_stop()?;
             if is_found(data_of(vm, affix)?) {
+                vm.charge_items(index.saturating_add(1))?;
                 return Ok(Value::TRUE);
             }
         }
+        vm.charge_items(affixes.len())?;
         return Ok(Value::FALSE);
     }
     let Some(affix) = vm.heap.get::<Bytes>(affix) else {
@@ -372,21 +382,19 @@ fn find(vm: &mut Vm, args: Args) -> Result<Value, Raised> {
     let range = slice::search_range(vm, args.get(vm, 2), args.get(vm, 3), length)?;
     let part = args.required(vm, 1);
     let byte = byte_argument(vm, part)?;
-    let part = match (&byte, vm.heap.get::<Bytes>(part)) {
-        (Some(byte), _) => std::slice::from_ref(byte),
-        (None, Some(part)) => &part.data,
-        (None, None) => {
-            let name = vm.type_name(part);
-            return Err(Raised::type_error(format!(
-                "argument should be integer or bytes-like object, not '{name}'"
-            )));
-        }
-    };
-    let data = data_of(vm, args.receiver(vm))?;
+    if byte.is_none() && vm.heap.get::<Bytes>(part).is_none() {
+        let name = vm.type_name(part);
+        return Err(Raised::type_error(format!(
+            "argument should be integer or bytes-like object, not '{name}'"
+        )));
+    }
     let position = match range {
-        Some(range) => position_of(vm, data, part, range)?,
+        Some(range) => position_of(vm, args.receiver(vm), part, byte, range)?,
         None => None,
     };
+    if position.is_some() {
+        vm.charge_step()?;
+    }
     position.map_or(Ok(Value::from_i32(-1)), |position| vm.try_int(position))
 }
 
@@ -400,23 +408,26 @@ fn byte_argument(vm: &mut Vm, value: Value) -> Result<Option<u8>, Raised> {
         .map_err(|_| Raised::value_error("byte must be in range(0, 256)"))
 }
 
-/// The first position of `part` inside of `range`.
+/// Charge each rejected candidate here. The caller charges a match as
+/// either a found position or a piece of a split.
 fn position_of(
-    vm: &Vm,
-    data: &[u8],
-    part: &[u8],
+    vm: &mut Vm,
+    value: Value,
+    part: Value,
+    byte: Option<u8>,
     range: Range<usize>,
 ) -> Result<Option<usize>, Raised> {
     let Range { mut start, end } = range;
-    // An empty text is everywhere, and `replace` then asks once for each byte.
-    vm.check_stop()?;
-    let Some(first) = part.first() else {
-        return Ok(Some(start));
-    };
     loop {
-        // Many places can look right at first, and then this takes long.
         vm.check_stop()?;
-        let rest = data.get(start..end).unwrap_or_default();
+        let part = match &byte {
+            Some(byte) => std::slice::from_ref(byte),
+            None => data_of(vm, part)?,
+        };
+        let Some(first) = part.first() else {
+            return Ok(Some(start));
+        };
+        let rest = data_of(vm, value)?.get(start..end).unwrap_or_default();
         let Some(skipped) = rest.iter().position(|byte| byte == first) else {
             return Ok(None);
         };
@@ -428,6 +439,7 @@ fn position_of(
         if rest.starts_with(part) {
             return Ok(Some(start));
         }
+        vm.charge_step()?;
         start = start.saturating_add(1);
     }
 }
@@ -450,14 +462,15 @@ fn split(vm: &mut Vm, args: Args) -> Result<Value, Raised> {
         let data = data_of(vm, args.receiver(vm))?;
         // The end of the next piece, and the start of the rest.
         let (end, next) = if let Some(separator) = separator {
-            let separator = data_of(vm, separator)?;
+            let end = data.len();
+            let size = data_of(vm, separator)?.len();
             let position = if limit == 0 {
                 None
             } else {
-                position_of(vm, data, separator, start..data.len())?
+                position_of(vm, args.receiver(vm), separator, None, start..end)?
             };
-            position.map_or((data.len(), None), |position| {
-                (position, Some(position.saturating_add(separator.len())))
+            position.map_or((end, None), |position| {
+                (position, Some(position.saturating_add(size)))
             })
         } else {
             let rest = data.get(start..).unwrap_or_default();
@@ -474,6 +487,8 @@ fn split(vm: &mut Vm, args: Args) -> Result<Value, Raised> {
             let end = length.map(|length| start.saturating_add(length));
             (end.unwrap_or(data.len()), end)
         };
+        vm.charge_step()?;
+        let data = data_of(vm, args.receiver(vm))?;
         let piece = copy(vm, data.get(start..end).unwrap_or_default())?;
         list::append(vm, result, piece)?;
         let Some(next) = next else {
@@ -487,7 +502,8 @@ fn split(vm: &mut Vm, args: Args) -> Result<Value, Raised> {
 /// `separator.join(iterable)`
 fn join(vm: &mut Vm, args: Args) -> Result<Value, Raised> {
     let iterable = args.required(vm, 1);
-    let items = if list::exact_items(vm, iterable).is_some() {
+    let items = if let Some(items) = list::exact_items(vm, iterable) {
+        vm.charge_items(items.len())?;
         iterable
     } else {
         // The list must not ask `iterable` for its length.
@@ -613,6 +629,8 @@ fn replace(vm: &mut Vm, args: Args) -> Result<Value, Raised> {
         }
         // An empty slice matches before each byte and once at the end.
         let count = data.len().saturating_add(1).min(limit);
+        vm.charge_items(count)?;
+        let (data, replacement) = (data_of(vm, receiver)?, data_of(vm, new_val)?);
         let size = data
             .len()
             .saturating_add(replacement.len().saturating_mul(count));
@@ -640,6 +658,12 @@ fn replace(vm: &mut Vm, args: Args) -> Result<Value, Raised> {
         return unchanged(vm, receiver);
     }
     let count = offsets.len();
+    vm.charge_items(count)?;
+    let (data, old, replacement) = (
+        data_of(vm, receiver)?,
+        data_of(vm, old_val)?,
+        data_of(vm, new_val)?,
+    );
     let size = data
         .len()
         .saturating_sub(old.len().saturating_mul(count))
@@ -664,11 +688,11 @@ fn replace(vm: &mut Vm, args: Args) -> Result<Value, Raised> {
 
 /// `bytes.strip(bytes=None)`
 fn strip(vm: &mut Vm, args: Args) -> Result<Value, Raised> {
-    let data = data_of(vm, args.receiver(vm))?;
     // With a table, the time does not grow with both lengths.
     let mut is_removed = [false; 256];
     match args.get(vm, 1).filter(|&removed| removed != Value::NONE) {
         Some(removed) => {
+            vm.charge_items(data_of(vm, removed)?.len())?;
             for part in data_of(vm, removed)?.chunks(PART) {
                 vm.check_stop()?;
                 for &byte in part {
@@ -693,17 +717,21 @@ fn strip(vm: &mut Vm, args: Args) -> Result<Value, Raised> {
             .unwrap_or_default();
         stays || vm.check_stop().is_err()
     };
+    let data = data_of(vm, args.receiver(vm))?;
     let start = data.iter().position(ends_here).unwrap_or(data.len());
     let end = data
         .iter()
         .rposition(ends_here)
         .map_or(start, |last| last.saturating_add(1));
     vm.check_stop()?;
+    vm.charge_items(data.len().saturating_sub(end.saturating_sub(start)))?;
+    let data = data_of(vm, args.receiver(vm))?;
     copy(vm, data.get(start..end).unwrap_or_default())
 }
 
 /// `bytes.hex(sep, bytes_per_sep=1)`
 fn hex(vm: &mut Vm, args: Args) -> Result<Value, Raised> {
+    vm.charge_items(len(vm, args.receiver(vm))?)?;
     let group = match args.get(vm, 2) {
         Some(group) => {
             let group = vm.index(group)?;
@@ -770,6 +798,9 @@ fn hex_separator(vm: &mut Vm, value: Value) -> Result<char, Raised> {
 /// `bytes.fromhex(string)`
 fn from_hex(vm: &mut Vm, args: Args) -> Result<Value, Raised> {
     let text = args.get(vm, 1);
+    if let Some(input) = text.and_then(|value| vm.heap.str(value)) {
+        vm.charge_items(input.char_len())?;
+    }
     let text = text_argument(vm, "fromhex", None, text)?.unwrap_or_default();
     let wrong = |position: usize| {
         Err(Raised::value_error(format!(
@@ -850,7 +881,7 @@ pub fn binary(vm: &mut Vm, op: Operator, left: Value, right: Value) -> Result<Ma
             let Some(count) = vm.repeat_count(count)? else {
                 return Ok(MaybeValue::NONE);
             };
-            repeat_bytes(vm, data_of(vm, bytes)?, count)?
+            repeat_bytes(vm, bytes, count)?
         }
         Operator::Mod if is_own(vm, left) => {
             return Err(Raised::not_supported("the operator '%' of 'bytes'"));
@@ -861,14 +892,17 @@ pub fn binary(vm: &mut Vm, op: Operator, left: Value, right: Value) -> Result<Ma
 }
 
 /// `bytes * count`, returning a plain `bytes` object.
-pub fn repeat(vm: &Vm, value: Value, count: isize) -> Result<Value, Raised> {
-    repeat_bytes(vm, data_of(vm, value)?, count).and_then(|data| try_new(vm, data))
+pub fn repeat(vm: &mut Vm, value: Value, count: isize) -> Result<Value, Raised> {
+    repeat_bytes(vm, value, count).and_then(|data| try_new(vm, data))
 }
 
-fn repeat_bytes(vm: &Vm, part: &[u8], count: isize) -> Result<Vec<u8>, Raised> {
+fn repeat_bytes(vm: &mut Vm, value: Value, count: isize) -> Result<Vec<u8>, Raised> {
+    let part = data_of(vm, value)?;
     let size = (part.len(), part.len());
     let count = slice::repetitions(vm, size, count, Some("repeated bytes are too long"))?;
     let size = part.len().saturating_mul(count);
+    vm.charge_items(size)?;
+    let part = data_of(vm, value)?;
     let mut data = with_capacity(vm, size)?;
     if count > 0 {
         data.extend_from_slice(part);
@@ -884,6 +918,7 @@ fn repeat_bytes(vm: &Vm, part: &[u8], count: isize) -> Result<Vec<u8>, Raised> {
 
 /// The FNV-1a hash, which is the same in every run. As in `CPython`, it is 0 without data.
 pub fn hash(vm: &mut Vm, value: Value) -> Result<i64, Raised> {
+    vm.charge_items(len(vm, value)?)?;
     let data = &vm.object::<Bytes>(value)?.data;
     if data.is_empty() {
         return Ok(0);
@@ -899,6 +934,7 @@ pub fn repr(vm: &mut Vm, value: Value) -> Result<Value, Raised> {
 }
 
 pub fn write_repr(vm: &mut Vm, text: &mut TextBuilder, value: Value) -> Result<(), Raised> {
+    vm.charge_items(len(vm, value)?)?;
     let data = &vm.object::<Bytes>(value)?.data;
     let quote = choose_quote(data);
     text.push(vm, "b")?;
@@ -927,14 +963,17 @@ pub fn write_repr(vm: &mut Vm, text: &mut TextBuilder, value: Value) -> Result<(
 
 /// Searches for a part, or for one byte that is given as an integer.
 pub fn contains(vm: &mut Vm, bytes: Value, part: Value) -> Result<bool, Raised> {
-    match byte_argument(vm, part) {
-        Ok(Some(byte)) => return Ok(data_of(vm, bytes)?.contains(&byte)),
-        // `CPython` goes on if `__index__` fails.
-        Err(raised) if !vm.is_error(&raised, ErrorKind::TypeError) => return Err(raised),
-        _ => {}
+    let byte = match byte_argument(vm, part) {
+        Ok(Some(byte)) if vm.step_limit.is_none() => return Ok(data_of(vm, bytes)?.contains(&byte)),
+        Ok(byte) => byte,
+        Err(raised) if vm.is_error(&raised, ErrorKind::TypeError) => None,
+        Err(raised) => return Err(raised),
+    };
+    let found = position_of(vm, bytes, part, byte, 0..len(vm, bytes)?)?.is_some();
+    if found {
+        vm.charge_step()?;
     }
-    let (data, part) = (data_of(vm, bytes)?, data_of(vm, part)?);
-    Ok(position_of(vm, data, part, 0..data.len())?.is_some())
+    Ok(found)
 }
 
 const READ: Sequence = Sequence {
@@ -947,6 +986,7 @@ pub fn get_item(vm: &mut Vm, bytes: Value, key: Value) -> Result<Value, Raised> 
     if vm.heap.get::<Slice>(key).is_some() {
         let length = len(vm, bytes)?;
         let indices = slice::indices(vm, key, length)?;
+        vm.charge_items(indices.count)?;
         let data = data_of(vm, bytes)?;
         if indices.step == 1 {
             let range = indices.range().unwrap_or_default();
@@ -973,6 +1013,6 @@ pub fn step(vm: &mut Vm, iterator: Value) -> Result<Option<Value>, Raised> {
         return iterators::end(vm, iterator);
     };
     let index = index.saturating_add(1);
-    iterators::set_state(vm, iterator, IteratorState::Bytes { bytes, index })?;
+    iterators::advance(vm, iterator, IteratorState::Bytes { bytes, index })?;
     Ok(Some(Value::from_i32(byte.into())))
 }

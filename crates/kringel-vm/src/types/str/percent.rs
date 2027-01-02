@@ -22,6 +22,7 @@ pub fn format(vm: &mut Vm, template: Value, value: Value) -> Result<Value, Raise
     let mut result = TextBuilder::new();
     for part in parse_percent(&template) {
         vm.check_stop()?;
+        vm.charge_step()?;
         arguments.whole = None;
         match part {
             PercentPart::Text(text) => {

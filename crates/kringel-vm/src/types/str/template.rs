@@ -67,6 +67,7 @@ fn expand(
     let mut rest = template;
     while let Some(at) = rest.find(['{', '}']) {
         vm.check_stop()?;
+        vm.charge_step()?;
         values.whole = None;
         let (text, markup) = rest.split_at_checked(at).unwrap_or((rest, ""));
         result.push(vm, text)?;
@@ -196,6 +197,7 @@ impl Values {
             }
         };
         while let Some(kind) = rest.chars().next() {
+            vm.charge_step()?;
             let after = rest.get(kind.len_utf8()..).unwrap_or_default();
             let part;
             if kind == '.' {

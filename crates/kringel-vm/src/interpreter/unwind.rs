@@ -95,11 +95,14 @@ impl Vm {
         self.is_subclass(id, TypeId::BASE_EXCEPTION).then_some(id)
     }
 
-    pub(super) fn check_exception(&self, exc: Value, classes: Value) -> Result<Value, Raised> {
+    pub(super) fn check_exception(&mut self, exc: Value, classes: Value) -> Result<Value, Raised> {
         check_set(exc)?;
         check_set(classes)?;
         if self.heap.get::<ExceptionObject>(exc).is_none() {
             return Err(Raised::type_error("expected an exception"));
+        }
+        if let Some(tuple) = self.tuple(classes) {
+            self.charge_items(tuple.len())?;
         }
         let mut matched = false;
         // Python validates the entire tuple even when its first member matches.

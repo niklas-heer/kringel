@@ -434,7 +434,7 @@ pub fn step(vm: &mut Vm, iterator: Value) -> Result<Option<Value>, Raised> {
                 step,
                 remaining: remaining.saturating_sub(1),
             };
-            iterators::set_state(vm, iterator, state)?;
+            iterators::advance(vm, iterator, state)?;
             return Ok(Some(item));
         }
         IteratorState::LongRange {
@@ -454,6 +454,6 @@ pub fn step(vm: &mut Vm, iterator: Value) -> Result<Option<Value>, Raised> {
         step,
         remaining: vm.binary(Operator::Sub, remaining, ONE)?,
     };
-    iterators::set_state(vm, iterator, state)?;
+    iterators::advance(vm, iterator, state)?;
     Ok(Some(next))
 }

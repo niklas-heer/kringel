@@ -116,7 +116,11 @@ fn search(vm: &mut Vm, args: Args, name: &str, what: Search) -> Result<Option<us
     let offset = match what {
         Search::First => first_match(text, part),
         Search::Last => last_match(text, part),
-        Search::Count => return count_matches(vm, text, part).map(Some),
+        Search::Count => {
+            let count = count_matches(vm, text, part)?;
+            vm.charge_items(count)?;
+            return Ok(Some(count));
+        }
     };
     Ok(offset.map(|offset| {
         let before = if whole.is_ascii() {
@@ -176,18 +180,21 @@ pub fn has_affix(vm: &mut Vm, args: Args, name: &str, at_end: bool) -> Result<Va
             "{name} first arg must be str or a tuple of str, not {given}"
         )));
     };
-    for &affix in affixes {
+    for (index, &affix) in affixes.iter().enumerate() {
         vm.check_stop()?;
         let Some(affix) = vm.heap.str(affix) else {
+            vm.charge_items(index.saturating_add(1))?;
             let given = vm.type_name(affix);
             return Err(Raised::type_error(format!(
                 "tuple for {name} must only contain str, not {given}"
             )));
         };
         if is_match(affix.as_str()) {
+            vm.charge_items(index.saturating_add(1))?;
             return Ok(Value::TRUE);
         }
     }
+    vm.charge_items(affixes.len())?;
     Ok(Value::FALSE)
 }
 
@@ -273,21 +280,26 @@ fn trim(
 /// `strip`, `lstrip` and `rstrip`
 pub fn strip(vm: &mut Vm, args: Args, name: &str, ends: (bool, bool)) -> Result<Value, Raised> {
     let value = args.receiver(vm);
-    let set = match args.get(vm, 1) {
-        None | Some(Value::NONE) => None,
-        Some(set) => match vm.heap.str(set) {
-            Some(set) => Some(set.as_str()),
-            None => {
-                return Err(Raised::type_error(format!(
-                    "{name} arg must be None or str"
-                )));
-            }
-        },
-    };
-    let text = read(vm, value)?.as_str();
+    let set = args.get(vm, 1).filter(|&set| set != Value::NONE);
+    if let Some(set) = set
+        && vm.heap.str(set).is_none()
+    {
+        return Err(Raised::type_error(format!(
+            "{name} arg must be None or str"
+        )));
+    }
+    let size = read(vm, value)?.as_str().len();
     // At worst, a search looks at the whole set for each character. A table avoids that, but
     // it is slower for a few characters or a short text.
-    let is_long_search = set.is_some_and(|set| text.len().saturating_mul(set.len()) > 0x1_0000);
+    let chars = set.and_then(|set| vm.heap.str(set));
+    let is_long_search = chars.is_some_and(|s| size.saturating_mul(s.as_str().len()) > 0x1_0000);
+    if let Some(chars) = chars.filter(|s| is_long_search && s.as_str().len() > 16) {
+        vm.charge_items(chars.char_len())?;
+    }
+    let set = set
+        .and_then(|set| vm.heap.str(set))
+        .map(crate::heap::Str::as_str);
+    let text = read(vm, value)?.as_str();
     let text = if text.len() > 4096 || is_long_search {
         let table = match set {
             Some(set) if is_long_search && set.len() > 16 => Some(CharTable::new(vm, set)?),
@@ -314,7 +326,11 @@ pub fn strip(vm: &mut Vm, args: Args, name: &str, ends: (bool, bool)) -> Result<
             )
         })
     };
-    part_of(vm, value, text)
+    let result = part_of(vm, value, text)?;
+    if vm.step_limit.is_some() {
+        vm.charge_items(super::len(vm, value)?.saturating_sub(super::len(vm, result)?))?;
+    }
+    Ok(result)
 }
 
 /// `partition` and `rpartition`
@@ -398,22 +414,20 @@ fn find_ascii_byte(text: &str, byte: u8) -> Option<usize> {
 
 /// Fast path for `str.split(sep, maxsplit)` when the receiver is an exact ASCII `str`
 /// and `sep` is a single ASCII byte.
-fn split_ascii_byte(
-    vm: &Vm,
-    value: Value,
-    rest: &str,
-    sep: u8,
-    limit: usize,
-) -> Result<Value, Raised> {
+fn split_ascii_byte(vm: &mut Vm, value: Value, sep: u8, limit: usize) -> Result<Value, Raised> {
     vm.check_stop()?;
-    if limit == 0 {
-        return list::try_new(vm, vec![value]);
-    }
-    let matches = rest.bytes().filter(|&other| other == sep).count();
-    if matches == 0 {
-        return list::try_new(vm, vec![value]);
-    }
+    let rest = read(vm, value)?.as_str();
+    let matches = if limit == 0 {
+        0
+    } else {
+        rest.bytes().filter(|&other| other == sep).count()
+    };
     let count = matches.min(limit).saturating_add(1);
+    vm.charge_items(count)?;
+    if count == 1 {
+        return list::try_new(vm, vec![value]);
+    }
+    let rest = read(vm, value)?.as_str();
     let mut items = Vec::new();
     make_room(vm, &mut items, count)?;
     let mut tail = rest;
@@ -461,9 +475,9 @@ pub fn split(vm: &mut Vm, args: Args, from_end: bool) -> Result<Value, Raised> {
         && let Some(whole) = vm.heap.str_exact(value)
         && whole.is_ascii()
     {
-        return split_ascii_byte(vm, value, whole.as_str(), sep, limit);
+        return split_ascii_byte(vm, value, sep, limit);
     }
-    let mut rest = read(vm, value)?.as_str();
+    let rest = read(vm, value)?.as_str();
     let mut items = Vec::new();
     if let Some(separator) = separator
         && vm.type_of(value) != TypeId::STR
@@ -472,6 +486,7 @@ pub fn split(vm: &mut Vm, args: Args, from_end: bool) -> Result<Value, Raised> {
     {
         // `CPython` sees at once that there is no match, and does not copy the text. A program
         // notices this only by its class.
+        vm.charge_step()?;
         push_item(vm, &mut items, value)?;
         return list::try_new(vm, items);
     }
@@ -482,8 +497,21 @@ pub fn split(vm: &mut Vm, args: Args, from_end: bool) -> Result<Value, Raised> {
             .saturating_add(1);
         make_room(vm, &mut items, count)?;
     }
+    // After charging, borrow the remaining prefix or suffix again by length.
+    let mut remaining = rest.len();
+    let separator = args.get(vm, 1).filter(|&value| value != Value::NONE);
     loop {
         vm.check_stop()?;
+        let text = read(vm, value)?.as_str();
+        let mut rest = if from_end {
+            text.get(..remaining)
+        } else {
+            text.get(text.len().saturating_sub(remaining)..)
+        }
+        .unwrap_or_default();
+        let separator = separator
+            .and_then(|value| vm.heap.str(value))
+            .map(crate::heap::Str::as_str);
         let is_last = items.len() >= limit;
         let parts = if let Some(separator) = separator {
             let at = match (is_last, from_end) {
@@ -512,11 +540,14 @@ pub fn split(vm: &mut Vm, args: Args, from_end: bool) -> Result<Value, Raised> {
             Some((before, after)) if from_end => (after, Some(before)),
             Some((before, after)) => (before, Some(after)),
         };
-        push_item(vm, &mut items, part_of(vm, value, item)?)?;
-        let Some(others) = others else {
+        let next = others.map(str::len);
+        let item = part_of(vm, value, item)?;
+        vm.charge_step()?;
+        push_item(vm, &mut items, item)?;
+        let Some(next) = next else {
             break;
         };
-        rest = others;
+        remaining = next;
     }
     if from_end {
         items.reverse();
@@ -538,10 +569,12 @@ pub fn split_lines(vm: &mut Vm, args: Args) -> Result<Value, Raised> {
         Some(keep_ends) => vm.truth(keep_ends)?,
     };
     let value = args.receiver(vm);
-    let mut rest = read(vm, value)?.as_str();
+    let mut start = 0_usize;
     let mut items = Vec::new();
-    while !rest.is_empty() {
+    while start < read(vm, value)?.as_str().len() {
         vm.check_stop()?;
+        vm.charge_step()?;
+        let rest = read(vm, value)?.as_str().get(start..).unwrap_or_default();
         let end = rest.find(ends_line).unwrap_or(rest.len());
         let (line, others) = rest.split_at_checked(end).unwrap_or((rest, ""));
         let end_length = if others.starts_with("\r\n") {
@@ -556,14 +589,15 @@ pub fn split_lines(vm: &mut Vm, args: Args) -> Result<Value, Raised> {
             line
         };
         push_item(vm, &mut items, part_of(vm, value, line)?)?;
-        rest = rest.get(with_end..).unwrap_or_default();
+        start = start.saturating_add(with_end);
     }
     list::try_new(vm, items)
 }
 
 pub fn join(vm: &mut Vm, args: Args) -> Result<Value, Raised> {
     let iterable = args.required(vm, 1);
-    if list::exact_items(vm, iterable).is_some() {
+    if let Some(items) = list::exact_items(vm, iterable) {
+        vm.charge_items(items.len())?;
         return join_items(vm, args.receiver(vm), iterable);
     }
     let iterator = vm.iter(iterable).map_err(|raised| {
@@ -901,7 +935,8 @@ pub fn replace(vm: &mut Vm, args: Args) -> Result<Value, Raised> {
         return unchanged(vm, value);
     }
     if old_text.is_empty() {
-        return replace_empty(vm, whole, new, limit);
+        vm.charge_items(whole.char_len().saturating_add(1).min(limit))?;
+        return replace_empty(vm, read(vm, value)?, read(vm, new_val)?, limit);
     }
     if old_text.len() > text.len() {
         return unchanged(vm, value);
@@ -933,6 +968,10 @@ pub fn replace(vm: &mut Vm, args: Args) -> Result<Value, Raised> {
     };
     let bytes = new_length(text.len(), old_text.len(), new_text.len());
     let chars = new_length(whole.char_len(), old.char_len(), new.char_len());
+    vm.charge_items(count)?;
+    let text = read(vm, value)?.as_str();
+    let old_text = read(vm, old_val)?.as_str();
+    let new_text = read(vm, new_val)?.as_str();
     build(vm, bytes, chars, &mut |target| {
         let (mut rest, mut left) = (text, count);
         loop {

@@ -204,6 +204,7 @@ fn print(vm: &mut Vm, args: Args) -> Result<Value, Raised> {
     let mut target = Target::new(None);
     for index in 0..args.rest_len() {
         vm.check_stop()?;
+        vm.charge_step()?;
         if index > 0 {
             target.line.push(' ');
         }
@@ -225,6 +226,7 @@ fn print_with_options(vm: &mut Vm, args: Args) -> Result<Value, Raised> {
     let mut target = Target::new(args.get(vm, 2).filter(|&file| file != Value::NONE));
     for index in 0..args.rest_len() {
         vm.check_stop()?;
+        vm.charge_step()?;
         if index > 0 {
             target.put(vm, separator, " ")?;
         }
@@ -432,6 +434,7 @@ pub fn belongs_to(vm: &mut Vm, value: Value, class: Value, check: Special) -> Re
                 let mut index = 0_usize;
                 while let Some(&entry) = vm.tuple(class).and_then(|classes| classes.get(index)) {
                     vm.check_stop()?;
+                    vm.charge_step()?;
                     if belongs_to(vm, value, entry, check)? {
                         return Ok(true);
                     }
@@ -506,6 +509,7 @@ fn bases(vm: &mut Vm, class: Value) -> Result<Option<Value>, Raised> {
 fn is_derived(vm: &mut Vm, mut derived: Value, class: Value) -> Result<bool, Raised> {
     loop {
         vm.check_stop()?;
+        vm.charge_step()?;
         if derived == class {
             return Ok(true);
         }
@@ -591,6 +595,15 @@ fn find_truth(vm: &mut Vm, args: Args, wanted: bool) -> Result<Value, Raised> {
         Ok(answer != wanted)
     })?;
     Ok(Value::bool(answer))
+}
+
+/// Metered calls go through the iterator from the start. In particular,
+/// the first non-numeric item must not be charged again on fallback.
+fn numeric_prefix(vm: &Vm, iterable: Value) -> &[Value] {
+    if vm.step_limit.is_some() {
+        return &[];
+    }
+    list::exact_items(vm, iterable).unwrap_or_default()
 }
 
 /// The items of an exact list or tuple from `index` on, or all items of anything else.
@@ -692,7 +705,7 @@ fn sum(vm: &mut Vm, args: Args) -> Result<Value, Raised> {
     let mut sum = Sum::new(vm, start);
     let mut done = 0_usize;
     // While the items of a list are plain numbers, no other code runs.
-    for &item in list::exact_items(vm, iterable).unwrap_or_default() {
+    for &item in numeric_prefix(vm, iterable) {
         vm.check_stop()?;
         let Some(next) = sum.add(vm, item) else {
             break;
@@ -756,9 +769,11 @@ fn best(vm: &mut Vm, args: Args, op: Comparison) -> Result<Value, Raised> {
         )));
     }
     if others > 0 && key.is_none() {
+        vm.charge_step()?;
         let mut best = first;
         for index in 0..others {
             vm.check_stop()?;
+            vm.charge_step()?;
             let item = args.rest(vm, index).unwrap_or(best);
             if is_better(vm, op, item, best)? {
                 best = item;
@@ -777,7 +792,7 @@ fn best(vm: &mut Vm, args: Args, op: Comparison) -> Result<Value, Raised> {
     let mut best = Value::UNSET;
     let mut done = 0_usize;
     if key.is_none() {
-        for &item in list::exact_items(vm, iterable).unwrap_or_default() {
+        for &item in numeric_prefix(vm, iterable) {
             vm.check_stop()?;
             let Some(number) = item.as_small_int() else {
                 break;
@@ -1028,6 +1043,7 @@ fn attribute_names(vm: &mut Vm, object: Value, is_class: bool) -> Result<Value, 
     for id in vm.type_object(id).mro.to_vec() {
         let mut position = 0_usize;
         while let Some((name, _)) = vm.type_object(id).attributes.entry(position) {
+            vm.charge_step()?;
             position = position.saturating_add(1);
             let name = vm.symbol_value(name)?;
             dict::insert(vm, names, name, Value::NONE)?;
@@ -1035,6 +1051,7 @@ fn attribute_names(vm: &mut Vm, object: Value, is_class: bool) -> Result<Value, 
         // This one belongs to `type`, but reading it raises an `AttributeError`.
         let hidden = (id == TypeId::TYPE).then_some("__abstractmethods__");
         for name in missing_names(id).chain(hidden) {
+            vm.charge_step()?;
             let name = vm.heap.alloc_str(name)?;
             dict::insert(vm, names, name, Value::NONE)?;
         }

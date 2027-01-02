@@ -354,12 +354,14 @@ fn to_bytes(vm: &mut Vm, args: Args) -> Result<Value, Raised> {
     let is_little = is_little_endian(order)?;
     let length = usize::try_from(length)
         .map_err(|_| Raised::value_error("length argument must be non-negative"))?;
-    let number = vm.as_int(args.receiver(vm)).ok_or_else(no_integer)?;
-    let is_negative = number.is_negative();
+    let value = args.receiver(vm);
+    let is_negative = vm.as_int(value).ok_or_else(no_integer)?.is_negative();
     if is_negative && !is_signed {
         return Err(overflow("can't convert negative int to unsigned"));
     }
-    let number = match number {
+    vm.reserve(length)?;
+    vm.charge_items(length)?;
+    let number = match vm.as_int(value).ok_or_else(no_integer)? {
         IntRef::Small(number) => Cow::Owned(number.into()),
         IntRef::Big(number) => Cow::Borrowed(number),
     };
@@ -405,7 +407,11 @@ fn from_bytes(vm: &mut Vm, args: Args) -> Result<Value, Raised> {
     };
     let order = text_argument(vm, "from_bytes", Some("byteorder"), args.get(vm, 2))?;
     let is_little = is_little_endian(order)?;
-    let data = bytes::from_object(vm, args.required(vm, 1))?;
+    let source = args.required(vm, 1);
+    let data = bytes::from_object(vm, source)?;
+    if vm.heap.get::<Bytes>(source).is_some() {
+        vm.charge_items(bytes::len(vm, data)?)?;
+    }
     let data = &vm.object::<Bytes>(data)?.data;
     // Bytes without a meaning at the start count too.
     let bits = u64::try_from(data.len())

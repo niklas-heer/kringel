@@ -1574,7 +1574,8 @@ handlers! {
     }
     fn op_for_iter(vm, st) {
         let ins = st.ins();
-        if let Some(iter) = vm.heap.get_mut::<IteratorObject>(st.get(ins.b))
+        if vm.step_limit.is_none()
+            && let Some(iter) = vm.heap.get_mut::<IteratorObject>(st.get(ins.b))
             && let IteratorState::Range { next, step, remaining } = &mut iter.state
             && let Some(item) = Value::small_int(*next)
             && let Some(left) = remaining.checked_sub(1)

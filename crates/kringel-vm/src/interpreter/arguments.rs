@@ -64,6 +64,7 @@ impl Vm {
         let taken = count.min(positional);
         // This must come before anything overwrites the arguments.
         let rest = if code.has_rest {
+            self.charge_items(count - taken)?;
             let (first, end) = (start + taken, start + count);
             let items = self.interpreter.stack.get(first..end).unwrap_or_default();
             self.heap.alloc_tuple(items)?
@@ -84,6 +85,8 @@ impl Vm {
             self.interpreter.set_register(base + named, rest);
         }
         let mut dict = Value::UNSET;
+        // Both bind_keywords and the exact-dict copy consume these entries.
+        self.charge_items(keywords.len(self))?;
         let mut keywords_bound = false;
         if code.has_keywords {
             if usize::from(code.positional_only) == named
@@ -223,6 +226,7 @@ impl Vm {
     #[inline(never)]
     fn find_equal(&mut self, names: &[String], keyword: Value) -> Result<Option<usize>, Raised> {
         for (index, name) in names.iter().enumerate() {
+            self.charge_step()?;
             let name = self.heap.alloc_str(name)?;
             if self.equal(keyword, name)? {
                 return Ok(Some(index));

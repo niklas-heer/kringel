@@ -84,6 +84,7 @@ impl Vm {
 
     /// Replaces each base that is no class with what its `__mro_entries__` returns.
     fn resolve_bases(&mut self, bases: Value) -> Result<Value, Raised> {
+        self.charge_items(self.tuple(bases).map_or(0, <[Value]>::len))?;
         let all: Vec<Value> = self.tuple(bases).unwrap_or_default().to_vec();
         if all
             .iter()
@@ -357,6 +358,9 @@ impl Vm {
         }
         let additions = self.additions(&name, base, &bases, namespace)?;
         let mut entries = self.entries_from(namespace)?;
+        for &parent in &bases {
+            self.charge_items(self.type_object(parent).mro.len())?;
+        }
         let mro = self.resolution_order(&bases)?;
         // Some entries belong to one class, so they need its number before it is there. The
         // iterator of `__slots__` can create classes, so this must come after it.
@@ -436,6 +440,7 @@ impl Vm {
         let mut index = 0;
         let mut has_module = false;
         while let Some(entry) = dict::next_entry::<Dict>(self, namespace, index)? {
+            self.charge_step()?;
             index = entry.next;
             let Some(text) = self.heap.str(entry.key) else {
                 return Err(Raised::not_supported(
@@ -558,6 +563,7 @@ impl Vm {
         };
         let mut names = Vec::new();
         for slot in slots {
+            self.charge_step()?;
             let name = self.checked_slot(slot)?;
             let (is_added, may_add) = match name.as_str() {
                 "__dict__" => (&mut added.has_dict, may_add_dict),
@@ -648,6 +654,7 @@ impl Vm {
         self.with_roots(&values, |vm| {
             let owner = vm.try_type_value(class)?;
             for (name, value) in named {
+                vm.charge_step()?;
                 let name = vm.symbol_value(name)?;
                 if vm.type_of(value) == TypeId::PROPERTY {
                     vm.object_mut::<Property>(value)?.name = name;

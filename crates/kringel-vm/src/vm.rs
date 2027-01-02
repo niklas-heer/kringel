@@ -276,6 +276,18 @@ impl Vm {
         Ok(())
     }
 
+    /// One charge for a batch without callbacks or visible intermediate results.
+    pub(crate) fn charge_items(&mut self, count: usize) -> Result<(), Raised> {
+        if let Some(left) = &mut self.remaining_steps {
+            let Some(next) = u64::try_from(count).ok().and_then(|n| left.checked_sub(n)) else {
+                *left = 0;
+                return Err(self.exhaust(Limit::Steps));
+            };
+            *left = next;
+        }
+        Ok(())
+    }
+
     #[cold]
     fn exhaust(&mut self, limit: Limit) -> Raised {
         self.exhausted.get_or_insert(limit);

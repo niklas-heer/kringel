@@ -26,6 +26,7 @@ enum Change {
 
 pub fn change_case(vm: &mut Vm, args: Args, case: Case) -> Result<Value, Raised> {
     let value = args.receiver(vm);
+    vm.charge_items(super::len(vm, value)?)?;
     let whole = read(vm, value)?;
     let text = whole.as_str();
     if text.is_empty() {
@@ -129,10 +130,27 @@ impl Sigmas {
     }
 }
 
+/// Charge only through the first failing character.
+fn all_match(
+    vm: &mut Vm,
+    value: Value,
+    mut accepts: impl FnMut(char) -> bool,
+) -> Result<Value, Raised> {
+    let text = read(vm, value)?;
+    let first_failure = text.as_str().chars().position(|ch| !accepts(ch));
+    vm.charge_items(
+        first_failure.map_or_else(|| text.char_len(), |index| index.saturating_add(1)),
+    )?;
+    Ok(Value::bool(first_failure.is_none()))
+}
+
 /// Whether all characters of a text pass a test, and there is at least one.
 pub fn every(vm: &mut Vm, args: Args, accepts: fn(char) -> bool) -> Result<Value, Raised> {
-    let text = read(vm, args.receiver(vm))?.as_str();
-    Ok(Value::bool(!text.is_empty() && text.chars().all(accepts)))
+    let value = args.receiver(vm);
+    if read(vm, value)?.as_str().is_empty() {
+        return Ok(Value::FALSE);
+    }
+    all_match(vm, value, accepts)
 }
 
 pub fn is_ascii(vm: &mut Vm, args: Args) -> Result<Value, Raised> {
@@ -141,16 +159,22 @@ pub fn is_ascii(vm: &mut Vm, args: Args) -> Result<Value, Raised> {
 }
 
 pub fn is_printable(vm: &mut Vm, args: Args) -> Result<Value, Raised> {
-    let text = read(vm, args.receiver(vm))?.as_str();
-    Ok(Value::bool(text.chars().all(characters::is_shown)))
+    all_match(vm, args.receiver(vm), characters::is_shown)
 }
 
 pub fn is_identifier(vm: &mut Vm, args: Args) -> Result<Value, Raised> {
-    let text = read(vm, args.receiver(vm))?.as_str();
-    let starts_well = text.starts_with(characters::is_name_start);
-    Ok(Value::bool(
-        starts_well && text.chars().all(characters::is_name_part),
-    ))
+    let value = args.receiver(vm);
+    let mut first = true;
+    if read(vm, value)?.as_str().is_empty() {
+        return Ok(Value::FALSE);
+    }
+    all_match(vm, value, |character| {
+        if std::mem::take(&mut first) {
+            characters::is_name_start(character) && characters::is_name_part(character)
+        } else {
+            characters::is_name_part(character)
+        }
+    })
 }
 
 /// `islower` and `isupper`: at least one character has this case, and none has another one.
@@ -159,7 +183,7 @@ pub fn has_case(vm: &mut Vm, args: Args, case: Case) -> Result<Value, Raised> {
     let text = read(vm, args.receiver(vm))?.as_str();
     let mut is_in_word = false;
     let mut found = false;
-    for character in text.chars() {
+    for (index, character) in text.chars().enumerate() {
         let is_small = character.is_lowercase();
         if !is_small && !character.is_uppercase() && !characters::is_title(character) {
             is_in_word = false;
@@ -171,10 +195,12 @@ pub fn has_case(vm: &mut Vm, args: Args, case: Case) -> Result<Value, Raised> {
             _ => is_small == is_in_word,
         };
         if !is_right {
+            vm.charge_items(index.saturating_add(1))?;
             return Ok(Value::FALSE);
         }
         is_in_word = true;
         found = true;
     }
+    vm.charge_items(super::len(vm, args.receiver(vm))?)?;
     Ok(Value::bool(found))
 }

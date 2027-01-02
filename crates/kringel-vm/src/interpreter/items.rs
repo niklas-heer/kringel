@@ -10,7 +10,7 @@
 
 use crate::error::Raised;
 use crate::heap::{Dict, IteratorObject, IteratorState, List};
-use crate::types::dict::{self, Found, find_simple};
+use crate::types::dict::{self, Found, probe};
 use crate::value::Value;
 use crate::vm::Vm;
 
@@ -26,6 +26,10 @@ impl Vm {
     /// [`Vm::next_other`] must do it, also at the end.
     #[inline]
     pub(super) fn next_known(&mut self, iterator: Value) -> Option<Value> {
+        // Metered iteration uses next_other, which can return a step failure.
+        if self.step_limit.is_some() {
+            return None;
+        }
         let state = &mut self.heap.get_mut::<IteratorObject>(iterator)?.state;
         if let IteratorState::Range {
             next,
@@ -86,7 +90,7 @@ impl Vm {
             return Ok(item);
         }
         if let Some(dict) = self.heap.get_exact::<Dict>(object) {
-            match find_simple(&self.heap, &dict.table, key) {
+            match probe(self, &dict.table, key) {
                 Found::Entry(index) => {
                     if let Some((_, _, value)) = dict.table.entry(index) {
                         return Ok(value);
@@ -127,7 +131,7 @@ impl Vm {
         let Some(dict) = self.heap.get_exact::<Dict>(dict) else {
             return Value::UNSET;
         };
-        match find_simple(&self.heap, &dict.table, key) {
+        match probe(self, &dict.table, key) {
             Found::Entry(index) => {
                 let entry = dict.table.entry(index);
                 entry.map_or(Value::UNSET, |(_, _, value)| value)
@@ -168,7 +172,7 @@ impl Vm {
         check_set(key)?;
         check_set(value)?;
         if let Some(dict) = self.heap.get_exact::<Dict>(object) {
-            match find_simple(&self.heap, &dict.table, key) {
+            match probe(self, &dict.table, key) {
                 Found::Entry(index) => {
                     if let Some(dict) = self.heap.get_exact_mut::<Dict>(object) {
                         dict.table.set(index, value);

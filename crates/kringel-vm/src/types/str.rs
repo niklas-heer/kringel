@@ -205,6 +205,13 @@ pub static TYPE: TypeSpec = TypeSpec {
             .positional_only(1),
         |vm, args| {
             let class = args.class(vm, TypeId::STR)?;
+            if (args.get(vm, 2).is_some() || args.get(vm, 3).is_some())
+                && let Some(data) = args
+                    .get(vm, 1)
+                    .and_then(|object| vm.heap.get::<Bytes>(object))
+            {
+                vm.charge_items(data.data.len())?;
+            }
             let encoding = text_argument(vm, args, 2, "str", "argument 'encoding'")?;
             let errors = text_argument(vm, args, 3, "str", "argument 'errors'")?;
             let Some(object) = args.get(vm, 1) else {
@@ -402,6 +409,7 @@ fn text_argument<'vm>(
 }
 
 fn encode(vm: &mut Vm, args: Args) -> Result<Value, Raised> {
+    vm.charge_items(len(vm, args.receiver(vm))?)?;
     let encoding = text_argument(vm, args, 1, "encode", "argument 'encoding'")?;
     let errors = text_argument(vm, args, 2, "encode", "argument 'errors'")?;
     encoding::encode(vm, args.receiver(vm), encoding, errors)
@@ -659,7 +667,7 @@ pub fn binary(vm: &mut Vm, op: Operator, left: Value, right: Value) -> Result<Ma
     }
 }
 
-pub fn repeat(vm: &Vm, value: Value, count: isize) -> Result<Value, Raised> {
+pub fn repeat(vm: &mut Vm, value: Value, count: isize) -> Result<Value, Raised> {
     if count == 1 {
         return unchanged(vm, value);
     }
@@ -667,6 +675,8 @@ pub fn repeat(vm: &Vm, value: Value, count: isize) -> Result<Value, Raised> {
     let (text, chars) = (whole.as_str(), whole.char_len());
     let too_long = Some("repeated string is too long");
     let count = slice::repetitions(vm, (chars, text.len()), count, too_long)?;
+    vm.charge_items(chars.saturating_mul(count))?;
+    let text = read(vm, value)?.as_str();
     build(
         vm,
         text.len().saturating_mul(count),
@@ -696,6 +706,7 @@ pub fn repr(vm: &mut Vm, value: Value) -> Result<Value, Raised> {
 }
 
 pub fn write_repr(vm: &mut Vm, result: &mut TextBuilder, value: Value) -> Result<(), Raised> {
+    vm.charge_items(len(vm, value)?)?;
     let text = vm.heap.str(value).map_or("", |text| text.as_str());
     let quote = choose_quote(text.as_bytes());
     result.push_char(vm, quote)?;
@@ -791,6 +802,7 @@ pub fn get_item(vm: &mut Vm, text: Value, key: Value) -> Result<Value, Raised> {
 fn get_slice(vm: &mut Vm, value: Value, key: Value) -> Result<Value, Raised> {
     let length = len(vm, value)?;
     let indices = slice::indices(vm, key, length)?;
+    vm.charge_items(indices.count)?;
     let whole = read(vm, value)?;
     let text = whole.as_str();
     let first = usize::try_from(indices.start).ok();
@@ -843,6 +855,6 @@ pub fn step(vm: &mut Vm, iterator: Value) -> Result<Option<Value>, Raised> {
         return iterators::end(vm, iterator);
     };
     let offset = offset.saturating_add(character.len_utf8());
-    iterators::set_state(vm, iterator, IteratorState::Str { text, offset })?;
+    iterators::advance(vm, iterator, IteratorState::Str { text, offset })?;
     from_char(vm, character).map(Some)
 }

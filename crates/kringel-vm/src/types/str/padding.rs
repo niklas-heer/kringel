@@ -11,24 +11,26 @@ use crate::vm::Vm;
 pub fn pad(vm: &mut Vm, args: Args, align: Align) -> Result<Value, Raised> {
     let width = usize::try_from(index_argument(vm, args.required(vm, 1))?).unwrap_or(0);
     let value = args.receiver(vm);
-    let fill = match args.get(vm, 2) {
-        None => " ",
-        Some(fill) => {
-            let Some(text) = vm.heap.str(fill) else {
-                let given = vm.type_name(fill);
-                return Err(Raised::type_error(format!(
-                    "The fill character must be a unicode character, not {given}"
-                )));
-            };
-            if text.as_str().chars().count() != 1 {
-                return Err(Raised::type_error(
-                    "The fill character must be exactly one character long",
-                ));
-            }
-            text.as_str()
+    let fill = args.get(vm, 2);
+    if let Some(fill) = fill {
+        let Some(text) = vm.heap.str(fill) else {
+            let given = vm.type_name(fill);
+            return Err(Raised::type_error(format!(
+                "The fill character must be a unicode character, not {given}"
+            )));
+        };
+        if text.char_len() != 1 {
+            return Err(Raised::type_error(
+                "The fill character must be exactly one character long",
+            ));
         }
-    };
+    }
     let padding = width.saturating_sub(read(vm, value)?.char_len());
+    vm.reserve(padding)?;
+    vm.charge_items(padding)?;
+    let fill = fill
+        .and_then(|value| vm.heap.str(value))
+        .map_or(" ", crate::heap::Str::as_str);
     let left = match align {
         Align::Left => 0,
         // `CPython` puts the extra character to the left if the width is odd.
@@ -64,9 +66,11 @@ fn fill_around(
 pub fn fill_with_zeros(vm: &mut Vm, args: Args) -> Result<Value, Raised> {
     let width = usize::try_from(index_argument(vm, args.required(vm, 1))?).unwrap_or(0);
     let value = args.receiver(vm);
+    let zeros = width.saturating_sub(read(vm, value)?.char_len());
+    vm.reserve(zeros)?;
+    vm.charge_items(zeros)?;
     let whole = read(vm, value)?;
     let text = whole.as_str();
-    let zeros = width.saturating_sub(whole.char_len());
     if zeros == 0 {
         return unchanged(vm, value);
     }
@@ -114,6 +118,9 @@ pub fn expand_tabs(vm: &mut Vm, args: Args) -> Result<Value, Raised> {
     })?;
     let new_length = |old: usize| old.saturating_sub(tabs).saturating_add(spaces);
     let (bytes, chars) = (new_length(text.len()), new_length(whole.char_len()));
+    vm.reserve(bytes)?;
+    vm.charge_items(tabs.saturating_add(spaces))?;
+    let text = read(vm, value)?.as_str();
     build(vm, bytes, chars, &mut |target| {
         each_tab(vm, text, size, &mut |piece, count| {
             write(target, piece)?;

@@ -99,6 +99,7 @@ pub fn copy(vm: &mut Vm, proxy: Value) -> Result<Value, Raised> {
     let entries = entries(vm, proxy)?;
     let copy = dict::try_new(vm)?;
     for (name, value) in entries {
+        vm.charge_step()?;
         let name = vm.symbol_value(name)?;
         dict::insert(vm, copy, name, value)?;
     }

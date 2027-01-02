@@ -188,6 +188,9 @@ impl Vm {
     pub(super) fn build(&mut self, instruction: Instruction) -> Result<Value, Raised> {
         let Instruction { op, b, c, .. } = instruction;
         let count = usize::from(c);
+        if matches!(op, Op::BuildList | Op::BuildTuple | Op::BuildString) {
+            self.charge_items(count)?;
+        }
         match op {
             Op::BuildList => {
                 let items = self.set_values(b, count)?.to_vec();
@@ -200,6 +203,7 @@ impl Vm {
                 })?;
                 self.without_collection(|vm| {
                     for index in 0..c {
+                        vm.charge_step()?;
                         let item = vm.set_value(b + index)?;
                         set::add(vm, set, item)?;
                     }
@@ -212,6 +216,7 @@ impl Vm {
                 })?;
                 self.without_collection(|vm| {
                     for index in 0..c {
+                        vm.charge_step()?;
                         let key = vm.set_value(b + 2 * index)?;
                         let value = vm.set_value(b + 2 * index + 1)?;
                         vm.insert(dict, key, value)?;
@@ -418,7 +423,7 @@ impl Vm {
         let Instruction { a, b, c, .. } = instruction;
         let value = self.set_value(b)?;
         let expected = usize::from(c);
-        if self.unpack_known(value, a, expected) {
+        if self.unpack_known(value, a, expected)? {
             return Ok(());
         }
         let iterator = self.iter_to_unpack(value)?;
@@ -448,8 +453,14 @@ impl Vm {
 
     /// Unpacks an exact list or tuple. Returns `false` if it is neither, or if it does not
     /// have as many items as there are targets.
-    fn unpack_known(&mut self, value: Value, first: u16, expected: usize) -> bool {
+    fn unpack_known(&mut self, value: Value, first: u16, expected: usize) -> Result<bool, Raised> {
         let start = self.interpreter.base() + usize::from(first);
+        if self.step_limit.is_some() {
+            if list::exact_items(self, value).is_none_or(|items| items.len() != expected) {
+                return Ok(false);
+            }
+            self.charge_items(expected)?;
+        }
         let items = match self.heap.get_exact::<List>(value) {
             Some(list) => Some(list.items.as_slice()),
             None => self.heap.tuple_exact(value),
@@ -458,9 +469,9 @@ impl Vm {
         match (items, targets) {
             (Some(items), Some(targets)) if items.len() == expected => {
                 targets.copy_from_slice(items);
-                true
+                Ok(true)
             }
-            _ => false,
+            _ => Ok(false),
         }
     }
 
@@ -967,6 +978,7 @@ impl Vm {
             ) {
                 break;
             }
+            self.charge_step()?;
             let call = self.special_value_of(id, Special::Call)?;
             if call == Value::UNSET {
                 return Ok(self.not_callable(callee));

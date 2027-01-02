@@ -143,14 +143,17 @@ pub fn state(vm: &Vm, iterator: Value) -> Result<&IteratorState, Raised> {
     Ok(&vm.object::<IteratorObject>(iterator)?.state)
 }
 
-pub fn set_state(vm: &mut Vm, iterator: Value, state: IteratorState) -> Result<(), Raised> {
+/// Charge the source item before committing its new position. Adapters such as
+/// filter and zip consume these same steps, even when they return no output.
+pub fn advance(vm: &mut Vm, iterator: Value, state: IteratorState) -> Result<(), Raised> {
+    vm.charge_step()?;
     vm.object_mut::<IteratorObject>(iterator)?.state = state;
     Ok(())
 }
 
 /// Ends an iterator for good, also if its collection grows again.
 pub fn end(vm: &mut Vm, iterator: Value) -> Result<Option<Value>, Raised> {
-    set_state(vm, iterator, IteratorState::Done {})?;
+    vm.object_mut::<IteratorObject>(iterator)?.state = IteratorState::Done {};
     Ok(None)
 }
 
@@ -231,6 +234,7 @@ fn next_in_reverse(
     let key = vm.try_int(index)?;
     match vm.get_item_in_registers(object, key) {
         Ok(item) => {
+            vm.charge_step()?;
             // The code in between can have moved or ended the iterator.
             let state = &mut vm.object_mut::<IteratorObject>(iterator)?.state;
             if let IteratorState::SequenceReversed { index, .. } = state {
@@ -261,6 +265,7 @@ fn next_in_sequence(
     let key = vm.try_int(index)?;
     match vm.get_item_in_registers(object, key) {
         Ok(item) => {
+            vm.charge_step()?;
             // The code in between can have moved or ended the iterator.
             let state = &mut vm.object_mut::<IteratorObject>(iterator)?.state;
             if let IteratorState::Sequence { index, .. } = state {
@@ -292,6 +297,7 @@ fn call_again(vm: &mut Vm, iterator: Value, function: Value) -> Result<Option<Va
     if vm.equal(sentinel, item)? {
         return end(vm, iterator);
     }
+    vm.charge_step()?;
     Ok(Some(item))
 }
 
@@ -396,6 +402,7 @@ fn iterators_from(vm: &mut Vm, args: Args, first: usize) -> Result<Box<[Value]>,
     vm.with_registers(count, &[], |vm, base| {
         for index in first..args.rest_len() {
             vm.check_stop()?;
+            vm.charge_step()?;
             let iterable = args.rest(vm, index).unwrap_or(Value::NONE);
             let iterator = vm.iter_in_registers(iterable)?;
             vm.interpreter

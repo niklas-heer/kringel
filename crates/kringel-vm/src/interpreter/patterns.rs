@@ -36,6 +36,7 @@ impl Vm {
             let mut values = Vec::with_capacity(keys.len());
             for key in keys {
                 vm.check_stop()?;
+                vm.charge_step()?;
                 if dict::get(vm, seen, key)?.is_some() {
                     let repr = vm.repr(key)?;
                     let text = vm.heap.str(repr).map_or("", |s| s.as_str());
@@ -130,6 +131,7 @@ impl Vm {
             let seen = dict::try_new(vm)?;
             for name in attributes.into_iter().chain(keywords) {
                 vm.check_stop()?;
+                vm.charge_step()?;
                 if vm.heap.str_exact(name).is_none() {
                     let actual = vm.type_name(name);
                     return Err(Raised::type_error(format!(

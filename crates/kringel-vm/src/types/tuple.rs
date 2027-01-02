@@ -74,7 +74,12 @@ pub fn from_iterable(vm: &mut Vm, iterable: Value, class: TypeId) -> Result<Valu
         return Ok(iterable);
     }
     if let Some(items) = list::exact_items(vm, iterable) {
-        return new(vm, items, class);
+        vm.charge_items(items.len())?;
+        return new(
+            vm,
+            list::exact_items(vm, iterable).unwrap_or_default(),
+            class,
+        );
     }
     let list = vm.list_from(iterable)?;
     new(vm, list::exact_items(vm, list).unwrap_or_default(), class)
@@ -140,23 +145,24 @@ pub fn binary(vm: &mut Vm, op: Operator, left: Value, right: Value) -> Result<Ma
 }
 
 /// `tuple * count`, returning a plain `tuple`.
-pub fn repeat(vm: &Vm, tuple: Value, count: isize) -> Result<Value, Raised> {
+pub fn repeat(vm: &mut Vm, tuple: Value, count: isize) -> Result<Value, Raised> {
     if count == 1 || items(vm, tuple).is_empty() {
         exact(vm, tuple)
     } else {
-        vm.heap
-            .alloc_tuple(&list::repeated(vm, items(vm, tuple), count)?)
+        let repeated = list::repeated(vm, tuple, count, items)?;
+        vm.heap.alloc_tuple(&repeated)
     }
 }
 
 /// `left + right`. As in `CPython`, an empty tuple gives the other one back.
-fn add(vm: &Vm, left: Value, right: Value) -> Result<Value, Raised> {
+fn add(vm: &mut Vm, left: Value, right: Value) -> Result<Value, Raised> {
     if items(vm, left).is_empty() {
         return exact(vm, right);
     }
     if items(vm, right).is_empty() {
         return exact(vm, left);
     }
+    vm.charge_items(len(vm, left)?.saturating_add(len(vm, right)?))?;
     let all = list::joined(vm, items(vm, left), items(vm, right))?;
     vm.heap.alloc_tuple(&all)
 }
@@ -202,6 +208,7 @@ pub fn hash(vm: &mut Vm, tuple: Value) -> Result<i64, Raised> {
     let mut index = 0_usize;
     while let Some(&item) = items(vm, tuple).get(index) {
         vm.check_stop()?;
+        vm.charge_step()?;
         mixer.add(vm.hash(item)?);
         length = length.wrapping_add(1);
         index = index.saturating_add(1);
@@ -251,6 +258,7 @@ pub fn get_item(vm: &mut Vm, tuple: Value, key: Value) -> Result<Value, Raised> 
         if indices.count == length && (indices.step == 1 || length == 0) {
             return exact(vm, tuple);
         }
+        vm.charge_items(indices.count)?;
         return vm.heap.alloc_tuple(&indices.copy(vm, items(vm, tuple))?);
     }
     let position = slice::item_position(vm, tuple, key, &READ)?;
@@ -267,6 +275,6 @@ pub fn step(vm: &mut Vm, iterator: Value) -> Result<Option<Value>, Raised> {
         return iterators::end(vm, iterator);
     };
     let index = index.saturating_add(1);
-    iterators::set_state(vm, iterator, IteratorState::Tuple { tuple, index })?;
+    iterators::advance(vm, iterator, IteratorState::Tuple { tuple, index })?;
     Ok(Some(item))
 }

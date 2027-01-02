@@ -24,6 +24,7 @@ mod classes;
 mod exceptions;
 mod memory;
 mod modules;
+mod native_steps;
 mod protocols;
 mod types_collections;
 mod types_encodings;

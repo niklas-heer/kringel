@@ -256,6 +256,15 @@ fn is_simple_kind(heap: &Heap, key: Value) -> bool {
         || (key.is_heap() && matches!(heap.type_of(key), TypeId::STR | TypeId::TUPLE))
 }
 
+/// A metered tuple must use the normal hash and comparison loops.
+#[inline]
+pub fn probe<V: Copy>(vm: &Vm, table: &Table<V>, key: Value) -> Found {
+    if vm.step_limit.is_some() && vm.heap.tuple_exact(key).is_some() {
+        return Found::Unknown;
+    }
+    find_simple(&vm.heap, table, key)
+}
+
 /// Searches for a small integer, exact string or simple tuple without running any Python code.
 ///
 /// The search for an integer calls no other function, which makes it faster.
@@ -422,7 +431,7 @@ pub fn find<T: Hashed>(
 /// Like [`find`], but it also computes the hash if it needs one.
 #[inline(never)]
 fn find_key(vm: &mut Vm, dict: Value, key: Value) -> Result<Option<usize>, Raised> {
-    match find_simple(&vm.heap, &vm.object::<Dict>(dict)?.table, key) {
+    match probe(vm, &vm.object::<Dict>(dict)?.table, key) {
         Found::Entry(index) => Ok(Some(index)),
         Found::Missing(_) => Ok(None),
         Found::Unknown => {
@@ -461,8 +470,9 @@ fn search<T: Hashed>(
             // -1 and -2 have the same hash.
             continue;
         }
-        if let (Some(candidate), Some(key)) =
-            (vm.heap.tuple_exact(candidate), vm.heap.tuple_exact(key))
+        if vm.step_limit.is_none()
+            && let (Some(candidate), Some(key)) =
+                (vm.heap.tuple_exact(candidate), vm.heap.tuple_exact(key))
             && let Some(is_equal) = tuples_equal_simple(&vm.heap, candidate, key)
         {
             if is_equal {
@@ -470,6 +480,8 @@ fn search<T: Hashed>(
             }
             continue;
         }
+        // Equality may insert more candidates or restart this search.
+        vm.charge_step()?;
         let outer = vm.object_mut::<T>(owner)?.table_mut().begin_comparison();
         let result = vm.equal(candidate, key);
         let table = vm.object_mut::<T>(owner)?.table_mut();
@@ -514,7 +526,7 @@ fn insert_simple<T: Hashed>(
     item: T::Item,
 ) -> Result<Option<T::Item>, Raised> {
     let table = vm.object::<T>(owner)?.table();
-    match find_simple(&vm.heap, table, key) {
+    match probe(vm, table, key) {
         Found::Entry(index) => {
             if T::ADD_TRUSTS_EQUAL {
                 return Ok(None);
@@ -675,6 +687,7 @@ impl Walk {
         let next = index.saturating_add(1);
         self.index = next;
         vm.check_stop()?;
+        vm.charge_step()?;
         Ok(Some(Entry {
             hash,
             key,
@@ -783,7 +796,7 @@ pub use crate::tests::new_dict as new;
 pub fn get(vm: &mut Vm, dict: Value, key: Value) -> Result<Option<Value>, Raised> {
     if is_simple_kind(&vm.heap, key) {
         let table = &vm.object::<Dict>(dict)?.table;
-        match find_simple(&vm.heap, table, key) {
+        match probe(vm, table, key) {
             Found::Entry(index) => return Ok(table.entry(index).map(|(_, _, value)| value)),
             Found::Missing(_) => return Ok(None),
             Found::Unknown => {}
@@ -830,6 +843,7 @@ fn copy(vm: &mut Vm, dict: Value) -> Result<Value, Raised> {
         return try_new(vm);
     }
     if is_plain(vm, dict) {
+        vm.charge_items(len(vm, dict)?)?;
         let table = vm.object::<Dict>(dict)?.table.try_compact_clone();
         let table = table.map_err(|_| Raised::memory_error())?;
         return vm.heap.try_alloc(Dict { table });
@@ -951,7 +965,8 @@ fn merge_dict<const UNIQUE: bool>(
     let table = &vm.object::<Dict>(other)?.table;
     if table.len() > 0 && len(vm, dict)? == 0 {
         // All keys are different already, so none of them must be compared.
-        let copy = table.try_compact_clone();
+        vm.charge_items(table.len())?;
+        let copy = vm.object::<Dict>(other)?.table.try_compact_clone();
         let copy = copy.map_err(|_| Raised::memory_error())?;
         vm.change(dict, |dict: &mut Dict| dict.table.replace(copy))?;
         return Ok(None);
@@ -1111,7 +1126,7 @@ fn set_default(vm: &mut Vm, args: Args) -> Result<Value, Raised> {
     let (dict, key) = (args.receiver(vm), args.required(vm, 1));
     if is_simple_kind(&vm.heap, key) {
         let table = &vm.object::<Dict>(dict)?.table;
-        match find_simple(&vm.heap, table, key) {
+        match probe(vm, table, key) {
             Found::Entry(index) => {
                 if let Some((_, _, value)) = table.entry(index) {
                     return Ok(value);
@@ -1548,6 +1563,7 @@ pub fn step(vm: &mut Vm, iterator: Value) -> Result<Option<Value>, Raised> {
         return Err(changed(Dict::MOVED));
     };
     let next = to_u32(found)?.saturating_add(1);
+    vm.charge_step()?;
     // Writing only what changes is faster than a new state.
     if let IteratorState::Dict {
         index, remaining, ..
@@ -1633,7 +1649,7 @@ fn step_back(vm: &mut Vm, iterator: Value) -> Result<Option<Value>, Raised> {
         moves,
         part,
     };
-    iterators::set_state(vm, iterator, state)?;
+    iterators::advance(vm, iterator, state)?;
     part_of(vm, part, key, item).map(Some)
 }
 

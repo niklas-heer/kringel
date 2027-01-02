@@ -295,7 +295,11 @@ impl Vm {
         self.can_collect(&[iterator]);
         let id = self.type_of(iterator);
         if id == TypeId::GENERATOR {
-            return self.resume(iterator, ResumeInput::Send(Value::NONE));
+            let result = self.resume(iterator, ResumeInput::Send(Value::NONE))?;
+            if matches!(result, ResumeResult::Yielded(_)) {
+                self.charge_step()?;
+            }
+            return Ok(result);
         }
         if iterators::is_iterator(id) {
             let item = self.built_in_next(id, iterator)?;
@@ -303,10 +307,20 @@ impl Vm {
                 .into_option()
                 .map_or(ResumeResult::Returned(Value::NONE), ResumeResult::Yielded));
         }
-        self.call_special_with_type(id, iterator, Special::Next, &[])?
-            .into_option()
-            .map(ResumeResult::Yielded)
-            .ok_or_else(|| self.not_iterator(iterator))
+        let entry = self.special_value_of(id, Special::Next)?;
+        if entry == Value::UNSET {
+            return Err(self.not_iterator(iterator));
+        }
+        // A subclass can inherit the built-in __next__. Its source has
+        // already paid for the item, just as on the direct path above.
+        let layout = self.layout_of(iterator);
+        let inherited = iterators::is_iterator(layout)
+            && entry == self.special_value_of(layout, Special::Next)?;
+        let item = self.call_special_entry(id, iterator, entry, &[])?;
+        if !inherited {
+            self.charge_step()?;
+        }
+        Ok(ResumeResult::Yielded(item))
     }
 
     /// Loops consume all forms of exhaustion.
@@ -365,6 +379,7 @@ impl Vm {
         let id = self.type_of(container);
         // The most common search. The search in other types needs a larger frame.
         let known = match id {
+            _ if self.step_limit.is_some() => None,
             TypeId::LIST => list::contains_simple(self, list::items(self, container), item),
             TypeId::TUPLE => list::contains_simple(self, tuple::items(self, container), item),
             _ => None,
@@ -796,6 +811,10 @@ impl Vm {
     fn ascii_in_steps(&mut self, value: Value) -> Result<Value, Raised> {
         let repr = self.repr(value)?;
         let Some(text) = self.heap.str(repr).filter(|text| !text.is_ascii()) else {
+            return Ok(repr);
+        };
+        self.charge_items(text.char_len())?;
+        let Some(text) = self.heap.str(repr) else {
             return Ok(repr);
         };
         let mut result = TextBuilder::new();

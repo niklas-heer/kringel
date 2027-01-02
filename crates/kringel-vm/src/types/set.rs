@@ -7,8 +7,8 @@ use crate::heap::{Dict, IteratorObject, IteratorState, Set, TypeId};
 use crate::native::{Args, NativeSpec, Parameters};
 use crate::table::Table;
 use crate::types::dict::{
-    self, Found, check_moves, each_entry, each_entry_once, each_item, find, find_simple,
-    insert_entry, next_entry, remove_entry,
+    self, Found, check_moves, each_entry, each_entry_once, each_item, find, insert_entry,
+    next_entry, probe, remove_entry,
 };
 use crate::types::iterators::{SIZE_CHANGED, to_u32, to_usize};
 use crate::types::str::{TextBuilder, repr_with};
@@ -161,6 +161,7 @@ static UNION: NativeSpec = NativeSpec::new("union", OTHERS, |vm, args| {
     let result = duplicate(vm, set)?;
     vm.with_roots(&[result], |vm| {
         for index in 0..args.rest_len() {
+            vm.charge_step()?;
             if let Some(other) = args.rest(vm, index)
                 && other != set
             {
@@ -178,9 +179,11 @@ static DIFFERENCE: NativeSpec = NativeSpec::new("difference", OTHERS, |vm, args|
     let Some(first) = args.rest(vm, 0) else {
         return duplicate(vm, set);
     };
+    vm.charge_step()?;
     let result = difference(vm, set, first)?;
     vm.with_roots(&[result], |vm| {
         for index in 1..args.rest_len() {
+            vm.charge_step()?;
             if let Some(other) = args.rest(vm, index) {
                 remove_all(vm, result, other)?;
             }
@@ -355,13 +358,15 @@ fn new_like(vm: &Vm, model: Value, table: Table<()>) -> Result<Value, Raised> {
         .try_alloc_with_type(Set { table }, vm.layout_of(model))
 }
 
-fn clone_table(vm: &Vm, set: Value) -> Result<Table<()>, Raised> {
+fn clone_table(vm: &mut Vm, set: Value) -> Result<Table<()>, Raised> {
+    vm.charge_items(len(vm, set)?)?;
     let table = vm.object::<Set>(set)?.table.try_compact_clone();
     table.map_err(|_| Raised::memory_error())
 }
 
-fn duplicate(vm: &Vm, set: Value) -> Result<Value, Raised> {
-    new_like(vm, set, clone_table(vm, set)?)
+fn duplicate(vm: &mut Vm, set: Value) -> Result<Value, Raised> {
+    let table = clone_table(vm, set)?;
+    new_like(vm, set, table)
 }
 
 fn clear(vm: &mut Vm, set: Value) -> Result<(), Raised> {
@@ -426,8 +431,10 @@ fn intersection_with_each(vm: &mut Vm, args: Args) -> Result<Value, Raised> {
     let Some(first) = args.rest(vm, 0) else {
         return duplicate(vm, set);
     };
+    vm.charge_step()?;
     let mut result = intersection(vm, set, first)?;
     for index in 1..args.rest_len() {
+        vm.charge_step()?;
         if let Some(other) = args.rest(vm, index) {
             result = vm.with_roots(&[result], |vm| intersection(vm, result, other))?;
         }
@@ -487,6 +494,7 @@ fn change_with_each(
     change: fn(&mut Vm, Value, Value) -> Result<(), Raised>,
 ) -> Result<Value, Raised> {
     for index in 0..args.rest_len() {
+        vm.charge_step()?;
         if let Some(other) = args.rest(vm, index) {
             change(vm, args.receiver(vm), other)?;
         }
@@ -664,6 +672,7 @@ pub fn iter(vm: &mut Vm, set: Value) -> Result<Value, Raised> {
 /// The table has the hashes of the items, so this calls no other code and needs no care for
 /// deep nesting.
 pub fn hash(vm: &mut Vm, set: Value) -> Result<i64, Raised> {
+    vm.charge_items(len(vm, set)?)?;
     let table = &vm.object::<Set>(set)?.table;
     let mut mixed = 0;
     let mut index = 0;
@@ -732,7 +741,7 @@ pub fn contains(vm: &mut Vm, set: Value, item: Value) -> Result<bool, Raised> {
 ///
 /// An item that is a `set` has no hash. It stands for the frozenset with the same items.
 pub fn find_item(vm: &mut Vm, set: Value, item: Value) -> Result<Option<usize>, Raised> {
-    match find_simple(&vm.heap, &vm.object::<Set>(set)?.table, item) {
+    match probe(vm, &vm.object::<Set>(set)?.table, item) {
         Found::Entry(index) => return Ok(Some(index)),
         Found::Missing(_) => return Ok(None),
         Found::Unknown => {}
@@ -787,6 +796,7 @@ pub fn step(vm: &mut Vm, iterator: Value) -> Result<Option<Value>, Raised> {
         return iterators::end(vm, iterator);
     };
     let next = to_u32(entry.next)?;
+    vm.charge_step()?;
     // Writing only what changes is faster than a new state.
     if let IteratorState::Set {
         index, remaining, ..

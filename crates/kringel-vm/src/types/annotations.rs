@@ -197,6 +197,7 @@ pub fn union(vm: &mut Vm, left: Value, right: Value) -> Result<MaybeValue, Raise
             .unwrap_or(right);
         for &seen in &items {
             vm.check_stop()?;
+            vm.charge_step()?;
             if item == seen
                 || (vm.type_of(item) == TypeId::GENERIC_ALIAS
                     && vm.type_of(seen) == TypeId::GENERIC_ALIAS
@@ -275,6 +276,7 @@ fn write_repr(vm: &mut Vm, text: &mut TextBuilder, value: Value) -> Result<(), R
     let mut index = 0_usize;
     while let Some(&item) = tuple::items(vm, args).get(index) {
         vm.check_stop()?;
+        vm.charge_step()?;
         if index != 0 {
             text.push(vm, separator)?;
         }

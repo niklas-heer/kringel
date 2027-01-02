@@ -74,12 +74,15 @@ pub static TYPE: TypeSpec = TypeSpec {
             Ok(Value::NONE)
         }),
         &NativeSpec::new("copy", Parameters::SELF, |vm, args| {
-            let copy = joined(vm, items(vm, args.receiver(vm)), &[])?;
+            let list = args.receiver(vm);
+            vm.charge_items(len(vm, list)?)?;
+            let copy = joined(vm, items(vm, list), &[])?;
             try_new(vm, copy)
         }),
         &NativeSpec::new("reverse", Parameters::SELF, |vm, args| {
             let list = args.receiver(vm);
             if len(vm, list)? > 1 {
+                vm.charge_items(len(vm, list)?)?;
                 items_mut(vm, list)?.reverse();
             }
             Ok(Value::NONE)
@@ -218,7 +221,8 @@ pub fn extend_display(vm: &mut Vm, list: Value, iterable: Value) -> Result<(), R
 /// Adds all items and returns the list, which does not have to be a root here.
 fn fill(vm: &mut Vm, list: Value, iterable: Value) -> Result<Value, Raised> {
     let mut iterable = iterable;
-    if iterable == list && vm.heap.get_exact::<List>(list).is_none() {
+    let self_copy = iterable == list && vm.heap.get_exact::<List>(list).is_none();
+    if self_copy {
         // Without a copy, a subclass that extends itself would never end. Like `CPython`, this
         // asks only the iterator for its length.
         let iterator = vm.iter_in_registers(iterable).map_err(|raised| {
@@ -231,6 +235,9 @@ fn fill(vm: &mut Vm, list: Value, iterable: Value) -> Result<Value, Raised> {
     }
     if let Some(count) = exact_items(vm, iterable).map(<[Value]>::len) {
         if count > 0 {
+            if !self_copy {
+                vm.charge_items(count)?;
+            }
             make_room(vm, list, count)?;
             // Without its items, the list is not borrowed while this reads the others.
             let mut all = mem::take(items_mut(vm, list)?);
@@ -426,6 +433,9 @@ impl Vm {
         if cfg!(debug_assertions) {
             self.can_collect_with(key.as_slice(), &items);
         }
+        if key.is_none() {
+            self.charge_items(items.len())?;
+        }
         if key.is_none() && sort_items(self, &mut items, reverse) {
             return Ok(items);
         }
@@ -464,6 +474,9 @@ fn sort(vm: &mut Vm, args: Args) -> Result<Value, Raised> {
         Some(reverse) => vm.truth(reverse)?,
         None => false,
     };
+    if key.is_none() {
+        vm.charge_items(len(vm, list)?)?;
+    }
     let object = vm.object_mut::<List>(list)?;
     if object.items.is_empty() {
         return Ok(Value::NONE);
@@ -514,6 +527,7 @@ fn sort_hidden(
     vm.with_roots(&[hidden, keys, key], |vm| {
         for index in 0..count {
             vm.check_stop()?;
+            vm.charge_step()?;
             vm.maybe_collect();
             let item = items(vm, hidden).get(index).copied();
             let result =
@@ -817,6 +831,7 @@ pub fn compare_items(
     let mut index = 0_usize;
     while let Some((left_item, right_item)) = pair(vm, index) {
         vm.check_stop()?;
+        vm.charge_step()?;
         let is_equal = match are_equal(vm, left_item, right_item) {
             Some(is_equal) => is_equal,
             None => vm.equal(left_item, right_item)?,
@@ -907,6 +922,17 @@ fn find(
         // The last comparison can have changed a list, so this gets its items again.
         let all = items(vm, container);
         let part = all.get(index..range.end.min(all.len())).unwrap_or_default();
+        if vm.step_limit.is_some() {
+            let Some(&candidate) = part.first() else {
+                return Ok(None);
+            };
+            vm.charge_step()?;
+            if vm.equal(candidate, item)? {
+                return Ok(Some(index));
+            }
+            index = index.saturating_add(1);
+            continue;
+        }
         let mut unknown = None;
         for &candidate in part.iter().take(PART) {
             match are_equal(vm, candidate, item) {
@@ -985,8 +1011,16 @@ pub fn joined(vm: &Vm, left: &[Value], right: &[Value]) -> Result<Vec<Value>, Ra
 }
 
 /// `items * count`, for lists and tuples.
-pub fn repeated(vm: &Vm, items: &[Value], count: isize) -> Result<Vec<Value>, Raised> {
+pub fn repeated(
+    vm: &mut Vm,
+    value: Value,
+    count: isize,
+    read: ReadItems,
+) -> Result<Vec<Value>, Raised> {
+    let items = read(vm, value);
     let count = slice::repetitions(vm, (items.len(), size_of_val(items)), count, None)?;
+    vm.charge_items(items.len().saturating_mul(count))?;
+    let items = read(vm, value);
     let mut all = vec_for(vm, items.len().saturating_mul(count))?;
     if let &[item] = items {
         all.resize(count, item);
@@ -1008,6 +1042,7 @@ pub fn write_items(
     let mut index = 0_usize;
     while let Some(&item) = items(vm, container).get(index) {
         vm.check_stop()?;
+        vm.charge_step()?;
         if index > 0 {
             text.push(vm, ", ")?;
         }
@@ -1050,6 +1085,7 @@ pub fn binary(vm: &mut Vm, op: Operator, left: Value, right: Value) -> Result<Ma
     let is_own = |vm: &Vm, value| vm.heap.get::<List>(value).is_some();
     let all = match op {
         Operator::Add if is_own(vm, left) && is_own(vm, right) => {
+            vm.charge_items(len(vm, left)?.saturating_add(len(vm, right)?))?;
             joined(vm, items(vm, left), items(vm, right))?
         }
         Operator::Mul => {
@@ -1064,7 +1100,7 @@ pub fn binary(vm: &mut Vm, op: Operator, left: Value, right: Value) -> Result<Ma
             let Some(count) = vm.repeat_count(number)? else {
                 return Ok(MaybeValue::NONE);
             };
-            repeated(vm, items(vm, list), count)?
+            repeated(vm, list, count, items)?
         }
         _ => return Ok(MaybeValue::NONE),
     };
@@ -1072,8 +1108,8 @@ pub fn binary(vm: &mut Vm, op: Operator, left: Value, right: Value) -> Result<Ma
 }
 
 /// `list * count`, returning a plain `list`.
-pub fn repeat_value(vm: &Vm, list: Value, count: isize) -> Result<Value, Raised> {
-    repeated(vm, items(vm, list), count).and_then(|all| try_new(vm, all))
+pub fn repeat_value(vm: &mut Vm, list: Value, count: isize) -> Result<Value, Raised> {
+    repeated(vm, list, count, items).and_then(|all| try_new(vm, all))
 }
 
 /// Changes the list itself, for `+=` and `*=`.
@@ -1108,6 +1144,7 @@ fn repeat(vm: &mut Vm, list: Value, count: isize) -> Result<(), Raised> {
         return clear(vm, list);
     }
     let more = count.saturating_sub(1);
+    vm.charge_items(length.saturating_mul(more))?;
     make_room(vm, list, length.saturating_mul(more))?;
     let items = items_mut(vm, list)?;
     if let &[item] = items.as_slice() {
@@ -1162,8 +1199,9 @@ pub fn get_item(vm: &mut Vm, list: Value, key: Value) -> Result<Value, Raised> {
     if slice::is_slice(vm, key) {
         // Reading the slice can change the list, so its length comes after that.
         let bounds = slice::bounds(vm, key)?;
-        let items = items(vm, list);
-        let part = bounds.indices(items.len()).copy(vm, items)?;
+        let indices = bounds.indices(len(vm, list)?);
+        vm.charge_items(indices.count)?;
+        let part = indices.copy(vm, items(vm, list))?;
         return try_new(vm, part);
     }
     let position = slice::item_position(vm, list, key, &READ)?;
@@ -1230,7 +1268,8 @@ fn set_slice(vm: &mut Vm, list: Value, key: Value, iterable: Value) -> Result<()
 fn read_new_items(vm: &mut Vm, iterable: Value) -> Result<Vec<Value>, Raised> {
     vm.can_collect(&[iterable]);
     if let Some(items) = exact_items(vm, iterable) {
-        return joined(vm, items, &[]);
+        vm.charge_items(items.len())?;
+        return joined(vm, exact_items(vm, iterable).unwrap_or_default(), &[]);
     }
     let iterator = vm.iter_in_registers(iterable).map_err(|raised| {
         if vm.is_error(&raised, ErrorKind::TypeError) {
@@ -1259,6 +1298,7 @@ fn replace(vm: &mut Vm, list: Value, range: Range<usize>, new: &[Value]) -> Resu
 fn delete_slice(vm: &mut Vm, list: Value, key: Value) -> Result<(), Raised> {
     let bounds = slice::bounds(vm, key)?;
     let indices = bounds.indices(len(vm, list)?);
+    vm.charge_items(indices.count)?;
     if indices.step == 1 {
         let old = indices.range().unwrap_or_default();
         return replace(vm, list, old, &[]);
@@ -1299,6 +1339,6 @@ pub fn step(vm: &mut Vm, iterator: Value) -> Result<Option<Value>, Raised> {
     let Some(&item) = items(vm, list).get(index) else {
         return iterators::end(vm, iterator);
     };
-    iterators::set_state(vm, iterator, next)?;
+    iterators::advance(vm, iterator, next)?;
     Ok(Some(item))
 }

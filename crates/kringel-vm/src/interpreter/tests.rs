@@ -902,8 +902,8 @@ fn metered_backward_jumps_stay_on_a_fixed_stack() {
     let code = big_loop(rounds);
     let (mut vm, output) = new_vm(false);
     // Two initial loads, eight operations per iteration, three for the
-    // last loop test, then load, move, print and return.
-    let budget = 9 + 8 * u64::try_from(rounds).unwrap();
+    // last loop test, then load, move, print, its one item and return.
+    let budget = 10 + 8 * u64::try_from(rounds).unwrap();
     vm.step_limit = Some(budget - 2);
     assert_eq!(vm.run(&code), Err(RunError::Limit(crate::Limit::Steps)));
     assert_eq!(output.take(), "");
