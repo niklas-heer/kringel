@@ -14,3 +14,18 @@ A Rust host ran a program that called a function with 100,000 positional argumen
 The numbers are anonymous resident memory in KiB on Linux. Trimming reduced the reading after collection by 780 KiB. It did not lower peak memory during the call. Each build ran once. These approximate process counters include memory held by the allocator.
 
 The same [measurement](README.md#memory-between-runs) also shows the cost of linking on every run. At `8de86f9`, running one verified program 10,000 times raised anonymous resident memory from 272 to 10,288 KiB after collection. The [raw readings](step-4-memory.csv) cover seven workloads in separate processes.
+
+## Reusing linked code
+
+At `f702b14`, an engine links a verified program once. Each run still executes the module body. Clones reuse the same entry. Separately verified files get independent entries, even if the files contain identical bytes.
+
+| Workload | Build | Peak resident KiB | Anonymous KiB after collection |
+|---|---|---:|---:|
+| 10,000 runs of the same program | Before, `8939998` | 13,860 | 10,288 |
+| 10,000 runs of the same program | After, `f702b14` | 4,292 | 904 |
+| 4,096 independent loads | Before, `8939998` | 7,932 | 4,376 |
+| 4,096 independent loads | After, `f702b14` | 8,504 | 4,980 |
+
+Peak here covers startup through the workload, before the follow-up with a small program. Each process started with about 270 KiB of anonymous memory. The extra 604 KiB after 4,096 independent loads includes the identity records that let the cache distinguish allocations. The default limit of 4,096 bounds the number of entries. A byte limit is still planned.
+
+The same build held 10,000 Rust handles to a Python function. Anonymous memory reached 1,052 KiB and fell to 892 KiB after the host dropped the handles and collected. The engine keeps free slots for reuse.
