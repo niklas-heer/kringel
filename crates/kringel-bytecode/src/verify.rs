@@ -7,11 +7,16 @@ mod depth;
 #[cfg(test)]
 mod tests;
 
+use std::hash::{Hash, Hasher};
+use std::sync::{Arc, Weak};
+
 use crate::{Constant, Function, FunctionKind, Instruction, LineEntry, LoadError, Op, Program};
 
 /// A program that follows every rule the engine relies on.
 ///
 /// Only [`Program::verify`] and [`load`] create one.
+/// Clones share the same program. Equality compares the contents.
+/// Use [`Self::identity`] to check whether two programs share storage.
 ///
 /// The checks leave these things to the engine:
 ///
@@ -39,12 +44,40 @@ use crate::{Constant, Function, FunctionKind, Instruction, LineEntry, LoadError,
 ///   can describe 2^40 leaves. Build one object per constant, in order, and never
 ///   expand a tuple recursively.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct VerifiedProgram(Program);
+pub struct VerifiedProgram(Arc<Program>);
+
+/// A key that compares and hashes programs by allocation.
+///
+/// The weak reference reserves the address while the key exists. Dropping
+/// the last [`VerifiedProgram`] still frees the program's tables and instructions.
+#[derive(Debug, Clone)]
+pub struct ProgramIdentity(Weak<Program>);
+
+impl PartialEq for ProgramIdentity {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.ptr_eq(&other.0)
+    }
+}
+
+impl Eq for ProgramIdentity {}
+
+impl Hash for ProgramIdentity {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.0.as_ptr().hash(state);
+    }
+}
 
 impl VerifiedProgram {
     #[must_use]
-    pub const fn program(&self) -> &Program {
+    pub fn program(&self) -> &Program {
         &self.0
+    }
+
+    /// Returns the key shared by all clones of this program. Each successful
+    /// verification or load gets a distinct key, even for identical bytecode.
+    #[must_use]
+    pub fn identity(&self) -> ProgramIdentity {
+        ProgramIdentity(Arc::downgrade(&self.0))
     }
 
     /// Writes the compiled file, which [`load`] reads.
@@ -75,7 +108,7 @@ impl Program {
     /// Returns [`LoadError::Invalid`] for the first broken rule.
     pub fn verify(self) -> Result<VerifiedProgram, LoadError> {
         check_program(&self).map_err(LoadError::Invalid)?;
-        Ok(VerifiedProgram(self))
+        Ok(VerifiedProgram(Arc::new(self)))
     }
 }
 

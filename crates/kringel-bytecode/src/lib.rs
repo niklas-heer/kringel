@@ -12,7 +12,7 @@ use std::error::Error;
 use std::fmt;
 
 pub use built_ins::is_missing_built_in;
-pub use verify::{VerifiedProgram, load};
+pub use verify::{ProgramIdentity, VerifiedProgram, load};
 
 /// The null byte is there because Python source cannot contain one. So no script
 /// looks like a compiled file.

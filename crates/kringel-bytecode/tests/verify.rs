@@ -9,11 +9,12 @@
 
 mod promises;
 
+use std::collections::HashMap;
 use std::panic::catch_unwind;
 
 use kringel_bytecode::{
     Constant, ExceptionHandler, Function, FunctionKind, Instruction, LineEntry, LoadError, Op,
-    Program, load,
+    Program, ProgramIdentity, VerifiedProgram, load,
 };
 
 // Sizes of the function that `with_instructions` changes.
@@ -342,6 +343,45 @@ fn valid_program_is_accepted() {
     let loaded = load(&valid().to_bytes()).unwrap();
     assert_eq!(loaded.program(), &valid());
     assert_eq!(loaded.to_bytes(), valid().to_bytes());
+}
+
+#[test]
+fn clones_share_a_program_but_verifying_the_same_contents_creates_a_new_identity() {
+    let original = valid().verify().unwrap();
+    let clone = original.clone();
+    let independent = valid().verify().unwrap();
+    assert!(std::ptr::eq(original.program(), clone.program()));
+    assert_eq!(original.identity(), clone.identity());
+    assert_eq!(original, independent);
+    assert_ne!(original.identity(), independent.identity());
+
+    let bytes = original.to_bytes();
+    let loaded = load(&bytes).unwrap();
+    assert_eq!(loaded, original);
+    assert_ne!(loaded.identity(), original.identity());
+}
+
+#[test]
+fn identity_lookup_survives_the_last_program_owner() {
+    let original = valid().verify().unwrap();
+    let key = original.identity();
+    let entries = HashMap::from([(key.clone(), 42)]);
+    let clone = original.clone();
+    drop(original);
+    assert_eq!(entries.get(&clone.identity()), Some(&42));
+    drop(clone);
+    assert_eq!(entries.get(&key), Some(&42));
+
+    let later = valid().verify().unwrap().identity();
+    assert_ne!(key, later);
+    assert!(!entries.contains_key(&later));
+}
+
+#[test]
+fn programs_and_identities_can_cross_threads() {
+    fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<VerifiedProgram>();
+    assert_send_sync::<ProgramIdentity>();
 }
 
 #[test]

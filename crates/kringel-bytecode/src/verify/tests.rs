@@ -40,6 +40,15 @@ fn program(instructions: Vec<Instruction>) -> Program {
     }
 }
 
+#[test]
+fn identity_does_not_keep_program_contents_alive() {
+    let verified = program(vec![RETURN]).verify().unwrap();
+    let identity = verified.identity();
+    assert!(identity.0.upgrade().is_some());
+    drop(verified);
+    assert!(identity.0.upgrade().is_none());
+}
+
 const HANDLER: ExceptionHandler = ExceptionHandler {
     start: 0,
     end: 1,
