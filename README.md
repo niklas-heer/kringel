@@ -65,7 +65,7 @@ In Rust, `engine.get("name")` returns a handle to the current object. The object
 
 Call `engine.collect()` to reclaim unreachable objects and run pending generator cleanup. Use `engine.flush()` to flush the output writer. At shutdown, call `engine.close()` to run any remaining generator cleanup. Dropping the engine only frees its storage. Both command-line programs call `close` before flushing output.
 
-Use `Engine::builder().step_limit(100_000).build()?` to limit how much work one call can do. Each Python instruction, transfer to an exception handler, item processed by a native loop and finalizer started costs one step. Python calls made inside a Rust callback share the same budget. The next call from the host starts with a fresh budget.
+Use `Engine::builder().step_limit(100_000).build()?` to limit how much work one call can do. Each Python instruction, transfer to an exception handler, item processed by a native loop and finalizer started costs one step. Converting a list or dictionary between Rust and Python also costs one step per entry. Python calls made inside a Rust callback share the same budget. The next call from the host starts with a fresh budget.
 
 When the budget runs out, Kringel returns `RunError::Limit(Limit::Steps)`. Python cannot catch it. A step budget does not limit elapsed time. A Rust callback doing blocking work can check `Context::check_stop()` for a stop request from another thread.
 

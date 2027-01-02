@@ -109,9 +109,8 @@ fn nested_calls_preserve_the_exception_and_never_format_it_in_rust() {
         .module(tools)
         .build()
         .unwrap();
-    vm.run(
-        &compile(
-            r"
+    let stored = compile(
+        r"
 import tools
 formatted = []
 class Problem(Exception):
@@ -144,11 +143,11 @@ def outer():
             assert again is active
     return tools.again(21)
 ",
-            "nested.py",
-        )
-        .unwrap(),
+        "nested.py",
     )
-    .unwrap();
+    .unwrap()
+    .to_bytes();
+    vm.run(&kringel::load(&stored).unwrap()).unwrap();
     assert_eq!(vm.call::<i64>("outer", ()).unwrap(), 42);
     assert_eq!(vm.call::<i64>("double", (3,)).unwrap(), 6);
 }

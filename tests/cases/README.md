@@ -22,6 +22,9 @@ Successful imports need a module registered by the host. The [VM tests](../../cr
 
 | Part | Normal | Edge | Error |
 |---|---|---|---|
+| `eval` | dynamic.py `eval(code, {'value': n})` | dynamic.py `eval('x + extra')` after a yield | dynamic.py `eval('1', [])` |
+| `exec` | dynamic.py `exec(body, g, local)` | dynamic.py `class Scope` supplies the locals | dynamic.py `exec('pass', {}, 1)` |
+| `compile` | dynamic.py `'twice.py'` | dynamic.py `'calc.py'` with a docstring and a global assignment | dynamic.py `except SyntaxError as exc` |
 | Generators | generators.py `The first send starts the body` | generators.py `A handler stays active across a yield` | generators.py `A yield during close` |
 | Generator expressions | generators.py `A generator expression takes the first iterator` | generators.py `The class namespace supplies only the outer iterable` | generators.py `Invalid first iterable` |
 | Context managers | context_managers.py `with Manager() as value` | context_managers.py `Lookup uses the type` | context_managers.py `An exit failure cancels a pending return` |
@@ -63,3 +66,18 @@ Successful imports need a module registered by the host. The [VM tests](../../cr
 | Built-in functions | builtins: `` `max` uses only `>` and `min` only `<` `` | builtins: `The separator comes before the next argument runs any code` | builtins: `` Only an `AttributeError` counts as a missing attribute `` |
 
 Every method of the built-in types that the design asks for, and every built-in function, has at least one program for normal use and one for an error. Errors of methods that do not fit elsewhere are in `methods.py`. Longer programs that use many parts together, as everyday code does, are in `everyday.py`.
+
+## Calls between Rust and Python
+
+The [Rust tests](../../crates/kringel/tests) cover operations that require a host. The [VM tests](../../crates/kringel-vm/tests/engine.rs) use [stored programs](../../crates/kringel-vm/tests/programs/mod.rs) to check handles, suspension and interrupted cleanup without the compiler.
+
+| Part | Normal | Edge | Error |
+|---|---|---|---|
+| Host calls | calls.rs passes arguments and reads results | calls.rs calls descriptors | calls.rs reports the path to a bad nested result |
+| Handles | embed.rs calls a retained function | engine.rs drops the last generator handle on another thread | embed.rs rejects a handle from another engine |
+| Callbacks | callbacks.rs binds positional and keyword arguments | callbacks.rs propagates a nested exception from a stored program | callbacks.rs rejects duplicate parameter names |
+| Modules | modules.rs registers a module | modules.rs resumes a generator after a namespace change | modules.rs rejects a duplicate registration |
+| Linked programs | modules.rs runs a body twice | engine.rs shares a slot between clones | modules.rs fills the last slot during a nested call |
+| Step limit | limits.rs converts a list within budget | limits.rs counts each entry in a Rust callback result | limits.rs rejects the first instruction with a zero budget |
+| Memory limit | limits.rs runs a module within budget | limits.rs frees space and retries | limits.rs rejects a budget too small for setup |
+| Cleanup | engine.rs closes a suspended generator | engine.rs moves the engine to another thread before cleanup | engine.rs interrupts a loop in a finalizer |
