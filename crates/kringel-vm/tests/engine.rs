@@ -1082,7 +1082,9 @@ fn instructions_survive_every_operand(part: usize) {
     const REGISTERS: u16 = 13;
     let operands = || (0..REGISTERS).step_by(if cfg!(miri) { 6 } else { 1 });
     let mut runs = 0_u32;
-    let (mut engine, output) = engine();
+    // Each operand combination is a distinct program. Keep exercising dispatch
+    // after the first batch without retaining all the programs in this shard.
+    let (mut engine, mut output) = engine();
     for &op in Op::ALL.iter().skip(part).step_by(PARTS) {
         let all = operands()
             .flat_map(|a| operands().map(move |b| (a, b)))
@@ -1128,7 +1130,11 @@ fn instructions_survive_every_operand(part: usize) {
                 let Ok(program) = program.verify() else {
                     break;
                 };
-                let result = engine.run(&program);
+                let mut result = engine.run(&program);
+                if result == Err(RunError::Limit(kringel_vm::Limit::Programs)) {
+                    (engine, output) = self::engine();
+                    result = engine.run(&program);
+                }
                 assert!(matches!(result, Ok(()) | Err(RunError::Python(_))));
                 output.take();
                 runs += 1;
@@ -1681,4 +1687,176 @@ fn explicit_collection_reports_cleanup_failures_and_leaves_the_engine_usable() {
     assert!(vm.get("ValueError").unwrap().belongs_to(&vm));
     vm.close().unwrap();
     assert_eq!(output.take(), "");
+}
+
+#[test]
+#[cfg(not(miri))]
+fn default_program_limit_counts_independent_loads() {
+    let code = print_after(vec![wide(Op::LoadInt, 1, 1)], 1, vec![]);
+    let bytes = code.to_bytes();
+    let mut vm = Engine::builder().output(io::sink()).build();
+    vm.run(&code).unwrap();
+    for _ in 1..4096 {
+        vm.run(&kringel_bytecode::load(&bytes).unwrap()).unwrap();
+    }
+    assert_eq!(
+        vm.run(&kringel_bytecode::load(&bytes).unwrap()),
+        Err(RunError::Limit(kringel_vm::Limit::Programs))
+    );
+    vm.run(&code).unwrap();
+}
+
+#[test]
+fn program_limit_allows_clones_and_keeps_assignments_after_an_exception() {
+    let mut body = module(
+        3,
+        vec![
+            wide(Op::LoadGlobal, 0, 0),
+            wide(Op::LoadGlobal, 1, 1),
+            wide(Op::LoadGlobal, 2, 2),
+            abc(Op::Call, 0, 0, 2),
+            wide(Op::LoadInt, 0, 42),
+            wide(Op::StoreGlobal, 0, 1),
+            wide(Op::StoreGlobal, 0, 2),
+            abc(Op::RaiseAssertion, 0, 0, 0),
+            abc(Op::Return, 0, 0, 0),
+        ],
+    );
+    body.doc = Some("original".into());
+    let code = program(&["print", "__doc__", "x"], vec![], vec![body]);
+    let init = |x| {
+        program(
+            &["x"],
+            vec![],
+            vec![module(
+                1,
+                vec![
+                    wide(Op::LoadInt, 0, x),
+                    wide(Op::StoreGlobal, 0, 0),
+                    abc(Op::Return, 0, 0, 0),
+                ],
+            )],
+        )
+    };
+    let refused = Err(RunError::Limit(kringel_vm::Limit::Programs));
+    assert_eq!(
+        Engine::builder().program_limit(0).build().run(&code),
+        refused
+    );
+    let output = Output::default();
+    let mut first = Engine::builder()
+        .output(output.clone())
+        .program_limit(2)
+        .build();
+    let mut second = Engine::builder()
+        .output(output.clone())
+        .program_limit(2)
+        .build();
+    first.run(&init(1)).unwrap();
+    second.run(&init(2)).unwrap();
+    for vm in [&mut first, &mut second] {
+        assert_eq!(
+            python_error(vm.run(&code)).kind,
+            Some(ErrorKind::AssertionError)
+        );
+        assert_eq!(vm.run(&init(99)), refused);
+    }
+    assert_eq!(output.take(), "original 1\noriginal 2\n");
+    assert_eq!(
+        python_error(first.run(&code.clone())).kind,
+        Some(ErrorKind::AssertionError)
+    );
+    assert_eq!(
+        python_error(second.run(&code)).kind,
+        Some(ErrorKind::AssertionError)
+    );
+    assert_eq!(output.take(), "original 42\noriginal 42\n");
+}
+
+#[test]
+fn program_limit_keeps_suspended_frames_functions_and_tracebacks() {
+    let output = Output::default();
+    let mut vm = Engine::builder()
+        .collect_always(true)
+        .program_limit(5)
+        .output(output.clone())
+        .build();
+    // Link the caller first so we can use it again after reaching the limit.
+    let caller = program(
+        &["old", "saved", "next", "print", "error"],
+        vec![],
+        vec![module(
+            4,
+            vec![
+                wide(Op::LoadGlobal, 1, 0),
+                abc(Op::Call, 1, 1, 0),
+                wide(Op::LoadGlobal, 2, 2),
+                wide(Op::LoadGlobal, 3, 1),
+                abc(Op::Call, 2, 2, 1),
+                wide(Op::LoadGlobal, 0, 3),
+                abc(Op::Call, 0, 0, 2),
+                wide(Op::LoadGlobal, 0, 4),
+                abc(Op::Raise, 0, 1, 0),
+                abc(Op::Return, 0, 0, 0),
+            ],
+        )],
+    );
+    assert_eq!(
+        python_error(vm.run(&caller)).kind,
+        Some(ErrorKind::NameError)
+    );
+    let mut save = module(
+        1,
+        vec![
+            wide(Op::MakeFunction, 0, 1),
+            wide(Op::StoreGlobal, 0, 0),
+            wide(Op::MakeFunction, 0, 2),
+            abc(Op::Call, 0, 0, 0),
+            abc(Op::Return, 0, 0, 0),
+            wide(Op::StoreGlobal, 0, 1),
+            abc(Op::PopExc, 0, 0, 0),
+            abc(Op::Return, 0, 0, 0),
+        ],
+    );
+    save.handlers.push(kringel_bytecode::ExceptionHandler {
+        start: 3,
+        end: 4,
+        target: 5,
+        exc: 0,
+        keep: 0,
+    });
+    let old = function(
+        "old",
+        0,
+        &[],
+        1,
+        vec![wide(Op::LoadConst, 0, 0), abc(Op::Return, 0, 0, 0)],
+    );
+    let fail = function(
+        "fail",
+        0,
+        &[],
+        1,
+        vec![abc(Op::RaiseAssertion, 0, 0, 0), abc(Op::Return, 0, 0, 0)],
+    );
+    vm.run(&program(
+        &["old", "error"],
+        vec![text("retained")],
+        vec![save, old, fail],
+    ))
+    .unwrap();
+    vm.run(&suspended_generator(abc(Op::Reraise, 0, 0, 0)))
+        .unwrap();
+    vm.run(&fib(1)).unwrap();
+    vm.run(&fib(2)).unwrap();
+    assert_eq!(
+        vm.run(&fib(3)),
+        Err(RunError::Limit(kringel_vm::Limit::Programs))
+    );
+    let error = python_error(vm.run(&caller));
+    assert_eq!(output.take(), "1\n1\nretained 7\n");
+    assert_eq!(error.kind, Some(ErrorKind::AssertionError));
+    assert_eq!(error.traceback.last().unwrap().function, "fail");
+    vm.close().unwrap();
+    assert_eq!(output.take(), "7\n");
 }

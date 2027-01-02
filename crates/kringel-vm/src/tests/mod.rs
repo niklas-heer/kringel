@@ -155,6 +155,7 @@ fn show(vm: &mut Vm, result: Result<Value, Raised>) -> String {
         Ok(text) => text,
         // Like vm.str above, show must leave the caller's other fixtures alive.
         Err(raised) => match vm.without_collection(|vm| vm.run_error(raised)) {
+            error @ crate::error::RunError::Limit(_) => error.to_string(),
             crate::error::RunError::Stopped => "stopped".to_owned(),
             crate::error::RunError::Python(error) if error.message.is_empty() => error.type_name,
             crate::error::RunError::Python(error) => {

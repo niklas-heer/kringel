@@ -23,7 +23,7 @@ use std::sync::Arc;
 
 use kringel_bytecode::VerifiedProgram;
 
-pub use error::{ChainLink, ChainedError, ErrorKind, PythonError, RunError, TraceEntry};
+pub use error::{ChainLink, ChainedError, ErrorKind, Limit, PythonError, RunError, TraceEntry};
 pub use handle::{Handle, HostError};
 use heap::Interrupt;
 use vm::{Options, Vm};
@@ -42,19 +42,23 @@ pub struct Engine(Vm);
 impl Engine {
     #[must_use]
     pub fn builder() -> EngineBuilder {
-        EngineBuilder(Options {
-            output: Box::new(io::stdout()),
-            // The default of CPython.
-            recursion_limit: 1000,
-            collect_always: false,
-        })
+        EngineBuilder {
+            options: Options {
+                output: Box::new(io::stdout()),
+                // The default of CPython.
+                recursion_limit: 1000,
+                collect_always: false,
+            },
+            program_limit: 4096,
+        }
     }
 
     /// Runs a program to its end.
     ///
     /// The engine can run other programs afterwards, even after an error. The
-    /// global names keep their values. Each call loads the program again and keeps
-    /// it until the engine is dropped, so the memory use grows with every call.
+    /// global names keep their values. Each run restores the module docstring
+    /// and executes the body. The engine retains the linked code and constants
+    /// until it is dropped and reuses them for clones of the same program.
     ///
     /// # Stack size
     ///
@@ -73,6 +77,9 @@ impl Engine {
     /// [`RunError::Stopped`] after a request to stop. A request from before the
     /// call counts too. One that comes at the very end also gives
     /// [`RunError::Stopped`], although the program has done everything by then.
+    ///
+    /// Returns `RunError::Limit(Limit::Programs)` before running a new program
+    /// when the engine reaches its [program limit](EngineBuilder::program_limit).
     ///
     /// If a stop is pending when the program raises an exception, the engine
     /// returns the exception. It copies stored text without calling Python.
@@ -101,13 +108,16 @@ impl Engine {
 }
 
 /// Settings for a new [`Engine`].
-pub struct EngineBuilder(Options);
+pub struct EngineBuilder {
+    options: Options,
+    program_limit: usize,
+}
 
 impl EngineBuilder {
     /// Sets where `print` writes to. The default is standard output.
     #[must_use]
     pub fn output(mut self, output: impl Write + Send + 'static) -> Self {
-        self.0.output = Box::new(output);
+        self.options.output = Box::new(output);
         self
     }
 
@@ -115,7 +125,17 @@ impl EngineBuilder {
     /// default is 1000, as in `CPython`.
     #[must_use]
     pub const fn recursion_limit(mut self, frames: usize) -> Self {
-        self.0.recursion_limit = frames;
+        self.options.recursion_limit = frames;
+        self
+    }
+
+    /// Sets how many distinct programs the engine can retain. The default is 4096.
+    /// Clones share a slot. Loading the same bytes again takes a new slot.
+    /// At the limit the engine can still run previously linked programs.
+    /// This bounds the number of programs. Their sizes can vary.
+    #[must_use]
+    pub const fn program_limit(mut self, programs: usize) -> Self {
+        self.program_limit = programs;
         self
     }
 
@@ -124,7 +144,7 @@ impl EngineBuilder {
     #[doc(hidden)]
     #[must_use]
     pub const fn collect_always(mut self, yes: bool) -> Self {
-        self.0.collect_always = yes;
+        self.options.collect_always = yes;
         self
     }
 
@@ -140,7 +160,9 @@ impl EngineBuilder {
     #[must_use]
     pub fn build(self) -> Engine {
         interpreter::verify_tail_calls();
-        Engine(Vm::new(self.0))
+        let mut vm = Vm::new(self.options);
+        vm.interpreter.program_limit = self.program_limit;
+        Engine(vm)
     }
 }
 

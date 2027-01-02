@@ -44,6 +44,21 @@ impl Memory {
         Ok(())
     }
 
+    /// Keep charges for a pending link separate until all its buffers are ready.
+    pub const fn staging(&self) -> Self {
+        Self::new(self.limit.saturating_sub(self.used))
+    }
+
+    pub fn commit(&mut self, pending: &Self) -> Result<(), Raised> {
+        self.charge(pending.used)
+    }
+
+    /// Count a fixed allocation before creating it.
+    pub fn charge(&mut self, bytes: usize) -> Result<(), Raised> {
+        self.used = self.with_capacity::<u8>(bytes)?;
+        Ok(())
+    }
+
     fn with_capacity<T>(&self, capacity: usize) -> Result<usize, Raised> {
         capacity
             .checked_mul(size_of::<T>())
@@ -95,6 +110,56 @@ mod tests {
         table.memory.limit = usize::MAX;
         table.set_global(name, value).unwrap();
         assert_eq!(table.global(name), value);
+    }
+
+    #[test]
+    fn failed_link_leaves_the_previous_docstring_and_space_for_a_retry() {
+        use crate::interpreter::programs::{Output, fib};
+        use crate::{ErrorKind, RunError};
+        use kringel_bytecode::Constant;
+
+        let mut body = module(1, vec![wide(Op::LoadInt, 0, 7), abc(Op::Return, 0, 0, 0)]);
+        body.doc = Some("previous".into());
+        let first = program(&[], vec![], vec![body]);
+        let mut candidate = fib(3).program().clone();
+        candidate
+            .globals
+            .extend(["new_name".into(), "KeyError".into()]);
+        candidate.constants.push(Constant::Str("pending".into()));
+        let second = candidate.verify().unwrap();
+        let create = || {
+            Engine::builder()
+                .program_limit(2)
+                .output(Output::default())
+                .build()
+        };
+        let mut reference = create();
+        reference.run(&first).unwrap();
+        reference.run(&second).unwrap();
+        let complete = reference.0.interpreter.memory.used;
+
+        let mut engine = create();
+        engine.run(&first).unwrap();
+        let doc = engine.0.intern("__doc__");
+        let previous = engine.0.interpreter.global(doc);
+        // Deny the final allocation of the second function.
+        engine.0.interpreter.memory.limit = complete.checked_sub(1).unwrap();
+        let Err(RunError::Python(error)) = engine.run(&second) else {
+            panic!("expected the link to run out of memory");
+        };
+        assert_eq!(error.kind, Some(ErrorKind::MemoryError));
+        engine.0.collect();
+        assert_eq!(engine.0.interpreter.global(doc), previous);
+        let exception = engine.0.intern("KeyError");
+        assert_eq!(
+            engine.0.interpreter.global(exception),
+            crate::value::Value::UNSET
+        );
+        engine.run(&first).unwrap();
+        engine.0.interpreter.memory.limit = complete;
+        engine.run(&second).unwrap();
+        assert_eq!(engine.0.interpreter.memory.used, complete);
+        assert!(matches!(engine.run(&fib(1)), Err(RunError::Limit(_))));
     }
 
     #[test]

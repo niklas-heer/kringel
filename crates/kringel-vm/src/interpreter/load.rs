@@ -7,12 +7,15 @@
 
 use std::sync::Arc;
 
-use kringel_bytecode::{Constant, Function, FunctionKind, Instruction, Op, VerifiedProgram};
+use kringel_bytecode::{
+    Constant, Function, FunctionKind, Instruction, Op, Program, ProgramIdentity, VerifiedProgram,
+};
 
 use super::{Code, Interpreter, Site, SuperMethod};
-use crate::error::{ErrorKind, Raised};
+use crate::error::{ErrorKind, Limit, Raised};
 use crate::heap::Bytes;
 use crate::int::parse_int;
+use crate::memory::Memory;
 use crate::types::shape::Symbol;
 use crate::value::Value;
 use crate::vm::Vm;
@@ -99,13 +102,17 @@ impl Interpreter {
     /// Assigns a global like a program does.
     pub fn set_global(&mut self, name: Symbol, value: Value) -> Result<(), Raised> {
         let slot = self.global_slot(name)?;
+        self.assign_global(slot, value);
+        Ok(())
+    }
+
+    fn assign_global(&mut self, slot: usize, value: Value) {
         if let (Some(global), Some(is_own)) =
             (self.globals.get_mut(slot), self.is_own.get_mut(slot))
         {
             *global = value;
             *is_own = true;
         }
-        Ok(())
     }
 
     pub fn global(&self, name: Symbol) -> Value {
@@ -116,12 +123,95 @@ impl Interpreter {
     }
 }
 
+/// Refusing a new program must not interrupt suspended generators or run cleanup.
+#[derive(Debug)]
+pub(super) enum StartError {
+    Limit(Limit),
+    Raised(Raised),
+}
+
+impl From<Raised> for StartError {
+    fn from(error: Raised) -> Self {
+        Self::Raised(error)
+    }
+}
+
+pub(super) struct LinkedProgram {
+    identity: ProgramIdentity,
+    body: usize,
+    doc_slot: usize,
+}
+
 impl Vm {
-    /// Adds the contents of a program to the tables and returns the position of its
-    /// module body in `codes`.
-    pub(super) fn load(&mut self, program: &VerifiedProgram) -> Result<usize, Raised> {
-        let program = program.program();
-        let mut globals = Vec::with_capacity(program.globals.len());
+    /// All runs currently target main. A registered module will need its own key.
+    pub(super) fn load(&mut self, program: &VerifiedProgram) -> Result<usize, StartError> {
+        let identity = program.identity();
+        let interpreter = &self.interpreter;
+        if let Some(link) = interpreter
+            .programs
+            .iter()
+            .rev()
+            .find(|link| link.identity == identity)
+        {
+            let body = link.body;
+            let doc = interpreter
+                .codes
+                .get(body)
+                .map_or(Value::NONE, |code| code.doc);
+            self.interpreter.assign_global(link.doc_slot, doc);
+            return Ok(body);
+        }
+        if interpreter.programs.len() >= interpreter.program_limit {
+            return Err(StartError::Limit(Limit::Programs));
+        }
+
+        // No Python can observe these tails before publication. Staged constants
+        // are already roots, including the strings used by function docstrings.
+        let first_global = interpreter.globals.len();
+        let first_constant = interpreter.constants.len();
+        let first_code = interpreter.codes.len();
+        let doc_slot = self.link_program(program.program()).inspect_err(|_| {
+            let interpreter = &mut self.interpreter;
+            interpreter.codes.truncate(first_code);
+            interpreter.constants.truncate(first_constant);
+            for slot in (first_global..interpreter.globals.len()).rev() {
+                if let Some((name, _)) = interpreter.built_ins.entry(slot) {
+                    interpreter.built_ins.remove(name);
+                }
+            }
+            interpreter.globals.truncate(first_global);
+            interpreter.is_own.truncate(first_global);
+        })?;
+        self.interpreter.programs.push(LinkedProgram {
+            identity,
+            body: first_code,
+            doc_slot,
+        });
+        Ok(first_code)
+    }
+
+    fn link_program(&mut self, program: &Program) -> Result<usize, Raised> {
+        let interpreter = &mut self.interpreter;
+        let functions = program.functions.len();
+        let constants = program
+            .constants
+            .len()
+            .checked_add(functions)
+            .ok_or_else(too_many_programs)?;
+        check_range(interpreter.codes.len(), functions)?;
+        check_range(interpreter.constants.len(), constants)?;
+        interpreter.memory.reserve(&mut interpreter.programs, 1)?;
+        interpreter
+            .memory
+            .reserve(&mut interpreter.codes, functions)?;
+        interpreter
+            .memory
+            .reserve(&mut interpreter.constants, constants)?;
+
+        let mut globals = Vec::new();
+        globals
+            .try_reserve_exact(program.globals.len())
+            .map_err(|_| Raised::memory_error())?;
         for text in &program.globals {
             let name = self.intern(text);
             // Most programs never name an exception. Allocate its class object
@@ -135,7 +225,13 @@ impl Vm {
             }
             globals.push(self.interpreter.global_slot(name)?);
         }
-        let names: Vec<Symbol> = program.names.iter().map(|name| self.intern(name)).collect();
+        let doc_name = self.intern("__doc__");
+        let doc_slot = self.interpreter.global_slot(doc_name)?;
+        let mut names = Vec::new();
+        names
+            .try_reserve_exact(program.names.len())
+            .map_err(|_| Raised::memory_error())?;
+        names.extend(program.names.iter().map(|name| self.intern(name)));
         let tables = Tables {
             first_constant: self.interpreter.constants.len(),
             first_code: self.interpreter.codes.len(),
@@ -146,23 +242,27 @@ impl Vm {
             let value = self.load_constant(constant, tables.first_constant)?;
             self.interpreter.constants.push(value);
         }
+        let mut pending = self.interpreter.memory.staging();
+        // The weak key retains the allocation, even after the host drops its tables.
+        pending.charge(size_of::<Program>())?;
+        pending.charge(program.file_name.len())?;
         let file: Arc<str> = program.file_name.as_str().into();
         for function in &program.functions {
-            let code = self.load_function(function, &tables, &file)?;
+            let code = self.load_function(function, &tables, &file, &mut pending)?;
             debug_assert!(code.handlers.is_sorted_by_key(|handler| handler.start));
+            pending.charge(size_of::<Code>())?;
             self.interpreter.codes.push(Box::new(code));
         }
-        let doc = program
-            .functions
-            .first()
-            .and_then(|body| body.doc.as_deref());
-        let doc = match doc {
-            Some(doc) => self.heap.alloc_str(doc)?,
-            None => Value::NONE,
-        };
-        let name = self.intern("__doc__");
-        self.interpreter.set_global(name, doc)?;
-        Ok(tables.first_code)
+        let doc = self
+            .interpreter
+            .codes
+            .get(tables.first_code)
+            .ok_or_else(too_many_programs)?
+            .doc;
+        self.interpreter.memory.commit(&pending)?;
+        // This is the first change to any previous binding. Nothing can fail now.
+        self.interpreter.assign_global(doc_slot, doc);
+        Ok(doc_slot)
     }
 
     /// Creates the value of a constant. The earlier constants of the program are already
@@ -186,7 +286,7 @@ impl Vm {
             // small, even if its tuples contain each other many times.
             Constant::Tuple(entries) => {
                 let entry = |&entry: &u32| {
-                    let index = first + usize::try_from(entry).ok()?;
+                    let index = first.checked_add(usize::try_from(entry).ok()?)?;
                     self.interpreter.constants.get(index).copied()
                 };
                 let items: Option<Vec<Value>> = entries.iter().map(entry).collect();
@@ -200,6 +300,7 @@ impl Vm {
         function: &Function,
         tables: &Tables,
         file: &Arc<str>,
+        memory: &mut Memory,
     ) -> Result<Code, Raised> {
         let doc = match &function.doc {
             Some(doc) => self.heap.alloc_str(doc)?,
@@ -233,16 +334,24 @@ impl Vm {
                 class_cell_register,
             })
         };
-        let instructions = function.instructions.iter();
-        let sites = function.sites.iter();
+        let mut instructions = Vec::new();
+        memory.reserve(&mut instructions, function.instructions.len())?;
+        for &instruction in &function.instructions {
+            instructions.push(tables.link(instruction)?);
+        }
+        let mut sites = Vec::new();
+        memory.reserve(&mut sites, function.sites.len())?;
+        for &name in &function.sites {
+            sites.push(Site::new(tables.name(name).ok_or_else(too_many_programs)?));
+        }
         Ok(Code {
             id: CodeId(
                 u32::try_from(self.interpreter.codes.len()).map_err(|_| Raised::memory_error())?,
             ),
             kind: function.kind,
-            handlers: function.handlers.clone(),
-            name: function.name.clone(),
-            qualified_name: function.qualified_name.clone(),
+            handlers: copy_slice(memory, &function.handlers)?,
+            name: copy_text(memory, &function.name)?,
+            qualified_name: copy_text(memory, &function.qualified_name)?,
             doc,
             file: Arc::clone(file),
             plain_count: if is_plain {
@@ -258,19 +367,45 @@ impl Vm {
             is_class_body,
             super_method,
             registers: function.registers,
-            locals: function.locals.clone(),
+            locals: copy_names(memory, &function.locals)?,
             first_free: function.first_free,
-            free: function.free.clone(),
-            sites: sites
-                .map(|&name| tables.name(name).map(Site::new))
-                .collect::<Option<_>>()
-                .ok_or_else(too_many_programs)?,
-            instructions: instructions
-                .map(|&instruction| tables.link(instruction))
-                .collect::<Result<_, _>>()?,
-            lines: function.lines.clone(),
+            free: copy_names(memory, &function.free)?,
+            sites,
+            instructions,
+            lines: copy_slice(memory, &function.lines)?,
         })
     }
+}
+
+/// Check the last position too, even if no instruction references it.
+fn check_range(first: usize, count: usize) -> Result<(), Raised> {
+    if let Some(last) = count.checked_sub(1) {
+        first
+            .checked_add(last)
+            .and_then(|index| i32::try_from(index).ok())
+            .ok_or_else(too_many_programs)?;
+    }
+    Ok(())
+}
+
+fn copy_slice<T: Copy>(memory: &mut Memory, source: &[T]) -> Result<Vec<T>, Raised> {
+    let mut values = Vec::new();
+    memory.reserve(&mut values, source.len())?;
+    values.extend_from_slice(source);
+    Ok(values)
+}
+
+fn copy_text(memory: &mut Memory, text: &str) -> Result<String, Raised> {
+    String::from_utf8(copy_slice(memory, text.as_bytes())?).map_err(|_| Raised::unset())
+}
+
+fn copy_names(memory: &mut Memory, source: &[String]) -> Result<Vec<String>, Raised> {
+    let mut names = Vec::new();
+    memory.reserve(&mut names, source.len())?;
+    for name in source {
+        names.push(copy_text(memory, name)?);
+    }
+    Ok(names)
 }
 
 /// Where the contents of one program are in the tables of the engine.
@@ -298,8 +433,10 @@ impl Tables {
         // Do not add a `_` arm. An index that stays unchanged here leads to
         // invalid memory access.
         let index = match op {
-            Op::LoadConst | Op::KeywordNames => index().map(|index| self.first_constant + index),
-            Op::MakeFunction => index().map(|index| self.first_code + index),
+            Op::LoadConst | Op::KeywordNames => {
+                index().and_then(|index| self.first_constant.checked_add(index))
+            }
+            Op::MakeFunction => index().and_then(|index| self.first_code.checked_add(index)),
             Op::LoadGlobal | Op::StoreGlobal | Op::DeleteGlobal => {
                 index().and_then(|index| self.globals.get(index)).copied()
             }
@@ -447,4 +584,29 @@ fn only_import_links_its_name_to_a_wide_symbol() {
     assert!(tables.link(Instruction::wide(Op::Import, 1, 1)).is_err());
     let from = Instruction::abc(Op::ImportFrom, 0, 1, 2);
     assert_eq!(tables.link(from).unwrap().instruction(), from);
+}
+
+#[test]
+fn linked_indexes_reject_overflow_before_dispatch() {
+    let last = usize::try_from(i32::MAX).unwrap();
+    assert!(check_range(last, 1).is_ok());
+    assert!(check_range(last, 2).is_err());
+    assert!(check_range(usize::MAX, 2).is_err());
+    let tables = Tables {
+        first_constant: usize::MAX,
+        first_code: usize::MAX,
+        globals: vec![usize::MAX],
+        names: vec![Symbol(u32::MAX)],
+    };
+    for op in [Op::LoadConst, Op::KeywordNames, Op::MakeFunction] {
+        assert!(tables.link(Instruction::wide(op, 0, 1)).is_err());
+    }
+    for op in [
+        Op::LoadGlobal,
+        Op::StoreNamespace,
+        Op::LoadNamespace,
+        Op::DeleteNamespace,
+    ] {
+        assert!(tables.link(Instruction::wide(op, 0, 0)).is_err());
+    }
 }

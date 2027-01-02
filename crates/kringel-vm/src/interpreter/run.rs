@@ -64,6 +64,7 @@ use kringel_bytecode::{Instruction, Op, VerifiedProgram, is_missing_built_in};
 use super::arguments::Given;
 use super::instructions::unknown_instruction;
 use super::items::check_set;
+use super::load::StartError;
 use super::unwind::Transfer;
 use super::{Code, Frame, FrameKind, LinkedInstruction, ResumeResult, Site, numbers};
 use crate::builtins::BUILT_INS;
@@ -87,19 +88,23 @@ impl Vm {
             self.heap.abandon_generators();
             return Err(RunError::Stopped);
         }
-        let result = self.start(program).and_then(|()| self.execute());
+        let result = match self.start(program) {
+            Ok(()) => self.execute(),
+            Err(StartError::Limit(limit)) => return Err(RunError::Limit(limit)),
+            Err(StartError::Raised(error)) => Err(error),
+        };
         let result = self.finish(result);
         self.interpreter.reset();
         result
     }
 
     /// Loads a program and adds a frame for its module body.
-    pub(super) fn start(&mut self, program: &VerifiedProgram) -> Result<(), Raised> {
-        let index = self.load(program)?;
+    pub(super) fn start(&mut self, program: &VerifiedProgram) -> Result<(), StartError> {
         if self.interpreter.depth() >= self.recursion_limit() {
-            return Err(Raised::recursion_error());
+            return Err(Raised::recursion_error().into());
         }
-        self.interpreter.push_module(index)
+        let index = self.load(program)?;
+        Ok(self.interpreter.push_module(index)?)
     }
 
     /// Ends a run: uses up a stop request so it cannot stop the next program. An exception

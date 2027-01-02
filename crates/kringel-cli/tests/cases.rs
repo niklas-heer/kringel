@@ -247,6 +247,7 @@ fn run_kringel(case: &Case, collect_always: bool) -> Run {
                 format!("{name}: {}", error.message)
             }
         }
+        Err(error @ RunError::Limit(_)) => error.to_string(),
         // Nothing else asks for that.
         Err(RunError::Stopped) => return Run::TimeLimit,
     };

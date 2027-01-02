@@ -83,6 +83,13 @@ macro_rules! error_kinds {
 }
 exceptions!(error_kinds! {});
 
+/// A resource bound set by the host.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Limit {
+    /// The engine cannot retain another distinct program.
+    Programs,
+}
+
 /// Why a program did not run to its end.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RunError {
@@ -90,6 +97,8 @@ pub enum RunError {
     Python(PythonError),
     /// A [`StopHandle`](crate::StopHandle) stopped the program.
     Stopped,
+    /// The engine reached a host limit.
+    Limit(Limit),
 }
 
 impl fmt::Display for RunError {
@@ -97,6 +106,9 @@ impl fmt::Display for RunError {
         match self {
             Self::Python(error) => error.fmt(formatter),
             Self::Stopped => write!(formatter, "the program was stopped"),
+            Self::Limit(Limit::Programs) => {
+                formatter.write_str("the engine reached its program limit")
+            }
         }
     }
 }

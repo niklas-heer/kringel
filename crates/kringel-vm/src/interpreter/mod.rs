@@ -10,17 +10,19 @@
 //!    of the engine. So an operand that an instruction uses is a register of its
 //!    function or an entry of a table, a jump stays inside the function, and a function
 //!    ends with a jump or a return.
-//! 2. The tables `codes`, `constants` and `globals` never get shorter, `is_own` is as long
-//!    as `globals`, and no entry of `codes` is dropped before the engine. `codes` keeps each
+//! 2. Published entries of `codes`, `constants` and `globals` live until engine drop.
+//!    A failed link can only discard an unpublished tail. No frame or linked program
+//!    can refer to it. `is_own` is as long as `globals`. `codes` keeps each
 //!    function in a `Box`, so pointers into `instructions` and `sites` stay valid even when
 //!    another program is loaded. `globals` is read through the engine where used rather than
 //!    cached across calls, so loading another program while one runs cannot dangle it.
 //! 3. The registers of every frame are inside `stack`, and all of `stack` is
-//!    initialized. Only [`Interpreter::grow_stack`] moves the stack. Built-in code can do
-//!    that, so the main loop gets its pointer again after each call to such code.
+//!    initialized. With active frames, only [`Interpreter::grow_stack`] moves the stack.
+//!    The main loop reloads its pointer after calling built-in code that can grow it.
+//!    Explicit collection can shrink it after all frames have returned.
 //! 4. Every register below [`Interpreter::stack_end`] holds a value that a collection
-//!    keeps. A collection happens only in [`Vm::maybe_collect`], when nothing uses other
-//!    values.
+//!    keeps. Automatic collection happens at safe points in [`Vm::maybe_collect`].
+//!    A host can also collect at idle, with no active frames or reserved registers.
 //! 5. The `next` pointer of a frame points to an instruction of its function. A failed
 //!    instruction can be the last one. Unwinding either removes its frame or sets
 //!    the pointer to a verified handler before execution continues.
@@ -283,6 +285,9 @@ pub struct Interpreter {
         reason = "frames point to a function, so it must not move when another program is loaded"
     )]
     codes: Vec<Box<Code>>,
+    /// Main is the only target namespace.
+    programs: Vec<load::LinkedProgram>,
+    pub(crate) program_limit: usize,
     /// The constants of all loaded programs.
     constants: Vec<Value>,
     /// The value that each global has now: its own one, the built-in one, or
@@ -312,6 +317,8 @@ impl Interpreter {
             interrupted: Vec::new(),
             draining: false,
             codes: Vec::new(),
+            programs: Vec::new(),
+            program_limit: usize::MAX,
             constants: Vec::new(),
             globals: Vec::new(),
             is_own: Vec::new(),
