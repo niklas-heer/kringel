@@ -13,6 +13,12 @@ cargo fmt --all --check
 cargo clippy --locked --workspace --all-targets -- -D warnings
 cargo test --locked --workspace
 
+# Separate builds keep the compiler out of the standalone engine.
+cargo build --locked -p kringel-cli
+cargo build --locked -p kringel-runner
+bin="${CARGO_TARGET_DIR:-target}/debug"
+python3.12 scripts/check_compiler_modes.py "$bin/kringel" "$bin/kringel-run" --embed
+
 # Run release tests with and without tail calls in parallel using separate target folders so
 # neither build invalidates the other and both single-threaded LTO links overlap.
 no_tc_log=$(mktemp)
