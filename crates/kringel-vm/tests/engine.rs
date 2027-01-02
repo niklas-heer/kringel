@@ -1860,3 +1860,31 @@ fn program_limit_keeps_suspended_frames_functions_and_tracebacks() {
     vm.close().unwrap();
     assert_eq!(output.take(), "7\n");
 }
+
+#[test]
+fn a_cache_hit_keeps_the_old_generator_alive_through_its_handle() {
+    let output = Output::default();
+    let mut vm = Engine::builder()
+        .program_limit(1)
+        .collect_always(true)
+        .output(output.clone())
+        .build();
+    let code = suspended_generator(abc(Op::Reraise, 0, 0, 0));
+    vm.run(&code).unwrap();
+    let old = vm.get("saved").unwrap();
+    vm.run(&code.clone()).unwrap();
+    // A separate load must fail without retiring either suspended frame.
+    let independent = kringel_bytecode::load(&code.to_bytes()).unwrap();
+    assert_eq!(
+        vm.run(&independent),
+        Err(RunError::Limit(kringel_vm::Limit::Programs))
+    );
+    vm.collect().unwrap();
+    assert_eq!(output.take(), "");
+    assert!(old.belongs_to(&vm));
+    drop(old);
+    vm.collect().unwrap();
+    assert_eq!(output.take(), "7\n");
+    vm.close().unwrap();
+    assert_eq!(output.take(), "7\n");
+}

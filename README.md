@@ -37,6 +37,8 @@ Calling an `async def` function creates a coroutine. Python code can drive it wi
 
 Absolute imports look up modules in a private registry for each engine. The command-line programs start with an empty registry. They raise `ModuleNotFoundError` for unknown names, including standard library modules. The public Rust API for registering modules is planned for step 4.
 
+To run the same Python file many times, keep the value returned by `kringel::load` or `kringel::compile`. Each engine links the verified program once and executes its body on every `run`. Clones share a slot. Loading the same bytes again takes another slot. An engine keeps up to 4,096 programs by default. Change this with `EngineBuilder::program_limit`. At the limit, a new program returns `RunError::Limit(Limit::Programs)`. Previously linked programs still work.
+
 In Rust, `engine.get("name")` returns a handle to the current object. The object stays alive while the engine and at least one handle exist, even if Python reassigns the name. Use `handle.belongs_to(&engine)` to check which engine owns it.
 
 Call `engine.collect()` to reclaim unreachable objects and run pending generator cleanup. Use `engine.flush()` to flush the output writer. At shutdown, call `engine.close()` to run any remaining generator cleanup. Dropping the engine only frees its storage. Both command-line programs call `close` before flushing output.
