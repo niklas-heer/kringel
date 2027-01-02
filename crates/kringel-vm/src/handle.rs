@@ -4,10 +4,10 @@ use std::fmt;
 use std::io;
 use std::sync::{Arc, Weak};
 
-use crate::Engine;
 use crate::error::{ErrorKind, Raised, RunError};
 use crate::memory::Memory;
 use crate::value::Value;
+use crate::{ConversionError, Engine};
 
 /// Keeps an object alive in its engine. Cloning a handle keeps the same object.
 ///
@@ -32,8 +32,12 @@ impl Handle {
 pub enum HostError {
     /// No global or built-in with this name exists.
     UnknownGlobal(String),
+    /// A keyword name appeared twice in the host argument list.
+    DuplicateKeyword(String),
     /// The handle belongs to another engine.
     InvalidHandle,
+    /// An argument or result could not be converted.
+    Conversion(ConversionError),
     /// Execution failed inside the engine.
     Run(RunError),
 }
@@ -42,7 +46,9 @@ impl fmt::Display for HostError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::UnknownGlobal(name) => write!(f, "unknown global {name:?}"),
+            Self::DuplicateKeyword(name) => write!(f, "repeated keyword argument {name:?}"),
             Self::InvalidHandle => f.write_str("the handle belongs to another engine"),
+            Self::Conversion(error) => error.fmt(f),
             Self::Run(error) => error.fmt(f),
         }
     }
@@ -51,9 +57,27 @@ impl fmt::Display for HostError {
 impl std::error::Error for HostError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
+            Self::Conversion(error) => Some(error),
             Self::Run(error) => Some(error),
             _ => None,
         }
+    }
+}
+
+impl crate::vm::Vm {
+    pub(crate) fn host_global(&self, name: &str) -> Result<Value, HostError> {
+        self.find_symbol(name)
+            .map(|symbol| self.interpreter.global(symbol))
+            .filter(|&value| value != Value::UNSET)
+            // Exception classes are normally installed when the linker first
+            // sees their name. A host can request one before loading any code.
+            .or_else(|| {
+                ErrorKind::ALL
+                    .iter()
+                    .find(|kind| kind.class_name() == name)
+                    .map(|kind| self.type_value(kind.type_id()))
+            })
+            .ok_or_else(|| HostError::UnknownGlobal(name.to_owned()))
     }
 }
 
@@ -65,20 +89,7 @@ impl Engine {
     ///
     /// Returns an error if the name is missing or the root table cannot grow.
     pub fn get(&mut self, name: &str) -> Result<Handle, HostError> {
-        let value = self
-            .0
-            .find_symbol(name)
-            .map(|symbol| self.0.interpreter.global(symbol))
-            .filter(|&value| value != Value::UNSET)
-            // Exception classes are normally installed when the linker first
-            // sees their name. A host can request one before loading any code.
-            .or_else(|| {
-                ErrorKind::ALL
-                    .iter()
-                    .find(|kind| kind.class_name() == name)
-                    .map(|kind| self.0.type_value(kind.type_id()))
-            })
-            .ok_or_else(|| HostError::UnknownGlobal(name.to_owned()))?;
+        let value = self.0.host_global(name)?;
         let interpreter = &mut self.0.interpreter;
         interpreter
             .handles

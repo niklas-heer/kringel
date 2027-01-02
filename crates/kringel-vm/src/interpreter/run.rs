@@ -88,7 +88,7 @@ impl Vm {
                 Err(StartError::Limit(limit)) => return Err(RunError::Limit(limit)),
                 Err(StartError::Raised(error)) => Err(error),
             };
-            vm.finish(result)
+            vm.finish(result.map(|_| ()))
         })
     }
 
@@ -102,16 +102,18 @@ impl Vm {
     }
 
     /// Finishes an entry without letting a concurrent stop hide an exception.
-    pub(super) fn finish(&mut self, result: Result<Value, Raised>) -> Result<(), RunError> {
+    pub(crate) fn finish<T>(&mut self, result: Result<T, Raised>) -> Result<T, RunError> {
         // Leave the stop visible until the error chain has been copied.
         // Formatting a user exception must not restart Python after a stop.
-        let result = result.map(|_| ()).map_err(|error| self.run_error(error));
+        let result = result.map_err(|error| self.run_error(error));
         if self.poll_stop() || matches!(result, Err(RunError::Stopped)) {
             self.heap.abandon_generators();
             return result.and(Err(RunError::Stopped));
         }
         let cleanup = self.drain_finalizers();
-        result.and(cleanup)
+        let value = result?;
+        cleanup?;
+        Ok(value)
     }
 
     /// Handles all requests, and returns whether the program must stop.

@@ -1904,3 +1904,62 @@ fn a_cache_hit_keeps_the_old_generator_alive_through_its_handle() {
     vm.close().unwrap();
     assert_eq!(output.take(), "7\n");
 }
+
+#[test]
+fn rust_calls_keep_keyword_values_alive_during_collection() {
+    // def take(*, items): return len(items)
+    let mut take = function(
+        "take",
+        0,
+        &["items"],
+        3,
+        vec![
+            wide(Op::LoadGlobal, 1, 1),
+            abc(Op::Move, 2, 0, 0),
+            abc(Op::Call, 1, 1, 1),
+            abc(Op::Return, 1, 0, 0),
+        ],
+    );
+    take.keyword_only = 1;
+    let main = module(
+        1,
+        vec![
+            wide(Op::MakeFunction, 0, 1),
+            wide(Op::StoreGlobal, 0, 0),
+            abc(Op::Return, 0, 0, 0),
+        ],
+    );
+    let code = program(&["take", "len"], vec![], vec![main, take]);
+    let mut vm = Engine::builder().collect_always(true).build();
+    vm.run(&code).unwrap();
+    let take = vm.get("take").unwrap();
+    let count: usize = vm
+        .call_handle_kw(&take, (), [("items", vec!["a", "b"])])
+        .unwrap();
+    assert_eq!(count, 2);
+    let missing: Result<(), _> = vm.call_handle(&take, ());
+    assert!(matches!(
+        missing,
+        Err(kringel_vm::HostError::Run(RunError::Python(_)))
+    ));
+    let count: usize = vm.call_kw("take", (), [("items", vec!["c"])]).unwrap();
+    assert_eq!(count, 1);
+}
+
+#[test]
+fn rust_calls_can_use_a_retained_function_on_another_thread() {
+    let (mut vm, output) = engine();
+    vm.run(&fib(3)).unwrap();
+    assert_eq!(output.take(), "2\n");
+    let handle = vm.get("fib").unwrap();
+    thread::spawn(move || {
+        vm.collect().unwrap();
+        let reply: i64 = vm.call_handle(&handle, (5,)).unwrap();
+        assert_eq!(reply, 5);
+        let reply: i64 = vm.call("fib", (6,)).unwrap();
+        assert_eq!(reply, 8);
+        vm.close().unwrap();
+    })
+    .join()
+    .unwrap();
+}

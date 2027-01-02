@@ -11,6 +11,7 @@ pub use kringel_bytecode::{LoadError, VerifiedProgram, load};
 #[cfg(feature = "compiler")]
 pub use kringel_compiler::{CompileError, CompileErrorKind, compile};
 pub use kringel_vm::{
-    ChainLink, ChainedError, Engine, EngineBuilder, ErrorKind, Handle, HostError, Limit,
-    PythonError, RunError, StopHandle, TraceEntry,
+    Arguments, Bytes, ChainLink, ChainedError, ConversionError, EmptyTuple, Engine, EngineBuilder,
+    ErrorKind, FromPython, Handle, HostError, IntoPython, Limit, PythonError, RunError, StopHandle,
+    TraceEntry,
 };

@@ -1,10 +1,12 @@
 //! The engine that runs compiled Kringel programs.
 
 mod builtins;
+mod convert;
 mod error;
 mod format;
 mod handle;
 mod heap;
+mod host;
 mod int;
 mod interpreter;
 mod memory;
@@ -23,6 +25,7 @@ use std::sync::Arc;
 
 use kringel_bytecode::VerifiedProgram;
 
+pub use convert::{Arguments, Bytes, ConversionError, EmptyTuple, FromPython, IntoPython};
 pub use error::{ChainLink, ChainedError, ErrorKind, Limit, PythonError, RunError, TraceEntry};
 pub use handle::{Handle, HostError};
 use heap::Interrupt;
