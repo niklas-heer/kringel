@@ -29,3 +29,15 @@ At `f702b14`, an engine links a verified program once. Each run still executes t
 Peak here covers startup through the workload, before the follow-up with a small program. Each process started with about 270 KiB of anonymous memory. The extra 604 KiB after 4,096 independent loads includes the identity records that let the cache distinguish allocations. The default limit of 4,096 bounds the number of entries. A byte limit is still planned.
 
 The same build held 10,000 Rust handles to a Python function. Anonymous memory reached 1,052 KiB and fell to 892 KiB after the host dropped the handles and collected. The engine keeps free slots for reuse.
+
+## Startup and loop time
+
+The program cache and handles added 16,528 bytes to the runner. That leaves 216,672 bytes under the 1,500,000-byte limit. The earlier memory accounting change left both file sizes unchanged.
+
+| Build | Runner bytes | CLI with compiler, bytes | Change in hello time | Change in loop time |
+|---|---:|---:|---:|---:|
+| Step 3, `4f83b86` | 1,266,800 | 2,574,288 | | |
+| Memory accounting, `0d653b8` | 1,266,800 | 2,574,288 | +0.036 ms | +0.89% |
+| Handles and cache, `9606194` | 1,283,328 | 2,590,800 | +0.018 ms | −0.36% |
+
+Each change is the median of seven paired differences from the previous row on the Apple Silicon Mac. The two builds took turns going first. The hello program includes process startup. The loop column uses each pair's percentage change. The small differences varied across trials. The idle check rejected an earlier attempt when load rose to 9.4. The [raw trials and binary hashes](step-4-row-1-comparison.json) include all 14 accepted pairs.
