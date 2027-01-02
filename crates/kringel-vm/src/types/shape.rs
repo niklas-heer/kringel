@@ -303,16 +303,20 @@ impl Attributes {
                 return Ok(0);
             }
             if let Some(next_shape) = shapes.try_with_name(*shape, name)? {
-                let growth = self.push_in(shapes.memory.account().map(AsRef::as_ref), value)?;
+                let growth = self.push_in(shapes.memory.storage(), value)?;
                 *shape = next_shape;
                 return Ok(growth);
             }
         }
         if self.has_table() {
             *shape = ShapeId::IN_TABLE;
-            return self.set_in_table(name, value);
+            return self.set_in_table(shapes.memory.storage(), name, value);
         }
-        let growth = self.move_to_table(shapes.names(*shape).into_iter(), Some((name, value)))?;
+        let growth = self.move_to_table(
+            shapes.memory.storage(),
+            shapes.names(*shape).into_iter(),
+            Some((name, value)),
+        )?;
         *shape = ShapeId::IN_TABLE;
         Ok(growth)
     }
@@ -358,7 +362,11 @@ impl Attributes {
             *shape = ShapeId::IN_TABLE;
             return Ok(0);
         }
-        let growth = self.move_to_table(shapes.names(*shape).into_iter(), None)?;
+        let growth = self.move_to_table(
+            shapes.memory.storage(),
+            shapes.names(*shape).into_iter(),
+            None,
+        )?;
         *shape = ShapeId::IN_TABLE;
         Ok(growth)
     }
@@ -439,6 +447,37 @@ mod tests {
         });
         for &name in names {
             assert!(traced.contains(&int(name.0)), "{name:?} is not traced");
+        }
+    }
+
+    #[test]
+    fn class_budget_keeps_slots_until_the_replacement_table_fits() {
+        let limit = 1 << 20;
+        let account = Arc::new(Interrupt::with_memory_limit(limit));
+        let mut shapes = Shapes::new();
+        shapes.prepare(&account, 256).unwrap();
+        let mut holder = Standalone::new(shapes.push_root());
+        let base = account.retained();
+        set_all(&mut holder, &mut shapes, (0..MAX_ATTRIBUTES).map(Symbol));
+        let inline = holder.shape;
+        let slots = holder.attributes.owned_bytes();
+        assert_eq!(account.retained(), base + slots);
+        let held = limit - account.retained();
+        account.charge_memory(held).unwrap();
+        let extra = Symbol(MAX_ATTRIBUTES);
+        assert_eq!(
+            holder.set(&mut shapes, extra, Value::TRUE),
+            Err(Raised::Stopped)
+        );
+        assert!(account.take_memory_denial());
+        assert_eq!(holder.shape, inline);
+        assert_eq!(holder.get(&shapes, extra), None);
+        assert_eq!(holder.get(&shapes, Symbol(15)), Some(int(15)));
+        account.release_memory(held);
+        for id in MAX_ATTRIBUTES..512 {
+            holder.set(&mut shapes, Symbol(id), int(id)).unwrap();
+            assert_eq!(holder.shape, ShapeId::IN_TABLE);
+            assert_eq!(account.retained(), base + holder.attributes.owned_bytes());
         }
     }
 

@@ -17,12 +17,10 @@
     reason = "a table has at most MAX_BYTES, so all counts and indexes fit into 32 bits"
 )]
 
+use crate::budget::UNTRACKED;
 use crate::error::Raised;
 use crate::heap::Interrupt;
 use crate::value::Value;
-
-/// Temporary tables are charged by the heap when their owner is allocated.
-static UNTRACKED: Interrupt = Interrupt::with_memory_limit(usize::MAX);
 
 /// A table with at most this many entries, counting gaps, has no positions.
 const SMALL: usize = 8;
@@ -237,6 +235,7 @@ impl<V: Copy> Table<V> {
     /// Fails if there is not enough memory or if the table would be too large. The
     /// table then stays as it was.
     #[inline]
+    #[cfg(test)]
     pub fn try_reserve(&mut self, more: usize) -> Result<(), Raised> {
         self.reserve_in(&UNTRACKED, more)
     }

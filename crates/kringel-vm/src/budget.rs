@@ -6,6 +6,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use crate::error::Raised;
 use crate::heap::Interrupt;
 
+/// Used for temporary storage and operations with no engine limit.
+pub static UNTRACKED: Interrupt = Interrupt::with_memory_limit(usize::MAX);
+
 #[derive(Debug)]
 pub struct Budget {
     limit: usize,

@@ -31,6 +31,10 @@ impl Memory {
         Ok(())
     }
 
+    pub(crate) fn storage(&self) -> &Interrupt {
+        self.account.as_deref().unwrap_or(&crate::budget::UNTRACKED)
+    }
+
     pub(crate) const fn account(&self) -> Option<&Arc<Interrupt>> {
         self.account.as_ref()
     }

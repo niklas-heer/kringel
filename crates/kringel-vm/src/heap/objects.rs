@@ -3,11 +3,11 @@
 //! A field that can be missing holds [`Value::UNSET`], because an `Option<Value>`
 //! would need twice the memory.
 
-use std::collections::TryReserveError;
-
 use num_bigint::BigInt;
 
-use super::{HasKind, Interrupt, TypeId, memory_error};
+#[cfg(test)]
+use super::memory_error;
+use super::{HasKind, Interrupt, TypeId};
 use crate::builtins::BuiltInFunction;
 use crate::error::{ErrorKind, Raised};
 use crate::interpreter::CodeId;
@@ -888,15 +888,11 @@ impl Attributes {
     #[inline]
     #[cfg(test)]
     pub fn push(&mut self, value: Value) -> Result<usize, Raised> {
-        self.push_in(None, value)
+        self.push_in(&crate::budget::UNTRACKED, value)
     }
 
     #[inline]
-    pub(crate) fn push_in(
-        &mut self,
-        account: Option<&Interrupt>,
-        value: Value,
-    ) -> Result<usize, Raised> {
+    pub(crate) fn push_in(&mut self, account: &Interrupt, value: Value) -> Result<usize, Raised> {
         let index = self.len();
         if self.overflow.is_none()
             && let Some(slot) = self.inline.get_mut(index)
@@ -913,11 +909,7 @@ impl Attributes {
 
     #[cold]
     #[inline(never)]
-    fn push_overflow(
-        &mut self,
-        account: Option<&Interrupt>,
-        value: Value,
-    ) -> Result<usize, Raised> {
+    fn push_overflow(&mut self, account: &Interrupt, value: Value) -> Result<usize, Raised> {
         let index = self.len();
         let before = self.owned_bytes();
         match self.overflow.as_deref_mut() {
@@ -937,14 +929,9 @@ impl Attributes {
             }
             None => {
                 let mut slots = Vec::new();
-                if let Some(account) = account {
-                    account.charge_memory(size_of::<Overflow>())?;
-                }
-                reserve_one_slot(account, &mut slots).inspect_err(|_| {
-                    if let Some(account) = account {
-                        account.release_memory(size_of::<Overflow>());
-                    }
-                })?;
+                account.charge_memory(size_of::<Overflow>())?;
+                reserve_one_slot(account, &mut slots)
+                    .inspect_err(|_| account.release_memory(size_of::<Overflow>()))?;
                 slots.push(value);
                 self.overflow = Some(Box::new(Overflow::Slots { slots }));
             }
@@ -987,6 +974,7 @@ impl Attributes {
     /// and returns how many owned bytes were added.
     pub(crate) fn move_to_table(
         &mut self,
+        account: &Interrupt,
         names: impl ExactSizeIterator<Item = Symbol>,
         extra: Option<(Symbol, Value)>,
     ) -> Result<usize, Raised> {
@@ -995,9 +983,8 @@ impl Attributes {
             return Err(memory_error());
         }
         let before = self.owned_bytes();
-        let mut table = Table::new();
         let total = names.len().saturating_add(usize::from(extra.is_some()));
-        table.try_reserve(total)?;
+        let mut table = Table::for_heap(account, total)?;
         for (index, name) in names.enumerate() {
             let (hash, key) = table_key(name);
             table.insert_new(hash, key, self.slot(index))?;
@@ -1006,7 +993,14 @@ impl Attributes {
             let (hash, key) = table_key(name);
             table.insert_new(hash, key, value)?;
         }
+        // The old slots must remain intact until the table and both boxes fit.
+        let bytes = table
+            .owned_bytes()
+            .saturating_add(size_of::<Table<Value>>())
+            .saturating_add(size_of::<Overflow>());
+        account.charge_memory(bytes)?;
         *self = Self::new();
+        account.release_memory(before);
         self.overflow = Some(Box::new(Overflow::Table {
             table: Box::new(table),
         }));
@@ -1047,7 +1041,12 @@ impl Attributes {
         self.table()?.entry(index).map(|(_, _, value)| value)
     }
 
-    pub(crate) fn set_in_table(&mut self, name: Symbol, value: Value) -> Result<usize, Raised> {
+    pub(crate) fn set_in_table(
+        &mut self,
+        account: &Interrupt,
+        name: Symbol,
+        value: Value,
+    ) -> Result<usize, Raised> {
         let index = self.find_in_table(name);
         let Some(table) = self.table_mut() else {
             return Ok(0);
@@ -1062,7 +1061,7 @@ impl Attributes {
         }
         let before = table.owned_bytes();
         let (hash, key) = table_key(name);
-        table.insert_new(hash, key, value)?;
+        table.insert_in(account, hash, key, value)?;
         Ok(table.owned_bytes().saturating_sub(before))
     }
 
@@ -1091,19 +1090,12 @@ fn table_key(name: Symbol) -> (i64, Value) {
     (number, Value::small_int(number).unwrap_or(Value::UNSET))
 }
 
-fn out_of_memory(_: TryReserveError) -> Raised {
-    memory_error()
-}
-
-fn reserve_one_slot(account: Option<&Interrupt>, slots: &mut Vec<Value>) -> Result<(), Raised> {
+fn reserve_one_slot(account: &Interrupt, slots: &mut Vec<Value>) -> Result<(), Raised> {
     #[cfg(test)]
     if take_fail_attribute_growth() {
         return Err(memory_error());
     }
-    match account {
-        Some(account) => account.reserve_storage(slots, 1),
-        None => slots.try_reserve(1).map_err(out_of_memory),
-    }
+    account.reserve_storage(slots, 1)
 }
 
 #[cfg(test)]
