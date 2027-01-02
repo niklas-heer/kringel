@@ -117,7 +117,7 @@ impl Vm {
                     let table = if let Keywords::Dict(value) = given {
                         value
                     } else {
-                        let value = dict::new(vm);
+                        let value = dict::try_new(vm)?;
                         vm.interpreter.set_register(start.saturating_add(1), value);
                         given = Keywords::Dict(value);
                         value

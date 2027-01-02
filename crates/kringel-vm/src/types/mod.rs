@@ -1396,7 +1396,7 @@ impl Vm {
             }
         }
         for &id in NAMED_TYPES {
-            let value = self.type_value(id);
+            let value = self.try_type_value(id)?;
             let name = TypeId::BUILT_IN_NAMES
                 .get(index_of(id))
                 .copied()
@@ -1408,28 +1408,28 @@ impl Vm {
     }
 
     /// Returns the Python `type` object for `id`, allocating it on first use.
-    pub fn type_value(&self, id: TypeId) -> Value {
+    pub fn try_type_value(&self, id: TypeId) -> Result<Value, Raised> {
         let Some(slot) = self.types.value_slot(id) else {
-            return Value::UNSET;
+            return Ok(Value::UNSET);
         };
         let value = slot.get();
         if value != Value::UNSET {
-            return value;
+            return Ok(value);
         }
         self.alloc_type_value(id, slot)
     }
 
     #[cold]
     #[inline(never)]
-    fn alloc_type_value(&self, id: TypeId, slot: &Cell<Value>) -> Value {
+    fn alloc_type_value(&self, id: TypeId, slot: &Cell<Value>) -> Result<Value, Raised> {
         let value = if id == TypeId::BUILT_IN_METHOD {
             // Programs see one type for functions with and without an object.
-            self.type_value(TypeId::BUILT_IN_FUNCTION)
+            self.try_type_value(TypeId::BUILT_IN_FUNCTION)?
         } else {
-            self.heap.alloc(Type { id })
+            self.heap.try_alloc(Type { id })?
         };
         slot.set(value);
-        value
+        Ok(value)
     }
 
     /// Looks up an attribute on `id` or its bases, filling built-in types on first use.
@@ -1513,7 +1513,7 @@ impl Vm {
         self.types.get_mut(spec.id).unwrap().layout = TypeId::OBJECT;
         self.ensure_mro_filled(spec.id).unwrap();
         self.find_specials(spec.id);
-        let value = self.type_value(spec.id);
+        let value = self.try_type_value(spec.id).unwrap();
         let name = self.intern(spec.name);
         self.interpreter.set_built_in(name, value).unwrap();
     }
@@ -1537,7 +1537,7 @@ impl Vm {
             };
             let value = self
                 .heap
-                .alloc_with_type(function, TypeId::METHOD_DESCRIPTOR);
+                .try_alloc_with_type(function, TypeId::METHOD_DESCRIPTOR)?;
             let name = self.intern(method.name);
             attributes.set(name, value)?;
         }
@@ -1548,13 +1548,13 @@ impl Vm {
         ];
         for (specs, kind) in functions {
             for function in specs {
-                let value = self.heap.alloc(NativeFunction { function, kind });
+                let value = self.heap.try_alloc(NativeFunction { function, kind })?;
                 let name = self.intern(function.name);
                 attributes.set(name, value)?;
             }
         }
         for property in spec.properties {
-            let value = self.computed(id, property);
+            let value = self.computed(id, property)?;
             let name = self.intern(property.name);
             attributes.set(name, value)?;
         }
@@ -1569,7 +1569,7 @@ impl Vm {
     }
 
     /// Creates the descriptor of an attribute that Rust code computes.
-    pub fn computed(&self, class: TypeId, spec: &'static PropertySpec) -> Value {
+    pub fn computed(&self, class: TypeId, spec: &'static PropertySpec) -> Result<Value, Raised> {
         let id = if spec.is_member {
             TypeId::MEMBER_DESCRIPTOR
         } else {
@@ -1577,17 +1577,17 @@ impl Vm {
         };
         let member = Member::Computed(spec);
         self.heap
-            .alloc_with_type(MemberDescriptor { class, member }, id)
+            .try_alloc_with_type(MemberDescriptor { class, member }, id)
     }
 
     /// Creates the descriptor of a name in the `__slots__` of a class. The value is an
     /// attribute with a name of its own, because each class has its own slot for a name.
-    pub fn slot(&mut self, class: TypeId, name: Symbol) -> Value {
+    pub fn slot(&mut self, class: TypeId, name: Symbol) -> Result<Value, Raised> {
         let text = self.symbol_name(name);
         let place = format!("{}{} {text}", proxy::HIDDEN, class.0);
         let place = self.intern(&place);
         let member = Member::Slot { name, place };
-        self.heap.alloc(MemberDescriptor { class, member })
+        self.heap.try_alloc(MemberDescriptor { class, member })
     }
 
     /// Creates a class.
@@ -1598,7 +1598,7 @@ impl Vm {
         let id = self.types.next_id()?;
         let base = self.best_base(&class.bases)?;
         let TypeObject { layout, solid, .. } = *self.types.get(base);
-        let value = self.alloc_as(Type { id }, class.metaclass);
+        let value = self.try_alloc_as(Type { id }, class.metaclass)?;
         for &base in &class.bases {
             if let Some(base) = self.types.get_mut(base) {
                 base.subclasses.push(id);

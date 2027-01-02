@@ -70,12 +70,12 @@ fn new(vm: &mut Vm, start: Value, stop: Value, step: Value) -> Result<Value, Rai
         return Err(Raised::value_error("range() arg 3 must not be zero"));
     }
     let length = count(vm, start, stop, step)?;
-    Ok(vm.heap.alloc(Range {
+    vm.heap.try_alloc(Range {
         start,
         stop,
         step,
         length,
-    }))
+    })
 }
 
 fn part(vm: &Vm, args: Args, read: fn(&Range) -> Value) -> Result<Value, Raised> {
@@ -104,7 +104,7 @@ fn count(vm: &mut Vm, start: Value, stop: Value, step: Value) -> Result<Value, R
         } else {
             0
         };
-        return Ok(vm.int(count));
+        return vm.try_int(count);
     }
     // All of these are integers, so no other code runs.
     if !vm.less(low, high)? {
@@ -210,7 +210,7 @@ pub fn iter(vm: &mut Vm, range: Value) -> Result<Value, Raised> {
             remaining: range.length,
         }
     };
-    Ok(vm.heap.alloc_iterator(state))
+    vm.heap.try_alloc_iterator(state)
 }
 
 /// `range.__reversed__`
@@ -235,7 +235,7 @@ fn reversed(vm: &mut Vm, args: Args) -> Result<Value, Raised> {
             step,
             remaining: length.unsigned_abs(),
         };
-        return Ok(vm.heap.alloc_iterator(state));
+        return vm.heap.try_alloc_iterator(state);
     }
     // All of these are integers, so no other code runs.
     let last = vm.binary(Operator::Sub, length, ONE)?;
@@ -245,7 +245,7 @@ fn reversed(vm: &mut Vm, args: Args) -> Result<Value, Raised> {
         step: vm.unary(UnaryOperator::Neg, step)?,
         remaining: length,
     };
-    Ok(vm.heap.alloc_iterator(state))
+    vm.heap.try_alloc_iterator(state)
 }
 
 pub fn hash(vm: &mut Vm, range: Value) -> Result<i64, Raised> {
@@ -315,14 +315,14 @@ fn count_item(vm: &mut Vm, args: Args) -> Result<Value, Raised> {
     let (range, item) = (args.receiver(vm), args.required(vm, 1));
     if is_exact(vm, item) {
         let position = position(vm, range, item)?;
-        return Ok(vm.int(i64::from(position.is_some())));
+        return vm.try_int(i64::from(position.is_some()));
     }
     let mut count = 0_i64;
     search(vm, range, item, |_| {
         count = count.saturating_add(1);
         true
     })?;
-    Ok(vm.int(count))
+    vm.try_int(count)
 }
 
 /// `range.index`
@@ -339,7 +339,7 @@ fn index_of(vm: &mut Vm, args: Args) -> Result<Value, Raised> {
         position = Some(index);
         false
     })?;
-    let position = position.map(|index| vm.int(index));
+    let position = position.map(|index| vm.try_int(index)).transpose()?;
     position.ok_or_else(|| Raised::value_error("sequence.index(x): x not in sequence"))
 }
 
@@ -427,7 +427,7 @@ pub fn step(vm: &mut Vm, iterator: Value) -> Result<Option<Value>, Raised> {
             step,
             remaining,
         } => {
-            let item = vm.int(next);
+            let item = vm.try_int(next)?;
             let state = IteratorState::Range {
                 // After the last item, this can be outside of 64 bits. Nobody reads it.
                 next: next.wrapping_add(step),

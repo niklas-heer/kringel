@@ -297,7 +297,8 @@ impl Vm {
                 match kind {
                     CacheKind::UnboundMethod => Some((site.value.get(), Value::UNSET)),
                     CacheKind::ClassMethod => {
-                        Some((site.value.get(), self.type_value(site.class.get())))
+                        let class = self.types.value_slot(site.class.get())?.get();
+                        (class != Value::UNSET).then_some((site.value.get(), class))
                     }
                     CacheKind::ClassValue => self
                         .class_value(site.class.get(), usize::from(site.slot.get()), site.name)

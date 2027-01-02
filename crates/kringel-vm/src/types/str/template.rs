@@ -209,7 +209,7 @@ impl Values {
                     .split_once(']')
                     .ok_or_else(|| Raised::value_error("Missing ']' in format string"))?;
                 if let Some(position) = read_number(part)? {
-                    let key = vm.int(position);
+                    let key = vm.try_int(position)?;
                     value = vm.get_item(value, key)?;
                 } else if !part.is_empty() {
                     let key = vm.heap.alloc_str(part)?;

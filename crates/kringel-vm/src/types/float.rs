@@ -77,7 +77,7 @@ pub static TYPE: TypeSpec = TypeSpec {
             Ok(if class == TypeId::FLOAT {
                 Value::float(value)
             } else {
-                vm.alloc_as(Float { value }, class)
+                vm.try_alloc_as(Float { value }, class)?
             })
         },
     )),
@@ -397,7 +397,7 @@ fn round(vm: &mut Vm, args: Args) -> Result<Value, Raised> {
     } else {
         let (whole, has_rest) = whole_part(number);
         let whole = round_to_tens(vm, &whole, has_rest, digits.unsigned_abs())?;
-        vm.int_to_float(vm.big_int(whole)).ok()
+        vm.int_to_float(vm.try_big_int(whole)?).ok()
     };
     let rounded = rounded.ok_or_else(|| {
         let message = "rounded value too large to represent";

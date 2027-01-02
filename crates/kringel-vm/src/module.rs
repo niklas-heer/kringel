@@ -72,7 +72,7 @@ impl Module {
                 other => HostError::Run(other),
             })
         })?;
-        let namespace = dict::new(vm);
+        let namespace = dict::try_new(vm)?;
         vm.with_registers(1, &[namespace], |vm, _| {
             for (name, make) in self.entries {
                 vm.check_stop()?;

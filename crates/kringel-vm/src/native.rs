@@ -431,7 +431,7 @@ impl Vm {
             }
             if args.has_dict() {
                 let table = Table::new();
-                let dict = vm.heap.alloc(Dict { table });
+                let dict = vm.heap.try_alloc(Dict { table })?;
                 vm.interpreter.set_register(new + dict_position, dict);
             }
             let mut unknown = None;

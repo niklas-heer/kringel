@@ -359,7 +359,7 @@ fn comparisons_match_cpython() {
             }
             // Python looks at every item of a range if the other value is no integer.
             let is_endless = right.contains(LARGE) && right.starts_with("range");
-            if !is_endless || vm.exact_int(left_value).is_some() {
+            if !is_endless || vm.try_exact_int(left_value).unwrap().is_some() {
                 let result = vm.contains(right_value, left_value).map(Value::bool);
                 cases.push((format!("{left} in {right}"), result));
             }

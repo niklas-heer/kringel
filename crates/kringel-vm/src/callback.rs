@@ -234,13 +234,13 @@ impl Callback {
             }
             None => Value::NONE,
         };
-        Ok(vm.heap.alloc(HostFunction {
+        vm.heap.try_alloc(HostFunction {
             name: vm.heap.alloc_str(name)?,
             module: vm.heap.alloc_str(module)?,
             names,
             arity: self.arity,
             callback: self.slot,
-        }))
+        })
     }
 }
 

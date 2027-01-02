@@ -42,9 +42,9 @@ pub static TYPE: TypeSpec = TypeSpec {
             let step = args.get(vm, 3).unwrap_or(Value::NONE);
             // A single argument is the end.
             let Some(stop) = args.get(vm, 2) else {
-                return Ok(new(vm, Value::NONE, first, step));
+                return try_new(vm, Value::NONE, first, step);
             };
-            Ok(new(vm, first, stop, step))
+            try_new(vm, first, stop, step)
         },
     )),
     ..TypeSpec::built_in(TypeId::SLICE)
@@ -52,9 +52,12 @@ pub static TYPE: TypeSpec = TypeSpec {
 
 /// Creates a slice. Missing parts are `None`.
 #[allow(clippy::similar_names, reason = "these are the names in Python")]
-pub fn new(vm: &Vm, start: Value, stop: Value, step: Value) -> Value {
-    vm.heap.alloc(Slice { start, stop, step })
+pub fn try_new(vm: &Vm, start: Value, stop: Value, step: Value) -> Result<Value, Raised> {
+    vm.heap.try_alloc(Slice { start, stop, step })
 }
+
+#[cfg(test)]
+pub use crate::tests::new_slice as new;
 
 fn part(vm: &Vm, args: Args, read: fn(&Slice) -> Value) -> Result<Value, Raised> {
     vm.object::<Slice>(args.receiver(vm)).map(read)

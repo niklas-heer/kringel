@@ -44,7 +44,7 @@ mod tests;
 mod text;
 mod tuple;
 
-use std::alloc::{self, Layout, handle_alloc_error};
+use std::alloc::{self, Layout};
 use std::cell::Cell;
 use std::collections::HashSet;
 use std::mem::{self, offset_of};
@@ -169,7 +169,7 @@ crate::error::exceptions!(built_in_types! {
     MEMBER_DESCRIPTOR = "member_descriptor",
     GETSET_DESCRIPTOR = "getset_descriptor",
     /// A method that is written in Rust, with its object. `CPython` uses one type for
-    /// these and for functions, so [`Vm::type_value`](crate::vm::Vm::type_value) returns
+    /// these and for functions, so [`Vm::try_type_value`](crate::vm::Vm::try_type_value) returns
     /// the same class for both.
     BUILT_IN_METHOD = "builtin_function_or_method",
     METHOD_WRAPPER = "method-wrapper",
@@ -800,19 +800,22 @@ impl Heap {
 
     /// Moves `object` to the heap.
     ///
-    /// Objects are small, so this ends the process if there is no memory, like
-    /// [`Box::new`]. Get large buffers with `try_reserve` before.
+    /// An allocation failure leaves the object unlinked.
     #[inline]
-    pub fn alloc<T: HeapType>(&self, object: T) -> Value {
-        self.alloc_with_type(object, T::TYPE)
+    pub fn try_alloc<T: HeapType>(&self, object: T) -> Result<Value, Raised> {
+        self.try_alloc_with_type(object, T::TYPE)
     }
 
-    /// Like [`Heap::alloc`], for one of the built-in types that share a Rust type. A
+    /// Like [`Heap::try_alloc`], for one of the built-in types that share a Rust type. A
     /// `frozenset` is a [`Set`] with another type, for example.
     ///
-    /// For a class, use [`Heap::alloc_subclass`].
+    /// For a class, use [`Heap::try_alloc_subclass`].
     #[inline]
-    pub fn alloc_with_type<T: HeapType>(&self, object: T, type_id: TypeId) -> Value {
+    pub fn try_alloc_with_type<T: HeapType>(
+        &self,
+        object: T,
+        type_id: TypeId,
+    ) -> Result<Value, Raised> {
         const {
             assert!(align_of::<Object<T>>() == MIN_ALIGNMENT);
             assert!(size_of::<Object<T>>() > 0);
@@ -838,21 +841,21 @@ impl Heap {
         // `alloc_raw`, `type_id` was validated against `T::KIND`, and `data` is
         // initialized below before returning `value`.
         let (value, memory) =
-            unsafe { self.alloc_raw(size_of::<Object<T>>(), bytes, meta, mem::needs_drop::<T>()) };
+            unsafe { self.alloc_raw(size_of::<Object<T>>(), bytes, meta, mem::needs_drop::<T>()) }?;
         // SAFETY: `memory` has room for `Object<T>` and `data` is uninitialized.
         unsafe { ptr::write(&raw mut (*memory.cast::<Object<T>>()).data, object) };
-        value
+        Ok(value)
     }
 
     /// Creates an instance of a class. Its attributes start empty, with the root shape of
     /// that class.
     #[inline]
-    pub fn alloc_subclass<T: HeapType>(
+    pub fn try_alloc_subclass<T: HeapType>(
         &self,
         object: T,
         type_id: TypeId,
         root_shape: ShapeId,
-    ) -> Value {
+    ) -> Result<Value, Raised> {
         const {
             // `attributes_of`, `alloc_raw`, `drop_object_payload`, and `free_tracked_object`
             // rely on this.
@@ -882,17 +885,17 @@ impl Heap {
         // initialized below before returning. `Attributes` owns optional `Overflow`
         // storage and must always be dropped.
         let (value, memory) =
-            unsafe { self.alloc_raw(size_of::<ObjectWithAttributes<T>>(), bytes, meta, true) };
+            unsafe { self.alloc_raw(size_of::<ObjectWithAttributes<T>>(), bytes, meta, true) }?;
         // SAFETY: `ObjectWithAttributes<T>` starts with `Object<T>`, and `data` is
         // uninitialized.
         unsafe { ptr::write(&raw mut (*memory.cast::<Object<T>>()).data, object) };
-        value
+        Ok(value)
     }
 
     /// Creates an iterator. The state decides about its type.
-    pub fn alloc_iterator(&self, state: IteratorState) -> Value {
+    pub fn try_alloc_iterator(&self, state: IteratorState) -> Result<Value, Raised> {
         let type_id = state.type_id();
-        self.alloc_with_type(IteratorObject { state }, type_id)
+        self.try_alloc_with_type(IteratorObject { state }, type_id)
     }
 
     /// Non-generic allocation core shared by every fixed-size [`HeapType`].
@@ -913,28 +916,14 @@ impl Heap {
         bytes: usize,
         meta: HeaderMeta,
         needs_drop: bool,
-    ) -> (Value, *mut Header) {
+    ) -> Result<(Value, *mut Header), Raised> {
         if meta.flags & HAS_ATTRIBUTES != 0 && meta.type_id.0 < BUILT_IN_COUNT_U16 {
             assert_type_matches_kind(meta.type_id, meta.kind);
         }
         // SAFETY: The caller guarantees `size` is a valid non-zero multiple of
         // `MIN_ALIGNMENT`.
         let layout = unsafe { Layout::from_size_align_unchecked(size, MIN_ALIGNMENT) };
-        let (raw, slab_flag) = if slab::USE_SLABS
-            && let Some(class) = slab::class_index(size)
-        {
-            let Some(memory) = self.slabs.alloc(class) else {
-                handle_alloc_error(layout);
-            };
-            (memory, slab::flag_for_class(class))
-        } else {
-            // SAFETY: `layout.size()` is non-zero.
-            let memory = unsafe { alloc::alloc(layout) };
-            if memory.is_null() {
-                handle_alloc_error(layout);
-            }
-            (memory, 0)
-        };
+        let (raw, slab_flag) = self.alloc_buffer(layout)?;
         #[allow(
             clippy::cast_ptr_alignment,
             reason = "both slab slots and global layouts align to at least MIN_ALIGNMENT"
@@ -974,9 +963,9 @@ impl Heap {
             // SAFETY: `raw` came from `slabs` or `alloc` with `layout` and did not join
             // any list. Freshly initialized `Attributes` owns no heap memory.
             unsafe { self.free_unlinked(raw, layout, slab_flag) };
-            handle_alloc_error(layout);
+            return Err(memory_error());
         };
-        (value, memory)
+        Ok((value, memory))
     }
 
     const fn new_header(&self, type_id: TypeId, shape: ShapeId, kind: Kind, flags: u8) -> Header {
@@ -1470,10 +1459,14 @@ impl Heap {
         self.is_collecting = false;
     }
 
-    pub fn alloc_generator(&mut self, generator: Generator, id: TypeId) -> Value {
-        let owner = self.alloc_with_type(generator, id);
+    pub fn try_alloc_generator(
+        &mut self,
+        generator: Generator,
+        id: TypeId,
+    ) -> Result<Value, Raised> {
+        let owner = self.try_alloc_with_type(generator, id)?;
         self.generators.push(owner);
-        owner
+        Ok(owner)
     }
 
     fn queue_generators(&mut self, marker: Option<&Marker>) {

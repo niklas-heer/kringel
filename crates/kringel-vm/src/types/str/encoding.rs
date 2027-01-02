@@ -45,7 +45,7 @@ pub fn encode(
     if encoding == Encoding::Utf8 || text.is_ascii() {
         data.extend_from_slice(text.as_bytes());
         let data = data.into_boxed_slice();
-        return Ok(vm.heap.alloc(Bytes { data }));
+        return vm.heap.try_alloc(Bytes { data });
     }
     let to_byte = |character: char| {
         let byte = u8::try_from(character).ok();
@@ -83,7 +83,7 @@ pub fn encode(
         }
     }
     let data = data.into_boxed_slice();
-    Ok(vm.heap.alloc(Bytes { data }))
+    vm.heap.try_alloc(Bytes { data })
 }
 
 /// `data.decode(encoding, errors)`. `None` stands for a missing argument.
@@ -332,8 +332,8 @@ fn unicode_error(
     };
     let encoding = vm.heap.alloc_str(encoding)?;
     let reason = vm.heap.alloc_str(reason)?;
-    let start = vm.int(position);
-    let end = vm.int(position.saturating_add(count));
+    let start = vm.try_int(position)?;
+    let end = vm.try_int(position.saturating_add(count))?;
     Err(
         vm.structured_error(kind, &[encoding, input, start, end, reason], |exc| {
             exc.encoding = encoding;

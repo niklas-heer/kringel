@@ -8,9 +8,9 @@ use crate::value::Value;
 pub static TYPE: TypeSpec = TypeSpec {
     methods: &[
         &NativeSpec::new("__await__", Parameters::SELF, |vm, args| {
-            Ok(vm.heap.alloc(CoroutineWrapper {
+            vm.heap.try_alloc(CoroutineWrapper {
                 owner: args.receiver(vm),
-            }))
+            })
         }),
         &generator::SEND,
         &generator::THROW,

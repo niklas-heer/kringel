@@ -168,17 +168,20 @@ enum Number {
 
 impl Number {
     /// Creates a small integer if the number fits.
-    fn store(self, heap: &Heap) -> Value {
+    fn store(self, heap: &Heap) -> Result<Value, Raised> {
         let small = match &self {
             Self::Small(number) => i64::try_from(*number).ok(),
             Self::Big(number) => i64::try_from(number).ok(),
         };
-        small.and_then(Value::small_int).unwrap_or_else(|| {
-            heap.alloc(match self {
-                Self::Small(number) => number.into(),
-                Self::Big(number) => number,
-            })
-        })
+        small.and_then(Value::small_int).map_or_else(
+            || {
+                heap.try_alloc(match self {
+                    Self::Small(number) => number.into(),
+                    Self::Big(number) => number,
+                })
+            },
+            Ok,
+        )
     }
 }
 
@@ -262,7 +265,7 @@ pub fn int_slot(vm: &Vm, op: BinaryOp, left: Value, right: Value) -> Result<Mayb
         BinaryOp::Or => left.calculate(right, |a, b| a | b, |a, b| a | b),
         BinaryOp::Xor => left.calculate(right, |a, b| a ^ b, |a, b| a ^ b),
     };
-    Ok(MaybeValue::some(number.store(&vm.heap)))
+    Ok(MaybeValue::some(number.store(&vm.heap)?))
 }
 
 /// Raises `MemoryError` before a calculation whose result would be too large.
@@ -294,7 +297,7 @@ pub fn divide_with_rest(
         };
         (Number::Big(quotient), Number::Big(rest))
     };
-    Ok([quotient.store(&vm.heap), rest.store(&vm.heap)])
+    Ok([quotient.store(&vm.heap)?, rest.store(&vm.heap)?])
 }
 
 /// Returns the quotient and the remainder. `right` must not be zero.
@@ -600,7 +603,7 @@ pub fn power_modulo(
     if signed.sign() == Sign::Minus && result.sign() != Sign::NoSign {
         result -= modulus;
     }
-    Ok(vm.big_int(result))
+    vm.try_big_int(result)
 }
 
 /// The number whose product with `number` has the remainder 1, with Euclid's algorithm.
@@ -647,21 +650,27 @@ pub fn round_to_tens(
 }
 
 /// Evaluates `-value`.
-pub fn negate(vm: &Vm, value: Value) -> Option<Value> {
-    let number = match vm.as_int(value)? {
+pub fn negate(vm: &Vm, value: Value) -> Result<Option<Value>, Raised> {
+    let Some(number) = vm.as_int(value) else {
+        return Ok(None);
+    };
+    let number = match number {
         IntRef::Small(number) => Number::Small(-i128::from(number)),
         IntRef::Big(number) => Number::Big(-number),
     };
-    Some(number.store(&vm.heap))
+    Ok(Some(number.store(&vm.heap)?))
 }
 
 /// Evaluates `~value`.
-pub fn invert(vm: &Vm, value: Value) -> Option<Value> {
-    let number = match vm.as_int(value)? {
+pub fn invert(vm: &Vm, value: Value) -> Result<Option<Value>, Raised> {
+    let Some(number) = vm.as_int(value) else {
+        return Ok(None);
+    };
+    let number = match number {
         IntRef::Small(number) => Number::Small(!i128::from(number)),
         IntRef::Big(number) => Number::Big(!number),
     };
-    Some(number.store(&vm.heap))
+    Ok(Some(number.store(&vm.heap)?))
 }
 
 /// Whether `value` is an integer other than 0.
@@ -683,7 +692,7 @@ pub fn int_to_string(heap: &Heap, value: Value) -> Result<String, Raised> {
 ///
 /// The caller must check the format, as the loader of compiled programs does.
 /// Other text gives 0.
-pub fn parse_int(heap: &Heap, digits: &str) -> Value {
+pub fn parse_int(heap: &Heap, digits: &str) -> Result<Value, Raised> {
     let number = BigInt::parse_bytes(digits.as_bytes(), 16);
     debug_assert!(number.is_some(), "{digits:?} is not an integer");
     Number::Big(number.unwrap_or_default()).store(heap)
@@ -767,7 +776,7 @@ pub fn read_int(vm: &Vm, text: &str, base: u32) -> Result<Option<Value>, Raised>
         Number::Big(number) if is_negative => Number::Big(-number),
         number => number,
     };
-    Ok(Some(number.store(&vm.heap)))
+    Ok(Some(number.store(&vm.heap)?))
 }
 
 #[cfg(test)]
@@ -804,7 +813,7 @@ mod tests {
         for left in numbers {
             let left_value = Value::small_int(left).unwrap();
             if let Some(result) = small::negate(left_value) {
-                assert_eq!(Some(result), negate(&vm, left_value), "-({left})");
+                assert_eq!(Some(result), negate(&vm, left_value).unwrap(), "-({left})");
             } else {
                 assert_eq!(left, -LIMIT);
             }
@@ -1023,7 +1032,7 @@ mod tests {
         let back = binary(vm, BinaryOp::Sub, big, one);
         assert_eq!(back, Ok(largest));
         // `-(2 ** 47)` fits, although `2 ** 47` does not.
-        assert!(negate(vm, big).unwrap().as_small_int().is_some());
+        assert!(negate(vm, big).unwrap().unwrap().as_small_int().is_some());
         let zero = binary(vm, BinaryOp::Sub, big, big);
         assert_eq!(zero, Ok(Value::small_int(0).unwrap()));
     }

@@ -30,7 +30,7 @@ pub static SUPER: TypeSpec = TypeSpec {
     properties: &[
         PropertySpec::member("__thisclass__", |vm, args| {
             let class = vm.object::<Super>(args.receiver(vm))?.class;
-            Ok(vm.type_value(class))
+            vm.try_type_value(class)
         }),
         PropertySpec::member("__self__", |vm, args| {
             let object = vm.object::<Super>(args.receiver(vm))?.object;
@@ -45,7 +45,7 @@ pub static SUPER: TypeSpec = TypeSpec {
             Ok(if known.object == Value::UNSET {
                 Value::NONE
             } else {
-                vm.type_value(known.object_type)
+                vm.try_type_value(known.object_type)?
             })
         }),
     ],
@@ -125,11 +125,11 @@ impl Vm {
         } else {
             self.super_owner(class, object)?
         };
-        Ok(self.heap.alloc(Super {
+        self.heap.try_alloc(Super {
             class,
             object_type,
             object,
-        }))
+        })
     }
 
     /// The class whose order `super(class, object)` follows.

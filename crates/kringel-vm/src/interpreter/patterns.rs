@@ -31,8 +31,8 @@ impl Vm {
         // Keep the bound method, marker and earlier results alive across callbacks.
         self.without_collection(|vm| {
             let get = vm.get_attr_str(subject, "get")?;
-            let missing = vm.heap.alloc(Instance {});
-            let seen = dict::new(vm);
+            let missing = vm.heap.try_alloc(Instance {})?;
+            let seen = dict::try_new(vm)?;
             let mut values = Vec::with_capacity(keys.len());
             for key in keys {
                 vm.check_stop()?;
@@ -127,7 +127,7 @@ impl Vm {
                     attributes.extend(positional.iter().take(count).copied());
                 }
             }
-            let seen = dict::new(vm);
+            let seen = dict::try_new(vm)?;
             for name in attributes.into_iter().chain(keywords) {
                 vm.check_stop()?;
                 if vm.heap.str_exact(name).is_none() {

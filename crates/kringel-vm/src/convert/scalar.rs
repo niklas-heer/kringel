@@ -7,7 +7,7 @@ macro_rules! integers {
     ($($ty:ty),+) => {$(
         impl Encode for $ty {
             fn encode(self, vm: &mut Vm) -> Converted<Value> {
-                Ok(vm.int(self))
+                Ok(vm.try_int(self)?)
             }
         }
 
@@ -111,7 +111,7 @@ impl Decode for String {
 impl Encode for Bytes {
     fn encode(self, vm: &mut Vm) -> Converted<Value> {
         vm.reserve(self.0.len())?;
-        Ok(bytes::new(vm, self.0))
+        Ok(bytes::try_new(vm, self.0)?)
     }
 }
 

@@ -215,7 +215,7 @@ fn new_reversed(vm: &mut Vm, args: Args) -> Result<Value, Raised> {
         object: sequence,
         index: length.saturating_sub(1),
     };
-    Ok(vm.alloc_as(IteratorObject { state }, class))
+    vm.try_alloc_as(IteratorObject { state }, class)
 }
 
 /// Calls `__getitem__` with the last position, the one before it and so on.
@@ -228,7 +228,7 @@ fn next_in_reverse(
     if index < 0 {
         return end(vm, iterator);
     }
-    let key = vm.int(index);
+    let key = vm.try_int(index)?;
     match vm.get_item_in_registers(object, key) {
         Ok(item) => {
             // The code in between can have moved or ended the iterator.
@@ -258,7 +258,7 @@ fn next_in_sequence(
     object: Value,
     index: i64,
 ) -> Result<Option<Value>, Raised> {
-    let key = vm.int(index);
+    let key = vm.try_int(index)?;
     match vm.get_item_in_registers(object, key) {
         Ok(item) => {
             // The code in between can have moved or ended the iterator.
@@ -336,7 +336,7 @@ fn new_enumerate(vm: &mut Vm, args: Args) -> Result<Value, Raised> {
         vm.iter_in_registers(iterable.unwrap_or(Value::NONE))
     })?;
     let state = IteratorState::Enumerate { iterator, count };
-    Ok(vm.alloc_as(IteratorObject { state }, class))
+    vm.try_alloc_as(IteratorObject { state }, class)
 }
 
 fn count_next(vm: &mut Vm, iterator: Value, inner: Value) -> Result<Option<Value>, Raised> {
@@ -348,7 +348,7 @@ fn count_next(vm: &mut Vm, iterator: Value, inner: Value) -> Result<Option<Value
         return Ok(None);
     };
     let next = match count.as_small_int() {
-        Some(number) => vm.int(number.saturating_add(1)),
+        Some(number) => vm.try_int(number.saturating_add(1))?,
         None => vm.binary(Operator::Add, count, Value::from_i32(1))?,
     };
     if let IteratorState::Enumerate { count, .. } =
@@ -371,7 +371,7 @@ fn new_zip(vm: &mut Vm, args: Args) -> Result<Value, Raised> {
         iterators,
         is_strict,
     };
-    Ok(vm.alloc_as(IteratorObject { state }, class))
+    vm.try_alloc_as(IteratorObject { state }, class)
 }
 
 /// `map(function, *iterables)`
@@ -386,7 +386,7 @@ fn new_map(vm: &mut Vm, args: Args) -> Result<Value, Raised> {
         function,
         iterators,
     };
-    Ok(vm.alloc_as(IteratorObject { state }, class))
+    vm.try_alloc_as(IteratorObject { state }, class)
 }
 
 /// An iterator for each additional argument from `first` on.
@@ -531,13 +531,13 @@ fn new_filter(vm: &mut Vm, args: Args) -> Result<Value, Raised> {
         return Err(Raised::type_error(message));
     };
     let iterator = vm.iter_in_registers(iterable)?;
-    let function = if function == vm.type_value(TypeId::BOOL) {
+    let function = if function == vm.try_type_value(TypeId::BOOL)? {
         Value::NONE
     } else {
         function
     };
     let state = IteratorState::Filter { function, iterator };
-    Ok(vm.alloc_as(IteratorObject { state }, class))
+    vm.try_alloc_as(IteratorObject { state }, class)
 }
 
 /// The next item that the function of a `filter` accepts. Without one, the item itself must

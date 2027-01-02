@@ -131,15 +131,17 @@ impl Vm {
             let key = self.heap.alloc_str("metaclass")?;
             dict::remove(self, keywords, key)?
         };
-        let metaclass = given.unwrap_or_else(|| {
+        let metaclass = if let Some(given) = given {
+            given
+        } else {
             let first = self.tuple(bases).and_then(|bases| bases.first().copied());
-            self.type_value(first.map_or(TypeId::TYPE, |base| self.type_of(base)))
-        });
+            self.try_type_value(first.map_or(TypeId::TYPE, |base| self.type_of(base)))?
+        };
         let Some(id) = self.heap.get::<Type>(metaclass).map(|class| class.id) else {
             return Ok((metaclass, None));
         };
         let id = self.most_special_metaclass(id, bases)?;
-        Ok((self.type_value(id), Some(id)))
+        Ok((self.try_type_value(id)?, Some(id)))
     }
 
     /// The one of the metaclasses that all others are a base of.
@@ -171,14 +173,14 @@ impl Vm {
         keywords: Keywords,
     ) -> Result<Value, Raised> {
         if id == Some(TypeId::TYPE) {
-            return Ok(dict::new(self));
+            return dict::try_new(self);
         }
         let prepare = Special::Prepare.symbol();
         let Some(prepare) = self
             .find_attr_in_registers(metaclass, prepare)?
             .into_option()
         else {
-            return Ok(dict::new(self));
+            return dict::try_new(self);
         };
         let namespace = self.call_values(prepare, None, &[name, bases], keywords)?;
         if !self.has_special(namespace, Special::GetItem) {
@@ -237,7 +239,7 @@ pub fn new_type(vm: &mut Vm, args: Args) -> Result<Value, Raised> {
     if metaclass == TypeId::TYPE && count != 3 {
         let is_empty = keywords.is_none_or(|keywords| Keywords::Dict(keywords).is_empty(vm));
         return match args.rest(vm, 0) {
-            Some(object) if count == 1 && is_empty => Ok(vm.type_value(vm.type_of(object))),
+            Some(object) if count == 1 && is_empty => Ok(vm.try_type_value(vm.type_of(object))?),
             Some(_) if count == 1 => Err(Raised::type_error("type() takes no keyword arguments")),
             _ => Err(Raised::type_error("type() takes 1 or 3 arguments")),
         };
@@ -307,7 +309,7 @@ impl Vm {
         if winner != metaclass {
             let new = self.special_value_of(winner, Special::New)?;
             if new != self.special_value_of(TypeId::TYPE, Special::New)? {
-                let class = self.type_value(winner);
+                let class = self.try_type_value(winner)?;
                 let new = self.constructor(winner, new)?;
                 let arguments = [name, bases, namespace];
                 return self.with_roots(&[new], |vm| {
@@ -319,7 +321,7 @@ impl Vm {
         // The table of types keeps the class, and the class keeps its attributes.
         self.name_attributes(class)?;
         self.tell_bases(class, keywords)?;
-        Ok(self.type_value(class))
+        self.try_type_value(class)
     }
 
     /// The ids of the bases, which are `object` if there are none.
@@ -362,7 +364,7 @@ impl Vm {
         let attributes = &mut entries.attributes;
         for slot in &additions.slots {
             let slot = self.intern(slot);
-            let descriptor = self.slot(id, slot);
+            let descriptor = self.slot(id, slot)?;
             attributes.set(slot, descriptor)?;
         }
         for (spec, is_there) in [
@@ -371,7 +373,7 @@ impl Vm {
         ] {
             let name = self.intern(spec.name);
             if is_there && attributes.get(name).is_none() {
-                attributes.set(name, self.computed(id, spec))?;
+                attributes.set(name, self.computed(id, spec)?)?;
             }
         }
         let doc = self.intern("__doc__");
@@ -404,7 +406,7 @@ impl Vm {
         self.types.set_parts(id, parts, !additions.slots.is_empty());
         self.types.set_qualified_name(id, entries.qualified_name);
         if let Some(cell) = entries.cell {
-            let class = self.type_value(id);
+            let class = self.try_type_value(id)?;
             self.object_mut::<CellObject>(cell)?.value = class;
         }
         Ok(id)
@@ -453,8 +455,10 @@ impl Vm {
                     entries.cell = Some(self.checked_cell(entry.item)?);
                     continue;
                 }
-                "__new__" => self.wrap_function(entry.item, false),
-                "__init_subclass__" | "__class_getitem__" => self.wrap_function(entry.item, true),
+                "__new__" => self.wrap_function(entry.item, false)?,
+                "__init_subclass__" | "__class_getitem__" => {
+                    self.wrap_function(entry.item, true)?
+                }
                 _ => entry.item,
             };
             entries.attributes.set(symbol, value)?;
@@ -481,7 +485,7 @@ impl Vm {
         if self.heap.get::<CellObject>(cell).is_some() {
             return Ok(cell);
         }
-        let class = class::repr_type(self, self.type_value(self.type_of(cell)))?;
+        let class = class::repr_type(self, self.try_type_value(self.type_of(cell))?)?;
         let class = self.heap.str(class).map_or("", |class| class.as_str());
         Err(Raised::type_error(format!(
             "__classcell__ must be a nonlocal cell, not {class}"
@@ -489,15 +493,15 @@ impl Vm {
     }
 
     /// A few methods work without an instance, even if the program does not say so.
-    fn wrap_function(&self, value: Value, is_class_method: bool) -> Value {
+    fn wrap_function(&self, value: Value, is_class_method: bool) -> Result<Value, Raised> {
         if self.type_of(value) != TypeId::FUNCTION {
-            return value;
+            return Ok(value);
         }
         let function = value;
         if is_class_method {
-            self.heap.alloc(ClassMethod { function })
+            self.heap.try_alloc(ClassMethod { function })
         } else {
-            self.heap.alloc(StaticMethod { function })
+            self.heap.try_alloc(StaticMethod { function })
         }
     }
 }
@@ -642,7 +646,7 @@ impl Vm {
         let values: Vec<Value> = named.iter().map(|&(_, value)| value).collect();
         // A method can replace the attributes that come after it.
         self.with_roots(&values, |vm| {
-            let owner = vm.type_value(class);
+            let owner = vm.try_type_value(class)?;
             for (name, value) in named {
                 let name = vm.symbol_value(name);
                 if vm.type_of(value) == TypeId::PROPERTY {

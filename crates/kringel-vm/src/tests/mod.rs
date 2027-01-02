@@ -188,3 +188,58 @@ fn log(vm: &mut Vm, text: &str) {
 fn argument(vm: &Vm, args: Args) -> Value {
     args.rest(vm, 1).unwrap_or(Value::NONE)
 }
+
+// Test fixtures use an unlimited engine and expect these small allocations
+// to succeed. Budget tests call the fallible methods directly.
+impl Vm {
+    pub fn alloc_as<T: crate::heap::HeapType>(&self, object: T, id: TypeId) -> Value {
+        self.try_alloc_as(object, id).unwrap()
+    }
+    pub fn int(&self, n: impl TryInto<i64> + Into<num_bigint::BigInt> + Copy) -> Value {
+        self.try_int(n).unwrap()
+    }
+    pub fn big_int(&self, n: num_bigint::BigInt) -> Value {
+        self.try_big_int(n).unwrap()
+    }
+    pub fn type_value(&self, id: TypeId) -> Value {
+        self.try_type_value(id).unwrap()
+    }
+    pub fn bound_method(&self, f: Value, receiver: Value) -> Value {
+        self.try_bound_method(f, receiver).unwrap()
+    }
+}
+impl crate::heap::Heap {
+    pub fn alloc<T: crate::heap::HeapType>(&self, object: T) -> Value {
+        self.try_alloc(object).unwrap()
+    }
+    pub fn alloc_with_type<T: crate::heap::HeapType>(&self, object: T, id: TypeId) -> Value {
+        self.try_alloc_with_type(object, id).unwrap()
+    }
+    pub fn alloc_subclass<T: crate::heap::HeapType>(
+        &self,
+        object: T,
+        id: TypeId,
+        shape: crate::types::shape::ShapeId,
+    ) -> Value {
+        self.try_alloc_subclass(object, id, shape).unwrap()
+    }
+    pub fn alloc_iterator(&self, state: crate::heap::IteratorState) -> Value {
+        self.try_alloc_iterator(state).unwrap()
+    }
+}
+
+pub fn new_dict(vm: &Vm) -> Value {
+    crate::types::dict::try_new(vm).unwrap()
+}
+
+pub fn new_list(vm: &Vm, items: Vec<Value>) -> Value {
+    crate::types::list::try_new(vm, items).unwrap()
+}
+
+pub fn new_slice(vm: &Vm, start: Value, end: Value, stride: Value) -> Value {
+    crate::types::slice::try_new(vm, start, end, stride).unwrap()
+}
+
+pub fn new_set(vm: &Vm) -> Value {
+    crate::types::set::try_new(vm).unwrap()
+}

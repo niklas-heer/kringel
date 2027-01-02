@@ -234,11 +234,14 @@ impl Vm {
                 }
             }
             if !reraised && let Some(object) = self.heap.get::<ExceptionObject>(exc) {
-                let traceback = self.heap.alloc(Traceback {
+                let traceback = match self.heap.try_alloc(Traceback {
                     code: code_id,
                     instruction,
                     next: object.traceback,
-                });
+                }) {
+                    Ok(value) => value,
+                    Err(error) => return Transfer::Escaped(error),
+                };
                 if let Some(object) = self.heap.get_mut::<ExceptionObject>(exc) {
                     object.traceback = traceback;
                 }

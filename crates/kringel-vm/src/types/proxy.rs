@@ -97,7 +97,7 @@ fn entries(vm: &mut Vm, proxy: Value) -> Result<Vec<(Symbol, Value)>, Raised> {
 /// Returns a new dictionary with the attributes.
 pub fn copy(vm: &mut Vm, proxy: Value) -> Result<Value, Raised> {
     let entries = entries(vm, proxy)?;
-    let copy = dict::new(vm);
+    let copy = dict::try_new(vm)?;
     for (name, value) in entries {
         let name = vm.symbol_value(name);
         dict::insert(vm, copy, name, value)?;
@@ -212,7 +212,7 @@ pub fn compare_proxies(
 /// `x.__dict__`
 pub fn view(vm: &mut Vm, args: Args) -> Result<Value, Raised> {
     let object = args.receiver(vm);
-    Ok(vm.heap.alloc(MappingProxy { object }))
+    vm.heap.try_alloc(MappingProxy { object })
 }
 
 /// `x.__dict__ = value`

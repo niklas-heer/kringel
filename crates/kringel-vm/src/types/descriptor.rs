@@ -24,7 +24,7 @@ macro_rules! empty {
             Parameters::positional(&["cls"]).rest().extra_keywords(),
             |vm, args| {
                 let class = args.class(vm, $id)?;
-                Ok(vm.alloc_as($object, class))
+                vm.try_alloc_as($object, class)
             },
         ))
     };
@@ -143,7 +143,7 @@ pub static CLASS_METHOD: TypeSpec = TypeSpec {
                 Some(class) if class != Value::NONE => class,
                 _ => {
                     let object = known_instance(vm, args)?;
-                    vm.type_value(vm.type_of(object))
+                    vm.try_type_value(vm.type_of(object))?
                 }
             };
             let function = vm.object::<ClassMethod>(args.receiver(vm))?.function;
@@ -223,7 +223,7 @@ pub static GET_METHOD: NativeSpec = NativeSpec::new("__get__", GET, |vm, args| {
         let (id, name) = super::function::owner_and_name(vm, function)?;
         vm.check_member_object(id, name, object)?;
     }
-    Ok(vm.bound_method(function, object))
+    vm.try_bound_method(function, object)
 });
 
 /// Returns the object that `__get__` gets, or an unset value for a read from the class.
@@ -317,7 +317,7 @@ fn changed_property(vm: &mut Vm, args: Args, changed: [Option<Value>; 3]) -> Res
         )
     });
     let arguments = [getter, setter, deleter, or_none(property.doc)];
-    let class = vm.type_value(vm.type_of(old));
+    let class = vm.try_type_value(vm.type_of(old))?;
     let new = vm.call_values(class, None, &arguments, Keywords::None)?;
     // `__init__` of a subclass can have changed the name.
     let name = vm.object::<Property>(old)?.name;
@@ -410,7 +410,7 @@ impl Vm {
             id if self.type_object(id).flags.has_get_descriptor() => {
                 self.with_stack(|vm| vm.bind_values(function, class, class))
             }
-            _ => Ok(self.bound_method(function, class)),
+            _ => Ok(self.try_bound_method(function, class)?),
         }
     }
 

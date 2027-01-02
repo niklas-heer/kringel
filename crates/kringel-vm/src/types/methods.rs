@@ -107,7 +107,7 @@ const ONE: Parameters = Parameters::positional(&["self", "other"]);
 pub static LEN: NativeSpec = special(Special::Len, Parameters::SELF, |vm, args| {
     let (id, object) = receiver(vm, args);
     let length = vm.built_in_len(id, object)?.ok_or_else(missing)?;
-    Ok(vm.int(length))
+    vm.try_int(length)
 });
 
 pub static BOOL: NativeSpec = special(Special::Bool, Parameters::SELF, |vm, args| {
@@ -118,7 +118,7 @@ pub static BOOL: NativeSpec = special(Special::Bool, Parameters::SELF, |vm, args
 /// For numbers. `Vm::to_int` asks this method for a subclass, so this does not ask back.
 pub static INT: NativeSpec = special(Special::Int, Parameters::SELF, |vm, args| {
     let value = args.receiver(vm);
-    if let Some(number) = vm.exact_int(value) {
+    if let Some(number) = vm.try_exact_int(value)? {
         return Ok(number);
     }
     let number = vm.as_float(value).ok_or_else(missing)?;
@@ -135,7 +135,7 @@ pub static FLOAT: NativeSpec = special(Special::Float, Parameters::SELF, |vm, ar
 });
 
 pub static INDEX: NativeSpec = special(Special::Index, Parameters::SELF, |vm, args| {
-    vm.exact_int(args.receiver(vm)).ok_or_else(missing)
+    vm.try_exact_int(args.receiver(vm))?.ok_or_else(missing)
 });
 
 pub static ITER: NativeSpec = special(Special::Iter, Parameters::SELF, |vm, args| {
@@ -159,7 +159,7 @@ pub static CONTAINS: NativeSpec = special(Special::Contains, ONE, |vm, args| {
 pub static HASH: NativeSpec = special(Special::Hash, Parameters::SELF, |vm, args| {
     let (id, object) = receiver(vm, args);
     let hash = vm.built_in_hash(id, object)?;
-    Ok(vm.int(hash))
+    vm.try_int(hash)
 });
 
 pub static REPR: NativeSpec = special(Special::Repr, Parameters::SELF, |vm, args| {

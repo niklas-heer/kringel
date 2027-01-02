@@ -35,7 +35,7 @@ pub unsafe trait Trace {
 /// Its kind comes from the list `with_all_kinds!` in `heap/mod.rs`. Objects are `Send`
 /// because the heap can move to another thread.
 pub trait HeapType: HasKind + Trace + Send + 'static {
-    /// The Python type of an object from [`Heap::alloc`](super::Heap::alloc).
+    /// The Python type of an object from [`Heap::try_alloc`](super::Heap::try_alloc).
     const TYPE: TypeId;
 }
 
@@ -495,7 +495,7 @@ impl DictPart {
 
 heap_type! {
     /// The result of `keys()`, `values()` or `items()`. Create it with
-    /// [`Heap::alloc_with_type`](super::Heap::alloc_with_type) and
+    /// [`Heap::try_alloc_with_type`](super::Heap::try_alloc_with_type) and
     /// [`DictPart::view_type`].
     pub struct DictView: DICT_KEYS {
         pub dict: Value,
@@ -505,7 +505,7 @@ heap_type! {
 
 heap_type! {
     /// Any built-in iterator. Create it with
-    /// [`Heap::alloc_iterator`](super::Heap::alloc_iterator), which chooses the type.
+    /// [`Heap::try_alloc_iterator`](super::Heap::try_alloc_iterator), which chooses the type.
     pub struct IteratorObject: SEQUENCE_ITERATOR {
         pub state: IteratorState,
     }
@@ -678,7 +678,7 @@ heap_type! {
 
 heap_type! {
     /// An instance of a class without a built-in base. It has only [`Attributes`],
-    /// which come from [`Heap::alloc_subclass`](super::Heap::alloc_subclass).
+    /// which come from [`Heap::try_alloc_subclass`](super::Heap::try_alloc_subclass).
     #[cfg_attr(test, derive(Debug, PartialEq, Eq))]
     pub struct Instance: OBJECT {}
 }

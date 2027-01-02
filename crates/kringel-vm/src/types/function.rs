@@ -186,7 +186,7 @@ const MEMBER_NAME: PropertySpec = PropertySpec {
 const OWNER: PropertySpec = PropertySpec::member("__objclass__", |vm, args| {
     let function = vm.innermost_function(args.receiver(vm));
     let (owner, _) = owner_and_name(vm, function)?;
-    Ok(vm.type_value(owner))
+    vm.try_type_value(owner)
 });
 
 const RECEIVER: PropertySpec = PropertySpec::new("__self__", receiver, None);
@@ -460,7 +460,7 @@ fn dict_of(
     {
         return Ok(known);
     }
-    let new = dict::new(vm);
+    let new = dict::try_new(vm)?;
     vm.change_details(function, |details| write(details, new))?;
     Ok(new)
 }
@@ -519,7 +519,7 @@ impl Vm {
         let attributes = if let Some(attributes) = self.function_attributes(function) {
             attributes
         } else {
-            let new = dict::new(self);
+            let new = dict::try_new(self)?;
             self.change_details(function, |details| details.attributes = new)?;
             new
         };
@@ -614,7 +614,7 @@ pub fn repr(vm: &Vm, value: Value) -> Result<Value, Raised> {
             return vm.heap.alloc_str(&format!("<built-in function {name}>"));
         }
         _ => {
-            let class = vm.type_value(class);
+            let class = vm.try_type_value(class)?;
             return repr_built_in_method(vm, name, class, TypeId::BUILT_IN_METHOD);
         }
     };

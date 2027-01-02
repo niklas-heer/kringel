@@ -75,7 +75,7 @@ pub static TYPE: TypeSpec = TypeSpec {
         }),
         &NativeSpec::new("copy", Parameters::SELF, |vm, args| {
             let copy = joined(vm, items(vm, args.receiver(vm)), &[])?;
-            Ok(new(vm, copy))
+            try_new(vm, copy)
         }),
         &NativeSpec::new("reverse", Parameters::SELF, |vm, args| {
             let list = args.receiver(vm);
@@ -93,7 +93,7 @@ pub static TYPE: TypeSpec = TypeSpec {
             let list = args.receiver(vm);
             let index = len(vm, list)?;
             let state = IteratorState::ListReversed { list, index };
-            Ok(vm.heap.alloc_iterator(state))
+            vm.heap.try_alloc_iterator(state)
         }),
     ],
     // `__init__` reads the arguments.
@@ -103,7 +103,7 @@ pub static TYPE: TypeSpec = TypeSpec {
         |vm, args| {
             let class = args.class(vm, TypeId::LIST)?;
             let (items, is_sorting) = (Vec::new(), false);
-            Ok(vm.alloc_as(List { items, is_sorting }, class))
+            vm.try_alloc_as(List { items, is_sorting }, class)
         },
     )),
     can_be_base: true,
@@ -130,10 +130,13 @@ pub static APPEND: NativeSpec = NativeSpec::new(
 pub const TOO_LARGE: &str = "Python int too large to convert to C ssize_t";
 
 /// Creates a list. Get large vectors with `Vm::reserve` and `try_reserve`.
-pub fn new(vm: &Vm, items: Vec<Value>) -> Value {
+pub fn try_new(vm: &Vm, items: Vec<Value>) -> Result<Value, Raised> {
     let is_sorting = false;
-    vm.heap.alloc(List { items, is_sorting })
+    vm.heap.try_alloc(List { items, is_sorting })
 }
+
+#[cfg(test)]
+pub use crate::tests::new_list as new;
 
 /// `list.append(item)`. It counts the new memory of the list.
 ///
@@ -312,7 +315,7 @@ impl Vm {
     /// after this, except for the result. The iterable must be a root.
     pub fn list_from(&mut self, iterable: Value) -> Result<Value, Raised> {
         self.can_collect(&[iterable]);
-        let list = new(self, Vec::new());
+        let list = try_new(self, Vec::new())?;
         fill(self, list, iterable)
     }
 }
@@ -426,7 +429,7 @@ impl Vm {
         if key.is_none() && sort_items(self, &mut items, reverse) {
             return Ok(items);
         }
-        let items = new(self, items);
+        let items = try_new(self, items)?;
         sort_hidden(self, items, key, reverse)
     }
 }
@@ -471,7 +474,7 @@ fn sort(vm: &mut Vm, args: Args) -> Result<Value, Raised> {
         return Ok(Value::NONE);
     }
     vm.object_mut::<List>(list)?.is_sorting = true;
-    let hidden = new(vm, all);
+    let hidden = try_new(vm, all)?;
     let mut restore = SortRestore {
         vm,
         list,
@@ -507,7 +510,7 @@ fn sort_hidden(
         return vm.with_roots(&[hidden], |vm| sort_pairs(vm, hidden, hidden, reverse));
     };
     let count = len(vm, hidden)?;
-    let keys = new(vm, vec_for(vm, count)?);
+    let keys = try_new(vm, vec_for(vm, count)?)?;
     vm.with_roots(&[hidden, keys, key], |vm| {
         for index in 0..count {
             vm.check_stop()?;
@@ -935,7 +938,7 @@ pub fn count_item(vm: &mut Vm, args: Args, items: ReadItems) -> Result<Value, Ra
         count = count.saturating_add(1);
         start = position.saturating_add(1);
     }
-    Ok(vm.int(count))
+    vm.try_int(count)
 }
 
 /// `index` of a list or a tuple, with the parameters [`INDEX`]. Returns `None` if the item
@@ -947,7 +950,7 @@ pub fn index_of(vm: &mut Vm, args: Args, items: ReadItems) -> Result<Option<Valu
     let length = items(vm, container).len();
     let range = slice::from_front(start, length)..slice::from_front(stop, length);
     let position = find(vm, container, item, range, items)?;
-    Ok(position.map(|position| vm.int(position)))
+    position.map(|position| vm.try_int(position)).transpose()
 }
 
 /// Reads a bound for `index`. Unlike in a slice, it cannot be `None`.
@@ -1020,7 +1023,7 @@ pub fn len(vm: &Vm, value: Value) -> Result<usize, Raised> {
 
 pub fn iter(vm: &Vm, list: Value) -> Result<Value, Raised> {
     let state = IteratorState::List { list, index: 0 };
-    Ok(vm.heap.alloc_iterator(state))
+    vm.heap.try_alloc_iterator(state)
 }
 
 /// **A collection can happen inside.** Both operands must be roots.
@@ -1065,12 +1068,12 @@ pub fn binary(vm: &mut Vm, op: Operator, left: Value, right: Value) -> Result<Ma
         }
         _ => return Ok(MaybeValue::NONE),
     };
-    Ok(MaybeValue::some(new(vm, all)))
+    Ok(MaybeValue::some(try_new(vm, all)?))
 }
 
 /// `list * count`, returning a plain `list`.
 pub fn repeat_value(vm: &Vm, list: Value, count: isize) -> Result<Value, Raised> {
-    repeated(vm, items(vm, list), count).map(|all| new(vm, all))
+    repeated(vm, items(vm, list), count).and_then(|all| try_new(vm, all))
 }
 
 /// Changes the list itself, for `+=` and `*=`.
@@ -1161,7 +1164,7 @@ pub fn get_item(vm: &mut Vm, list: Value, key: Value) -> Result<Value, Raised> {
         let bounds = slice::bounds(vm, key)?;
         let items = items(vm, list);
         let part = bounds.indices(items.len()).copy(vm, items)?;
-        return Ok(new(vm, part));
+        return try_new(vm, part);
     }
     let position = slice::item_position(vm, list, key, &READ)?;
     let item = items(vm, list).get(position).copied();

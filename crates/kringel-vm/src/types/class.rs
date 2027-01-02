@@ -51,7 +51,7 @@ pub static OBJECT: TypeSpec = TypeSpec {
         ),
         &NativeSpec::new("__hash__", Parameters::SELF, |vm, args| {
             let hash = identity_hash(args.receiver(vm));
-            Ok(vm.int(hash))
+            vm.try_int(hash)
         }),
         &NativeSpec::new("__eq__", ONE, |vm, args| {
             let is_same = args.receiver(vm) == args.required(vm, 1);
@@ -78,7 +78,7 @@ pub static OBJECT: TypeSpec = TypeSpec {
     )],
     properties: &[PropertySpec::new(
         "__class__",
-        |vm, args| Ok(vm.type_value(vm.type_of(args.receiver(vm)))),
+        |vm, args| vm.try_type_value(vm.type_of(args.receiver(vm))),
         Some(|vm, args| {
             let given = args.required(vm, 1);
             if vm.heap.get::<Type>(given).is_none() {
@@ -105,7 +105,7 @@ pub static TYPE: TypeSpec = TypeSpec {
     class_methods: &[NativeSpec::new(
         "__prepare__",
         Parameters::positional(&["cls"]).rest().extra_keywords(),
-        |vm, _args| Ok(dict::new(vm)),
+        |vm, _args| dict::try_new(vm),
     )],
     methods: &[
         &methods::REPR,
@@ -150,14 +150,18 @@ pub static TYPE: TypeSpec = TypeSpec {
         &NativeSpec::new("mro", Parameters::SELF, |vm, args| {
             let class = vm.object::<Type>(args.receiver(vm))?.id;
             let order = vm.type_object(class).mro.iter();
-            let order = order.map(|&id| vm.type_value(id)).collect();
-            Ok(list::new(vm, order))
+            let order = order
+                .map(|&id| vm.try_type_value(id))
+                .collect::<Result<_, _>>()?;
+            list::try_new(vm, order)
         }),
         &NativeSpec::new("__subclasses__", Parameters::SELF, |vm, args| {
             let class = vm.object::<Type>(args.receiver(vm))?.id;
             let classes = vm.type_object(class).subclasses.iter();
-            let classes = classes.map(|&id| vm.type_value(id)).collect();
-            Ok(list::new(vm, classes))
+            let classes = classes
+                .map(|&id| vm.try_type_value(id))
+                .collect::<Result<_, _>>()?;
+            list::try_new(vm, classes)
         }),
         &NativeSpec::new(
             "__call__",
@@ -226,7 +230,7 @@ pub static TYPE: TypeSpec = TypeSpec {
             let class = vm.object::<Type>(args.receiver(vm))?.id;
             Ok(match vm.type_object(class).base {
                 TypeId::UNSET => Value::NONE,
-                base => vm.type_value(base),
+                base => vm.try_type_value(base)?,
             })
         }),
         PropertySpec::new("__dict__", proxy::view, None),
@@ -305,7 +309,7 @@ fn read_annotations(vm: &mut Vm, args: Args) -> Result<Value, Raised> {
     if let Some(known) = own_entry(vm, class, "__annotations__") {
         return vm.bind(known, Value::UNSET, class);
     }
-    let new = dict::new(vm);
+    let new = dict::try_new(vm)?;
     let name = vm.intern("__annotations__");
     vm.set_class_attribute(class, name, new)?;
     Ok(new)
@@ -327,8 +331,9 @@ fn new_name(vm: &mut Vm, args: Args, attribute: &str) -> Result<(TypeId, String)
 }
 
 fn class_tuple(vm: &Vm, classes: &[TypeId]) -> Result<Value, Raised> {
-    let classes = classes.iter().map(|&id| vm.type_value(id));
-    vm.heap.alloc_tuple(&classes.collect::<Vec<_>>())
+    let classes = classes.iter().map(|&id| vm.try_type_value(id));
+    vm.heap
+        .alloc_tuple(&classes.collect::<Result<Vec<_>, _>>()?)
 }
 
 /// Creating objects.
@@ -371,7 +376,7 @@ impl Vm {
             if has_default_init && (count > 0 || !keywords.is_empty(self)) {
                 return Err(self.no_arguments(id));
             }
-            return Ok((self.alloc_as(Instance {}, id), !has_default_init));
+            return Ok((self.try_alloc_as(Instance {}, id)?, !has_default_init));
         }
         // Built-in constructors with `object.__init__` (such as `range`, `int`, `str`)
         // run directly from `TypeSpec::new` without filling their attribute tables.
@@ -383,7 +388,7 @@ impl Vm {
                     "cannot create '{name}' instances"
                 )));
             };
-            let class = self.type_value(id);
+            let class = self.try_type_value(id)?;
             self.interpreter.set_register(position, class);
             let object = self.with_stack(|vm| {
                 vm.call_native(
@@ -403,7 +408,7 @@ impl Vm {
                 "cannot create '{name}' instances"
             )));
         }
-        let class = self.type_value(id);
+        let class = self.try_type_value(id)?;
         if has_default_init && self.heap.get::<NativeFunction>(new).is_some() {
             self.interpreter.set_register(position, class);
             let object = self.call_with(new, position, count + 1, keywords)?;
@@ -518,7 +523,7 @@ fn new_object(vm: &mut Vm, args: Args) -> Result<Value, Raised> {
             return Err(Raised::type_error(format!("{name}() takes no arguments")));
         }
     }
-    Ok(vm.alloc_as(Instance {}, id))
+    vm.try_alloc_as(Instance {}, id)
 }
 
 impl Vm {

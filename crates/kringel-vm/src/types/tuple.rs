@@ -98,7 +98,7 @@ pub fn len(vm: &Vm, value: Value) -> Result<usize, Raised> {
 
 pub fn iter(vm: &Vm, tuple: Value) -> Result<Value, Raised> {
     let state = IteratorState::Tuple { tuple, index: 0 };
-    Ok(vm.heap.alloc_iterator(state))
+    vm.heap.try_alloc_iterator(state)
 }
 
 /// **A collection can happen inside.** Both operands must be roots.

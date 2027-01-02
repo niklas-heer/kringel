@@ -1508,7 +1508,10 @@ outlined_handlers! {
             let result = vm.push_local_function(function, start, count, a);
             return st.finish_call(vm, after, result, a);
         }
-        let (new_object, init_code) = vm.new_instance(callee, first, count);
+        let (new_object, init_code) = match vm.new_instance(callee, first, count) {
+            Ok(pair) => pair,
+            Err(error) => return st.fail(vm, error),
+        };
         if init_code.is_null() {
             if new_object != Value::UNSET {
                 return st.set_next(vm, a, new_object);
@@ -1983,25 +1986,31 @@ impl Vm {
     /// `__init__`. Returns it together with the code of `__init__`, in two registers. For
     /// `str(number)`, returns the finished text without any code.
     #[inline(never)]
-    fn new_instance(&self, callee: Value, first: usize, count: usize) -> (Value, *const Code) {
+    fn new_instance(
+        &self,
+        callee: Value,
+        first: usize,
+        count: usize,
+    ) -> Result<(Value, *const Code), Raised> {
         let Some(id) = self.heap.get_exact::<Type>(callee).map(|class| class.id) else {
-            return (Value::UNSET, ptr::null());
+            return Ok((Value::UNSET, ptr::null()));
         };
         if is_built_in(id) {
             let text = (id == TypeId::STR && count == 1)
                 .then(|| self.interpreter.register(self.interpreter.base() + first))
                 .and_then(Value::as_small_int)
-                .and_then(|number| str::from_small_int(self, number).ok());
-            return (text.unwrap_or(Value::UNSET), ptr::null());
+                .map(|number| str::from_small_int(self, number))
+                .transpose()?;
+            return Ok((text.unwrap_or(Value::UNSET), ptr::null()));
         }
         let class = self.type_object(id);
         if !class.flags.has_default_new() {
-            return (Value::UNSET, ptr::null());
+            return Ok((Value::UNSET, ptr::null()));
         }
         let Some(code) = self.plain_code(class.special(Special::Init), count + 1) else {
-            return (Value::UNSET, ptr::null());
+            return Ok((Value::UNSET, ptr::null()));
         };
-        (self.alloc_as(Instance {}, id), code)
+        Ok((self.try_alloc_as(Instance {}, id)?, code))
     }
 
     /// Calls any value with the `count` registers of the running function from `first` on.
@@ -2271,13 +2280,15 @@ fn check_tail_calls() -> bool {
         return false;
     }
 
-    let callee = vm.heap.alloc(Function {
+    let Ok(callee) = vm.heap.try_alloc(Function {
         code: CodeId(1),
         defaults: Value::UNSET,
         keyword_defaults: Value::UNSET,
         closure: Box::default(),
         details: None,
-    });
+    }) else {
+        return false;
+    };
     vm.interpreter.stack[usize::from(R_I)] = Value::from_i32(0);
     vm.interpreter.stack[usize::from(R_LIMIT)] = Value::from_i32(ROUNDS);
     vm.interpreter.stack[usize::from(R_ONE)] = Value::from_i32(1);

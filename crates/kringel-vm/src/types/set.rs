@@ -92,7 +92,7 @@ pub static TYPE: TypeSpec = TypeSpec {
         |vm, args| {
             let class = args.class(vm, TypeId::SET)?;
             let table = Table::new();
-            Ok(vm.alloc_as(Set { table }, class))
+            vm.try_alloc_as(Set { table }, class)
         },
     )),
     can_be_base: true,
@@ -241,10 +241,13 @@ static IS_DISJOINT: NativeSpec = NativeSpec::new("isdisjoint", OTHER, |vm, args|
 });
 
 /// Creates an empty `set`.
-pub fn new(vm: &Vm) -> Value {
+pub fn try_new(vm: &Vm) -> Result<Value, Raised> {
     let table = Table::new();
-    vm.heap.alloc(Set { table })
+    vm.heap.try_alloc(Set { table })
 }
+
+#[cfg(test)]
+pub use crate::tests::new_set as new;
 
 /// `set.add(item)`. An equal item stays in the set, and the new one is dropped.
 pub fn add(vm: &mut Vm, set: Value, item: Value) -> Result<(), Raised> {
@@ -324,7 +327,7 @@ pub fn toggle_all(vm: &mut Vm, set: Value, iterable: Value) -> Result<(), Raised
     let other = if is_set(vm, iterable) {
         iterable
     } else {
-        let other = new(vm);
+        let other = try_new(vm)?;
         vm.with_roots(&[other], |vm| update(vm, other, iterable))?;
         other
     };
@@ -347,8 +350,9 @@ fn is_set(vm: &Vm, value: Value) -> bool {
 }
 
 /// Creates a `set` or a `frozenset`, like `model`, but never a subclass.
-fn new_like(vm: &Vm, model: Value, table: Table<()>) -> Value {
-    vm.heap.alloc_with_type(Set { table }, vm.layout_of(model))
+fn new_like(vm: &Vm, model: Value, table: Table<()>) -> Result<Value, Raised> {
+    vm.heap
+        .try_alloc_with_type(Set { table }, vm.layout_of(model))
 }
 
 fn clone_table(vm: &Vm, set: Value) -> Result<Table<()>, Raised> {
@@ -357,7 +361,7 @@ fn clone_table(vm: &Vm, set: Value) -> Result<Table<()>, Raised> {
 }
 
 fn duplicate(vm: &Vm, set: Value) -> Result<Value, Raised> {
-    Ok(new_like(vm, set, clone_table(vm, set)?))
+    new_like(vm, set, clone_table(vm, set)?)
 }
 
 fn clear(vm: &mut Vm, set: Value) -> Result<(), Raised> {
@@ -391,7 +395,7 @@ pub fn intersection(vm: &mut Vm, set: Value, other: Value) -> Result<Value, Rais
     if set == other {
         return duplicate(vm, set);
     }
-    let result = new_like(vm, set, Table::new());
+    let result = new_like(vm, set, Table::new())?;
     if is_set(vm, other) {
         let (small, large) = by_size(vm, set, other)?;
         each_entry::<Set>(vm, small, &mut |vm, entry| {
@@ -449,7 +453,7 @@ fn difference(vm: &mut Vm, set: Value, other: Value) -> Result<Value, Raised> {
         vm.with_roots(&[result], |vm| remove_all(vm, result, other))?;
         return Ok(result);
     }
-    let result = new_like(vm, set, Table::new());
+    let result = new_like(vm, set, Table::new())?;
     each_entry::<Set>(vm, set, &mut |vm, entry| {
         let found = if is_dict {
             find::<Dict>(vm, other, entry.hash, entry.key)?
@@ -468,7 +472,7 @@ fn difference(vm: &mut Vm, set: Value, other: Value) -> Result<Value, Raised> {
 fn symmetric_difference(vm: &mut Vm, set: Value, other: Value) -> Result<Value, Raised> {
     vm.can_collect(&[set, other]);
     // `CPython` starts with the other items too.
-    let result = new_like(vm, set, Table::new());
+    let result = new_like(vm, set, Table::new())?;
     vm.with_roots(&[result], |vm| {
         update(vm, result, other)?;
         toggle_all(vm, result, set)
@@ -552,7 +556,7 @@ fn new_frozen(vm: &mut Vm, args: Args) -> Result<Value, Raised> {
         return Ok(iterable);
     }
     let table = Table::new();
-    let set = vm.alloc_as(Set { table }, class);
+    let set = vm.try_alloc_as(Set { table }, class)?;
     if let Some(iterable) = iterable {
         vm.with_roots(&[set], |vm| update(vm, set, iterable))?;
     }
@@ -646,13 +650,13 @@ pub fn iter(vm: &mut Vm, set: Value) -> Result<Value, Raised> {
     let table = &mut vm.object_mut::<Set>(set)?.table;
     let size = to_u32(table.len())?;
     let moves = table.watch();
-    Ok(vm.heap.alloc_iterator(IteratorState::Set {
+    vm.heap.try_alloc_iterator(IteratorState::Set {
         set,
         index: 0,
         size,
         remaining: size,
         moves,
-    }))
+    })
 }
 
 /// The hash of a `frozenset`. It is that of `CPython`, which does not depend on the order.
@@ -741,7 +745,9 @@ pub fn find_item(vm: &mut Vm, set: Value, item: Value) -> Result<Option<usize>, 
                 return Err(raised);
             }
             let table = clone_table(vm, item)?;
-            let item = vm.heap.alloc_with_type(Set { table }, TypeId::FROZEN_SET);
+            let item = vm
+                .heap
+                .try_alloc_with_type(Set { table }, TypeId::FROZEN_SET)?;
             let hash = vm.hash(item)?;
             return find::<Set>(vm, set, hash, item);
         }

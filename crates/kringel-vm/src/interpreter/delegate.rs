@@ -207,7 +207,7 @@ impl Vm {
 
     pub(super) fn generator_exit(&self) -> Result<Value, Raised> {
         let args = self.heap.alloc_tuple(&[])?;
-        Ok(self.alloc_as(ExceptionObject::new(args), TypeId::GENERATOR_EXIT))
+        self.try_alloc_as(ExceptionObject::new(args), TypeId::GENERATOR_EXIT)
     }
 
     /// Descend iteratively. Every parent waits at its completion jump, just

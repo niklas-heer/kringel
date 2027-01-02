@@ -125,7 +125,7 @@ impl Vm {
             .parent
             .map(|(dict, key)| Binding::lookup(self, dict, key))
             .transpose()?;
-        let module = self.heap.alloc(Module { name, namespace });
+        let module = self.heap.try_alloc(Module { name, namespace })?;
         Ok(Registration {
             symbol: target.symbol,
             module,

@@ -210,10 +210,10 @@ impl Vm {
 
     /// Adds a function to the built-in names.
     pub fn add_function(&mut self, spec: &'static NativeSpec) -> Result<(), Raised> {
-        let function = self.heap.alloc(NativeFunction {
+        let function = self.heap.try_alloc(NativeFunction {
             function: spec,
             kind: NativeKind::Function,
-        });
+        })?;
         let name = self.intern(spec.name);
         self.interpreter.set_built_in(name, function)
     }
@@ -639,8 +639,8 @@ impl Vm {
     /// Creates an object with an exact built-in type or with a subclass of it.
     ///
     /// Integers, floats and strings have functions of their own for this:
-    /// [`Vm::int`], `Value::float` and [`Vm::alloc_str_as`].
-    pub fn alloc_as<T: HeapType>(&self, object: T, id: TypeId) -> Value {
+    /// [`Vm::try_int`], `Value::float` and [`Vm::alloc_str_as`].
+    pub fn try_alloc_as<T: HeapType>(&self, object: T, id: TypeId) -> Result<Value, Raised> {
         let class = self.type_object(id);
         // The caches of the main loop rely on this, see `heap/cached.rs`.
         debug_assert!(
@@ -648,12 +648,12 @@ impl Vm {
             "a class has either only plain instances or none"
         );
         match class.root_shape {
-            None => self.heap.alloc_with_type(object, id),
-            Some(root_shape) => self.heap.alloc_subclass(object, id, root_shape),
+            None => self.heap.try_alloc_with_type(object, id),
+            Some(root_shape) => self.heap.try_alloc_subclass(object, id, root_shape),
         }
     }
 
-    /// Like [`Vm::alloc_as`], for `str` and its subclasses.
+    /// Like [`Vm::try_alloc_as`], for `str` and its subclasses.
     pub fn alloc_str_as(&self, text: &str, id: TypeId) -> Result<Value, Raised> {
         if let Some(root_shape) = self.type_object(id).root_shape {
             return self.heap.alloc_str_subclass(text, id, root_shape);
@@ -705,23 +705,26 @@ impl Vm {
 
     /// Creates an exact `int`.
     #[inline]
-    pub fn int(&self, number: impl TryInto<i64> + Into<BigInt> + Copy) -> Value {
+    pub fn try_int(
+        &self,
+        number: impl TryInto<i64> + Into<BigInt> + Copy,
+    ) -> Result<Value, Raised> {
         if let Some(small) = number.try_into().ok().and_then(Value::small_int) {
-            return small;
+            return Ok(small);
         }
         self.alloc_int_slow(number)
     }
 
     #[cold]
     #[inline(never)]
-    fn alloc_int_slow<T: Into<BigInt>>(&self, number: T) -> Value {
-        self.heap.alloc::<BigInt>(number.into())
+    fn alloc_int_slow<T: Into<BigInt>>(&self, number: T) -> Result<Value, Raised> {
+        self.heap.try_alloc::<BigInt>(number.into())
     }
 
     /// Creates an exact `int` from the result of a calculation.
-    pub fn big_int(&self, number: BigInt) -> Value {
+    pub fn try_big_int(&self, number: BigInt) -> Result<Value, Raised> {
         let small = i64::try_from(&number).ok().and_then(Value::small_int);
-        small.unwrap_or_else(|| self.alloc_int_slow(number))
+        small.map_or_else(|| self.alloc_int_slow(number), Ok)
     }
 }
 

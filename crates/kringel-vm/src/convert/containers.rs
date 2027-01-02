@@ -12,7 +12,7 @@ use crate::types::{dict, list};
 
 impl<T: IntoPython> Encode for Vec<T> {
     fn encode(self, vm: &mut Vm) -> Converted<Value> {
-        let list = list::new(vm, list::vec_for(vm, self.len())?);
+        let list = list::try_new(vm, list::vec_for(vm, self.len())?)?;
         vm.with_registers(1, &[list], |vm, _| {
             for (index, item) in self.into_iter().enumerate() {
                 vm.check_stop()?;
@@ -107,7 +107,7 @@ fn encode_dict<K: IntoPython, V: IntoPython>(
     vm: &mut Vm,
     entries: impl IntoIterator<Item = (K, V)>,
 ) -> Converted<Value> {
-    let dict = dict::new(vm);
+    let dict = dict::try_new(vm)?;
     // Keep the key while building its value. Hashing and comparing keys can run Python.
     vm.with_registers(3, &[dict], |vm, start| {
         for (index, (key, value)) in entries.into_iter().enumerate() {

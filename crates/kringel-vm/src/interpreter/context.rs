@@ -52,7 +52,7 @@ impl Vm {
             .get::<ExceptionObject>(error)
             .ok_or_else(|| Raised::type_error("expected an exception"))?;
         Ok([
-            self.type_value(self.type_of(error)),
+            self.try_type_value(self.type_of(error))?,
             error,
             exception.traceback,
         ])

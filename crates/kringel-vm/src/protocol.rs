@@ -244,7 +244,7 @@ impl Vm {
                     object: value,
                     index: 0,
                 };
-                return Ok(self.heap.alloc_iterator(state));
+                return self.heap.try_alloc_iterator(state);
             }
             _ => {}
         }
@@ -1481,7 +1481,7 @@ impl Vm {
     pub fn to_int(&mut self, value: Value) -> Result<Value, Raised> {
         let id = self.type_of(value);
         if is_built_in(id) {
-            if let Some(number) = self.exact_int(value) {
+            if let Some(number) = self.try_exact_int(value)? {
                 return Ok(number);
             }
             if let Some(number) = self.as_float(value) {
@@ -1490,14 +1490,14 @@ impl Vm {
         }
         if let Some(result) = self.call_special(value, Special::Int, &[])?.into_option() {
             return self
-                .exact_int(result)
+                .try_exact_int(result)?
                 .ok_or_else(|| self.bad_int_return(result));
         }
         if self.has_special(value, Special::Index) {
             return self.index(value);
         }
         // A subclass of `float` or `int` without a method of its own.
-        if let Some(number) = self.exact_int(value) {
+        if let Some(number) = self.try_exact_int(value)? {
             return Ok(number);
         }
         if let Some(number) = self.as_float(value) {
@@ -1580,7 +1580,7 @@ impl Vm {
             let message = "cannot convert float infinity to integer";
             return Err(Raised::new(ErrorKind::OverflowError, message));
         }
-        Ok(self.big_int(float_to_big_int(number)))
+        self.try_big_int(float_to_big_int(number))
     }
 
     /// Returns the nearest `float` of any integer.
@@ -1594,7 +1594,7 @@ impl Vm {
 
     fn index_in_registers(&mut self, value: Value) -> Result<Value, Raised> {
         self.can_collect_but_keeps(&[value]);
-        if let Some(number) = self.exact_int(value) {
+        if let Some(number) = self.try_exact_int(value)? {
             return Ok(number);
         }
         let Some(result) = self
@@ -1603,7 +1603,7 @@ impl Vm {
         else {
             return Err(self.not_an_index(value));
         };
-        self.exact_int(result)
+        self.try_exact_int(result)?
             .ok_or_else(|| self.bad_index_return(result))
     }
 
@@ -1624,12 +1624,15 @@ impl Vm {
     }
 
     /// Returns the value of any integer as an exact `int`.
-    pub fn exact_int(&self, value: Value) -> Option<Value> {
-        match self.as_int(value)? {
+    pub fn try_exact_int(&self, value: Value) -> Result<Option<Value>, Raised> {
+        let Some(number) = self.as_int(value) else {
+            return Ok(None);
+        };
+        Ok(match number {
             _ if self.type_of(value) == TypeId::INT => Some(value),
-            IntRef::Small(number) => Some(self.int(number)),
-            IntRef::Big(number) => Some(self.heap.alloc(number.clone())),
-        }
+            IntRef::Small(number) => Some(self.try_int(number)?),
+            IntRef::Big(number) => Some(self.heap.try_alloc(number.clone())?),
+        })
     }
 
     /// Reads a position for a slice or a method such as `find`. A number that is too large
@@ -1693,7 +1696,7 @@ impl Vm {
     clippy::cast_precision_loss,
     reason = "this rounds as Python does"
 )]
-const fn small_int_to_float(number: i64) -> f64 {
+pub const fn small_int_to_float(number: i64) -> f64 {
     number as f64
 }
 

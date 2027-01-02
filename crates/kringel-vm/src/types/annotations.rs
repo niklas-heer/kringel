@@ -133,7 +133,7 @@ pub fn alias(vm: &Vm, origin: Value, key: Value) -> Result<Value, Raised> {
     } else {
         vm.heap.alloc_tuple(&[key])?
     };
-    Ok(vm.heap.alloc(GenericAlias { origin, args }))
+    vm.heap.try_alloc(GenericAlias { origin, args })
 }
 
 fn call(vm: &mut Vm, args: Args) -> Result<Value, Raised> {
@@ -179,12 +179,12 @@ pub fn union(vm: &mut Vm, left: Value, right: Value) -> Result<MaybeValue, Raise
     }
     let normalize = |v| {
         if v == Value::NONE {
-            vm.type_value(TypeId::NONE)
+            vm.try_type_value(TypeId::NONE)
         } else {
-            v
+            Ok(v)
         }
     };
-    let (left, right) = (normalize(left), normalize(right));
+    let (left, right) = (normalize(left)?, normalize(right)?);
     let first = members(vm, left).unwrap_or_else(|| std::slice::from_ref(&left));
     let count = members(vm, right).map_or(1, <[Value]>::len);
     let mut items = list::vec_for(vm, first.len().saturating_add(count))?;
@@ -211,7 +211,7 @@ pub fn union(vm: &mut Vm, left: Value, right: Value) -> Result<MaybeValue, Raise
         *only
     } else {
         let args = vm.heap.alloc_tuple(&items)?;
-        vm.heap.alloc(Union { args })
+        vm.heap.try_alloc(Union { args })?
     };
     Ok(MaybeValue::some(result))
 }
@@ -219,7 +219,7 @@ pub fn union(vm: &mut Vm, left: Value, right: Value) -> Result<MaybeValue, Raise
 /// `CPython` uses sets for equality and hashing, but does not hash during construction.
 fn member_set(vm: &mut Vm, value: Value) -> Result<Value, Raised> {
     let args = vm.object::<Union>(value)?.args;
-    let result = set::new(vm);
+    let result = set::try_new(vm)?;
     vm.with_roots(&[result, args], |vm| set::update(vm, result, args))?;
     Ok(result)
 }
@@ -278,7 +278,7 @@ fn write_repr(vm: &mut Vm, text: &mut TextBuilder, value: Value) -> Result<(), R
         if index != 0 {
             text.push(vm, separator)?;
         }
-        if is_union && item == vm.type_value(TypeId::NONE) {
+        if is_union && item == vm.try_type_value(TypeId::NONE)? {
             text.push(vm, "None")?;
         } else {
             write_type(vm, text, item)?;

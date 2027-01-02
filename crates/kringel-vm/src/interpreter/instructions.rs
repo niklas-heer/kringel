@@ -90,19 +90,19 @@ impl Vm {
                 Value::UNSET
             }
             Op::DeleteGlobal => return self.delete_global(instruction),
-            Op::MakeFunction => self.heap.alloc(Function {
+            Op::MakeFunction => self.heap.try_alloc(Function {
                 code: CodeId(name.0),
                 defaults: Value::UNSET,
                 keyword_defaults: Value::UNSET,
                 closure: Box::default(),
                 details: None,
-            }),
+            })?,
             Op::MakeCell => {
                 let value = match b {
                     0 => Value::UNSET,
                     _ => self.interpreter.local(a),
                 };
-                self.heap.alloc(CellObject { value })
+                self.heap.try_alloc(CellObject { value })?
             }
             Op::DeleteCell => return self.delete_cell(a),
             Op::DeleteItem => {
@@ -115,7 +115,7 @@ impl Vm {
             }
             Op::GetLen => {
                 let length = self.len_in_registers(self.set_value(b)?)?;
-                self.int(length)
+                self.try_int(length)?
             }
             Op::MatchSequence | Op::MatchMapping => self.matches_kind(op, self.set_value(b)?),
             Op::MatchKeys => self.match_keys(self.set_value(b)?, self.set_value(instruction.c)?)?,
@@ -191,13 +191,13 @@ impl Vm {
         match op {
             Op::BuildList => {
                 let items = self.set_values(b, count)?.to_vec();
-                Ok(list::new(self, items))
+                Ok(list::try_new(self, items)?)
             }
             Op::BuildTuple => self.heap.alloc_tuple(self.set_values(b, count)?),
             Op::BuildSet => {
-                let set = self.heap.alloc(Set {
+                let set = self.heap.try_alloc(Set {
                     table: table_for(count)?,
-                });
+                })?;
                 self.without_collection(|vm| {
                     for index in 0..c {
                         let item = vm.set_value(b + index)?;
@@ -207,9 +207,9 @@ impl Vm {
                 })
             }
             Op::BuildDict => {
-                let dict = self.heap.alloc(Dict {
+                let dict = self.heap.try_alloc(Dict {
                     table: table_for(count)?,
-                });
+                })?;
                 self.without_collection(|vm| {
                     for index in 0..c {
                         let key = vm.set_value(b + 2 * index)?;
@@ -223,11 +223,11 @@ impl Vm {
                 let &[start, stop, stride] = self.set_values(b, 3)? else {
                     return Err(Raised::unset());
                 };
-                Ok(self.heap.alloc(Slice {
+                Ok(self.heap.try_alloc(Slice {
                     start,
                     stop,
                     step: stride,
-                }))
+                })?)
             }
             Op::BuildString => {
                 let mut parts = Vec::with_capacity(count);
@@ -478,7 +478,7 @@ impl Vm {
         let Instruction { a, b, c, .. } = instruction;
         let value = self.set_value(b)?;
         let [after, before] = c.to_le_bytes().map(usize::from);
-        let list = list::new(self, Vec::new());
+        let list = list::try_new(self, Vec::new())?;
         // This keeps the list while the items come.
         self.with_roots(&[list], |vm| {
             if list::exact_items(vm, value).is_some() {
@@ -840,7 +840,7 @@ impl Vm {
         let copy = if is_exact_dict {
             self.clone_exact_dict(raw_keywords)?
         } else {
-            dict::new(self)
+            dict::try_new(self)?
         };
         self.with_roots(&[copy], |vm| {
             if !is_exact_dict {
@@ -911,7 +911,7 @@ impl Vm {
             .table
             .try_compact_clone()
             .map_err(|_| Raised::memory_error())?;
-        Ok(self.heap.alloc(Dict { table }))
+        self.heap.try_alloc(Dict { table })
     }
 
     /// Whether calling `callee` reads exact-string keyword arguments before any Python code

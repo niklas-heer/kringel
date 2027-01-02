@@ -76,9 +76,9 @@ pub static TYPE: TypeSpec = TypeSpec {
             let number = args.receiver(vm);
             let is_negative = vm.as_int(number).is_some_and(IntRef::is_negative);
             let positive = if is_negative {
-                negate(vm, number)
+                negate(vm, number)?
             } else {
-                vm.exact_int(number)
+                vm.try_exact_int(number)?
             };
             positive.ok_or_else(no_integer)
         }),
@@ -89,7 +89,7 @@ pub static TYPE: TypeSpec = TypeSpec {
         ),
         &NativeSpec::new("bit_length", Parameters::SELF, |vm, args| {
             let bits = vm.as_int(args.receiver(vm)).map_or(0, IntRef::bits);
-            Ok(vm.int(bits))
+            vm.try_int(bits)
         }),
         &NativeSpec::new("is_integer", Parameters::SELF, |_, _| Ok(Value::TRUE)),
         &NativeSpec::new(
@@ -118,9 +118,9 @@ pub static TYPE: TypeSpec = TypeSpec {
     )),
     properties: &[
         PropertySpec::new("real", exact, None),
-        PropertySpec::new("imag", |vm, _| Ok(vm.int(0)), None),
+        PropertySpec::new("imag", |vm, _| vm.try_int(0), None),
         PropertySpec::new("numerator", exact, None),
-        PropertySpec::new("denominator", |vm, _| Ok(vm.int(1)), None),
+        PropertySpec::new("denominator", |vm, _| vm.try_int(1), None),
     ],
     can_be_base: true,
     missing: "__ceil__ __floor__ __getnewargs__ __trunc__ as_integer_ratio bit_count conjugate",
@@ -207,7 +207,7 @@ fn create(vm: &mut Vm, args: Args) -> Result<Value, Raised> {
         Some(IntRef::Big(number)) => number.clone(),
         None => return Err(no_integer()),
     };
-    Ok(vm.alloc_as(number, class))
+    vm.try_alloc_as(number, class)
 }
 
 /// `int(value)`
@@ -316,14 +316,14 @@ fn round(vm: &mut Vm, args: Args) -> Result<Value, Raised> {
     let digits = match vm.as_int(digits) {
         Some(IntRef::Small(digits)) if digits < 0 => digits.unsigned_abs(),
         Some(digits) if digits.is_negative() => u64::MAX,
-        _ => return vm.exact_int(number).ok_or_else(no_integer),
+        _ => return vm.try_exact_int(number)?.ok_or_else(no_integer),
     };
     let rounded = match vm.as_int(number) {
         Some(IntRef::Small(number)) => round_to_tens(vm, &number.into(), false, digits)?,
         Some(IntRef::Big(number)) => round_to_tens(vm, number, false, digits)?,
         None => return Err(no_integer()),
     };
-    Ok(vm.big_int(rounded))
+    vm.try_big_int(rounded)
 }
 
 /// Whether the first byte is the lowest one, for the argument `byteorder`.
@@ -393,7 +393,7 @@ fn to_bytes(vm: &mut Vm, args: Args) -> Result<Value, Raised> {
     if !is_little {
         data.reverse();
     }
-    Ok(bytes::new(vm, data))
+    bytes::try_new(vm, data)
 }
 
 /// `int.from_bytes(bytes, byteorder='big', *, signed=False)`
@@ -419,7 +419,7 @@ fn from_bytes(vm: &mut Vm, args: Args) -> Result<Value, Raised> {
         (true, false) => BigInt::from_signed_bytes_be(data),
         (true, true) => BigInt::from_signed_bytes_le(data),
     };
-    let number = vm.big_int(number);
+    let number = vm.try_big_int(number)?;
     let class = args.receiver(vm);
     match vm.heap.get::<Type>(class) {
         Some(class) if class.id == TypeId::INT => Ok(number),
@@ -576,9 +576,9 @@ pub fn unary(vm: &mut Vm, op: UnaryOperator, value: Value) -> Result<MaybeValue,
         vm.check_stop()?;
     }
     Ok(MaybeValue::from_option(match op {
-        UnaryOperator::Neg => negate(vm, value),
-        UnaryOperator::Pos => vm.exact_int(value),
-        UnaryOperator::Invert => invert(vm, value),
+        UnaryOperator::Neg => negate(vm, value)?,
+        UnaryOperator::Pos => vm.try_exact_int(value)?,
+        UnaryOperator::Invert => invert(vm, value)?,
     }))
 }
 
@@ -706,7 +706,7 @@ pub mod testing {
                 number if number.contains(['.', 'n']) => Value::float(number.parse().unwrap()),
                 digits => {
                     let number: BigInt = digits.parse().unwrap();
-                    parse_int(&self.vm.heap, &number.to_str_radix(16))
+                    parse_int(&self.vm.heap, &number.to_str_radix(16)).unwrap()
                 }
             }
         }
@@ -740,7 +740,7 @@ pub mod testing {
 
         pub fn negate(&self, operand: &str) -> String {
             let result = negate(&self.vm, self.value(operand));
-            self.show(Ok(result.unwrap()))
+            self.show(result.map(Option::unwrap))
         }
     }
 

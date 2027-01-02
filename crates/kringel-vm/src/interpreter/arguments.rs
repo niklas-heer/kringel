@@ -94,7 +94,7 @@ impl Vm {
                 keywords_bound = true;
             } else {
                 let table = Table::new();
-                dict = self.heap.alloc(Dict { table });
+                dict = self.heap.try_alloc(Dict { table })?;
             }
             let position = base + named + usize::from(code.has_rest);
             self.interpreter.set_register(position, dict);
@@ -145,7 +145,7 @@ impl Vm {
             .table
             .try_compact_clone()
             .map_err(|_| Raised::memory_error())?;
-        Ok(Some(self.heap.alloc(Dict { table })))
+        Ok(Some(self.heap.try_alloc(Dict { table })?))
     }
 
     /// Copies the cells of the closure to their registers.

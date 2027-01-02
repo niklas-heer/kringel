@@ -453,7 +453,7 @@ impl Vm {
                 } else {
                     self.heap.alloc_tuple(&[self.heap.alloc_str(&message)?])?
                 };
-                let value = self.alloc_as(ExceptionObject::new(args), kind.type_id());
+                let value = self.try_alloc_as(ExceptionObject::new(args), kind.type_id())?;
                 self.attach_context(value);
                 Ok(value)
             }
@@ -478,7 +478,10 @@ impl Vm {
         let mut object = ExceptionObject::new(args);
         fill(&mut object);
         object.context = self.active_error();
-        self.root_error(self.alloc_as(object, kind.type_id()))
+        match self.try_alloc_as(object, kind.type_id()) {
+            Ok(value) => self.root_error(value),
+            Err(error) => error,
+        }
     }
 
     #[cold]

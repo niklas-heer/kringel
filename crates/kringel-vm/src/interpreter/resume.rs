@@ -43,7 +43,7 @@ impl Vm {
         } else {
             TypeId::GENERATOR
         };
-        Ok(self.heap.alloc_generator(
+        self.heap.try_alloc_generator(
             Generator {
                 function,
                 code: code.id,
@@ -59,7 +59,7 @@ impl Vm {
                 finalized: false,
             },
             id,
-        ))
+        )
     }
 
     /// Check every limit before moving values or changing the owner's state.
@@ -228,11 +228,11 @@ impl Vm {
                 let exc = exc.ok_or_else(Raised::unset)?;
                 let code = g.code;
                 let next = self.object::<ExceptionObject>(exc)?.traceback;
-                let tb = self.heap.alloc(Traceback {
+                let tb = self.heap.try_alloc(Traceback {
                     code,
                     instruction: 0,
                     next,
-                });
+                })?;
                 self.object_mut::<ExceptionObject>(exc)?.traceback = tb;
                 self.object_mut::<Generator>(owner)?.release();
                 return Err(self.raise_object(exc));

@@ -112,9 +112,9 @@ pub static TYPE: TypeSpec = TypeSpec {
 const AFFIX: Parameters = Parameters::positional(&["self", "affix", "start", "end"]).optional(2);
 
 /// Creates exact `bytes`. Get large vectors with [`with_capacity`].
-pub fn new(vm: &Vm, data: Vec<u8>) -> Value {
+pub fn try_new(vm: &Vm, data: Vec<u8>) -> Result<Value, Raised> {
     let data = data.into_boxed_slice();
-    vm.heap.alloc(Bytes { data })
+    vm.heap.try_alloc(Bytes { data })
 }
 
 /// An empty vector with room for `size` bytes, or a `MemoryError`.
@@ -129,7 +129,7 @@ pub fn with_capacity(vm: &Vm, size: usize) -> Result<Vec<u8>, Raised> {
 fn copy(vm: &Vm, part: &[u8]) -> Result<Value, Raised> {
     let mut data = with_capacity(vm, part.len())?;
     data.extend_from_slice(part);
-    Ok(new(vm, data))
+    try_new(vm, data)
 }
 
 /// Returns `value` itself when it is an exact `bytes`, or a plain `bytes` copy for a subclass.
@@ -223,7 +223,7 @@ fn create(vm: &mut Vm, args: Args) -> Result<Value, Raised> {
         (_, None) if errors.is_some() => {
             return Err(Raised::type_error("errors without a string argument"));
         }
-        (None, _) => new(vm, Vec::new()),
+        (None, _) => try_new(vm, Vec::new())?,
         (Some(source), None) => from_source(vm, source)?,
         (Some(source), Some(_)) => match own_bytes(vm, source)? {
             Some(bytes) => bytes,
@@ -237,7 +237,7 @@ fn create(vm: &mut Vm, args: Args) -> Result<Value, Raised> {
     let mut copy = with_capacity(vm, data.len())?;
     copy.extend_from_slice(data);
     let data = copy.into_boxed_slice();
-    Ok(vm.alloc_as(Bytes { data }, class))
+    vm.try_alloc_as(Bytes { data }, class)
 }
 
 /// The result of `value.__bytes__()`, or `None` without this method.
@@ -270,7 +270,7 @@ fn from_source(vm: &mut Vm, source: Value) -> Result<Value, Raised> {
     let size = usize::try_from(size).map_err(|_| Raised::value_error("negative count"))?;
     let mut data = with_capacity(vm, size)?;
     data.resize(size, 0);
-    Ok(new(vm, data))
+    try_new(vm, data)
 }
 
 /// The bytes of an object that is a kind of `bytes` or an iterable of numbers.
@@ -310,7 +310,7 @@ pub fn from_object(vm: &mut Vm, object: Value) -> Result<Value, Raised> {
             vm.check_stop()?;
             vm.maybe_collect();
             let Some(item) = vm.next_in_registers(iterator)?.into_option() else {
-                return Ok(new(vm, data));
+                return try_new(vm, data);
             };
             let number = vm.index(item)?;
             let byte = match vm.as_int(number) {
@@ -387,7 +387,7 @@ fn find(vm: &mut Vm, args: Args) -> Result<Value, Raised> {
         Some(range) => position_of(vm, data, part, range)?,
         None => None,
     };
-    Ok(position.map_or(Value::from_i32(-1), |position| vm.int(position)))
+    position.map_or(Ok(Value::from_i32(-1)), |position| vm.try_int(position))
 }
 
 /// Reads one byte that is given as an integer. Returns `None` for other types.
@@ -443,7 +443,7 @@ fn split(vm: &mut Vm, args: Args) -> Result<Value, Raised> {
     {
         return Err(Raised::value_error("empty separator"));
     }
-    let result = list::new(vm, Vec::new());
+    let result = list::try_new(vm, Vec::new())?;
     let mut start = 0_usize;
     loop {
         vm.check_stop()?;
@@ -522,7 +522,7 @@ fn join(vm: &mut Vm, args: Args) -> Result<Value, Raised> {
         }
         data.extend_from_slice(data_of(vm, item)?);
     }
-    Ok(new(vm, data))
+    try_new(vm, data)
 }
 
 /// Finds up to `limit` non-overlapping occurrences of non-empty `old` in a single pass.
@@ -630,7 +630,7 @@ fn replace(vm: &mut Vm, args: Args) -> Result<Value, Raised> {
             }
         }
         result.extend_from_slice(data.get(count..).unwrap_or_default());
-        return Ok(new(vm, result));
+        return try_new(vm, result);
     }
     if old.len() > data.len() {
         return unchanged(vm, receiver);
@@ -659,7 +659,7 @@ fn replace(vm: &mut Vm, args: Args) -> Result<Value, Raised> {
         cursor = offset.saturating_add(old.len());
     }
     result.extend_from_slice(data.get(cursor..).unwrap_or_default());
-    Ok(new(vm, result))
+    try_new(vm, result)
 }
 
 /// `bytes.strip(bytes=None)`
@@ -800,7 +800,7 @@ fn from_hex(vm: &mut Vm, args: Args) -> Result<Value, Raised> {
         };
         data.push(first << 4 | second);
     }
-    let bytes = new(vm, data);
+    let bytes = try_new(vm, data)?;
     let class = args.receiver(vm);
     match vm.heap.get::<Type>(class) {
         Some(class) if class.id == TypeId::BYTES => Ok(bytes),
@@ -814,7 +814,7 @@ pub fn len(vm: &Vm, value: Value) -> Result<usize, Raised> {
 
 pub fn iter(vm: &Vm, bytes: Value) -> Result<Value, Raised> {
     let state = IteratorState::Bytes { bytes, index: 0 };
-    Ok(vm.heap.alloc_iterator(state))
+    vm.heap.try_alloc_iterator(state)
 }
 
 pub fn compare(
@@ -857,12 +857,12 @@ pub fn binary(vm: &mut Vm, op: Operator, left: Value, right: Value) -> Result<Ma
         }
         _ => return Ok(MaybeValue::NONE),
     };
-    Ok(MaybeValue::some(new(vm, data)))
+    Ok(MaybeValue::some(try_new(vm, data)?))
 }
 
 /// `bytes * count`, returning a plain `bytes` object.
 pub fn repeat(vm: &Vm, value: Value, count: isize) -> Result<Value, Raised> {
-    repeat_bytes(vm, data_of(vm, value)?, count).map(|data| new(vm, data))
+    repeat_bytes(vm, data_of(vm, value)?, count).and_then(|data| try_new(vm, data))
 }
 
 fn repeat_bytes(vm: &Vm, part: &[u8], count: isize) -> Result<Vec<u8>, Raised> {
@@ -957,7 +957,7 @@ pub fn get_item(vm: &mut Vm, bytes: Value, key: Value) -> Result<Value, Raised> 
             vm.check_stop()?;
             part.extend(data.get(position));
         }
-        return Ok(new(vm, part));
+        return try_new(vm, part);
     }
     let position = slice::item_position(vm, bytes, key, &READ)?;
     let byte = vm.object::<Bytes>(bytes)?.data.get(position);

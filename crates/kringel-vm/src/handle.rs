@@ -68,19 +68,21 @@ impl std::error::Error for HostError {
 }
 
 impl crate::vm::Vm {
-    pub(crate) fn host_global(&self, name: &str) -> Result<Value, HostError> {
-        self.find_symbol(name)
+    pub(crate) fn host_global(&mut self, name: &str) -> Result<Value, HostError> {
+        if let Some(value) = self
+            .find_symbol(name)
             .map(|symbol| self.interpreter.global(symbol))
             .filter(|&value| value != Value::UNSET)
-            // Exception classes are normally installed when the linker first
-            // sees their name. A host can request one before loading any code.
-            .or_else(|| {
-                ErrorKind::ALL
-                    .iter()
-                    .find(|kind| kind.class_name() == name)
-                    .map(|kind| self.type_value(kind.type_id()))
-            })
-            .ok_or_else(|| HostError::UnknownGlobal(name.to_owned()))
+        {
+            return Ok(value);
+        }
+        // The host can request an exception class before linking any program.
+        let kind = ErrorKind::ALL
+            .iter()
+            .find(|kind| kind.class_name() == name)
+            .ok_or_else(|| HostError::UnknownGlobal(name.to_owned()))?;
+        self.try_type_value(kind.type_id())
+            .map_err(|error| HostError::Run(self.run_error(error)))
     }
 }
 

@@ -298,11 +298,11 @@ impl Vm {
             && let Some(function) = self.heap.get::<NativeFunction>(object)
             && matches!(function.kind, NativeKind::ClassMethod(_))
         {
-            let get = self.heap.alloc(NativeFunction {
+            let get = self.heap.try_alloc(NativeFunction {
                 function: &GET_CLASS_METHOD,
                 kind: NativeKind::Method(owner),
-            });
-            return Ok(MaybeValue::some(self.bound_method(get, object)));
+            })?;
+            return Ok(MaybeValue::some(self.try_bound_method(get, object)?));
         }
         self.check_known(object, name)?;
         Ok(MaybeValue::NONE)
@@ -551,7 +551,7 @@ impl Vm {
                     FoundMethod::value(function, CacheKind::ClassValue, class, position)
                 }));
         }
-        let class_value = self.type_value(owner);
+        let class_value = self.try_type_value(owner)?;
         let kinds = [CacheKind::ClassMethod, CacheKind::UnboundMethod];
         self.find_descriptor_callable(attribute, owner, class_value, kinds)
     }
@@ -648,11 +648,11 @@ impl Vm {
         self.can_collect_but_keeps(&[attribute, object]);
         match self.type_of(attribute) {
             TypeId::FUNCTION | TypeId::METHOD_DESCRIPTOR if object == Value::UNSET => Ok(attribute),
-            TypeId::FUNCTION => Ok(self.bound_method(attribute, object)),
+            TypeId::FUNCTION => Ok(self.try_bound_method(attribute, object)?),
             TypeId::METHOD_DESCRIPTOR => {
                 let (class, name) = owner_and_name(self, attribute)?;
                 self.check_member_object(class, name, object)?;
-                Ok(self.bound_method(attribute, object))
+                Ok(self.try_bound_method(attribute, object)?)
             }
             TypeId::MEMBER_DESCRIPTOR | TypeId::GETSET_DESCRIPTOR => {
                 if object == Value::UNSET {
@@ -672,19 +672,19 @@ impl Vm {
                         "descriptor '{name}' requires a subtype of '{class}' but received '{given}'"
                     )));
                 }
-                Ok(self.bound_method(attribute, self.type_value(owner)))
+                Ok(self.try_bound_method(attribute, self.try_type_value(owner)?)?)
             }
             TypeId::PROPERTY => self.read_property(attribute, object),
             TypeId::STATIC_METHOD => self.static_function(attribute),
             TypeId::CLASS_METHOD => {
                 let function = self.object::<ClassMethod>(attribute)?.function;
-                let class = self.type_value(owner);
+                let class = self.try_type_value(owner)?;
                 self.bind_class_method(function, class)
             }
             TypeId::SUPER => self.bind_super(attribute, object),
             id if is_built_in(id) => Ok(attribute),
             _ => {
-                let class = self.type_value(owner);
+                let class = self.try_type_value(owner)?;
                 let object = if object == Value::UNSET {
                     Value::NONE
                 } else {
@@ -723,7 +723,7 @@ impl Vm {
     }
 
     /// Creates a function that already has its first argument.
-    pub fn bound_method(&self, function: Value, receiver: Value) -> Value {
+    pub fn try_bound_method(&self, function: Value, receiver: Value) -> Result<Value, Raised> {
         let native = self.heap.get::<NativeFunction>(function);
         let id = match native.map(|native| (native.kind, native.function.name)) {
             Some((NativeKind::Method(class), name)) if is_slot_wrapper(class, name) => {
@@ -735,7 +735,7 @@ impl Vm {
             _ => TypeId::BOUND_METHOD,
         };
         self.heap
-            .alloc_with_type(BoundMethod { function, receiver }, id)
+            .try_alloc_with_type(BoundMethod { function, receiver }, id)
     }
 }
 

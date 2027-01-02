@@ -39,13 +39,13 @@ pub static TYPE: TypeSpec = TypeSpec {
             init,
         ),
         &NativeSpec::new("keys", Parameters::SELF, |vm, args| {
-            Ok(view(vm, args.receiver(vm), DictPart::Keys))
+            view(vm, args.receiver(vm), DictPart::Keys)
         }),
         &NativeSpec::new("values", Parameters::SELF, |vm, args| {
-            Ok(view(vm, args.receiver(vm), DictPart::Values))
+            view(vm, args.receiver(vm), DictPart::Values)
         }),
         &NativeSpec::new("items", Parameters::SELF, |vm, args| {
-            Ok(view(vm, args.receiver(vm), DictPart::Items))
+            view(vm, args.receiver(vm), DictPart::Items)
         }),
         &NativeSpec::new("__reversed__", Parameters::SELF, |vm, args| {
             reversed(vm, args.receiver(vm), DictPart::Keys)
@@ -85,7 +85,7 @@ pub static TYPE: TypeSpec = TypeSpec {
         |vm, args| {
             let class = args.class(vm, TypeId::DICT)?;
             let table = Table::new();
-            Ok(vm.alloc_as(Dict { table }, class))
+            vm.try_alloc_as(Dict { table }, class)
         },
     )),
     can_be_base: true,
@@ -771,10 +771,13 @@ pub fn each_next(
 }
 
 /// Creates an empty dictionary.
-pub fn new(vm: &Vm) -> Value {
+pub fn try_new(vm: &Vm) -> Result<Value, Raised> {
     let table = Table::new();
-    vm.heap.alloc(Dict { table })
+    vm.heap.try_alloc(Dict { table })
 }
+
+#[cfg(test)]
+pub use crate::tests::new_dict as new;
 
 /// `dict.get(key)`, but `None` means that the key is missing. No subclass can change this.
 pub fn get(vm: &mut Vm, dict: Value, key: Value) -> Result<Option<Value>, Raised> {
@@ -824,14 +827,14 @@ pub fn remove(vm: &mut Vm, dict: Value, key: Value) -> Result<Option<Value>, Rai
 fn copy(vm: &mut Vm, dict: Value) -> Result<Value, Raised> {
     vm.can_collect(&[dict]);
     if len(vm, dict)? == 0 {
-        return Ok(new(vm));
+        return try_new(vm);
     }
     if is_plain(vm, dict) {
         let table = vm.object::<Dict>(dict)?.table.try_compact_clone();
         let table = table.map_err(|_| Raised::memory_error())?;
-        return Ok(vm.heap.alloc(Dict { table }));
+        return vm.heap.try_alloc(Dict { table });
     }
-    let copy = new(vm);
+    let copy = try_new(vm)?;
     vm.with_roots(&[copy], |vm| merge(vm, copy, dict))?;
     Ok(copy)
 }
@@ -1133,9 +1136,9 @@ fn set_default(vm: &mut Vm, args: Args) -> Result<Value, Raised> {
     Ok(value)
 }
 
-fn view(vm: &Vm, dict: Value, part: DictPart) -> Value {
+fn view(vm: &Vm, dict: Value, part: DictPart) -> Result<Value, Raised> {
     vm.heap
-        .alloc_with_type(DictView { dict, part }, part.view_type())
+        .try_alloc_with_type(DictView { dict, part }, part.view_type())
 }
 
 pub fn len(vm: &Vm, value: Value) -> Result<usize, Raised> {
@@ -1248,7 +1251,7 @@ pub fn binary_views(
         }) if vm.type_of(dict) == TypeId::DICT => dict,
         _ => left,
     };
-    let result = set::new(vm);
+    let result = set::try_new(vm)?;
     vm.with_roots(&[result], |vm| {
         set::update(vm, result, left)?;
         change(vm, result, right)
@@ -1271,7 +1274,7 @@ fn intersect_views(vm: &mut Vm, left: Value, right: Value) -> Result<Value, Rais
     if is_set_view(vm, other) && view_len(vm, other)? > size {
         (view, other) = (other, view);
     }
-    let result = set::new(vm);
+    let result = set::try_new(vm)?;
     vm.with_roots(&[result], |vm| {
         each_item(vm, other, &mut |vm, item| {
             if view_contains(vm, view, item)? {
@@ -1294,7 +1297,7 @@ fn different_items(vm: &mut Vm, left: Value, right: Value) -> Result<Value, Rais
         vm.object::<DictView>(right)?.dict,
     );
     let rest = copy(vm, left)?;
-    let result = set::new(vm);
+    let result = set::try_new(vm)?;
     let add_pair = |vm: &mut Vm, entry: &Entry<Value>| {
         let pair = vm.heap.alloc_tuple(&[entry.key, entry.item])?;
         set::add(vm, result, pair)
@@ -1378,14 +1381,14 @@ fn iterator(vm: &mut Vm, dict: Value, part: DictPart) -> Result<Value, Raised> {
     let table = &mut vm.object_mut::<Dict>(dict)?.table;
     let size = to_u32(table.len())?;
     let moves = table.watch();
-    Ok(vm.heap.alloc_iterator(IteratorState::Dict {
+    vm.heap.try_alloc_iterator(IteratorState::Dict {
         dict,
         index: 0,
         size,
         remaining: size,
         moves,
         part,
-    }))
+    })
 }
 
 /// `reversed()` of a dictionary or a view.
@@ -1396,14 +1399,14 @@ fn reversed(vm: &mut Vm, dict: Value, part: DictPart) -> Result<Value, Raised> {
     // Gaps after the last entry do not matter. Without them, more changes are allowed.
     let index = table.last_index().map_or(0, |last| last.saturating_add(1));
     let index = to_u32(index)?;
-    Ok(vm.heap.alloc_iterator(IteratorState::DictReversed {
+    vm.heap.try_alloc_iterator(IteratorState::DictReversed {
         dict,
         index,
         size,
         remaining: size,
         moves,
         part,
-    }))
+    })
 }
 
 pub fn repr(vm: &mut Vm, value: Value) -> Result<Value, Raised> {

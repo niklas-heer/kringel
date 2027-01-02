@@ -597,7 +597,7 @@ pub fn hash(vm: &Vm, value: Value) -> i64 {
 
 pub fn iter(vm: &Vm, text: Value) -> Result<Value, Raised> {
     let state = IteratorState::Str { text, offset: 0 };
-    Ok(vm.heap.alloc_iterator(state))
+    vm.heap.try_alloc_iterator(state)
 }
 
 pub fn compare(

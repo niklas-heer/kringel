@@ -131,19 +131,19 @@ fn search(vm: &mut Vm, args: Args, name: &str, what: Search) -> Result<Option<us
 /// `find` and `rfind` give -1 for a missing part.
 pub fn find(vm: &mut Vm, args: Args, name: &str, what: Search) -> Result<Value, Raised> {
     let position = search(vm, args, name, what)?;
-    Ok(position.map_or(Value::from_i32(-1), |position| vm.int(position)))
+    position.map_or(Ok(Value::from_i32(-1)), |position| vm.try_int(position))
 }
 
 pub fn count(vm: &mut Vm, args: Args) -> Result<Value, Raised> {
     let count = search(vm, args, "count", Search::Count)?;
-    Ok(vm.int(count.unwrap_or(0)))
+    vm.try_int(count.unwrap_or(0))
 }
 
 /// `index` and `rindex` raise an error for a missing part.
 pub fn index(vm: &mut Vm, args: Args, name: &str, what: Search) -> Result<Value, Raised> {
     let position = search(vm, args, name, what)?;
     let position = position.ok_or_else(|| Raised::value_error("substring not found"))?;
-    Ok(vm.int(position))
+    vm.try_int(position)
 }
 
 /// `startswith` and `endswith`
@@ -407,11 +407,11 @@ fn split_ascii_byte(
 ) -> Result<Value, Raised> {
     vm.check_stop()?;
     if limit == 0 {
-        return Ok(list::new(vm, vec![value]));
+        return list::try_new(vm, vec![value]);
     }
     let matches = rest.bytes().filter(|&other| other == sep).count();
     if matches == 0 {
-        return Ok(list::new(vm, vec![value]));
+        return list::try_new(vm, vec![value]);
     }
     let count = matches.min(limit).saturating_add(1);
     let mut items = Vec::new();
@@ -434,7 +434,7 @@ fn split_ascii_byte(
         }
     }
     items.push(vm.heap.alloc_str_with_chars(tail, tail.len())?);
-    Ok(list::new(vm, items))
+    list::try_new(vm, items)
 }
 
 /// `split` and `rsplit`
@@ -473,7 +473,7 @@ pub fn split(vm: &mut Vm, args: Args, from_end: bool) -> Result<Value, Raised> {
         // `CPython` sees at once that there is no match, and does not copy the text. A program
         // notices this only by its class.
         push_item(vm, &mut items, value)?;
-        return Ok(list::new(vm, items));
+        return list::try_new(vm, items);
     }
     if let Some(separator) = separator.filter(|separator| separator.len() == 1) {
         // Counting is cheap here, and the list gets no unused memory.
@@ -521,7 +521,7 @@ pub fn split(vm: &mut Vm, args: Args, from_end: bool) -> Result<Value, Raised> {
     if from_end {
         items.reverse();
     }
-    Ok(list::new(vm, items))
+    list::try_new(vm, items)
 }
 
 /// The characters that end a line, apart from `\r\n`.
@@ -558,7 +558,7 @@ pub fn split_lines(vm: &mut Vm, args: Args) -> Result<Value, Raised> {
         push_item(vm, &mut items, part_of(vm, value, line)?)?;
         rest = rest.get(with_end..).unwrap_or_default();
     }
-    Ok(list::new(vm, items))
+    list::try_new(vm, items)
 }
 
 pub fn join(vm: &mut Vm, args: Args) -> Result<Value, Raised> {

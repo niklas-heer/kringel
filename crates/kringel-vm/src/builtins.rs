@@ -37,12 +37,12 @@ pub static BUILT_INS: &[NativeSpec] = &[
     ),
     NativeSpec::new("hash", OBJECT, |vm, args| {
         let hash = vm.hash(args.required(vm, 0))?;
-        Ok(vm.int(hash))
+        vm.try_int(hash)
     }),
     NativeSpec::new("id", OBJECT, |vm, args| {
         // Values without an object have bits that no address has.
         let bits = args.required(vm, 0).raw_addr();
-        Ok(vm.int(bits))
+        vm.try_int(bits)
     }),
     NativeSpec::new(
         "sorted",
@@ -185,7 +185,7 @@ fn len(vm: &mut Vm, args: Args) -> Result<Value, Raised> {
         _ => None,
     };
     if let Some(length) = fast {
-        return Ok(vm.int(length));
+        return vm.try_int(length);
     }
     len_slow(vm, value)
 }
@@ -193,7 +193,7 @@ fn len(vm: &mut Vm, args: Args) -> Result<Value, Raised> {
 #[inline(never)]
 fn len_slow(vm: &mut Vm, value: Value) -> Result<Value, Raised> {
     let length = vm.len(value)?;
-    Ok(vm.int(length))
+    vm.try_int(length)
 }
 
 /// `print(*objects, sep=' ', end='\n', file=None, flush=False)`
@@ -351,7 +351,10 @@ fn write_error(vm: &Vm, error: &io::Error) -> Raised {
             Ok(detail) => detail,
             Err(error) => return error,
         };
-        let errno = vm.int(code);
+        let errno = match vm.try_int(code) {
+            Ok(number) => number,
+            Err(error) => return error,
+        };
         return vm.structured_error(kind, &[errno, detail], |exc| {
             exc.errno = errno;
             exc.strerror = detail;
@@ -372,7 +375,7 @@ fn iter(vm: &mut Vm, args: Args) -> Result<Value, Raised> {
     }
     let function = object;
     let state = IteratorState::Callable { function, sentinel };
-    Ok(vm.heap.alloc_iterator(state))
+    vm.heap.try_alloc_iterator(state)
 }
 
 fn next(vm: &mut Vm, args: Args) -> Result<Value, Raised> {
@@ -393,7 +396,7 @@ fn known_instance(vm: &Vm, value: Value, class: Value) -> Option<bool> {
         return Some(true);
     }
     // Two built-in types can share one type object, so this compares the objects too.
-    let is_same = || vm.type_value(own) == class;
+    let is_same = || own == TypeId::BUILT_IN_METHOD && id == TypeId::BUILT_IN_FUNCTION;
     if vm.type_of(class) != TypeId::TYPE {
         return is_same().then_some(true);
     }
@@ -453,7 +456,7 @@ pub fn has_class(vm: &mut Vm, value: Value, class: Value) -> Result<bool, Raised
     let own = vm.type_of(value);
     let id = vm.heap.get::<Type>(class).map(|class| class.id);
     if let Some(id) = id {
-        if vm.is_subclass(own, id) || vm.type_value(own) == class {
+        if vm.is_subclass(own, id) || vm.try_type_value(own)? == class {
             return Ok(true);
         }
         if !vm.type_object(own).flags.has_custom_class() {
@@ -575,7 +578,7 @@ fn sorted(vm: &mut Vm, args: Args) -> Result<Value, Raised> {
 fn sort(vm: &mut Vm, items: Value, key: Option<Value>, reverse: bool) -> Result<Value, Raised> {
     let items = mem::take(list::items_mut(vm, items)?);
     let items = vm.sort(items, key, reverse)?;
-    Ok(list::new(vm, items))
+    list::try_new(vm, items)
 }
 
 /// `all` searches for a false item and `any` for a true one.
@@ -606,7 +609,7 @@ fn iterate_from(vm: &mut Vm, iterable: Value, index: usize) -> Result<Value, Rai
             index,
         }
     };
-    Ok(vm.heap.alloc_iterator(state))
+    vm.heap.try_alloc_iterator(state)
 }
 
 /// The sum so far.
@@ -649,7 +652,7 @@ impl Sum {
                     return Some(Self::Float(sum, lost + error));
                 }
                 // `CPython` does not look at what this loses.
-                let number = vm.int_to_float(vm.int(number?)).ok()?;
+                let number = crate::protocol::small_int_to_float(number?);
                 Some(Self::Float(sum + number, lost))
             }
             Self::Other => None,
@@ -657,9 +660,9 @@ impl Sum {
     }
 
     /// The sum as an object, if it is not in the register.
-    fn value(self, vm: &Vm) -> MaybeValue {
-        match self {
-            Self::Int(sum) => MaybeValue::some(vm.int(sum)),
+    fn value(self, vm: &Vm) -> Result<MaybeValue, Raised> {
+        Ok(match self {
+            Self::Int(sum) => MaybeValue::some(vm.try_int(sum)?),
             Self::Float(sum, lost) => {
                 // Without the check, an infinite sum could become NaN.
                 let lost = if lost.is_finite() { lost } else { 0.0 };
@@ -667,7 +670,7 @@ impl Sum {
                 MaybeValue::some(Value::float(if lost == 0.0 { sum } else { sum + lost }))
             }
             Self::Other => MaybeValue::NONE,
-        }
+        })
     }
 }
 
@@ -714,7 +717,7 @@ fn sum(vm: &mut Vm, args: Args) -> Result<Value, Raised> {
             if let Some(next) = sum.add(vm, item) {
                 sum = next;
             } else {
-                let old = sum.value(vm).unwrap_or(vm.interpreter.register(total));
+                let old = sum.value(vm)?.unwrap_or(vm.interpreter.register(total));
                 vm.interpreter.set_register(total, old);
                 vm.interpreter.set_register(total.saturating_add(2), item);
                 let new = vm.binary_in_registers(Operator::Add, old, item)?;
@@ -727,7 +730,7 @@ fn sum(vm: &mut Vm, args: Args) -> Result<Value, Raised> {
             }
             vm.maybe_collect();
         }
-        Ok(sum.value(vm).unwrap_or(vm.interpreter.register(total)))
+        Ok(sum.value(vm)?.unwrap_or(vm.interpreter.register(total)))
     })
 }
 
@@ -816,7 +819,7 @@ fn best(vm: &mut Vm, args: Args, op: Comparison) -> Result<Value, Raised> {
 fn abs(vm: &mut Vm, args: Args) -> Result<Value, Raised> {
     let value = args.required(vm, 0);
     if let Some(number) = value.as_small_int() {
-        return Ok(vm.int(number.unsigned_abs()));
+        return vm.try_int(number.unsigned_abs());
     }
     if let Some(number) = value.as_float() {
         return Ok(Value::float(number.abs()));
@@ -972,7 +975,7 @@ fn ord(vm: &mut Vm, args: Args) -> Result<Value, Raised> {
             "ord() expected a character, but string of length {length} found"
         )));
     }
-    Ok(vm.int(code))
+    vm.try_int(code)
 }
 
 /// `dir(object)`, the sorted names of all attributes.
@@ -1003,7 +1006,7 @@ pub fn dir_of_class(vm: &mut Vm, args: Args) -> Result<Value, Raised> {
 /// Returns a dictionary with the names of the attributes as keys. `type` finds the names in
 /// the class itself, and `object` in the object and its class.
 fn attribute_names(vm: &mut Vm, object: Value, is_class: bool) -> Result<Value, Raised> {
-    let names = dict::new(vm);
+    let names = dict::try_new(vm)?;
     let class = if is_class {
         object
     } else {

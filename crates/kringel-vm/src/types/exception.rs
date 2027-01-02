@@ -123,7 +123,7 @@ const OS: &[PropertySpec] = &[
             let value = if count == -1 {
                 Value::UNSET
             } else {
-                vm.int(count)
+                vm.try_int(count)?
             };
             vm.object_mut::<ExceptionObject>(args.receiver(vm))?
                 .characters_written = value;
@@ -247,7 +247,7 @@ fn position(vm: &mut Vm, args: Args) -> Result<Value, Raised> {
         return Err(Raised::type_error("an integer is required"));
     }
     let index = vm.index_or(value, ErrorKind::OverflowError)?;
-    Ok(vm.int(index))
+    vm.try_int(index)
 }
 
 /// For object-valued members, deleting the attribute resets the field to None.
@@ -323,7 +323,7 @@ fn add_note(vm: &mut Vm, args: Args) -> Result<Value, Raised> {
         }
         list::append(vm, notes, note)?;
     } else {
-        let notes = list::new(vm, vec![note]);
+        let notes = list::try_new(vm, vec![note])?;
         vm.set_attr(object, name, notes)?;
     }
     Ok(Value::NONE)
@@ -386,7 +386,7 @@ fn new(vm: &mut Vm, args: Args) -> Result<Value, Raised> {
     {
         class = TypeId::BROKEN_PIPE_ERROR;
     }
-    Ok(vm.alloc_as(ExceptionObject::new(arguments(vm, args)?), class))
+    vm.try_alloc_as(ExceptionObject::new(arguments(vm, args)?), class)
 }
 
 fn is_broken_pipe(errno: i64) -> bool {
@@ -488,7 +488,7 @@ fn init_unicode(vm: &mut Vm, object: Value, items: Value) -> Result<(), Raised> 
     }
     let start = vm.index_or(start, ErrorKind::OverflowError)?;
     let end = vm.index_or(end, ErrorKind::OverflowError)?;
-    let (start, end) = (vm.int(start), vm.int(end));
+    let (start, end) = (vm.try_int(start)?, vm.try_int(end)?);
     let exc = vm.object_mut::<ExceptionObject>(object)?;
     exc.encoding = encoding;
     exc.obj = input;
@@ -611,10 +611,10 @@ pub static TRACEBACK: TypeSpec = TypeSpec {
     properties: &[
         PropertySpec::member("tb_lineno", |vm, args| {
             let tb = vm.object::<Traceback>(args.receiver(vm))?;
-            Ok(vm.int(vm.interpreter.trace_line(tb)))
+            vm.try_int(vm.interpreter.trace_line(tb))
         }),
         PropertySpec::member("tb_lasti", |vm, args| {
-            Ok(vm.int(vm.object::<Traceback>(args.receiver(vm))?.instruction))
+            vm.try_int(vm.object::<Traceback>(args.receiver(vm))?.instruction)
         }),
         PropertySpec::member("tb_next", |vm, args| {
             Ok(vm.object::<Traceback>(args.receiver(vm))?.next)

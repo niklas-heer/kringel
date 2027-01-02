@@ -253,7 +253,7 @@ impl Vm {
                 && let Some(kind) = ErrorKind::ALL.iter().find(|kind| kind.class_name() == text)
             {
                 self.interpreter
-                    .set_built_in(name, self.type_value(kind.type_id()))?;
+                    .set_built_in(name, self.try_type_value(kind.type_id())?)?;
             }
             globals.push(if module == Value::UNSET {
                 self.interpreter.global_slot(name)?
@@ -321,9 +321,9 @@ impl Vm {
             Constant::Bytes(bytes) => {
                 self.reserve(bytes.len())?;
                 let data = bytes.as_slice().into();
-                self.heap.alloc(Bytes { data })
+                self.heap.try_alloc(Bytes { data })?
             }
-            Constant::Int(digits) => parse_int(&self.heap, digits),
+            Constant::Int(digits) => parse_int(&self.heap, digits)?,
             // This also turns every NaN into the only one that a value can have.
             Constant::Float(bits) => Value::float(f64::from_bits(*bits)),
             // The entries are objects already. So a program with small constants stays
