@@ -59,7 +59,7 @@ fn every_attribute_of_a_built_in_type_is_known() {
         let expected: Vec<_> = line.unwrap_or_else(|| panic!("no type {name}")).collect();
         let bases = vm.type_object(id).mro.to_vec();
         for &attribute in &expected {
-            let symbol = vm.intern(attribute);
+            let symbol = vm.intern(attribute).unwrap();
             let is_there = vm.types.lookup(id, symbol).is_some();
             let waits = bases.iter().any(|&id| is_missing(id, attribute));
             if !is_there && !waits {
@@ -67,7 +67,7 @@ fn every_attribute_of_a_built_in_type_is_known() {
             }
         }
         for attribute in missing_names(id) {
-            let symbol = vm.intern(attribute);
+            let symbol = vm.intern(attribute).unwrap();
             if !expected.contains(&attribute) || vm.types.lookup(id, symbol).is_some() {
                 mistakes.push(format!("remove {name}.{attribute} from the list"));
             }

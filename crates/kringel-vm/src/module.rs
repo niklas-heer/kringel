@@ -153,7 +153,7 @@ fn a_stop_during_the_last_conversion_cancels_publication() {
     ));
     engine.collect().unwrap();
     let parent = engine.0.import_module("pkg").unwrap();
-    let name = engine.0.intern("child");
+    let name = engine.0.intern("child").unwrap();
     assert_eq!(engine.0.find_attr(parent, name), Ok(None));
     engine.register(Module::new("pkg.child")).unwrap();
 }

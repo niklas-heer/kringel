@@ -883,7 +883,7 @@ fn merge_entries<const UNIQUE: bool>(
 /// a root.
 fn keys_of(vm: &mut Vm, mapping: Value) -> Result<Value, Raised> {
     vm.can_collect(&[mapping]);
-    let name = vm.intern("keys");
+    let name = vm.intern("keys")?;
     let method = vm.get_attr_in_registers(mapping, name)?;
     let keys = vm.call_values(method, None, &[], Keywords::None)?;
     if vm.heap.get_exact::<List>(keys).is_some() {
@@ -985,7 +985,7 @@ const fn progress(table: &Table<Value>) -> (usize, u32) {
 /// this. Both arguments must be roots.
 pub fn update(vm: &mut Vm, dict: Value, other: Value) -> Result<(), Raised> {
     vm.can_collect(&[dict, other]);
-    let keys = vm.intern("keys");
+    let keys = vm.intern("keys")?;
     if is_plain(vm, other) || vm.find_attr(other, keys)?.is_some() {
         return merge(vm, dict, other);
     }

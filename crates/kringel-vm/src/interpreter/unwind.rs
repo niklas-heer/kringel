@@ -210,7 +210,10 @@ impl Vm {
                 let object = self
                     .interpreter
                     .register(frame.base.saturating_add(usize::from(ins.b)));
-                let name = self.symbol_value(site.name);
+                let name = match self.symbol_value(site.name) {
+                    Ok(name) => name,
+                    Err(error) => return self.escape_entry(error),
+                };
                 if let Some(error) = self.heap.get_mut::<ExceptionObject>(exc) {
                     error.fill_lookup_details(object, name);
                 }

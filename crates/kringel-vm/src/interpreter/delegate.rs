@@ -130,7 +130,7 @@ impl Vm {
         let step = if sent == Value::NONE {
             self.step_in_registers(delegate)
         } else {
-            let name = self.intern("send");
+            let name = self.intern("send")?;
             self.get_attr_in_registers(delegate, name)
                 .and_then(|method| self.call_values(method, None, &[sent], Keywords::None))
                 .map(ResumeResult::Yielded)
@@ -327,8 +327,10 @@ impl Vm {
         // Only GeneratorExit is constructed before looking up the method.
         let original = exc.map(|exit| self.raise_object(exit));
         let closing = original.is_some();
-        let name = self.intern(if closing { "close" } else { "throw" });
-        let method = match self.find_attr_in_registers(delegate, name) {
+        let method = self
+            .intern(if closing { "close" } else { "throw" })
+            .and_then(|name| self.find_attr_in_registers(delegate, name));
+        let method = match method {
             Ok(found) => found.into_option(),
             Err(Raised::Stopped) => return Transfer::Escaped(Raised::Stopped),
             Err(error) if closing => {

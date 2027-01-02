@@ -16,7 +16,7 @@ fn run(
     main: Function,
     constants: Vec<Constant>,
 ) -> String {
-    let name = vm.intern("callee");
+    let name = vm.intern("callee").unwrap();
     vm.interpreter.set_global(name, callee).unwrap();
     let program = program(&["callee", "print"], constants, vec![main]);
     let result = vm.run(&program);
@@ -86,7 +86,7 @@ fn an_end_in_nested_constructors_leaves_nothing() {
         let class = class(&mut vm, "C", TypeId::OBJECT, &[("__init__", init)]);
         let class = vm.type_value(class);
         for (name, value) in [("f0", class), ("f1", function(&vm, before))] {
-            let name = vm.intern(name);
+            let name = vm.intern(name).unwrap();
             vm.interpreter.set_global(name, value).unwrap();
         }
         let result = vm.call(class, &[]);
@@ -173,7 +173,7 @@ fn garbage_from_a_called_object_is_collected() {
         wide(Op::Jump, 0, -5),
         abc(Op::Return, 0, 0, 0),
     ];
-    let symbol = vm.intern("callee");
+    let symbol = vm.intern("callee").unwrap();
     vm.interpreter.set_global(symbol, object).unwrap();
     let program = program(&["callee", "print", "range"], vec![], vec![module(3, main)]);
     assert_eq!(vm.run(&program), Ok(()));
@@ -202,7 +202,7 @@ fn storage_denial_before_init_leaves_no_constructor_frame() {
         }
         let init = python(&mut vm, vec![init]).remove(0);
         let id = class(&mut vm, "C", TypeId::OBJECT, &[("__init__", init)]);
-        let name = vm.intern("C");
+        let name = vm.intern("C").unwrap();
         vm.interpreter
             .set_global(name, vm.type_value(TypeId::OBJECT))
             .unwrap();
@@ -227,7 +227,7 @@ fn storage_denial_before_init_leaves_no_constructor_frame() {
         assert_at_rest(&vm);
         vm.interpreter.memory.set_limit(usize::MAX);
         vm.run(&code).unwrap();
-        let result = vm.intern("result");
+        let result = vm.intern("result").unwrap();
         let value = vm.interpreter.global(result);
         assert_eq!(vm.type_of(value), id);
         assert_at_rest(&vm);

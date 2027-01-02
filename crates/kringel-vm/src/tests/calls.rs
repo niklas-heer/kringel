@@ -493,12 +493,12 @@ fn recurse(vm: &mut Vm) -> Result<Value, Raised> {
     let python = python(vm, vec![body]).remove(0);
     let back = native!("g", Parameters::positional(&["f"]), |vm, args| {
         let itself = args.required(vm, 0);
-        let name = vm.intern("g");
+        let name = vm.intern("g").unwrap();
         let back = vm.interpreter.global(name);
         vm.call(itself, &[back])
     });
     let back = function(vm, back);
-    let name = vm.intern("g");
+    let name = vm.intern("g").unwrap();
     vm.interpreter.set_global(name, back)?;
     vm.call(python, &[back])
 }
@@ -517,7 +517,7 @@ fn an_object_that_calls_itself_raises_an_error() {
     let (mut vm, _) = new_vm(false);
     let callable = object(&mut vm, &[]);
     let class = vm.type_of(callable);
-    let name = vm.intern("__call__");
+    let name = vm.intern("__call__").unwrap();
     vm.set_class_attribute(class, name, callable).unwrap();
     let result = vm.call(callable, &[]);
     assert_eq!(

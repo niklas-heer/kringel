@@ -166,7 +166,7 @@ mod tests {
             .memory
             .used
             .strict_add(size_of::<crate::value::Value>());
-        let name = vm.intern("pending");
+        let name = vm.intern("pending").unwrap();
         let value = crate::value::Value::NONE;
         assert!(table.set_global(name, value).is_err());
         assert_eq!(table.global(name), crate::value::Value::UNSET);
@@ -204,7 +204,7 @@ mod tests {
 
         let mut engine = create();
         engine.run(&first).unwrap();
-        let doc = engine.0.intern("__doc__");
+        let doc = engine.0.intern("__doc__").unwrap();
         let previous = engine.0.interpreter.global(doc);
         // Deny the final allocation of the second function.
         engine.0.interpreter.memory.limit = complete.checked_sub(1).unwrap();
@@ -214,7 +214,7 @@ mod tests {
         assert_eq!(error.kind, Some(ErrorKind::MemoryError));
         engine.0.collect();
         assert_eq!(engine.0.interpreter.global(doc), previous);
-        let exception = engine.0.intern("KeyError");
+        let exception = engine.0.intern("KeyError").unwrap();
         assert_eq!(
             engine.0.interpreter.global(exception),
             crate::value::Value::UNSET

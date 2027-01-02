@@ -10,22 +10,56 @@ fn big(vm: &Vm) -> Value {
 #[test]
 fn a_symbol_keeps_its_text() {
     let (mut vm, _) = new_vm(false);
-    let symbol = vm.intern("a name that nothing else holds");
+    let symbol = vm.intern("a name that nothing else holds").unwrap();
     vm.collect();
-    let value = vm.symbol_value(symbol);
+    let value = vm.symbol_value(symbol).unwrap();
     assert_eq!(show(&mut vm, Ok(value)), "'a name that nothing else holds'");
     assert_eq!(vm.symbol_name(symbol), "a name that nothing else holds");
-    assert_eq!(vm.intern("a name that nothing else holds"), symbol);
+    assert_eq!(vm.intern("a name that nothing else holds").unwrap(), symbol);
     assert_eq!(vm.find_symbol("another name"), None);
 
     // Fixed special names allocate their Python string on demand and keep it rooted.
     let len = crate::types::Special::Len.symbol();
     assert_eq!(vm.find_symbol("__len__"), Some(len));
     assert_eq!(vm.symbol_name(len), "__len__");
-    let first = vm.symbol_value(len);
+    let first = vm.symbol_value(len).unwrap();
     vm.collect();
-    assert_eq!(vm.symbol_value(len), first);
+    assert_eq!(vm.symbol_value(len).unwrap(), first);
     assert_eq!(show(&mut vm, Ok(first)), "'__len__'");
+}
+
+#[test]
+fn symbol_cache_denial_does_not_publish_a_module() {
+    use crate::types::{Special, dict};
+    use crate::{Engine, Limit, RunError};
+
+    let limit = usize::MAX - 1;
+    let mut vm = Vm::try_new(Engine::builder().options, limit).unwrap();
+    let namespace = dict::new(&vm);
+    let before = vm.interrupt().retained();
+    let held = limit.checked_sub(before).unwrap();
+    vm.interrupt().charge_memory(held).unwrap();
+    let len = Special::Len.symbol();
+    assert_eq!(vm.intern("__len__"), Ok(len));
+    let register = |vm: &mut Vm| {
+        vm.with_entry(|vm| {
+            vm.register_module("__len__", namespace)
+                .map_err(|error| vm.run_error(error))
+        })
+    };
+    assert_eq!(register(&mut vm), Err(RunError::Limit(Limit::Memory)));
+    assert_eq!(vm.modules.get(len), None);
+    assert_eq!(dict::len(&vm, namespace), Ok(0));
+    assert_eq!(vm.interrupt().retained(), limit);
+    vm.interrupt().release_memory(held);
+
+    let value = vm.symbol_value(len).unwrap();
+    let after = vm.interrupt().retained();
+    assert!(after.saturating_sub(before) >= size_of::<[Value; Special::COUNT]>());
+    assert_eq!(vm.symbol_value(len), Ok(value));
+    assert_eq!(vm.interrupt().retained(), after);
+    let module = register(&mut vm).unwrap();
+    assert_eq!(vm.modules.get(len), Some(module));
 }
 
 #[test]
@@ -37,7 +71,7 @@ fn the_types_survive_a_collection() {
     let value = text(&vm, "text");
     let class = class(&mut vm, "C", TypeId::OBJECT, &[("name", value)]);
     vm.collect();
-    let name = vm.intern("name");
+    let name = vm.intern("name").unwrap();
     let value = vm.types.lookup(class, name).unwrap();
     assert_eq!(show(&mut vm, Ok(value)), "'text'");
 }
@@ -271,7 +305,7 @@ fn the_stack_can_move_during_an_operator() {
     let grow = method(&vm, grow);
     let names = ["__add__", "__lt__", "__neg__", "__bool__", "__iadd__"];
     let object = object(&mut vm, &names.map(|name| (name, grow)));
-    let name = vm.intern("x");
+    let name = vm.intern("x").unwrap();
     vm.interpreter.set_global(name, object).unwrap();
     for op in [Op::Add, Op::InPlaceAdd, Op::Lt, Op::Neg, Op::Not] {
         // The first run of each engine moves the stack, so every operator needs its own.
@@ -305,7 +339,7 @@ fn a_special_method_can_disappear_while_it_runs() {
         let itself = args.rest(vm, 0).unwrap();
         let object = args.rest(vm, 1).unwrap();
         let class = vm.type_of(object);
-        let name = vm.intern("__len__");
+        let name = vm.intern("__len__").unwrap();
         assert_eq!(vm.remove_class_attribute(class, name), Some(itself));
         text(vm, "garbage");
         vm.maybe_collect();
@@ -319,7 +353,7 @@ fn a_special_method_can_disappear_while_it_runs() {
     let object = class(&mut vm, "D", TypeId::OBJECT, &[]);
     let instance = instance(&vm, object);
     // A bound method passes the object, and nothing but the class holds it.
-    let name = vm.intern("__len__");
+    let name = vm.intern("__len__").unwrap();
     vm.set_class_attribute(object, name, callable).unwrap();
     let result = vm.with_registers(1, &[instance], |vm, _| {
         vm.call_special_in_registers(instance, crate::types::Special::Len, &[instance])
@@ -397,7 +431,7 @@ fn contains_in_registers_keeps_long_range_memory_bounded() {
 }
 
 fn built_in(vm: &mut Vm, name: &str) -> Value {
-    let sym = vm.intern(name);
+    let sym = vm.intern(name).unwrap();
     vm.interpreter.global(sym)
 }
 
@@ -489,7 +523,7 @@ fn attribute_hooks_format_and_failed_slots_do_not_grow_symbols() {
     let int_cls = vm.type_value(TypeId::INT);
     let slots_key = text(&vm, "__slots__");
     let bad_name = text(&vm, "Bad");
-    let format_sym = vm.intern("format");
+    let format_sym = vm.intern("format").unwrap();
     let getattr_fn = built_in(&mut vm, "getattr");
     let setattr_fn = built_in(&mut vm, "setattr");
     let delattr_fn = built_in(&mut vm, "delattr");
@@ -581,8 +615,8 @@ fn getattr_finds_unfilled_built_in_attributes_without_interning_unknowns() {
 fn dynamic_symbol_cache_clears_across_collections() {
     let (mut vm, _) = new_vm(true);
     let target = object(&mut vm, &[]);
-    let first = vm.intern("aa");
-    let second = vm.intern("bb");
+    let first = vm.intern("aa").unwrap();
+    let second = vm.intern("bb").unwrap();
     vm.set_attr(target, first, int(11)).unwrap();
     vm.set_attr(target, second, int(22)).unwrap();
     let getattr_fn = built_in(&mut vm, "getattr");

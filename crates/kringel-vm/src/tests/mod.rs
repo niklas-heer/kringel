@@ -83,7 +83,7 @@ fn method(vm: &Vm, function: &'static NativeSpec) -> Value {
 fn class(vm: &mut Vm, name: &str, base: TypeId, attributes: &[(&str, Value)]) -> TypeId {
     let mut table = NameTable::new();
     for &(name, value) in attributes {
-        table.set(vm.intern(name), value).unwrap();
+        table.set(vm.intern(name).unwrap(), value).unwrap();
     }
     let new = NewClass {
         name: name.to_owned(),
@@ -136,7 +136,7 @@ fn python(vm: &mut Vm, functions: Vec<Function>) -> Vec<Value> {
     names
         .iter()
         .map(|name| {
-            let name = vm.intern(name);
+            let name = vm.intern(name).unwrap();
             vm.interpreter.global(name)
         })
         .collect()

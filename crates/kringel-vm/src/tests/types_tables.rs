@@ -9,7 +9,7 @@ use crate::types::dict::{Found, find_simple};
 use crate::types::{Comparison, Operator, dict, set};
 
 fn call_method(vm: &mut Vm, object: Value, name: &str, arguments: &[Value]) -> Value {
-    let name = vm.intern(name);
+    let name = vm.intern(name).unwrap();
     let method = vm.get_attr(object, name).unwrap();
     vm.call(method, arguments).unwrap()
 }
@@ -133,7 +133,7 @@ fn long_operations_can_be_stopped() {
 fn mapping_of_a_view_is_not_supported() {
     let (mut vm, _) = new_vm(false);
     let table = dict_of(&mut vm, 0..2);
-    let name = vm.intern("mapping");
+    let name = vm.intern("mapping").unwrap();
     for view in ["keys", "values", "items"] {
         let view = call_method(&mut vm, table, view, &[]);
         let raised = vm.get_attr(view, name).unwrap_err();
@@ -786,7 +786,7 @@ fn method_of<const NAME: usize>(vm: &mut Vm, left: Value, right: Value) -> Resul
         "update",
         "symmetric_difference_update",
     ];
-    let name = vm.intern(names[NAME]);
+    let name = vm.intern(names[NAME]).unwrap();
     let method = vm.get_attr(left, name)?;
     let result = vm.call(method, &[right])?;
     Ok(if result == Value::NONE { left } else { result })

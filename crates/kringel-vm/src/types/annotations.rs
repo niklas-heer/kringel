@@ -149,7 +149,7 @@ fn call(vm: &mut Vm, args: Args) -> Result<Value, Raised> {
         keywords,
     )?;
     // Built-in containers have no writable attributes. Subclasses can keep the alias.
-    let name = vm.intern("__orig_class__");
+    let name = vm.intern("__orig_class__")?;
     if let Err(error) = vm.with_roots(&[result], |vm| {
         vm.set_attr_in_registers(result, name, alias)
     }) && !vm.is_error(&error, ErrorKind::AttributeError)
@@ -295,13 +295,13 @@ fn write_type(vm: &mut Vm, text: &mut TextBuilder, value: Value) -> Result<(), R
     if value == Value::ELLIPSIS {
         return text.push(vm, "...");
     }
-    let origin = vm.intern("__origin__");
-    let args = vm.intern("__args__");
+    let origin = vm.intern("__origin__")?;
+    let args = vm.intern("__args__")?;
     if vm.find_attr(value, origin)?.is_some() && vm.find_attr(value, args)?.is_some() {
         return text.push_repr(vm, value);
     }
-    let qualified = vm.intern("__qualname__");
-    let module = vm.intern("__module__");
+    let qualified = vm.intern("__qualname__")?;
+    let module = vm.intern("__module__")?;
     if let Some(name) = vm.find_attr(value, qualified)?
         && let Some(module) = vm.find_attr(value, module)?
         && let (Some(name), Some(module)) = (vm.heap.str(name), vm.heap.str(module))

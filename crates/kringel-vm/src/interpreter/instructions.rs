@@ -400,7 +400,7 @@ impl Vm {
     }
 
     fn name_attribute(&mut self, value: Value, name: &str) -> Result<Option<String>, Raised> {
-        let name = self.intern(name);
+        let name = self.intern(name)?;
         let Some(value) = self.find_attr(value, name)? else {
             return Ok(None);
         };
@@ -576,7 +576,7 @@ impl Vm {
         let frame = self.interpreter.frames.last().ok_or_else(Raised::unset)?;
         let namespace = self.object::<Module>(frame.code().module)?.namespace;
         let name = Symbol(u32::try_from(!instruction.value()).map_err(|_| Raised::unset())?);
-        let key = self.symbol_value(name);
+        let key = self.symbol_value(name)?;
         match instruction.op {
             Op::LoadNamespace => {
                 let value = match dict::get(self, namespace, key)? {
@@ -677,7 +677,7 @@ impl Vm {
     /// `LoadNamespace`. Returns an unset value if the name is missing.
     fn load_namespace(&mut self, name: Symbol) -> Result<Value, Raised> {
         let (namespace, is_dict) = self.namespace()?;
-        let key = self.symbol_value(name);
+        let key = self.symbol_value(name)?;
         if is_dict {
             let found = self.find_name(namespace, key);
             return Ok(found.map_or(Value::UNSET, |(_, value)| value));
@@ -692,7 +692,7 @@ impl Vm {
     fn store_namespace(&mut self, name: Symbol, register: u16) -> Result<(), Raised> {
         let (namespace, is_dict) = self.namespace()?;
         let value = self.set_value(register)?;
-        let key = self.symbol_value(name);
+        let key = self.symbol_value(name)?;
         if self.symbol_name(name) == "__classcell__" {
             // `CPython` returns the cell from the class body. A mapping can lose it.
             self.interpreter.replace_class_cell(value);
@@ -708,7 +708,7 @@ impl Vm {
     /// `DeleteNamespace`
     fn delete_namespace(&mut self, name: Symbol) -> Result<(), Raised> {
         let (namespace, is_dict) = self.namespace()?;
-        let key = self.symbol_value(name);
+        let key = self.symbol_value(name)?;
         if !is_dict {
             let deleted = self.without_collection(|vm| vm.delete_item(namespace, key));
             return deleted.map_err(|raised| {

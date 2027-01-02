@@ -196,7 +196,7 @@ fn separate_python_keys_cannot_overwrite_one_rust_key() {
         let method = vm
             .get_attr_str(vm.type_value(TypeId::OBJECT), name)
             .unwrap();
-        attributes.set(vm.intern(name), method).unwrap();
+        attributes.set(vm.intern(name).unwrap(), method).unwrap();
     }
     let id = vm
         .add_class(NewClass {

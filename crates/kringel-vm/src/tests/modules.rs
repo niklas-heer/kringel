@@ -56,7 +56,7 @@ fn the_registry_keeps_modules_and_their_namespaces_alive_between_runs() {
     };
     assert_eq!(error.kind, Some(ErrorKind::ModuleNotFoundError));
     let other_tools = register(&mut other, "tools");
-    let answer = other.intern("answer");
+    let answer = other.intern("answer").unwrap();
     other.set_attr(other_tools, answer, int(7)).unwrap();
     other.run(&program).unwrap();
     assert_eq!(other_output.take(), "True 7\n");
@@ -77,7 +77,7 @@ fn packages_prefer_attributes_then_fall_back_to_registered_children() {
     let name = vm.get_attr_str(leaf, "__name__").unwrap();
     assert_eq!(vm.heap.str(name).unwrap().as_str(), "pkg.tools.leaf");
 
-    let child = vm.intern("tools");
+    let child = vm.intern("tools").unwrap();
     vm.set_attr(package, child, int(5)).unwrap();
     assert_eq!(vm.import_from(package, text(&vm, "tools")), Ok(int(5)));
     vm.delete_attr(package, child).unwrap();
@@ -125,7 +125,7 @@ fn module_attributes_share_the_dictionary_even_for_dynamic_names() {
 fn import_from_checks_both_inputs_before_overwriting_either() {
     let (mut vm, _) = new_vm(true);
     let tools = register(&mut vm, "tools");
-    let answer = vm.intern("answer");
+    let answer = vm.intern("answer").unwrap();
     vm.set_attr(tools, answer, int(42)).unwrap();
     for (source, name) in [(0, 1), (0, 2), (1, 1), (2, 1), (0, 0)] {
         let main = module(
@@ -147,7 +147,7 @@ fn import_from_checks_both_inputs_before_overwriting_either() {
         let result = vm.run(&program);
         if (source, name) == (0, 1) {
             result.unwrap();
-            let alias = vm.intern("alias");
+            let alias = vm.intern("alias").unwrap();
             assert_eq!(vm.interpreter.global(alias), int(42));
         } else {
             assert!(

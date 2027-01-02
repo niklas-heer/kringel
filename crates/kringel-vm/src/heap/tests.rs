@@ -9,6 +9,63 @@ use super::*;
 use crate::table::Table;
 use crate::types::shape::{Shapes, Symbol};
 
+#[test]
+fn symbol_allocation_failure_leaves_names_and_class_ids_available_for_retry() {
+    use crate::types::{NameTable, NewClass, Special};
+
+    let mut vm = crate::Engine::builder().build().0;
+    let mro = vm.type_object(TypeId::STR).mro.to_vec();
+    let subclass = || NewClass {
+        name: "S".into(),
+        bases: vec![TypeId::STR],
+        mro: mro.clone(),
+        metaclass: TypeId::TYPE,
+        attributes: NameTable::new(),
+    };
+    let next = vm.types.next_id().unwrap();
+    vm.heap.fails_to_allocate.set(true);
+    let error = vm.add_class(subclass()).unwrap_err();
+    assert_eq!(error.native().0, ErrorKind::MemoryError);
+    assert_eq!(vm.types.next_id(), Ok(next));
+    assert!(!vm.type_object(TypeId::STR).subclasses.contains(&next));
+    vm.heap.fails_to_allocate.set(false);
+    assert_eq!(vm.add_class(subclass()), Ok(next));
+
+    vm.ensure_mro_filled(TypeId::TYPE).unwrap();
+    let target = vm.type_value(next);
+    let name = vm.alloc_str_as("computed_name", next).unwrap();
+    let plain = vm.heap.alloc_str("exact_name").unwrap();
+    let special = Special::Len.symbol();
+    let count = vm.symbol_count();
+    vm.heap.fails_to_allocate.set(true);
+    for error in [
+        vm.intern("new_name").unwrap_err(),
+        vm.set_attr_value(target, name, Value::TRUE).unwrap_err(),
+        vm.symbol_value(special).unwrap_err(),
+    ] {
+        assert_eq!(error.native().0, ErrorKind::MemoryError);
+    }
+    assert!(vm.intern_value(Value::NONE).is_err());
+    assert_eq!(vm.symbol_count(), count);
+    assert_eq!(vm.find_symbol("computed_name"), None);
+    assert_eq!(vm.find_symbol("new_name"), None);
+    // Exact strings and subsequent lookups need no new heap string.
+    let exact = vm.intern_value(plain).unwrap();
+    assert_eq!(vm.intern("exact_name"), Ok(exact));
+    assert_eq!(vm.symbol_value(exact), Ok(plain));
+
+    vm.heap.fails_to_allocate.set(false);
+    vm.set_attr_value(target, name, Value::TRUE).unwrap();
+    let copied = vm.intern_value(name).unwrap();
+    assert_eq!(vm.get_attr(target, copied), Ok(Value::TRUE));
+    let len = vm.symbol_value(special).unwrap();
+    vm.collect();
+    assert_eq!(vm.intern("computed_name"), Ok(copied));
+    assert_eq!(vm.type_of(vm.symbol_value(copied).unwrap()), TypeId::STR);
+    assert_eq!(vm.heap.str(len).unwrap().as_str(), "__len__");
+    assert_eq!(vm.symbol_value(special), Ok(len));
+}
+
 /// Refers to one other object, counts how often an object is dropped, and can panic.
 pub struct Probe {
     next: Value,
@@ -1803,7 +1860,7 @@ fn output_panic_inside_list_sort_key_restores_list_items() {
         function: &KEY,
         kind: NativeKind::Function,
     });
-    let sort_name = vm.intern("sort");
+    let sort_name = vm.intern("sort").unwrap();
     let sort_fn = vm
         .lookup_type(TypeId::LIST, sort_name)
         .unwrap()

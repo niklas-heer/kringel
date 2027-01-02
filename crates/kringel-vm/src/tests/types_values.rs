@@ -411,7 +411,7 @@ fn iteration_matches_cpython() {
         cases.push((format!("ascii({take_python}({python}, 10)))"), result));
         if let Literal::Dict(_) = literal {
             for name in ["keys", "values", "items"] {
-                let symbol = vm.intern(name);
+                let symbol = vm.intern(name).unwrap();
                 let view = vm.get_attr(value, symbol).unwrap();
                 let view = vm.call(view, &[]).unwrap();
                 let result = take(&mut vm, view);
@@ -668,7 +668,7 @@ fn a_collection_that_contains_itself_has_a_short_text() {
     assert_eq!(repr(&mut vm, table), "{1: {...}}");
 
     let table = dict::new(&vm);
-    let values = vm.intern("values");
+    let values = vm.intern("values").unwrap();
     let values = vm.get_attr(table, values).unwrap();
     let values = vm.call(values, &[]).unwrap();
     dict::set_item(&mut vm, table, int(1), values).unwrap();
@@ -744,7 +744,7 @@ fn constructors_without_arguments_also_work_for_subclasses() {
         assert_eq!(repr(&mut vm, result), expected);
         assert_eq!(vm.truth(result), Ok(false));
         // An instance of a class can have attributes.
-        let name = vm.intern("name");
+        let name = vm.intern("name").unwrap();
         vm.set_attr(result, name, int(1)).unwrap();
         assert_eq!(vm.get_attr(result, name), Ok(int(1)));
     }
@@ -883,7 +883,7 @@ fn values_of_subclasses_work_like_plain_ones() {
 }
 
 fn method_of(vm: &mut Vm, value: Value, name: &str, arguments: &[Value]) -> Result<Value, Raised> {
-    let name = vm.intern(name);
+    let name = vm.intern(name).unwrap();
     let method = vm.get_attr(value, name)?;
     vm.call(method, arguments)
 }

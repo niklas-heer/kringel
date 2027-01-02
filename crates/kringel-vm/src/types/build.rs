@@ -92,7 +92,7 @@ impl Vm {
             return Ok(bases);
         }
         self.without_collection(|vm| {
-            let name = vm.intern("__mro_entries__");
+            let name = vm.intern("__mro_entries__")?;
             let mut resolved = Vec::with_capacity(all.len());
             let mut is_changed = false;
             for base in all {
@@ -298,7 +298,7 @@ impl Vm {
             .iter()
             .find(|&&base| self.heap.get::<Type>(base).is_none())
         {
-            let name = self.intern("__mro_entries__");
+            let name = self.intern("__mro_entries__")?;
             if self.find_attr(base, name)?.is_some() {
                 return Err(Raised::type_error(
                     "type() doesn't support MRO entry resolution; use types.new_class()",
@@ -363,7 +363,7 @@ impl Vm {
         let id = self.types.next_id()?;
         let attributes = &mut entries.attributes;
         for slot in &additions.slots {
-            let slot = self.intern(slot);
+            let slot = self.intern(slot)?;
             let descriptor = self.slot(id, slot)?;
             attributes.set(slot, descriptor)?;
         }
@@ -371,12 +371,12 @@ impl Vm {
             (&DICT, additions.has_dict),
             (&WEAKREF, additions.has_weakref),
         ] {
-            let name = self.intern(spec.name);
+            let name = self.intern(spec.name)?;
             if is_there && attributes.get(name).is_none() {
                 attributes.set(name, self.computed(id, spec)?)?;
             }
         }
-        let doc = self.intern("__doc__");
+        let doc = self.intern("__doc__")?;
         if attributes.get(doc).is_none() {
             attributes.set(doc, Value::NONE)?;
         }
@@ -417,7 +417,7 @@ impl Vm {
         if metaclass == TypeId::TYPE {
             return Ok(());
         }
-        let name = self.intern("mro");
+        let name = self.intern("mro")?;
         let own = self.lookup_type(metaclass, name)?.into_option();
         if own != self.lookup_type(TypeId::TYPE, name)?.into_option() {
             return Err(Raised::not_supported("a metaclass with its own 'mro'"));
@@ -432,7 +432,7 @@ impl Vm {
             qualified_name: None,
             cell: None,
         };
-        let module = self.intern("__module__");
+        let module = self.intern("__module__")?;
         let mut index = 0;
         let mut has_module = false;
         while let Some(entry) = dict::next_entry::<Dict>(self, namespace, index)? {
@@ -648,7 +648,7 @@ impl Vm {
         self.with_roots(&values, |vm| {
             let owner = vm.try_type_value(class)?;
             for (name, value) in named {
-                let name = vm.symbol_value(name);
+                let name = vm.symbol_value(name)?;
                 if vm.type_of(value) == TypeId::PROPERTY {
                     vm.object_mut::<Property>(value)?.name = name;
                     continue;

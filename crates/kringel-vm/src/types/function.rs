@@ -12,7 +12,7 @@ use crate::types::class::address;
 use crate::types::descriptor::{CALL, GET_METHOD, known_instance};
 use crate::types::shape::Symbol;
 use crate::types::{Comparison, PropertySpec, TypeSpec, dict, methods, proxy};
-use crate::value::{MaybeBool, Value};
+use crate::value::{MaybeBool, MaybeValue, Value};
 use crate::vm::Vm;
 
 pub static TYPE: TypeSpec = TypeSpec {
@@ -371,7 +371,7 @@ pub static BOUND_METHOD: TypeSpec = TypeSpec {
             "__doc__",
             |vm, args| {
                 let function = vm.innermost_function(args.receiver(vm));
-                let name = vm.intern("__doc__");
+                let name = vm.intern("__doc__")?;
                 vm.get_attr(function, name)
             },
             None,
@@ -504,10 +504,12 @@ impl Vm {
         (details.attributes != Value::UNSET).then_some(details.attributes)
     }
 
-    pub fn function_attribute(&self, function: Value, name: Symbol) -> Option<Value> {
-        let attributes = self.function_attributes(function)?;
-        self.find_name(attributes, self.symbol_value(name))
-            .map(|(_, value)| value)
+    pub fn function_attribute(&self, function: Value, name: Symbol) -> Result<MaybeValue, Raised> {
+        let Some(attributes) = self.function_attributes(function) else {
+            return Ok(MaybeValue::NONE);
+        };
+        let found = self.find_name(attributes, self.symbol_value(name)?);
+        Ok(MaybeValue::from_option(found.map(|(_, value)| value)))
     }
 
     pub fn set_function_attribute(
@@ -516,6 +518,7 @@ impl Vm {
         name: Symbol,
         value: Value,
     ) -> Result<(), Raised> {
+        let name = self.symbol_value(name)?;
         let attributes = if let Some(attributes) = self.function_attributes(function) {
             attributes
         } else {
@@ -523,7 +526,6 @@ impl Vm {
             self.change_details(function, |details| details.attributes = new)?;
             new
         };
-        let name = self.symbol_value(name);
         dict::insert(self, attributes, name, value).map(drop)
     }
 
@@ -535,7 +537,7 @@ impl Vm {
         let Some(attributes) = self.function_attributes(function) else {
             return Ok(None);
         };
-        let Some((index, value)) = self.find_name(attributes, self.symbol_value(name)) else {
+        let Some((index, value)) = self.find_name(attributes, self.symbol_value(name)?) else {
             return Ok(None);
         };
         self.object_mut::<Dict>(attributes)?.table.remove(index);
@@ -635,7 +637,7 @@ pub fn repr_method(vm: &mut Vm, value: Value) -> Result<Value, Raised> {
     let method = vm.object::<BoundMethod>(value)?;
     let (function, receiver) = (method.function, method.receiver);
     // Any other object can have a name too.
-    let name = vm.intern("__qualname__");
+    let name = vm.intern("__qualname__")?;
     let name = vm.find_attr(function, name)?;
     let receiver = vm.repr(receiver)?;
     let text = |value| vm.heap.str(value).map(Str::as_str);

@@ -16,14 +16,14 @@ fn call(vm: &mut Vm, name: &str, arguments: &[Value]) -> Result<Value, Raised> {
 }
 
 fn built_in(vm: &mut Vm, name: &str) -> Value {
-    let name = vm.intern(name);
+    let name = vm.intern(name).unwrap();
     let function = vm.interpreter.global(name);
     assert_ne!(function, Value::UNSET);
     function
 }
 
 fn set_global(vm: &mut Vm, name: &str, value: Value) {
-    let name = vm.intern(name);
+    let name = vm.intern(name).unwrap();
     vm.interpreter.set_global(name, value).unwrap();
 }
 
@@ -32,7 +32,7 @@ fn endless(vm: &mut Vm, item: Value) -> Value {
     set_global(vm, "item", item);
     set_global(vm, "calls", int(0));
     let step = native!("step", ANY, |vm, _| {
-        let name = vm.intern("calls");
+        let name = vm.intern("calls").unwrap();
         let calls = vm.interpreter.global(name).as_small_int().unwrap();
         assert!(calls < 1000, "nothing looks at the request");
         if calls == 2 {
@@ -41,7 +41,7 @@ fn endless(vm: &mut Vm, item: Value) -> Value {
         vm.interpreter
             .set_global(name, int(calls.strict_add(1)))
             .unwrap();
-        let item = vm.intern("item");
+        let item = vm.intern("item").unwrap();
         Ok(vm.interpreter.global(item))
     });
     let step = function(vm, step);
@@ -230,7 +230,7 @@ fn new_objects_survive_a_collection_at_every_place() {
     let (mut vm, _) = new_vm(true);
     let double = native!("double", ANY, |vm, args| {
         let value = args.rest(vm, 0).unwrap();
-        let name = vm.intern("__add__");
+        let name = vm.intern("__add__").unwrap();
         let add = vm.get_attr(value, name)?;
         vm.call(add, &[value])
     });
@@ -285,7 +285,7 @@ fn a_long_step_of_an_iterator_does_not_collect_garbage() {
     let is_last = native!("is_last", ANY, |vm, args| {
         list(vm, vec![]);
         list(vm, vec![]);
-        let name = vm.intern("most");
+        let name = vm.intern("most").unwrap();
         let most = vm.interpreter.global(name).as_small_int().unwrap();
         let now = i64::try_from(vm.heap.live_objects()).unwrap();
         vm.interpreter.set_global(name, int(most.max(now))).unwrap();
@@ -347,7 +347,7 @@ fn a_long_step_of_an_iterator_does_not_collect_garbage() {
                 }
                 let function = match receiver {
                     Some(receiver) => {
-                        let name = vm.intern(name);
+                        let name = vm.intern(name).unwrap();
                         vm.get_attr(receiver, name)?
                     }
                     None => built_in(vm, name),
@@ -360,7 +360,7 @@ fn a_long_step_of_an_iterator_does_not_collect_garbage() {
                 let result = vm.with_registers(2, &[function, items], |vm, position| {
                     vm.call_registers(position, 1, Keywords::None)
                 });
-                let most = vm.intern("most");
+                let most = vm.intern("most").unwrap();
                 let most = vm.interpreter.global(most).as_small_int().unwrap();
                 assert!(most < limit, "{name} {wrapper:?}: {before} to {most}");
                 result
@@ -424,7 +424,7 @@ fn custom_class_flag_tracks_overrides_and_instance_dict() {
     let hook = method(
         &vm,
         native!("__getattribute__", ANY, |vm, _| {
-            let target = vm.intern("Target");
+            let target = vm.intern("Target").unwrap();
             Ok(vm.interpreter.global(target))
         }),
     );

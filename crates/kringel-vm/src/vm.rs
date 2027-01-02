@@ -206,7 +206,7 @@ impl Vm {
         self.set_up_types()?;
         self.set_up_built_ins()?;
         let main = self.heap.alloc_str_ascii("__main__")?;
-        let name = self.intern("__name__");
+        let name = self.intern("__name__")?;
         self.interpreter.set_global(name, main)
     }
 
@@ -216,7 +216,7 @@ impl Vm {
             function: spec,
             kind: NativeKind::Function,
         })?;
-        let name = self.intern(spec.name);
+        let name = self.intern(spec.name)?;
         self.interpreter.set_built_in(name, function)
     }
 
@@ -828,45 +828,37 @@ impl Vm {
 /// Names.
 impl Vm {
     /// Returns the symbol of a name. The engine keeps every name until it is dropped.
-    pub fn intern(&mut self, name: &str) -> Symbol {
+    pub fn intern(&mut self, name: &str) -> Result<Symbol, Raised> {
         if let Some(special) = Special::find(name) {
-            return special.symbol();
+            return Ok(special.symbol());
         }
         let hash = hash_name(name);
         if let Some(symbol) = self.find_dynamic_symbol_with_hash(name, hash) {
-            return symbol;
+            return Ok(symbol);
         }
-        let new = self
-            .heap
-            .alloc_str(name)
-            .and_then(|value| self.symbols.add(hash, value));
-        // This runs out of memory only together with everything else.
-        new.unwrap_or_else(|_| handle_alloc_error(Layout::for_value(name)))
+        let value = self.heap.alloc_str(name)?;
+        self.symbols.add(hash, value)
     }
 
     /// Returns the symbol of a Python string, interning it without copying into a `String`.
-    pub fn intern_value(&mut self, name: Value) -> Symbol {
-        let Some(text) = self.heap.str(name) else {
-            return self.intern("");
-        };
+    pub fn intern_value(&mut self, name: Value) -> Result<Symbol, Raised> {
+        let text = self.heap.str(name).ok_or_else(wrong_object)?;
         let slice = text.as_str();
         if let Some(special) = Special::find(slice) {
-            return special.symbol();
+            return Ok(special.symbol());
         }
         let hash = hash_name(slice);
         if let Some(symbol) = self.find_dynamic_symbol_with_hash(slice, hash) {
-            return symbol;
+            return Ok(symbol);
         }
         // Reuse an exact `str` directly; copy a `str` subclass so `Symbols` never retains
         // a subclass instance or its attributes.
         let stored = if self.type_of(name) == TypeId::STR {
-            Ok(name)
+            name
         } else {
-            self.heap.alloc_str(slice)
+            self.heap.alloc_str(slice)?
         };
-        let layout = Layout::for_value(slice);
-        let new = stored.and_then(|value| self.symbols.add(hash, value));
-        new.unwrap_or_else(|_| handle_alloc_error(layout))
+        self.symbols.add(hash, stored)
     }
 
     /// Returns the symbol of a name that is already interned. No object has an attribute
@@ -912,16 +904,21 @@ impl Vm {
         if let Some(special) = Special::from_symbol(name) {
             return special.name();
         }
-        let text = self.heap.str(self.symbols.dynamic_value(name));
+        let text = self
+            .symbols
+            .dynamic_value(name)
+            .and_then(|value| self.heap.str(value));
         text.map_or("", |text| text.as_str())
     }
 
     /// The name as a Python string.
-    pub fn symbol_value(&self, name: Symbol) -> Value {
+    pub fn symbol_value(&self, name: Symbol) -> Result<Value, Raised> {
         if let Some(special) = Special::from_symbol(name) {
-            return self.symbols.special_value(special, &self.heap);
+            return self
+                .symbols
+                .special_value(special, &self.heap, self.interrupt());
         }
-        self.symbols.dynamic_value(name)
+        self.symbols.dynamic_value(name).ok_or_else(Raised::unset)
     }
 }
 
@@ -1019,7 +1016,7 @@ fn wrong_object() -> Raised {
 /// Dynamic names follow from `Special::COUNT` on; no entry is ever removed, so symbol
 /// numbers never change.
 struct Symbols {
-    special_values: OnceCell<Box<[Cell<Value>; Special::COUNT]>>,
+    special_values: OnceCell<Vec<Cell<Value>>>,
     dynamic: Table<()>,
     /// Last validated dynamic (non-dunder, non-hidden) string value mapped to its symbol.
     /// Not a GC root; cleared before every collection so freed addresses cannot match.
@@ -1063,31 +1060,39 @@ impl Symbols {
         Ok(Symbol(symbol))
     }
 
-    fn dynamic_value(&self, name: Symbol) -> Value {
-        let index = usize::try_from(name.0)
-            .ok()
-            .and_then(|at| at.checked_sub(Special::COUNT));
-        let entry = index.and_then(|at| self.dynamic.entry(at));
-        entry.map_or(Value::UNSET, |(_, value, ())| value)
+    fn dynamic_value(&self, name: Symbol) -> Option<Value> {
+        let index = usize::try_from(name.0).ok()?.checked_sub(Special::COUNT)?;
+        self.dynamic.entry(index).map(|(_, value, ())| value)
     }
 
     #[inline(never)]
-    fn special_value(&self, special: Special, heap: &Heap) -> Value {
-        let values = self
-            .special_values
-            .get_or_init(|| Box::new(std::array::from_fn(|_| Cell::new(Value::UNSET))));
-        let Some(slot) = values.get(special.index()) else {
-            return Value::UNSET;
+    fn special_value(
+        &self,
+        special: Special,
+        heap: &Heap,
+        account: &Interrupt,
+    ) -> Result<Value, Raised> {
+        let values = if let Some(values) = self.special_values.get() {
+            values
+        } else {
+            // The cache lives as long as the engine, even if a string allocation fails.
+            account.check_memory(size_of::<[Cell<Value>; Special::COUNT]>())?;
+            let mut values = Vec::new();
+            values
+                .try_reserve_exact(Special::COUNT)
+                .map_err(|_| Raised::memory_error())?;
+            account.charge_memory(values.capacity().saturating_mul(size_of::<Cell<Value>>()))?;
+            values.resize_with(Special::COUNT, || Cell::new(Value::UNSET));
+            self.special_values.get_or_init(|| values)
         };
+        let slot = values.get(special.index()).ok_or_else(Raised::unset)?;
         let cached = slot.get();
         if cached != Value::UNSET {
-            return cached;
+            return Ok(cached);
         }
-        let Ok(value) = heap.alloc_str_ascii(special.name()) else {
-            handle_alloc_error(Layout::for_value(special.name()));
-        };
+        let value = heap.alloc_str_ascii(special.name())?;
         slot.set(value);
-        value
+        Ok(value)
     }
 
     fn values(&self) -> impl Iterator<Item = Value> {

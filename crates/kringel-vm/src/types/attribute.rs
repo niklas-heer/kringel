@@ -116,11 +116,16 @@ impl Vm {
 
 /// The attributes that an instance itself has.
 impl Vm {
-    pub fn own_attribute(&self, object: Value, name: Symbol) -> Option<Value> {
+    #[inline]
+    fn own_attribute(&self, object: Value, name: Symbol) -> Result<MaybeValue, Raised> {
         if self.type_of(object) == TypeId::FUNCTION {
             return self.function_attribute(object, name);
         }
-        self.heap.get_attr(object, &self.shapes, name)
+        Ok(MaybeValue::from_option(self.heap.get_attr(
+            object,
+            &self.shapes,
+            name,
+        )))
     }
 
     /// Returns the old value, or `None` if the object does not have the attribute.
@@ -159,7 +164,7 @@ impl Vm {
         name: Symbol,
         owner: TypeId,
     ) -> Result<MaybeValue, Raised> {
-        let name_value = self.symbol_value(name);
+        let name_value = self.symbol_value(name)?;
         self.ask_class_value(object, name_value, Some(name), owner)
     }
 
@@ -253,10 +258,10 @@ impl Vm {
             }
         } else if owner == TypeId::MODULE {
             let namespace = self.object::<Module>(object)?.namespace;
-            if let Some(value) = dict::get(self, namespace, self.symbol_value(name))? {
+            if let Some(value) = dict::get(self, namespace, self.symbol_value(name)?)? {
                 return Ok(MaybeValue::some(value));
             }
-        } else if let Some(value) = self.own_attribute(object, name) {
+        } else if let Some(value) = self.own_attribute(object, name)?.into_option() {
             return Ok(MaybeValue::some(value));
         }
         self.read_from_type(object, name, owner, from_type)
@@ -523,7 +528,7 @@ impl Vm {
             // programs seldom call what a property returns.
             return Ok(None);
         }
-        if let Some(function) = self.own_attribute(object, name) {
+        if let Some(function) = self.own_attribute(object, name)?.into_option() {
             return Ok(Some(match self.shapes.position(shape, name) {
                 Some(slot) if shape != ShapeId::IN_TABLE => {
                     FoundMethod::value(function, CacheKind::Place, TypeId::UNSET, slot)
@@ -752,7 +757,7 @@ impl Vm {
         self.can_collect_but_keeps(&[object, value]);
         let owner = self.type_of(object);
         if self.type_object(owner).flags.has_custom_setattr() {
-            let name = self.symbol_value(name);
+            let name = self.symbol_value(name)?;
             self.call_special_in_registers(object, Special::SetAttr, &[name, value])?;
             return Ok(());
         }
@@ -783,7 +788,7 @@ impl Vm {
         }
         if owner == TypeId::MODULE {
             let namespace = self.object::<Module>(object)?.namespace;
-            return dict::insert(self, namespace, self.symbol_value(name), value).map(drop);
+            return dict::insert(self, namespace, self.symbol_value(name)?, value).map(drop);
         }
         if owner == TypeId::FUNCTION {
             self.check_function_name(name, Some(value))?;
@@ -803,7 +808,7 @@ impl Vm {
         self.can_collect_but_keeps(&[object]);
         let owner = self.type_of(object);
         if self.type_object(owner).flags.has_custom_delattr() {
-            let name = self.symbol_value(name);
+            let name = self.symbol_value(name)?;
             self.call_special_in_registers(object, Special::DelAttr, &[name])?;
             return Ok(());
         }
@@ -829,7 +834,7 @@ impl Vm {
             return self.write_descriptor(attribute, object, None);
         }
         if owner == TypeId::MODULE {
-            return self.delete_module_attribute(object, self.symbol_value(name));
+            return self.delete_module_attribute(object, self.symbol_value(name)?);
         }
         if owner == TypeId::FUNCTION {
             self.check_function_name(name, None)?;
@@ -1209,7 +1214,7 @@ impl Vm {
     /// interning it without copying the text.
     pub fn attribute_name(&mut self, name: Value) -> Result<Symbol, Raised> {
         let _ = checked_attr_str(self, name)?;
-        Ok(self.intern_value(name))
+        self.intern_value(name)
     }
 
     #[inline]
@@ -1548,7 +1553,7 @@ impl Vm {
         if let Some(class) = self.heap.get::<Type>(object).map(|class| class.id) {
             self.check_mutable_text(class, text)?;
             check_class_attribute_text(text)?;
-            let symbol = self.intern_value(name);
+            let symbol = self.intern_value(name)?;
             return self.set_class_attribute(class, symbol, value);
         }
         let owner = self.type_of(object);
@@ -1558,11 +1563,11 @@ impl Vm {
         }
         if owner == TypeId::FUNCTION {
             self.check_function_name_text(text, Some(value))?;
-            let symbol = self.intern_value(name);
+            let symbol = self.intern_value(name)?;
             return self.set_function_attribute(object, symbol, value);
         }
         if self.type_object(owner).instances.has_dict && self.heap.attributes(object).is_some() {
-            let symbol = self.intern_value(name);
+            let symbol = self.intern_value(name)?;
             if self
                 .heap
                 .set_attr(object, &mut self.shapes, symbol, value)?

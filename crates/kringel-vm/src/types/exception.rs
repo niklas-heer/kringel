@@ -314,7 +314,7 @@ fn add_note(vm: &mut Vm, args: Args) -> Result<Value, Raised> {
         )));
     }
     let object = args.receiver(vm);
-    let name = vm.intern("__notes__");
+    let name = vm.intern("__notes__")?;
     if let Some(notes) = vm.find_attr(object, name)? {
         if vm.layout_of(notes) != TypeId::LIST {
             return Err(Raised::type_error(

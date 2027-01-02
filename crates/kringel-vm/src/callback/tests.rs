@@ -67,7 +67,7 @@ fn the_callback_slot_rejects_recursion_and_restores_captured_state() {
     });
     let vm = &mut engine.0;
     let value = callback.install(vm, "tools", "f", Some(&["n"])).unwrap();
-    let name = vm.intern("f");
+    let name = vm.intern("f").unwrap();
     vm.interpreter.set_global(name, value).unwrap();
     let result = engine.call::<u32>("f", (0,));
     let Err(HostError::Run(RunError::Python(error))) = result else {
@@ -88,7 +88,7 @@ fn a_callback_can_reenter_before_reading_a_keyword_list_again() {
     let value = callback
         .install(vm, "tools", "size", Some(&["items"]))
         .unwrap();
-    let name = vm.intern("size");
+    let name = vm.intern("size").unwrap();
     vm.interpreter.set_global(name, value).unwrap();
     assert_eq!(
         engine
@@ -107,7 +107,7 @@ fn the_collector_releases_a_closure_once_its_last_reference_is_gone() {
     let mut engine = Engine::builder().collect_always(true).build();
     let vm = &mut engine.0;
     let function = callback.install(vm, "tools", "refs", None).unwrap();
-    let name = vm.intern("refs");
+    let name = vm.intern("refs").unwrap();
     vm.interpreter.set_global(name, function).unwrap();
     let handle = engine.get("refs").unwrap();
     engine.0.interpreter.set_global(name, Value::NONE).unwrap();
@@ -132,7 +132,7 @@ fn an_unwinding_host_can_use_its_callback_again() {
     let mut engine = Engine::builder().build();
     let vm = &mut engine.0;
     let function = callback.install(vm, "tools", "retry", None).unwrap();
-    let name = vm.intern("retry");
+    let name = vm.intern("retry").unwrap();
     vm.interpreter.set_global(name, function).unwrap();
     assert!(catch_unwind(AssertUnwindSafe(|| engine.call::<i32>("retry", ()))).is_err());
     assert_eq!(engine.call::<i32>("retry", ()).unwrap(), 42);
@@ -145,7 +145,7 @@ fn a_foreign_handle_in_a_callback_result_raises_type_error() {
     let mut engine = Engine::builder().collect_always(true).build();
     let vm = &mut engine.0;
     let function = callback.install(vm, "tools", "invalid", None).unwrap();
-    let name = vm.intern("invalid");
+    let name = vm.intern("invalid").unwrap();
     vm.interpreter.set_global(name, function).unwrap();
     let Err(HostError::Run(RunError::Python(error))) = engine.call::<Handle>("invalid", ()) else {
         panic!("expected an invalid result");

@@ -15,7 +15,7 @@ fn each_exception_can_be_the_first_type_used() {
         );
         vm.run(&program(&[kind.class_name()], vec![], vec![main]))
             .unwrap();
-        let symbol = vm.intern(kind.class_name());
+        let symbol = vm.intern(kind.class_name()).unwrap();
         let class = vm.interpreter.global(symbol);
         let x = text(&vm, "x");
         let args = match kind {
@@ -51,7 +51,7 @@ fn forwarding_preserves_identity_attributes_and_context() {
     let (mut vm, _) = new_vm(true);
     let id = class(&mut vm, "Failure", TypeId::BASE_EXCEPTION, &[]);
     let value = vm.call(vm.type_value(id), &[]).unwrap();
-    let note = vm.intern("note");
+    let note = vm.intern("note").unwrap();
     vm.set_attr(value, note, text(&vm, "saved")).unwrap();
     let first = vm.raise_object(value);
     assert!(vm.is_error(&first, ErrorKind::BaseException));
@@ -240,7 +240,7 @@ fn native_failures_keep_lookup_and_codec_details() {
         vec![main, missing],
     ))
     .unwrap();
-    let name = vm.intern("lookup");
+    let name = vm.intern("lookup").unwrap();
     let raised = vm.call(vm.interpreter.global(name), &[]).unwrap_err();
     let exc = vm.materialize(raised).unwrap();
     let name = vm.get_attr_str(exc, "name").unwrap();

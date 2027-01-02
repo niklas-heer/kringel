@@ -115,7 +115,7 @@ fn generator_creation_and_activation_check_each_destination_before_moving_values
     let code = generator_program(256);
     vm.start(&code).unwrap();
     vm.interpreter.make_room(257).unwrap();
-    let name = vm.intern("owner");
+    let name = vm.intern("owner").unwrap();
     let used = freeze(&mut vm);
     assert!(vm.execute().is_err());
     assert_eq!(vm.interpreter.global(name), Value::UNSET);
@@ -148,7 +148,7 @@ fn suspended_handlers_move_only_after_both_reservations_succeed() {
     let (mut vm, _) = new_vm(false);
     let code = generator_program(2);
     vm.run(&code).unwrap();
-    let name = vm.intern("owner");
+    let name = vm.intern("owner").unwrap();
     let owner = vm.interpreter.global(name);
     let after = vm
         .activate(owner, 0, FrameKind::GeneratorEntry, Some(Value::NONE))
@@ -190,7 +190,7 @@ fn suspended_handlers_move_only_after_both_reservations_succeed() {
 fn delegated_resume_preserves_both_suspended_frames_until_all_destinations_fit() {
     let (mut vm, _) = new_vm(false);
     let code = generator_program(2);
-    let name = vm.intern("owner");
+    let name = vm.intern("owner").unwrap();
     vm.run(&code).unwrap();
     let child = vm.interpreter.global(name);
     let mut parent = function(
@@ -223,7 +223,7 @@ fn delegated_resume_preserves_both_suspended_frames_until_all_destinations_fit()
     );
     vm.run(&program(&["owner", "parent"], vec![], vec![main, parent]))
         .unwrap();
-    let name = vm.intern("parent");
+    let name = vm.intern("parent").unwrap();
     let parent = vm.interpreter.global(name);
     let send = ResumeInput::Send(Value::NONE);
     assert!(
@@ -274,7 +274,7 @@ fn cleanup_uses_a_separate_charged_handler_buffer() {
         .instructions
         .insert(0, abc(Op::PushNoExc, 0, 0, 0));
     let code = code.verify().unwrap();
-    let name = vm.intern("owner");
+    let name = vm.intern("owner").unwrap();
     vm.run(&code).unwrap();
     let owner = vm.interpreter.global(name);
     let send = ResumeInput::Send(Value::NONE);

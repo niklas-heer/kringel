@@ -87,7 +87,7 @@ impl Vm {
             let mut values = Vec::with_capacity(count.saturating_add(keywords.len()));
             let mut attributes = Vec::new();
             if count > 0 {
-                let name = vm.intern("__match_args__");
+                let name = vm.intern("__match_args__")?;
                 let args = vm.find_attr(class, name)?;
                 let positional = match args {
                     Some(tuple) => vm.heap.tuple_exact(tuple).ok_or_else(|| {

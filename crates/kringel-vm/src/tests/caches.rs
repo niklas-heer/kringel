@@ -78,12 +78,12 @@ impl Engine {
         let program = kringel_bytecode::load(&program.to_bytes()).unwrap();
         vm.run(&program).unwrap();
         let [read, write, call] = globals.map(|name| {
-            let name = vm.intern(name);
+            let name = vm.intern(name).unwrap();
             vm.interpreter.global(name)
         });
         let kept = list(&vm, Vec::new());
         class(&mut vm, "Kept", TypeId::OBJECT, &[("objects", kept)]);
-        let a = vm.intern("a");
+        let a = vm.intern("a").unwrap();
         Self {
             vm,
             output,
@@ -123,17 +123,17 @@ impl Engine {
     }
 
     fn set(&mut self, object: Value, name: &str, value: Value) {
-        let name = self.vm.intern(name);
+        let name = self.vm.intern(name).unwrap();
         self.vm.set_attr(object, name, value).unwrap();
     }
 
     fn set_in_class(&mut self, class: TypeId, name: &str, value: Value) {
-        let name = self.vm.intern(name);
+        let name = self.vm.intern(name).unwrap();
         self.vm.set_class_attribute(class, name, value).unwrap();
     }
 
     fn remove_from_class(&mut self, class: TypeId, name: &str) {
-        let name = self.vm.intern(name);
+        let name = self.vm.intern(name).unwrap();
         self.vm.remove_class_attribute(class, name).unwrap();
     }
 
@@ -192,7 +192,7 @@ fn reading_remembers_the_place() {
     assert_eq!(e.read(y), Ok(int(21)));
 
     // Without `b`, `a` is at another position.
-    let b = e.vm.intern("b");
+    let b = e.vm.intern("b").unwrap();
     e.vm.delete_attr(x, b).unwrap();
     e.expect(e.read, x, None);
     assert_eq!(e.read(x), Ok(int(11)));
@@ -217,7 +217,7 @@ fn writing_remembers_the_place_and_the_new_shape() {
     assert_eq!((e.read(x), e.read(y)), (Ok(int(4)), Ok(int(3))));
     // The object also knows how many attributes it has.
     e.set(y, "b", int(5));
-    let b = e.vm.intern("b");
+    let b = e.vm.intern("b").unwrap();
     assert_eq!(e.vm.get_attr(y, b), Ok(int(5)));
     assert_eq!(e.read(y), Ok(int(3)));
 }
@@ -295,7 +295,7 @@ fn every_number_of_other_attributes() {
         e.expect(e.read, objects[0], Some((place, slot)));
         for (object, index) in objects.into_iter().zip(0_i64..) {
             for (name, position) in names[..count].iter().zip(0..) {
-                let name = e.vm.intern(name);
+                let name = e.vm.intern(name).unwrap();
                 let expected = int(other(index, position));
                 assert_eq!(e.vm.get_attr(object, name), Ok(expected));
             }
@@ -311,7 +311,7 @@ fn every_number_of_other_attributes() {
         // An attribute in front of it moves it down. After the failed read, the instruction
         // searches only now and then.
         if count > 0 {
-            let first = e.vm.intern(names[0]);
+            let first = e.vm.intern(names[0]).unwrap();
             assert_eq!(e.vm.delete_attr(objects[0], first), Ok(()));
             for _ in 0..16 {
                 assert_eq!(e.read(objects[0]), Ok(int(301)));
@@ -571,7 +571,7 @@ fn append_without_a_value() {
         };
         let program = kringel_bytecode::load(&program.to_bytes()).unwrap();
         vm.run(&program).unwrap();
-        let name = vm.intern("append");
+        let name = vm.intern("append").unwrap();
         let append = vm.interpreter.global(name);
         let items = list(&vm, Vec::new());
         class(&mut vm, "Kept", TypeId::OBJECT, &[("items", items)]);
@@ -611,7 +611,7 @@ fn random_changes_agree_with_the_slow_way() {
             let class = classes[below(4)];
             let (x, y) = pairs[below(8)];
             let name = ["a", "b", "c", "d", "e", "a"][below(6)];
-            let symbol = e.vm.intern(name);
+            let symbol = e.vm.intern(name).unwrap();
             match below(8) {
                 0 => {
                     let value = match below(5) {
@@ -671,9 +671,9 @@ fn attributes_that_a_static_method_gets_from_its_function() {
     let methods = [("__doc__", own), ("a", own)];
     let id = e.class(TypeId::STATIC_METHOD, &methods);
     // The instructions use the name `a`, so this checks the search behind the entries.
-    let doc = e.vm.intern("__doc__");
+    let doc = e.vm.intern("__doc__").unwrap();
     let class = e.vm.type_value(id);
-    let new = e.vm.intern("__new__");
+    let new = e.vm.intern("__new__").unwrap();
     let new = e.vm.get_attr(class, new).unwrap();
     let empty = e.vm.call(new, &[class]).unwrap();
     e.keep(empty);

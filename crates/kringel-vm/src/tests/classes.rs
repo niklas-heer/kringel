@@ -69,7 +69,7 @@ fn a_class_without_init_takes_no_arguments() {
 /// Stores its argument as `x`.
 fn store(vm: &mut Vm, args: Args) -> Result<Value, Raised> {
     let (itself, value) = (args.required(vm, 0), args.required(vm, 1));
-    let name = vm.intern("x");
+    let name = vm.intern("x").unwrap();
     vm.set_attr(itself, name, value)?;
     Ok(Value::NONE)
 }
@@ -87,13 +87,13 @@ fn init_gets_the_new_object_and_the_arguments() {
     let class = vm.type_value(id);
     let argument = text(&vm, "text");
     let object = vm.call(class, &[argument]).unwrap();
-    let name = vm.intern("x");
+    let name = vm.intern("x").unwrap();
     let value = vm.get_attr(object, name);
     assert_eq!(show(&mut vm, value), "'text'");
 
     let wrong = native!("__init__", ANY, |_, _| Ok(int(1)));
     let wrong = method(&vm, wrong);
-    let init = vm.intern("__init__");
+    let init = vm.intern("__init__").unwrap();
     vm.set_class_attribute(id, init, wrong).unwrap();
     let result = vm.call(class, &[]);
     let expected = type_error("__init__() should return None, not 'int'");
@@ -112,7 +112,7 @@ fn new_and_init_both_get_the_arguments() {
             return Ok(int(0));
         }
         let plain = vm.type_value(TypeId::OBJECT);
-        let name = vm.intern("__new__");
+        let name = vm.intern("__new__").unwrap();
         let create = vm.get_attr(plain, name)?;
         vm.call(create, &[class])
     });
@@ -141,7 +141,7 @@ fn new_and_init_both_get_the_arguments() {
 #[test]
 fn constructors_check_their_class() {
     let (mut vm, _) = new_vm(true);
-    let name = vm.intern("__new__");
+    let name = vm.intern("__new__").unwrap();
     let boolean = vm.type_value(TypeId::BOOL);
     let integer = vm.type_value(TypeId::INT);
     let new = vm.get_attr(boolean, name).unwrap();
@@ -223,7 +223,7 @@ fn type_returns_the_class_of_an_object() {
         type_error("type() takes 1 or 3 arguments")
     );
     // This is what `super().__call__(...)` in a metaclass uses.
-    let name = vm.intern("__call__");
+    let name = vm.intern("__call__").unwrap();
     let call = vm
         .lookup_type(TypeId::TYPE, name)
         .unwrap()
@@ -291,7 +291,7 @@ fn a_type_specification_becomes_a_type() {
     };
     let warm = vm.heap.alloc_with_type(items, CELSIUS.id);
     let class = vm.type_value(CELSIUS.id);
-    let names = ["double", "freezing", "name", "degrees"].map(|name| vm.intern(name));
+    let names = ["double", "freezing", "name", "degrees"].map(|name| vm.intern(name).unwrap());
     let [double, freezing, name, degrees] = names;
     for object in [warm, class] {
         let function = vm.get_attr(object, freezing).unwrap();
@@ -340,7 +340,7 @@ fn every_listed_method_belongs_to_its_type() {
         let id = vm.type_of(value);
         vm.ensure_mro_filled(id).unwrap();
         for &method in &shared {
-            let name = vm.intern(method.name);
+            let name = vm.intern(method.name).unwrap();
             let Some(function) = vm.type_object(id).attributes.get(name) else {
                 continue;
             };
@@ -393,7 +393,7 @@ fn built_in_types_fill_lazily_and_preserve_identity_order_and_subclasses() {
     assert_ne!(list_repr, object_repr);
 
     // `list.append is list.append` stays true across lookups and collections.
-    let append = vm.intern("append");
+    let append = vm.intern("append").unwrap();
     let first = vm.get_attr(list_class, append).unwrap();
     vm.collect();
     let second = vm.get_attr(list_class, append).unwrap();
@@ -428,7 +428,7 @@ fn the_cell_of_a_class_body_stays_alive() {
 
 /// Renames the property in the global `old`, and allows a collection like a Python function.
 fn rename_old(vm: &mut Vm, _: Args) -> Result<Value, Raised> {
-    let old = vm.intern("old");
+    let old = vm.intern("old").unwrap();
     let old = vm.interpreter.global(old);
     let name = text(vm, "the new name");
     vm.name_property(old, name)?;
@@ -442,14 +442,14 @@ fn a_changed_property_gets_the_name_that_the_old_one_has_afterwards() {
     let (mut vm, _) = new_vm(true);
     let init = method(&vm, native!("__init__", ANY, rename_old));
     let id = class(&mut vm, "P", TypeId::PROPERTY, &[("__init__", init)]);
-    let new = vm.intern("__new__");
+    let new = vm.intern("__new__").unwrap();
     let new = vm.get_attr(vm.type_value(id), new).unwrap();
     let old = vm.call(new, &[vm.type_value(id)]).unwrap();
     let name = text(&vm, "the old name");
     vm.name_property(old, name).unwrap();
-    let global = vm.intern("old");
+    let global = vm.intern("old").unwrap();
     vm.interpreter.set_global(global, old).unwrap();
-    let setter = vm.intern("setter");
+    let setter = vm.intern("setter").unwrap();
     let setter = vm.get_attr(old, setter).unwrap();
     let changed = vm
         .call_values(setter, None, &[Value::NONE], Keywords::None)

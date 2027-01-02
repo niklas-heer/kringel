@@ -263,7 +263,7 @@ fn doc_of(vm: &mut Vm, getter: Value) -> Result<Value, Raised> {
     if getter == Value::UNSET {
         return Ok(Value::NONE);
     }
-    let name = vm.intern("__doc__");
+    let name = vm.intern("__doc__")?;
     Ok(vm.find_attr(getter, name)?.unwrap_or(Value::NONE))
 }
 
@@ -292,7 +292,7 @@ fn init_property(vm: &mut Vm, args: Args) -> Result<Value, Raised> {
             (None, Some(getter)) => doc_of(vm, getter)?,
             (None, None) => Value::NONE,
         };
-        let name = vm.intern("__doc__");
+        let name = vm.intern("__doc__")?;
         match vm.set_attr(property, name, doc) {
             // With `__slots__`, there is no place for the docstring of a function.
             Err(raised) if !has_doc && vm.is_error(&raised, ErrorKind::AttributeError) => {}

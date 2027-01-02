@@ -156,7 +156,7 @@ impl Vm {
             ("NotImplemented", Value::NOT_IMPLEMENTED),
             ("Ellipsis", Value::ELLIPSIS),
         ] {
-            let name = self.intern(name);
+            let name = self.intern(name)?;
             self.interpreter.set_built_in(name, value)?;
         }
         Ok(())
@@ -234,7 +234,7 @@ fn print_with_options(vm: &mut Vm, args: Args) -> Result<Value, Raised> {
     target.write(vm)?;
     match target.file {
         Some(file) if is_flushing => {
-            let name = vm.intern("flush");
+            let name = vm.intern("flush")?;
             let flush = vm.get_attr(file, name)?;
             vm.call(flush, &[])?;
         }
@@ -281,7 +281,7 @@ impl Target {
     /// Prints one value, or `default`.
     fn put(&mut self, vm: &mut Vm, value: Option<Value>, default: &str) -> Result<(), Raised> {
         if let Some(file) = self.file {
-            let name = vm.intern("write");
+            let name = vm.intern("write")?;
             let write = vm.get_attr(file, name)?;
             let text = match value {
                 Some(value) => vm.str(value)?,
@@ -497,7 +497,7 @@ pub fn has_base(vm: &mut Vm, derived: Value, class: Value) -> Result<bool, Raise
 
 /// The tuple in `__bases__`. Every object that has one can stand for a class.
 fn bases(vm: &mut Vm, class: Value) -> Result<Option<Value>, Raised> {
-    let name = vm.intern("__bases__");
+    let name = vm.intern("__bases__")?;
     let bases = vm.find_attr(class, name)?;
     Ok(bases.filter(|&bases| vm.tuple(bases).is_some()))
 }
@@ -1010,7 +1010,7 @@ fn attribute_names(vm: &mut Vm, object: Value, is_class: bool) -> Result<Value, 
     let class = if is_class {
         object
     } else {
-        let name = vm.intern("__dict__");
+        let name = vm.intern("__dict__")?;
         if let Some(own) = vm.find_attr(object, name)? {
             let is_view = vm.heap.get::<MappingProxy>(own).is_some();
             let own = if is_view { proxy::copy(vm, own)? } else { own };
@@ -1029,7 +1029,7 @@ fn attribute_names(vm: &mut Vm, object: Value, is_class: bool) -> Result<Value, 
         let mut position = 0_usize;
         while let Some((name, _)) = vm.type_object(id).attributes.entry(position) {
             position = position.saturating_add(1);
-            let name = vm.symbol_value(name);
+            let name = vm.symbol_value(name)?;
             dict::insert(vm, names, name, Value::NONE)?;
         }
         // This one belongs to `type`, but reading it raises an `AttributeError`.
@@ -1054,7 +1054,7 @@ fn vars(vm: &mut Vm, args: Args) -> Result<Value, Raised> {
     let Some(object) = args.get(vm, 0) else {
         return running_namespace(vm, "'vars' without an argument");
     };
-    let name = vm.intern("__dict__");
+    let name = vm.intern("__dict__")?;
     let attributes = vm.find_attr(object, name)?;
     attributes.ok_or_else(|| Raised::type_error("vars() argument must have __dict__ attribute"))
 }

@@ -8,7 +8,7 @@ use crate::types::{Comparison, Operator, Special, UnaryOperator, methods};
 
 /// Returns the entry of the class that is stored as `result`.
 fn give_result(vm: &mut Vm, args: Args) -> Result<Value, Raised> {
-    let name = vm.intern("result");
+    let name = vm.intern("result").unwrap();
     let class = vm.type_of(args.rest(vm, 0).unwrap());
     Ok(vm.types.lookup(class, name).unwrap())
 }
@@ -198,7 +198,7 @@ fn an_iterator_class_ends_with_stop_iteration() {
     let itself = native!("__iter__", ANY, |vm, args| Ok(args.rest(vm, 0).unwrap()));
     let next = native!("__next__", ANY, |vm, args| {
         let itself = args.rest(vm, 0).unwrap();
-        let left = vm.intern("left");
+        let left = vm.intern("left").unwrap();
         let number = vm.get_attr(itself, left)?;
         if number == int(0) {
             return Err(Raised::new(ErrorKind::StopIteration, ""));
@@ -209,7 +209,7 @@ fn an_iterator_class_ends_with_stop_iteration() {
     });
     let (itself, next) = (method(&vm, itself), method(&vm, next));
     let countdown = object(&mut vm, &[("__iter__", itself), ("__next__", next)]);
-    let left = vm.intern("left");
+    let left = vm.intern("left").unwrap();
     vm.set_attr(countdown, left, int(5)).unwrap();
     assert_eq!(vm.contains(countdown, int(4)), Ok(true));
     assert_eq!(vm.fold(countdown, int(0), count), Ok(int(3)));
@@ -366,7 +366,7 @@ fn an_object_can_contain_itself() {
         if !vm.enter_repr(itself) {
             return vm.heap.alloc_str("[...]");
         }
-        let name = vm.intern("item");
+        let name = vm.intern("item").unwrap();
         let item = vm.get_attr(itself, name);
         let item = item.and_then(|item| vm.repr(item));
         vm.leave_repr(itself);
@@ -376,7 +376,7 @@ fn an_object_can_contain_itself() {
     let repr = method(&vm, repr);
     let outer = object(&mut vm, &[("__repr__", repr)]);
     let inner = instance(&vm, vm.type_of(outer));
-    let name = vm.intern("item");
+    let name = vm.intern("item").unwrap();
     vm.set_attr(outer, name, inner).unwrap();
     vm.set_attr(inner, name, outer).unwrap();
     let result = vm.repr(outer);
@@ -989,7 +989,7 @@ fn a_change_visits_each_subclass_once() {
 fn every_special_method_has_the_symbol_of_its_name() {
     let (mut vm, _) = new_vm(false);
     for special in Special::ALL {
-        assert_eq!(vm.intern(special.name()), special.symbol());
+        assert_eq!(vm.intern(special.name()).unwrap(), special.symbol());
     }
     let list = vm.type_object(TypeId::LIST);
     assert_eq!(list.special(Special::Hash), Value::NONE);
@@ -1036,7 +1036,7 @@ fn number(vm: &mut Vm, base: TypeId, methods: &[(&str, Value)]) -> TypeId {
 }
 
 fn stored(vm: &mut Vm, args: Args, name: &str) -> Result<Value, Raised> {
-    let name = vm.intern(name);
+    let name = vm.intern(name).unwrap();
     vm.get_attr(args.rest(vm, 0).unwrap(), name)
 }
 
@@ -1240,9 +1240,9 @@ fn the_shared_conversions_work_on_every_number() {
 fn class_epoch_tracks_cache_invalidating_changes() {
     let (mut vm, _) = new_vm(false);
     assert_eq!(vm.class_epoch(), 1);
-    let total = vm.intern("total");
-    let helper = vm.intern("helper");
-    let missing = vm.intern("missing");
+    let total = vm.intern("total").unwrap();
+    let helper = vm.intern("helper").unwrap();
+    let missing = vm.intern("missing").unwrap();
     let counter = class(&mut vm, "Counter", TypeId::OBJECT, &[("total", int(0))]);
     assert_eq!(vm.class_epoch(), 1);
 
@@ -1463,7 +1463,7 @@ fn descriptor_and_class_flags_survive_recomputation() {
     assert!(!vm.type_object(child).flags.has_data_descriptor_attr());
     let prop_type = vm.type_value(TypeId::PROPERTY);
     let prop = vm.call(prop_type, &[stub]).unwrap();
-    let x = vm.intern("x");
+    let x = vm.intern("x").unwrap();
     vm.set_class_attribute(base, x, prop).unwrap();
     assert!(vm.type_object(base).flags.has_data_descriptor_attr());
     assert!(vm.type_object(child).flags.has_data_descriptor_attr());

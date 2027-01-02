@@ -25,7 +25,7 @@ macro_rules! from_copy {
     ($name:literal) => {
         &NativeSpec::new($name, Parameters::SELF, |vm, args| {
             let copy = copy(vm, args.receiver(vm))?;
-            let name = vm.intern($name);
+            let name = vm.intern($name)?;
             let method = vm.get_attr(copy, name)?;
             vm.call_values(method, None, &[], Keywords::None)
         })
@@ -99,7 +99,7 @@ pub fn copy(vm: &mut Vm, proxy: Value) -> Result<Value, Raised> {
     let entries = entries(vm, proxy)?;
     let copy = dict::try_new(vm)?;
     for (name, value) in entries {
-        let name = vm.symbol_value(name);
+        let name = vm.symbol_value(name)?;
         dict::insert(vm, copy, name, value)?;
     }
     Ok(copy)

@@ -260,14 +260,14 @@ pub static TYPE: TypeSpec = TypeSpec {
 /// Changes an attribute that has a function only for reading.
 fn write_entry(vm: &mut Vm, args: Args, name: &str) -> Result<Value, Raised> {
     let class = vm.object::<Type>(args.receiver(vm))?.id;
-    let name = vm.intern(name);
+    let name = vm.intern(name)?;
     vm.set_class_attribute(class, name, args.required(vm, 1))?;
     Ok(Value::NONE)
 }
 
 /// Returns an attribute that the class itself has, and not only a base.
-fn own_entry(vm: &mut Vm, class: TypeId, name: &str) -> Option<Value> {
-    let name = vm.intern(name);
+fn own_entry(vm: &Vm, class: TypeId, name: &str) -> Option<Value> {
+    let name = vm.find_symbol(name)?;
     vm.type_object(class).attributes.get(name)
 }
 
@@ -310,7 +310,7 @@ fn read_annotations(vm: &mut Vm, args: Args) -> Result<Value, Raised> {
         return vm.bind(known, Value::UNSET, class);
     }
     let new = dict::try_new(vm)?;
-    let name = vm.intern("__annotations__");
+    let name = vm.intern("__annotations__")?;
     vm.set_class_attribute(class, name, new)?;
     Ok(new)
 }
@@ -318,7 +318,7 @@ fn read_annotations(vm: &mut Vm, args: Args) -> Result<Value, Raised> {
 /// Returns a class and its new name.
 fn new_name(vm: &mut Vm, args: Args, attribute: &str) -> Result<(TypeId, String), Raised> {
     let class = vm.object::<Type>(args.receiver(vm))?.id;
-    let symbol = vm.intern(attribute);
+    let symbol = vm.intern(attribute)?;
     vm.check_mutable(class, symbol)?;
     let value = args.required(vm, 1);
     let Some(name) = vm.heap.str(value) else {

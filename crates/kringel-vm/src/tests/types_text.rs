@@ -9,7 +9,7 @@ use crate::types::{Operator, TypeSpec, slice};
 
 /// Calls a method of a string.
 fn call(vm: &mut Vm, receiver: Value, name: &str, arguments: &[Value]) -> Result<Value, Raised> {
-    let name = vm.intern(name);
+    let name = vm.intern(name).unwrap();
     let method = vm.get_attr(receiver, name)?;
     vm.call(method, arguments)
 }
@@ -149,7 +149,7 @@ fn characters(
     read: fn(&mut Vm, Value) -> Option<String>,
 ) -> Vec<(u32, String)> {
     let class = vm.type_value(TypeId::STR);
-    let name = vm.intern(name);
+    let name = vm.intern(name).unwrap();
     let method = vm.get_attr(class, name).unwrap();
     let mut results = Vec::new();
     // No version of Unicode uses the numbers between these, so the comparison ignores them.
@@ -302,7 +302,7 @@ fn a_wrong_number_of_characters_does_no_harm() {
 fn join_keeps_its_items_during_a_collection() {
     let (mut vm, _) = new_vm(true);
     let class = vm.type_value(TypeId::STR);
-    let builtins = vm.intern("join");
+    let builtins = vm.intern("join").unwrap();
     let join = vm.get_attr(class, builtins).unwrap();
     let separator = text(&vm, "-");
     let word = text(&vm, "aé中");

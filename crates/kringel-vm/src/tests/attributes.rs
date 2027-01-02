@@ -23,7 +23,7 @@ fn done(result: Result<(), Raised>) -> Result<Value, Raised> {
 fn an_instance_has_attributes_of_its_own() {
     let (mut vm, _) = new_vm(true);
     let object = object(&mut vm, &[("shared", int(1))]);
-    let [shared, own] = ["shared", "own"].map(|name| vm.intern(name));
+    let [shared, own] = ["shared", "own"].map(|name| vm.intern(name).unwrap());
     assert_eq!(vm.get_attr(object, shared), Ok(int(1)));
     assert_eq!(vm.find_attr(object, own), Ok(None));
     vm.set_attr(object, shared, int(2)).unwrap();
@@ -62,7 +62,7 @@ fn functions_become_methods() {
         ("static_method", "int", "int"),
         ("function", "int", "int"),
     ] {
-        let name = vm.intern(name);
+        let name = vm.intern(name).unwrap();
         for (value, expected) in [(object, of_object), (class, of_class)] {
             let function = vm.get_attr(value, name).unwrap();
             let result = vm.call(function, &[int(1)]);
@@ -70,7 +70,7 @@ fn functions_become_methods() {
         }
     }
     // Two reads create two methods, which are equal.
-    let name = vm.intern("method");
+    let name = vm.intern("method").unwrap();
     let (first, second) = (vm.get_attr(object, name), vm.get_attr(object, name));
     assert_eq!(vm.equal(first.unwrap(), second.unwrap()), Ok(true));
 }
@@ -78,7 +78,7 @@ fn functions_become_methods() {
 /// Returns its object, or stores the value as `stored`.
 fn access(vm: &mut Vm, args: Args) -> Result<Value, Raised> {
     let object = args.rest(vm, 0).unwrap();
-    let name = vm.intern("stored");
+    let name = vm.intern("stored").unwrap();
     if let Some(value) = args.rest(vm, 1) {
         vm.set_attr(object, name, value)?;
         return Ok(Value::NONE);
@@ -91,7 +91,7 @@ fn properties() {
     let (mut vm, _) = new_vm(true);
     let access = native!("access", ANY, access);
     let function = function(&vm, access);
-    let names = ["both", "readable", "writable"].map(|name| vm.intern(name));
+    let names = ["both", "readable", "writable"].map(|name| vm.intern(name).unwrap());
     let property = |vm: &mut Vm, getter, setter, name: &str| {
         let name = vm.heap.alloc_str(name).unwrap();
         vm.heap.alloc(Property {
@@ -151,7 +151,7 @@ fn descriptors_of_a_program() {
         &[("reading", reading), ("data", data), ("writing", writing)],
     );
     let class = vm.type_value(vm.type_of(object));
-    let names = ["reading", "data", "writing"].map(|name| vm.intern(name));
+    let names = ["reading", "data", "writing"].map(|name| vm.intern(name).unwrap());
     let [reading_name, data_name, writing_name] = names;
     let result = vm.get_attr(object, reading_name);
     assert_eq!(show(&mut vm, result), "'C C type'");
@@ -183,7 +183,7 @@ fn wrong_attributes_raise_the_errors_of_cpython() {
     let plain = vm.call(plain, &[]).unwrap();
     let id = class(&mut vm, "P", TypeId::OBJECT, &[]);
     let class = vm.type_value(id);
-    let [foo, len] = ["foo", "__len__"].map(|name| vm.intern(name));
+    let [foo, len] = ["foo", "__len__"].map(|name| vm.intern(name).unwrap());
     for (result, expected) in [
         (
             vm.get_attr(int(5), foo),
@@ -236,7 +236,7 @@ fn wrong_attributes_raise_the_errors_of_cpython() {
 /// Replaces the docstring of the class in the global `class`, and allows a collection like a
 /// Python function. Raises `AttributeError`.
 fn replace_doc(vm: &mut Vm, _: Args) -> Result<Value, Raised> {
-    let [class, doc] = ["class", "__doc__"].map(|name| vm.intern(name));
+    let [class, doc] = ["class", "__doc__"].map(|name| vm.intern(name).unwrap());
     let class = vm.interpreter.global(class);
     let new = text(vm, "the new text");
     vm.set_attr(class, doc, new)?;
@@ -253,9 +253,9 @@ fn a_docstring_can_change_while_it_is_read() {
     let old = text(&vm, "the old text");
     let id = class(&mut vm, "S", TypeId::STATIC_METHOD, &[("__doc__", old)]);
     let class = vm.type_value(id);
-    let global = vm.intern("class");
+    let global = vm.intern("class").unwrap();
     vm.interpreter.set_global(global, class).unwrap();
-    let doc = vm.intern("__doc__");
+    let doc = vm.intern("__doc__").unwrap();
     let method = vm.call(class, &[function]).unwrap();
     let result = vm.with_roots(&[method], |vm| vm.get_attr_in_registers(method, doc));
     assert_eq!(show(&mut vm, result), "'the new text'");

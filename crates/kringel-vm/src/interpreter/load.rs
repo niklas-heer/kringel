@@ -172,8 +172,8 @@ impl Vm {
                 self.interpreter.assign_global(link.doc_slot, doc);
             } else {
                 let namespace = self.object::<Module>(module)?.namespace;
-                let name = self.intern("__doc__");
-                dict::insert(self, namespace, self.symbol_value(name), doc)?;
+                let name = self.intern("__doc__")?;
+                dict::insert(self, namespace, self.symbol_value(name)?, doc)?;
             }
             return Ok(body);
         }
@@ -185,8 +185,8 @@ impl Vm {
             None
         } else {
             let namespace = self.object::<Module>(module)?.namespace;
-            let name = self.intern("__doc__");
-            Some(Binding::lookup(self, namespace, self.symbol_value(name))?)
+            let name = self.intern("__doc__")?;
+            Some(Binding::lookup(self, namespace, self.symbol_value(name)?)?)
         };
         let interpreter = &self.interpreter;
         // No Python can observe these tails before publication. Staged constants
@@ -245,7 +245,7 @@ impl Vm {
             .try_reserve_exact(program.globals.len())
             .map_err(|_| Raised::memory_error())?;
         for text in &program.globals {
-            let name = self.intern(text);
+            let name = self.intern(text)?;
             // Most programs never name an exception. Allocate its class object
             // only when linking the first reference, including a shadowed name.
             if text.as_bytes().first().is_some_and(u8::is_ascii_uppercase)
@@ -261,13 +261,15 @@ impl Vm {
                 usize::try_from(name.0).map_err(|_| too_many_programs())?
             });
         }
-        let doc_name = self.intern("__doc__");
+        let doc_name = self.intern("__doc__")?;
         let doc_slot = self.interpreter.global_slot(doc_name)?;
         let mut names = Vec::new();
         names
             .try_reserve_exact(program.names.len())
             .map_err(|_| Raised::memory_error())?;
-        names.extend(program.names.iter().map(|name| self.intern(name)));
+        for name in &program.names {
+            names.push(self.intern(name)?);
+        }
         let tables = Tables {
             module,
             first_constant: self.interpreter.constants.len(),

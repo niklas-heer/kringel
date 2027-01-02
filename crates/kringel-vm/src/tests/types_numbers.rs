@@ -116,7 +116,7 @@ fn numbers_that_are_too_large_raise_at_once() {
     let one_a = bytes(&vm, b"a");
     let empty_b = bytes(&vm, b"");
     let one_mb = bytes(&vm, &b"b".repeat(1 << 20));
-    let replace_sym = vm.intern("replace");
+    let replace_sym = vm.intern("replace").unwrap();
     let replace = vm.get_attr(many_a, replace_sym).unwrap();
     for needle in [one_a, empty_b] {
         let error = vm.call(replace, &[needle, one_mb]).unwrap_err();
@@ -135,7 +135,7 @@ fn unchanged_bytes_replace_is_not_copied() {
     let x = bytes(&vm, b"x");
     let empty = bytes(&vm, b"");
     let longer = bytes(&vm, b"longer than sample bytes");
-    let replace_sym = vm.intern("replace");
+    let replace_sym = vm.intern("replace").unwrap();
     let replace = vm.get_attr(sample, replace_sym).unwrap();
     for arguments in [
         vec![missing, x],
@@ -389,7 +389,7 @@ fn a_stop_request_ends_long_calculations() {
             }
         }
         for (name, receiver, arguments) in &methods {
-            let symbol = vm.intern(name);
+            let symbol = vm.intern(name).unwrap();
             let method = if *name == "__call__" {
                 *receiver
             } else {
@@ -411,7 +411,7 @@ fn a_stop_request_ends_long_calculations() {
 fn reading_a_number_that_is_too_large_raises_at_once() {
     let (mut vm, _) = new_vm(false);
     let to_int = vm.type_value(TypeId::INT);
-    let from_bytes = vm.intern("from_bytes");
+    let from_bytes = vm.intern("from_bytes").unwrap();
     let from_bytes = vm.get_attr(to_int, from_bytes).unwrap();
     let limit = 1 << 21;
     for (extra, is_too_large) in [(0, false), (1, true)] {
@@ -478,7 +478,7 @@ fn conversions_of_large_integers_match_cpython() {
     let (mut vm, _) = new_vm(false);
     let mut random = Random(61);
     let to_int = vm.type_value(TypeId::INT);
-    let [to_bytes, from_bytes] = ["to_bytes", "from_bytes"].map(|name| vm.intern(name));
+    let [to_bytes, from_bytes] = ["to_bytes", "from_bytes"].map(|name| vm.intern(name).unwrap());
     let from_bytes = vm.get_attr(to_int, from_bytes).unwrap();
     let signed = text(&vm, "signed");
     let signed_as = [Value::FALSE, Value::TRUE].map(|is_signed| {

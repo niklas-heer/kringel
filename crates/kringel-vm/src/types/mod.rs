@@ -1400,8 +1400,8 @@ impl Vm {
             let name = TypeId::BUILT_IN_NAMES
                 .get(index_of(id))
                 .copied()
-                .unwrap_or("");
-            let name = self.intern(name);
+                .ok_or_else(Raised::unset)?;
+            let name = self.intern(name)?;
             self.interpreter.set_built_in(name, value)?;
         }
         Ok(())
@@ -1483,10 +1483,7 @@ impl Vm {
     #[inline(never)]
     pub fn ensure_mro_filled(&mut self, id: TypeId) -> Result<(), Raised> {
         for index in (0..self.types.get(id).mro.len()).rev() {
-            if let Some(&class) = self.types.get(id).mro.get(index)
-                && is_built_in(class)
-                && !self.types.get(class).filled
-            {
+            if let Some(&class) = self.types.get(id).mro.get(index) {
                 self.fill_built_in(class)?;
             }
         }
@@ -1494,7 +1491,10 @@ impl Vm {
     }
 
     fn fill_built_in(&mut self, id: TypeId) -> Result<(), Raised> {
-        if let Some(&spec) = BUILT_IN_TYPES.get(index_of(id)) {
+        if is_built_in(id)
+            && !self.types.get(id).filled
+            && let Some(&spec) = BUILT_IN_TYPES.get(index_of(id))
+        {
             self.fill_type(spec)?;
         }
         Ok(())
@@ -1514,7 +1514,7 @@ impl Vm {
         self.ensure_mro_filled(spec.id).unwrap();
         self.find_specials(spec.id);
         let value = self.try_type_value(spec.id).unwrap();
-        let name = self.intern(spec.name);
+        let name = self.intern(spec.name).unwrap();
         self.interpreter.set_built_in(name, value).unwrap();
     }
 
@@ -1538,7 +1538,7 @@ impl Vm {
             let value = self
                 .heap
                 .try_alloc_with_type(function, TypeId::METHOD_DESCRIPTOR)?;
-            let name = self.intern(method.name);
+            let name = self.intern(method.name)?;
             attributes.set(name, value)?;
         }
         let functions = [
@@ -1549,13 +1549,13 @@ impl Vm {
         for (specs, kind) in functions {
             for function in specs {
                 let value = self.heap.try_alloc(NativeFunction { function, kind })?;
-                let name = self.intern(function.name);
+                let name = self.intern(function.name)?;
                 attributes.set(name, value)?;
             }
         }
         for property in spec.properties {
             let value = self.computed(id, property)?;
-            let name = self.intern(property.name);
+            let name = self.intern(property.name)?;
             attributes.set(name, value)?;
         }
         if !spec.hashable {
@@ -1585,7 +1585,7 @@ impl Vm {
     pub fn slot(&mut self, class: TypeId, name: Symbol) -> Result<Value, Raised> {
         let text = self.symbol_name(name);
         let place = format!("{}{} {text}", proxy::HIDDEN, class.0);
-        let place = self.intern(&place);
+        let place = self.intern(&place)?;
         let member = Member::Slot { name, place };
         self.heap.try_alloc(MemberDescriptor { class, member })
     }
@@ -1597,6 +1597,11 @@ impl Vm {
     pub fn add_class(&mut self, class: NewClass) -> Result<TypeId, Raised> {
         let id = self.types.next_id()?;
         let base = self.best_base(&class.bases)?;
+        // Filling a base can fail while interning its names. Do it before publishing
+        // the subclass in either the type table or a base's list of subclasses.
+        for &ancestor in class.mro.iter().rev() {
+            self.fill_built_in(ancestor)?;
+        }
         let TypeObject { layout, solid, .. } = *self.types.get(base);
         let value = self.try_alloc_as(Type { id }, class.metaclass)?;
         for &base in &class.bases {
@@ -1621,7 +1626,6 @@ impl Vm {
             ..object
         });
         self.types.values.push(Cell::new(value));
-        self.ensure_mro_filled(id)?;
         self.find_specials(id);
         Ok(id)
     }

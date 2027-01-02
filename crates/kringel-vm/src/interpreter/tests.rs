@@ -527,7 +527,7 @@ fn generator_cycle(cleanup: &[kringel_bytecode::Instruction]) -> VerifiedProgram
 fn generator_cycle_without_cleanup_is_swept_immediately() {
     let (mut vm, _) = new_vm(false);
     vm.run(&generator_cycle(&[])).unwrap();
-    let name = vm.intern("owner");
+    let name = vm.intern("owner").unwrap();
     vm.collect();
     let before = vm.heap.live_objects();
     vm.interpreter.set_global(name, Value::NONE).unwrap();
@@ -549,7 +549,7 @@ fn generator_finalizer_grows_stack_collects_and_resurrects_once() {
         abc(Op::Return, 1, 0, 0),
     ]);
     vm.run(&start).unwrap();
-    let name = vm.intern("owner");
+    let name = vm.intern("owner").unwrap();
     let owner = vm.interpreter.global(name);
     vm.interpreter.set_global(name, Value::NONE).unwrap();
     vm.collect_and_check(&[], &[]);
@@ -587,9 +587,9 @@ fn generator_finalizer_grows_stack_collects_and_resurrects_once() {
     assert_eq!(error.kind, Some(ErrorKind::AssertionError));
     assert_eq!(output.take(), "7\n11\n");
     vm.collect();
-    let saved = vm.intern("saved");
+    let saved = vm.intern("saved").unwrap();
     assert_eq!(vm.interpreter.global(saved), owner);
-    let exit = vm.intern("exit");
+    let exit = vm.intern("exit").unwrap();
     let exit = vm.interpreter.global(exit);
     assert_eq!(
         vm.object::<crate::heap::ExceptionObject>(exit)
@@ -615,7 +615,7 @@ fn generator_stop_discards_queued_and_reachable_cleanup() {
             wide(Op::Jump, 0, -1),
         ]))
         .unwrap();
-        let name = vm.intern("owner");
+        let name = vm.intern("owner").unwrap();
         if queued {
             vm.interpreter.set_global(name, Value::NONE).unwrap();
             vm.collect();
@@ -652,7 +652,7 @@ fn generator_cleanup_retries_at_the_frame_limit() {
         abc(Op::Return, 1, 0, 0),
     ]))
     .unwrap();
-    let name = vm.intern("owner");
+    let name = vm.intern("owner").unwrap();
     vm.interpreter.set_global(name, Value::NONE).unwrap();
     vm.start(&fib(2)).unwrap();
     vm.start(&fib(3)).unwrap();
@@ -684,7 +684,7 @@ fn generator_cleanup_stop_in_native_code_does_not_reach_the_next_run() {
         abc(Op::Return, 1, 0, 0),
     ]))
     .unwrap();
-    let name = vm.intern("owner");
+    let name = vm.intern("owner").unwrap();
     vm.interpreter.set_global(name, Value::NONE).unwrap();
     vm.collect();
     assert_eq!(vm.heap.pending_finalizers(), 1);
@@ -721,7 +721,7 @@ fn repeated_class_creation_consumes_ids_even_for_the_same_program() {
         ],
     );
     vm.types.class_limit = TypeId::BUILT_IN_COUNT + 2;
-    let name = vm.intern("C");
+    let name = vm.intern("C").unwrap();
     vm.run(&code).unwrap();
     let first = vm.interpreter.global(name);
     let old = vm.call(first, &[]).unwrap();
@@ -763,7 +763,7 @@ fn a_native_callback_cannot_swallow_a_nested_stop() {
         Ok(Value::NONE)
     });
     static IGNORE: NativeSpec = NativeSpec::new("ignore", Parameters::NONE, |vm, _| {
-        let name = vm.intern("inner");
+        let name = vm.intern("inner").unwrap();
         let inner = vm.interpreter.global(name);
         let result = vm.call_values(inner, None, &[], Keywords::None);
         assert_eq!(result, Err(Raised::Stopped));
@@ -809,7 +809,7 @@ fn a_native_callback_cannot_swallow_a_nested_stop() {
 fn the_outer_call_owns_the_step_budget() {
     use crate::native::{Keywords, NativeSpec, Parameters};
     static IGNORE: NativeSpec = NativeSpec::new("ignore", Parameters::NONE, |vm, _| {
-        let name = vm.intern("inner");
+        let name = vm.intern("inner").unwrap();
         let inner = vm.interpreter.global(name);
         let _ = vm.call_values(inner, None, &[], Keywords::None);
         Ok(Value::NONE)

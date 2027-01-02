@@ -86,7 +86,7 @@ impl Vm {
         if name.split('.').any(str::is_empty) {
             return Err(Raised::value_error("expected an absolute module name"));
         }
-        let symbol = self.intern(name);
+        let symbol = self.intern(name)?;
         if self.modules.get(symbol).is_some() {
             return Err(Raised::value_error(format!(
                 "module '{name}' is already registered"
@@ -100,8 +100,8 @@ impl Vm {
                 )));
             }
             let namespace = self.object::<Module>(parent)?.namespace;
-            let key = self.intern(child);
-            Some((namespace, self.symbol_value(key)))
+            let key = self.intern(child)?;
+            Some((namespace, self.symbol_value(key)?))
         } else {
             None
         };
@@ -118,9 +118,9 @@ impl Vm {
                 "a module namespace must be a dictionary",
             ));
         }
-        let name = self.symbol_value(target.symbol);
-        let key = self.intern("__name__");
-        dict::insert(self, namespace, self.symbol_value(key), name)?;
+        let name = self.symbol_value(target.symbol)?;
+        let key = self.intern("__name__")?;
+        dict::insert(self, namespace, self.symbol_value(key)?, name)?;
         let parent = target
             .parent
             .map(|(dict, key)| Binding::lookup(self, dict, key))
@@ -134,7 +134,7 @@ impl Vm {
     }
 
     pub fn import_module(&mut self, name: &str) -> Result<Value, Raised> {
-        let symbol = self.intern(name);
+        let symbol = self.intern(name)?;
         self.import_symbol(symbol)
     }
 

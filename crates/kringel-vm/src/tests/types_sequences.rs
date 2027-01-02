@@ -20,7 +20,7 @@ fn call_method(
     arguments: &[Value],
 ) -> Result<Value, Raised> {
     let class = vm.layout_of(object);
-    let name = vm.intern(name);
+    let name = vm.intern(name).unwrap();
     let method = vm.lookup_type(class, name).unwrap().into_option().unwrap();
     let arguments = [&[object], arguments].concat();
     vm.call(method, &arguments)
@@ -28,7 +28,7 @@ fn call_method(
 
 /// `list.sort(key=key)`
 fn sort_by(vm: &mut Vm, list: Value, key: Value) -> Result<Value, Raised> {
-    let name = vm.intern("sort");
+    let name = vm.intern("sort").unwrap();
     let sort = vm.lookup_type(TypeId::LIST, name).unwrap();
     let dict = crate::types::dict::new(vm);
     let name = text(vm, "key");
@@ -133,7 +133,7 @@ fn a_list_has_its_items_again_after_a_failed_sort() {
     let all = vec![int(3), int(1), int(0), int(2)];
     let sorted = vec![int(0), int(1), int(2), int(3)];
     let list = list(&vm, all.clone());
-    let name = vm.intern("x");
+    let name = vm.intern("x").unwrap();
     vm.interpreter.set_global(name, list).unwrap();
 
     let fails = native!("key", ANY, |vm, args| {
@@ -148,7 +148,7 @@ fn a_list_has_its_items_again_after_a_failed_sort() {
         Ok(Value::NONE)
     });
     let changes = native!("key", ANY, |vm, args| {
-        let name = vm.intern("x");
+        let name = vm.intern("x").unwrap();
         let list = vm.interpreter.global(name);
         assert_eq!(items(vm, list).len(), 0);
         crate::types::list::append(vm, list, Value::NONE)?;
@@ -156,7 +156,7 @@ fn a_list_has_its_items_again_after_a_failed_sort() {
         Ok(args.rest(vm, 0).unwrap())
     });
     let changes_and_fails = native!("key", ANY, |vm, _| {
-        let name = vm.intern("x");
+        let name = vm.intern("x").unwrap();
         let list = vm.interpreter.global(name);
         crate::types::list::append(vm, list, Value::NONE)?;
         Err(Raised::value_error("wrong"))
@@ -222,10 +222,10 @@ fn a_failed_comparison_loses_no_item() {
 fn a_failed_pop_does_not_count_as_a_change_during_a_sort() {
     let (mut vm, _) = new_vm(false);
     let list = list(&vm, vec![int(2), int(1)]);
-    let name = vm.intern("x");
+    let name = vm.intern("x").unwrap();
     vm.interpreter.set_global(name, list).unwrap();
     let key = native!("key", ANY, |vm, args| {
-        let name = vm.intern("x");
+        let name = vm.intern("x").unwrap();
         let list = vm.interpreter.global(name);
         let result = call_method(vm, list, "pop", &[]);
         assert!(vm.is_error(&result.unwrap_err(), ErrorKind::IndexError));
@@ -401,13 +401,13 @@ fn endless_recursion_through_a_sort_raises_an_error_in_a_small_thread() {
         let (mut vm, _) = new_vm(false);
         // The key sorts again with the same key.
         let key = native!("key", ANY, |vm, _| {
-            let name = vm.intern("key");
+            let name = vm.intern("key").unwrap();
             let key = vm.interpreter.global(name);
             let all = list(vm, vec![Value::NONE, int(1)]);
             sort_by(vm, all, key)
         });
         let key = function(&vm, key);
-        let name = vm.intern("key");
+        let name = vm.intern("key").unwrap();
         vm.interpreter.set_global(name, key).unwrap();
         let result = vm.sort(vec![int(1), int(2)], Some(key), false);
         assert!(vm.is_error(&result.unwrap_err(), ErrorKind::RecursionError));

@@ -44,12 +44,12 @@ fn key(vm: &mut Vm, equal: &'static NativeSpec) -> Value {
 }
 
 fn give_owner(vm: &mut Vm, key: Value, owner: Value) {
-    let name = vm.intern("owner");
+    let name = vm.intern("owner").unwrap();
     vm.set_attr(key, name, owner).unwrap();
 }
 
 fn owner(vm: &mut Vm, args: Args) -> Value {
-    let name = vm.intern("owner");
+    let name = vm.intern("owner").unwrap();
     vm.get_attr(args.rest(vm, 0).unwrap(), name).unwrap()
 }
 
@@ -258,7 +258,7 @@ fn a_search_without_an_end_can_be_stopped() {
     let (mut vm, _) = new_vm(false);
     let change = native!("__eq__", ANY, |vm, args| {
         let owner = owner(vm, args);
-        let count = vm.intern("count");
+        let count = vm.intern("count").unwrap();
         let itself = args.rest(vm, 0).unwrap();
         let number = vm.get_attr(itself, count)?;
         let number = vm.binary(crate::types::Operator::Add, number, int(1))?;
@@ -272,7 +272,7 @@ fn a_search_without_an_end_can_be_stopped() {
         Ok(Value::TRUE)
     });
     let stored = key(&mut vm, change);
-    let count = vm.intern("count");
+    let count = vm.intern("count").unwrap();
     vm.set_attr(stored, count, int(0)).unwrap();
     let table = dict_of(&mut vm, &[(stored, int(5))]);
     give_owner(&mut vm, stored, table);
@@ -303,7 +303,7 @@ fn a_lookup_keeps_going_when_eq_changes_an_unrelated_key() {
     // Removing an unrelated key while returning True keeps that match.
     let remove_unrelated = native!("__eq__", ANY, |vm, args| {
         let owner = owner(vm, args);
-        let count = vm.intern("count");
+        let count = vm.intern("count").unwrap();
         let itself = args.rest(vm, 0).unwrap();
         let number = vm.get_attr(itself, count)?;
         let number = vm.binary(crate::types::Operator::Add, number, int(1))?;
@@ -315,7 +315,7 @@ fn a_lookup_keeps_going_when_eq_changes_an_unrelated_key() {
         Ok(Value::bool(number == int(1)))
     });
     let stored = key(&mut vm, remove_unrelated);
-    let count = vm.intern("count");
+    let count = vm.intern("count").unwrap();
     vm.set_attr(stored, count, int(0)).unwrap();
     let table = dict_of(&mut vm, &[(stored, int(5)), (int(7), int(70))]);
     give_owner(&mut vm, stored, table);
