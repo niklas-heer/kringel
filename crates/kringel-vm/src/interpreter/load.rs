@@ -198,7 +198,12 @@ impl Vm {
         } else {
             let namespace = self.object::<Module>(module)?.namespace;
             let name = self.intern("__doc__")?;
-            Some(Binding::lookup(self, namespace, self.symbol_value(name)?)?)
+            let binding = Binding::lookup(self, namespace, self.symbol_value(name)?)?;
+            // Comparing a key can run Python and link another program.
+            if self.interpreter.programs.len() >= self.interpreter.program_limit {
+                return Err(StartError::Limit(Limit::Programs));
+            }
+            Some(binding)
         };
         let interpreter = &self.interpreter;
         // No Python can observe these tails before publication. Staged constants

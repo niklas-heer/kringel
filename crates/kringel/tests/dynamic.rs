@@ -134,6 +134,23 @@ assert eval("eval('42')") == 42
     }
 
     #[test]
+    fn a_rejected_eval_keeps_suspended_generators_alive() {
+        let code = compile(
+            "def gen():\n    yield 1\n    yield 2\ng = gen()\nassert next(g) == 1\n\
+             def rejected(): return eval('1')\ndef again(): return next(g)",
+            "suspended.py",
+        )
+        .unwrap();
+        let mut engine = Engine::builder().program_limit(1).build();
+        engine.run(&code).unwrap();
+        assert!(matches!(
+            engine.call::<i64>("rejected", ()),
+            Err(HostError::Run(RunError::Limit(Limit::Programs)))
+        ));
+        assert_eq!(engine.call::<i64>("again", ()).unwrap(), 2);
+    }
+
+    #[test]
     fn dynamic_code_obeys_the_outer_limits() {
         let program = compile(
             "def work(): exec('while True: pass')\ndef ok(): return 42",

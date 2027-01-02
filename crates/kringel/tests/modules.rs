@@ -286,6 +286,37 @@ fn only_valid_new_program_and_module_pairs_consume_a_slot() {
 }
 
 #[test]
+fn a_nested_eval_during_docstring_lookup_can_use_the_last_slot() {
+    let mut vm = Engine::builder().program_limit(2).build();
+    let module = vm.register(Module::new("tools")).unwrap();
+    vm.run(
+        &compile(
+            r"
+import tools
+class Key:
+    def __hash__(self):
+        return hash('__doc__')
+    def __eq__(self, other):
+        global seen
+        seen = eval('42')
+        return False
+tools.__dict__[Key()] = 1
+def answer(): return seen
+",
+            "prepare.py",
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let program = compile("'doc'\nx = 42", "module.py").unwrap();
+    assert!(matches!(
+        vm.run_in(&module, &program),
+        Err(HostError::Run(RunError::Limit(Limit::Programs)))
+    ));
+    assert_eq!(vm.call::<i64>("answer", ()).unwrap(), 42);
+}
+
+#[test]
 fn cache_hits_execute_the_body_and_restore_each_modules_docstring() {
     let body = compile("\"doc\"\ncount += 1", "body.py").unwrap();
     for start in [5, 25] {

@@ -250,7 +250,9 @@ impl Vm {
             return Err(RunError::Limit(Limit::Memory).into());
         }
         if let Some(limit) = self.exhausted.take() {
-            self.heap.abandon_generators();
+            if limit == Limit::Steps {
+                self.heap.abandon_generators();
+            }
             return Err(RunError::Limit(limit).into());
         }
         if stopped {
@@ -298,7 +300,7 @@ impl Vm {
     }
 
     pub(crate) fn abandon_after_stop(&mut self) {
-        if !self.interrupt.memory_denied() {
+        if !self.interrupt.memory_denied() && self.exhausted != Some(Limit::Programs) {
             self.heap.abandon_generators();
         }
     }
