@@ -2,17 +2,24 @@
 
 use std::{env, error::Error, fs, io, process::ExitCode};
 
-use kringel::{CallbackError, Context, Engine, Module, compile};
+use kringel::{CallbackError, Context, Engine, Module, load};
 use kringel_compiler::{CompileMode, compile_with_mode};
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 const USAGE: &str =
     "usage: kipferl-kringel [-c CODE | FILE] [ARGS...] | --check-syntax [--] FILE... | --version";
-const MODULES: &[(&str, &str)] = &[
-    ("bisect", include_str!("../python/bisect.py")),
-    ("contextlib", include_str!("../python/contextlib.py")),
-    ("heapq", include_str!("../python/heapq.py")),
-    ("itertools", include_str!("../python/itertools.py")),
+macro_rules! bundled {
+    ($name:literal) => {
+        include_bytes!(concat!(env!("OUT_DIR"), "/", $name, ".py.kr"))
+    };
+}
+
+const MODULES: &[(&str, &[u8])] = &[
+    ("argparse", bundled!("argparse")),
+    ("bisect", bundled!("bisect")),
+    ("contextlib", bundled!("contextlib")),
+    ("heapq", bundled!("heapq")),
+    ("itertools", bundled!("itertools")),
 ];
 
 fn main() -> ExitCode {
@@ -97,13 +104,13 @@ fn run_main(
     script: bool,
 ) -> Result<u8> {
     let sys = engine.register(system(argv)?)?;
-    engine.run_in(&sys, &compile(include_str!("../python/sys.py"), "sys.py")?)?;
+    engine.run_in(&sys, &load(bundled!("sys"))?)?;
     let main = engine.register(Module::new("__main__"))?;
-    engine.run(&compile(include_str!("../python/host.py"), "<kipferl>")?)?;
+    engine.run(&load(bundled!("host"))?)?;
     engine.call::<()>("_remember", ("__main__", main))?;
-    for &(name, text) in MODULES {
+    for &(name, bytes) in MODULES {
         let handle = engine.register(Module::new(name))?;
-        engine.run_in(&handle, &compile(text, &format!("{name}.py"))?)?;
+        engine.run_in(&handle, &load(bytes)?)?;
         engine.call::<()>("_remember", (name, handle))?;
     }
     Ok(engine.call("_start", (source, filename, script))?)

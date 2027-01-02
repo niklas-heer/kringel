@@ -11,5 +11,8 @@ publish.workspace = true
 kringel = { path = "../kringel", features = ["compiler"] }
 kringel-compiler = { path = "../kringel-compiler" }
 
+[build-dependencies]
+kringel-compiler = { path = "../kringel-compiler" }
+
 [lints]
 workspace = true

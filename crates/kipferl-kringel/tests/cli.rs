@@ -75,3 +75,33 @@ fn library_edge_cases() {
     assert_eq!(out.stdout, b"library checks passed\n");
     assert_eq!(out.stderr, b"");
 }
+
+#[test]
+fn cli_arguments_and_usage_errors() {
+    let source = r"
+import argparse
+parser = argparse.ArgumentParser(description='Scale a number')
+parser.add_argument('-s', '--scale', type=int, default='1')
+parser.add_argument('value', type=int)
+parser.add_argument('labels', nargs='*')
+args = parser.parse_args()
+print(args.scale * args.value, args.labels)
+";
+    let out = host()
+        .args(["-c", source, "--scale=3", "-5", "--", "-x", "café"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(out.stdout, "-15 ['-x', 'café']\n".as_bytes());
+
+    let out = host().args(["-c", source, "5"]).output().unwrap();
+    assert_eq!(out.stdout, b"5 []\n");
+    let help = host().args(["-c", source, "--help"]).output().unwrap();
+    assert!(help.status.success());
+    assert!(String::from_utf8_lossy(&help.stdout).contains("Scale a number"));
+    for case in ["--unknown", "--scale", "bad"] {
+        let out = host().args(["-c", source, case]).output().unwrap();
+        assert_eq!(out.status.code(), Some(2), "{out:?}");
+        assert!(String::from_utf8_lossy(&out.stderr).contains("error:"));
+    }
+}
