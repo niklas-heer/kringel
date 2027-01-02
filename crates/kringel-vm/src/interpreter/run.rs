@@ -254,6 +254,12 @@ impl State {
 
     #[inline(always)]
     fn next(&self, vm: &mut Vm) -> dispatch::Step {
+        // Slow paths reached through tail() continue the same instruction.
+        if let Err(error) = vm.charge_step() {
+            // SAFETY: As in resume_unwind, execute owns the live error slot.
+            unsafe { *self.error = Some(error) };
+            return dispatch::done_error();
+        }
         dispatch::next(vm, self)
     }
 
@@ -1777,6 +1783,8 @@ impl Vm {
         };
         let next = frame.next;
         let sites = frame.code().sites.as_ptr();
+        // State::next charges subsequent instructions in both dispatch modes.
+        self.charge_step()?;
         // SAFETY: Checked `frames.last()` above.
         let registers = unsafe { self.current_registers() };
         let mut error: Option<Raised> = None;

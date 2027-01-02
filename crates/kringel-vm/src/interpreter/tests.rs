@@ -382,7 +382,8 @@ fn handler_cycle_checks_interrupts_and_slots_stay_rooted() {
         });
     }
     let (mut vm, _) = new_vm(true);
-    vm.start(&program(&[], vec![], vec![body])).unwrap();
+    let cycle = program(&[], vec![], vec![body]);
+    vm.start(&cycle).unwrap();
     vm.interrupt().request_stop();
     assert_eq!(vm.execute(), Err(Raised::Stopped));
     let old = vm.active_error();
@@ -400,6 +401,12 @@ fn handler_cycle_checks_interrupts_and_slots_stay_rooted() {
     );
     assert_eq!(vm.interpreter.handled.len(), 1);
     assert_eq!(vm.run(&fib(3)), Ok(()));
+    assert_eq!(vm.active_error(), Value::NONE);
+
+    // Every transfer goes directly to another raise. A host must be able
+    // to bound this loop without an external cancellation request.
+    vm.step_limit = Some(8);
+    assert_eq!(vm.run(&cycle), Err(RunError::Limit(crate::Limit::Steps)));
     assert_eq!(vm.active_error(), Value::NONE);
 }
 
@@ -794,4 +801,95 @@ fn a_native_callback_cannot_swallow_a_nested_stop() {
     assert_eq!(vm.run(&code), Err(RunError::Stopped));
     assert_eq!(vm.run(&fib(3)), Ok(()));
     assert_eq!(output.take(), "2\n");
+}
+
+#[test]
+fn the_outer_call_owns_the_step_budget() {
+    use crate::native::{Keywords, NativeSpec, Parameters};
+    static IGNORE: NativeSpec = NativeSpec::new("ignore", Parameters::NONE, |vm, _| {
+        let name = vm.intern("inner");
+        let inner = vm.interpreter.global(name);
+        let _ = vm.call_values(inner, None, &[], Keywords::None);
+        Ok(Value::NONE)
+    });
+    let (mut vm, output) = new_vm(false);
+    vm.add_function(&IGNORE).unwrap();
+    let inner = function(
+        "inner",
+        0,
+        &[],
+        1,
+        vec![wide(Op::LoadInt, 0, 7), abc(Op::Return, 0, 0, 0)],
+    );
+    let body = module(
+        1,
+        vec![
+            wide(Op::MakeFunction, 0, 1),
+            wide(Op::StoreGlobal, 0, 0),
+            wide(Op::LoadGlobal, 0, 1),
+            abc(Op::Call, 0, 0, 0),
+            wide(Op::LoadGlobal, 0, 2),
+            abc(Op::Call, 0, 0, 0),
+            abc(Op::Return, 0, 0, 0),
+        ],
+    );
+    let code = program(&["inner", "ignore", "print"], vec![], vec![body, inner]);
+    // Four outer instructions and one inner instruction. Rust ignores the
+    // interruption at the inner return. The outer print must still be skipped.
+    for count in [0, 5, 7] {
+        vm.step_limit = Some(count);
+        assert_eq!(vm.run(&code), Err(RunError::Limit(crate::Limit::Steps)));
+        assert_eq!(output.take(), "");
+    }
+    vm.step_limit = Some(8);
+    assert_eq!(vm.run(&code), Err(RunError::Limit(crate::Limit::Steps)));
+    assert_eq!(output.take(), "\n");
+    vm.step_limit = Some(9);
+    for _ in 0..2 {
+        assert_eq!(vm.run(&code), Ok(()));
+        assert_eq!(output.take(), "\n");
+    }
+}
+
+#[test]
+fn a_handler_transfer_costs_one_step() {
+    let (mut vm, _) = new_vm(true);
+    let mut body = module(
+        1,
+        vec![abc(Op::RaiseAssertion, 0, 0, 0), abc(Op::Return, 0, 0, 0)],
+    );
+    body.handlers.push(ExceptionHandler {
+        start: 0,
+        end: 1,
+        target: 1,
+        keep: 0,
+        exc: 0,
+    });
+    let code = program(&[], vec![], vec![body]);
+    vm.step_limit = Some(2);
+    assert_eq!(vm.run(&code), Err(RunError::Limit(crate::Limit::Steps)));
+    vm.step_limit = Some(3);
+    assert_eq!(vm.run(&code), Ok(()));
+}
+
+#[test]
+fn shutdown_charges_the_finalizer_and_its_handler() {
+    // One finalizer, one transfer to its handler and three instructions.
+    let code = generator_cycle(&[
+        wide(Op::LoadGlobal, 3, 1),
+        abc(Op::Call, 3, 3, 0),
+        abc(Op::Return, 1, 0, 0),
+    ]);
+    for (steps, expected) in [(0, ""), (3, ""), (4, "\n"), (5, "\n")] {
+        let (mut vm, output) = new_vm(false);
+        vm.run(&code).unwrap();
+        vm.step_limit = Some(steps);
+        let result = vm.close();
+        if steps < 5 {
+            assert_eq!(result, Err(RunError::Limit(crate::Limit::Steps)));
+        } else {
+            assert_eq!(result, Ok(()));
+        }
+        assert_eq!(output.take(), expected);
+    }
 }

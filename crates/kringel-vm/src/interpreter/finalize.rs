@@ -96,6 +96,7 @@ impl Vm {
                 let Some(owner) = self.heap.take_finalizer(index) else {
                     break;
                 };
+                self.charge_step().map_err(|_| RunError::Stopped)?;
                 let result = self.with_roots(&[owner], |vm| vm.resume(owner, ResumeInput::Close));
                 if let Err(failure) = result {
                     // The Rust stack guard can also reject entry before

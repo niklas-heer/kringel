@@ -88,6 +88,8 @@ exceptions!(error_kinds! {});
 pub enum Limit {
     /// The engine cannot retain another distinct program.
     Programs,
+    /// A host entry used all its execution steps.
+    Steps,
 }
 
 /// Why a program did not run to its end.
@@ -106,6 +108,7 @@ impl fmt::Display for RunError {
         match self {
             Self::Python(error) => error.fmt(formatter),
             Self::Stopped => write!(formatter, "the program was stopped"),
+            Self::Limit(Limit::Steps) => formatter.write_str("the engine reached its step limit"),
             Self::Limit(Limit::Programs) => {
                 formatter.write_str("the engine reached its program limit")
             }

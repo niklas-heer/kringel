@@ -245,6 +245,9 @@ impl Vm {
             }
             reraised = false;
             if let Some(handler) = handler {
+                if let Err(error) = self.charge_step() {
+                    return Transfer::Escaped(error);
+                }
                 return match self.interpreter.catch(handler, exc) {
                     Ok(()) => Transfer::Caught,
                     Err(error) => self.escape_entry(error),

@@ -52,7 +52,7 @@ use std::sync::Arc;
 
 use num_bigint::BigInt;
 
-use crate::error::{Raised, RunError};
+use crate::error::{Limit, Raised, RunError};
 use crate::heap::{Heap, HeapType, Interrupt, NativeFunction, NativeKind, TypeId};
 use crate::interpreter::Interpreter;
 use crate::native::{Keywords, NativeSpec};
@@ -95,6 +95,12 @@ pub struct Vm {
     /// Only the outer host entry consumes a stop. A callback can reenter
     /// the interpreter and ignore its result.
     in_entry: bool,
+    // Keep configuration private until native iterators are metered too.
+    pub(crate) step_limit: Option<u64>,
+    remaining_steps: Option<u64>,
+    // Nested dispatch uses the existing non-catchable stop path. Only the
+    // outer host entry translates the latched reason into a public error.
+    exhausted: Option<Limit>,
     options: Options,
     interrupt: Arc<Interrupt>,
     symbols: Symbols,
@@ -126,6 +132,9 @@ impl Vm {
             interpreter: Interpreter::new(),
             modules: NameTable::new(),
             in_entry: false,
+            step_limit: None,
+            remaining_steps: None,
+            exhausted: None,
             options,
             interrupt,
             symbols: Symbols::new(),
@@ -156,6 +165,9 @@ impl Vm {
             interpreter: Interpreter::new(),
             modules: NameTable::new(),
             in_entry: false,
+            step_limit: None,
+            remaining_steps: None,
+            exhausted: None,
             options: Options {
                 output: Box::new(io::sink()),
                 recursion_limit: 16,
@@ -201,10 +213,17 @@ impl Vm {
             return Err(RunError::Stopped.into());
         }
         self.in_entry = true;
+        self.remaining_steps = self.step_limit;
         let result = body(self);
         self.in_entry = false;
         self.interpreter.reset();
-        if self.take_stop_request() {
+        self.remaining_steps = None;
+        let stopped = self.take_stop_request();
+        if let Some(limit) = self.exhausted.take() {
+            self.heap.abandon_generators();
+            return Err(RunError::Limit(limit).into());
+        }
+        if stopped {
             self.heap.abandon_generators();
             // An exception already in flight takes precedence.
             return result.and(Err(RunError::Stopped.into()));
@@ -212,10 +231,31 @@ impl Vm {
         result
     }
 
+    /// One charge per operation, before it can have any side effects.
+    #[inline]
+    pub(crate) fn charge_step(&mut self) -> Result<(), Raised> {
+        if let Some(left) = &mut self.remaining_steps {
+            let Some(next) = left.checked_sub(1) else {
+                return Err(self.exhaust(Limit::Steps));
+            };
+            *left = next;
+        }
+        Ok(())
+    }
+
+    #[cold]
+    fn exhaust(&mut self, limit: Limit) -> Raised {
+        self.exhausted.get_or_insert(limit);
+        self.interrupt.request_stop();
+        Raised::Stopped
+    }
+
     /// Prepares for a new run. Something can be left over from the last one if the output
     /// panicked and the host continued.
     pub fn reset(&mut self) {
         self.in_entry = false;
+        self.remaining_steps = None;
+        self.exhausted = None;
         self.abandon_to(0);
         self.interpreter.reset();
         self.symbols.clear_cache();
