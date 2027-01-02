@@ -87,3 +87,23 @@ The [Rust host](../crates/kringel-runner/examples/host_calls.rs) called each Pyt
 | Rust callback in the tools module | 162 ns |
 
 Calling the simpler increment function took 113 ns by name and 96 ns by handle. The first run of this comparison used a build from before the final lint fixes. Its binaries had the same sizes and different hashes, so we repeated all trials. The [raw data](step-4-row-3-comparison.json) includes both sets of readings.
+
+## Engine limits
+
+At `1e30f04` the stripped runner grew by 33,184 bytes to 1,333,072. The estimate was 45,000. The CLI with the compiler grew by 49,696 bytes to 2,640,576.
+
+We rotated three commands on the same Mac. The first ran `d3b3f89`. The next two ran the same new binary, first with default settings and then with `--limits 1000000000 268435456`. Seven trials met the idle checks. The [raw data](step-4-row-4a-comparison.json) also includes the two rejected trials. Times are medians in milliseconds. Each percentage is the median of the seven changes within a trial.
+
+| Program | Before | Default | With limits | Default vs before | Limits vs default |
+|---|---:|---:|---:|---:|---:|
+| hello | 3.38 | 3.40 | 3.40 | +1.01% | -1.47% |
+| fib | 11.77 | 11.76 | 17.57 | +0.71% | +47.80% |
+| loop | 13.24 | 13.31 | 21.37 | -0.54% | +62.09% |
+| containers | 15.78 | 15.89 | 19.76 | -0.03% | +25.86% |
+| methods | 8.87 | 8.77 | 12.34 | -2.36% | +43.83% |
+| strings | 13.54 | 13.60 | 15.22 | +0.32% | +12.79% |
+| churn | 18.82 | 20.07 | 26.90 | +9.06% | +36.18% |
+
+The largest change with limits off was in churn. It creates 200,000 cycles and a list for each one. Every trial was slower. The allocation and collection paths now check whether the engine tracks storage, even with no budget set. These measurements do not separate that cost from other changes in those paths.
+
+With limits on, the dispatch loop charges each instruction before it runs. The range iterator also counts each item, so it leaves the fast path used by the default loop. Loop showed the largest increase at 62.09%.
