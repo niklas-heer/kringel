@@ -321,6 +321,7 @@ fn memory_denial_during_exception_reporting_preserves_the_original_root() {
 fn compilation_errors_keep_their_context_and_source_details() {
     use kringel_bytecode::{CompileError, CompileErrorKind, SyntaxLocation};
 
+    let path = format!("pkg{}test.py", std::path::MAIN_SEPARATOR);
     let (mut vm, _) = new_vm(true);
     let outer = vm.materialize(Raised::value_error("outer")).unwrap();
     vm.interpreter.handled.push(outer);
@@ -330,7 +331,7 @@ fn compilation_errors_keep_their_context_and_source_details() {
         (CompileErrorKind::Tab, ErrorKind::TabError),
     ] {
         let error = CompileError {
-            file: "pkg/test.py".to_owned(),
+            file: path.clone(),
             kind: diagnostic,
             message: "compiler message".to_owned(),
             line: 2,
@@ -359,7 +360,7 @@ fn compilation_errors_keep_their_context_and_source_details() {
         let &[file, line, offset, source, end_line, end_offset] = fields else {
             panic!()
         };
-        assert_eq!(vm.heap.str(file).unwrap().as_str(), "pkg/test.py");
+        assert_eq!(vm.heap.str(file).unwrap().as_str(), path);
         assert_eq!(vm.heap.str(source).unwrap().as_str(), "café =\n");
         assert_eq!(
             [line, offset, end_line, end_offset],
