@@ -31,6 +31,19 @@ python3.12 evidence/retention.py
 
 The columns show resident memory, peak resident memory and anonymous resident memory in KiB from Linux `/proc/self/status`. These counters are approximate. They include pages the allocator keeps for reuse. Closing the engine can free objects without reducing the reported total.
 
+## Calls from Rust
+
+Build the [Rust host](../crates/kringel-runner/examples/host_calls.rs) separately from the compiler. Run it on a quiet machine.
+
+```sh
+cargo build --locked --release -p kringel-cli
+cargo build --locked --release -p kringel-runner --example host_calls
+target/release/kringel compile evidence/host_calls.py target/host_calls.kr
+target/release/examples/host_calls target/host_calls.kr
+```
+
+The example checks the results before timing. Each workload gets one warm-up call. Divide total nanoseconds by the iteration count to get the mean per operation. The first two workloads call the same Python function by name and by handle. The third copies an existing list of 1,000 nested tuples into Rust and drops it each time. The last two measure explicit collection with one live handle and with 10,000 more handles to the same function.
+
 ## Comparing Kringel with PocketPy
 
 [measure.py](measure.py) decides whether a build of Kringel meets its limits:
