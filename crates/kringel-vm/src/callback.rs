@@ -106,11 +106,40 @@ impl std::error::Error for CallbackError {}
 
 /// Access to the current engine for the duration of a Rust callback.
 /// Nested calls share exception handlers, cancellation and limits.
+///
+/// The context cannot outlive its callback.
+///
+/// ```compile_fail
+/// use kringel_vm::Context;
+/// fn keep<'vm>(ctx: &mut Context<'vm>, saved: &mut Option<&'vm mut Context<'vm>>) {
+///     *saved = Some(ctx);
+/// }
+/// ```
+///
+/// Move an idle engine between threads. A callback runs on the thread
+/// that entered Python, even when using scoped threads.
+///
+/// ```compile_fail,E0277
+/// use kringel_vm::Context;
+/// fn move_callback(ctx: &mut Context<'_>) {
+///     std::thread::scope(|scope| {
+///         scope.spawn(move || ctx.call::<()>("work", ()));
+///     });
+/// }
+/// ```
 pub struct Context<'a> {
     vm: &'a mut Vm,
+    _thread: std::marker::PhantomData<*mut ()>,
 }
 
-impl Context<'_> {
+impl<'vm> Context<'vm> {
+    const fn new(vm: &'vm mut Vm) -> Self {
+        Self {
+            vm,
+            _thread: std::marker::PhantomData,
+        }
+    }
+
     /// Check for cancellation during a long Rust operation.
     ///
     /// # Errors

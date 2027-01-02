@@ -71,7 +71,7 @@ macro_rules! adapter {
                     slot: CallbackSlot(Some(Box::new(move |vm, args| {
                         let &[$($arg),*] = args else { return Err(Raised::unset()); };
                         $(let $arg = input::<$ty>(vm, $arg, $index)?;)*
-                        let result = self(&mut Context { vm }, $($arg),*);
+                        let result = self(&mut Context::new(vm), $($arg),*);
                         vm.check_stop()?;
                         let value = result.map_err(|error| error.raise(vm))?; output(vm, value)
                     }))),

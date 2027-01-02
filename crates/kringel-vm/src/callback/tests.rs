@@ -25,7 +25,7 @@ fn a_callback_can_keep_calling_python_after_a_conversion_failure() {
     engine
         .0
         .with_entry(|vm| {
-            let mut ctx = Context { vm };
+            let mut ctx = Context::new(vm);
             let overflow = ctx.call::<u8>("len", ("a".repeat(256),)).unwrap_err();
             let raised = overflow.raise(ctx.vm);
             assert!(ctx.vm.is_error(&raised, ErrorKind::OverflowError));
@@ -44,7 +44,7 @@ fn a_callback_cannot_erase_a_stop_by_ignoring_the_error() {
     let mut engine = Engine::builder().build();
     let stop = engine.stop_handle();
     let result = engine.0.with_entry(|vm| {
-        let mut ctx = Context { vm };
+        let mut ctx = Context::new(vm);
         stop.stop();
         assert!(ctx.check_stop().is_err());
         assert!(ctx.call::<usize>("len", ("hi",)).is_err());
