@@ -35,10 +35,10 @@ class _TextFile:
     def __init__(self, file, mode="r", *, encoding=None):
         if mode not in ("r", "w") or encoding not in (None, "utf-8"):
             raise ValueError("only UTF-8 text mode r and w are supported")
-        self.name = file
+        self.name = sys.modules["os"].fspath(file)
         self.mode = mode
         self.closed = False
-        self._handle = _io(mode, 0, file)[0]
+        self._handle = _io(mode, 0, self.name)[0]
 
     def _check(self):
         if self.closed:

@@ -11,6 +11,10 @@ publish.workspace = true
 kringel = { path = "../kringel", features = ["compiler"] }
 kringel-compiler = { path = "../kringel-compiler" }
 
+[target.'cfg(unix)'.dependencies]
+# Match pathlib's treatment of symlink loops in file and directory tests.
+libc = { version = "0.2", default-features = false }
+
 [build-dependencies]
 kringel-compiler = { path = "../kringel-compiler" }
 

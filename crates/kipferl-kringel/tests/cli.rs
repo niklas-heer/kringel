@@ -151,3 +151,59 @@ else:
     assert!(out.status.success(), "{out:?}");
     assert_eq!(text.unwrap(), r#"{"café": 2}"#);
 }
+
+#[test]
+fn directory_access_is_opt_in() {
+    for name in ["os", "pathlib"] {
+        let out = host()
+            .args(["-c", &format!("import {name}")])
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(1), "{out:?}");
+        assert!(String::from_utf8_lossy(&out.stderr).contains("ModuleNotFoundError"));
+    }
+
+    let folder = std::env::temp_dir().join(format!("kipferl-paths-{}", std::process::id()));
+    std::fs::create_dir(&folder).unwrap();
+    let src = folder.join("src");
+    std::fs::create_dir(&src).unwrap();
+    std::fs::write(src.join("日本語.rs"), "test").unwrap();
+    let out = host()
+        .current_dir(&folder)
+        .args(["--allow-files", "-c", include_str!("paths.py")])
+        .output()
+        .unwrap();
+    std::fs::remove_dir_all(&folder).unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(out.stderr, b"");
+}
+
+#[test]
+#[cfg(unix)]
+fn directory_aliases_resolve_and_broken_links_are_skipped() {
+    use std::os::unix::fs::symlink;
+
+    let folder = std::env::temp_dir().join(format!("kipferl-links-{}", std::process::id()));
+    std::fs::create_dir(&folder).unwrap();
+    std::fs::create_dir(folder.join("src")).unwrap();
+    symlink("src", folder.join("alias")).unwrap();
+    symlink("..", folder.join("src/back")).unwrap();
+    symlink("absent", folder.join("broken")).unwrap();
+    symlink("loop", folder.join("loop")).unwrap();
+    let script = r"
+from pathlib import Path
+assert Path('alias').resolve() == Path('src').resolve()
+assert Path('alias/back').resolve() == Path.cwd().resolve()
+assert Path('absent/../alias').resolve() == Path('src').resolve()
+for name in ['broken', 'loop']:
+    p = Path(name)
+    assert not p.exists() and not p.is_file() and not p.is_dir()
+";
+    let out = host()
+        .current_dir(&folder)
+        .args(["--allow-files", "-c", script])
+        .output()
+        .unwrap();
+    std::fs::remove_dir_all(&folder).unwrap();
+    assert!(out.status.success(), "{out:?}");
+}

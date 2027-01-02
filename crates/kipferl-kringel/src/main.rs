@@ -1,6 +1,7 @@
 //! An opt-in host for Kipferl's script and compatibility runner interfaces.
 
 mod files;
+mod paths;
 
 use std::{env, error::Error, fs, io, process::ExitCode};
 
@@ -127,6 +128,14 @@ fn run_main(
     let main = engine.register(Module::new("__main__"))?;
     engine.run(&load(bundled!("host"))?)?;
     engine.call::<()>("_remember", ("__main__", main))?;
+    if files {
+        let os = engine.register(paths::module()?)?;
+        engine.run_in(&os, &load(bundled!("os"))?)?;
+        engine.call::<()>("_remember", ("os", os))?;
+        let pathlib = engine.register(Module::new("pathlib"))?;
+        engine.run_in(&pathlib, &load(bundled!("pathlib"))?)?;
+        engine.call::<()>("_remember", ("pathlib", pathlib))?;
+    }
     for &(name, bytes) in MODULES {
         let handle = engine.register(Module::new(name))?;
         engine.run_in(&handle, &load(bytes)?)?;
