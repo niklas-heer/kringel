@@ -7,7 +7,7 @@ use std::collections::TryReserveError;
 
 use num_bigint::BigInt;
 
-use super::{HasKind, TypeId, memory_error};
+use super::{HasKind, Interrupt, TypeId, memory_error};
 use crate::builtins::BuiltInFunction;
 use crate::error::{ErrorKind, Raised};
 use crate::interpreter::CodeId;
@@ -886,7 +886,17 @@ impl Attributes {
     /// Raises `MemoryError` and changes nothing if there is not enough memory, or
     /// `RuntimeError` if the attributes are backed by a table.
     #[inline]
+    #[cfg(test)]
     pub fn push(&mut self, value: Value) -> Result<usize, Raised> {
+        self.push_in(None, value)
+    }
+
+    #[inline]
+    pub(crate) fn push_in(
+        &mut self,
+        account: Option<&Interrupt>,
+        value: Value,
+    ) -> Result<usize, Raised> {
         let index = self.len();
         if self.overflow.is_none()
             && let Some(slot) = self.inline.get_mut(index)
@@ -896,14 +906,18 @@ impl Attributes {
             self.len = self.len.wrapping_add(1);
             return Ok(0);
         }
-        let growth = self.push_overflow(value)?;
+        let growth = self.push_overflow(account, value)?;
         self.len = self.len.saturating_add(1);
         Ok(growth)
     }
 
     #[cold]
     #[inline(never)]
-    fn push_overflow(&mut self, value: Value) -> Result<usize, Raised> {
+    fn push_overflow(
+        &mut self,
+        account: Option<&Interrupt>,
+        value: Value,
+    ) -> Result<usize, Raised> {
         let index = self.len();
         let before = self.owned_bytes();
         match self.overflow.as_deref_mut() {
@@ -912,7 +926,7 @@ impl Attributes {
                     *slot = value;
                     return Ok(0);
                 }
-                reserve_one_slot(slots)?;
+                reserve_one_slot(account, slots)?;
                 slots.push(value);
             }
             Some(Overflow::Table { .. }) => {
@@ -923,7 +937,14 @@ impl Attributes {
             }
             None => {
                 let mut slots = Vec::new();
-                reserve_one_slot(&mut slots)?;
+                if let Some(account) = account {
+                    account.charge_memory(size_of::<Overflow>())?;
+                }
+                reserve_one_slot(account, &mut slots).inspect_err(|_| {
+                    if let Some(account) = account {
+                        account.release_memory(size_of::<Overflow>());
+                    }
+                })?;
                 slots.push(value);
                 self.overflow = Some(Box::new(Overflow::Slots { slots }));
             }
@@ -1074,12 +1095,15 @@ fn out_of_memory(_: TryReserveError) -> Raised {
     memory_error()
 }
 
-fn reserve_one_slot(slots: &mut Vec<Value>) -> Result<(), Raised> {
+fn reserve_one_slot(account: Option<&Interrupt>, slots: &mut Vec<Value>) -> Result<(), Raised> {
     #[cfg(test)]
     if take_fail_attribute_growth() {
         return Err(memory_error());
     }
-    slots.try_reserve(1).map_err(out_of_memory)
+    match account {
+        Some(account) => account.reserve_storage(slots, 1),
+        None => slots.try_reserve(1).map_err(out_of_memory),
+    }
 }
 
 #[cfg(test)]

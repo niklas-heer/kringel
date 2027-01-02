@@ -303,7 +303,7 @@ impl Attributes {
                 return Ok(0);
             }
             if let Some(next_shape) = shapes.try_with_name(*shape, name)? {
-                let growth = self.push(value)?;
+                let growth = self.push_in(shapes.memory.account(), value)?;
                 *shape = next_shape;
                 return Ok(growth);
             }
@@ -440,6 +440,37 @@ mod tests {
         for &name in names {
             assert!(traced.contains(&int(name.0)), "{name:?} is not traced");
         }
+    }
+
+    #[test]
+    fn class_budget_covers_slot_capacity_and_rolls_back_a_failed_overflow() {
+        let limit = 1 << 20;
+        let account = Arc::new(Interrupt::with_memory_limit(limit));
+        let mut shapes = Shapes::new();
+        shapes.prepare(&account, 16).unwrap();
+        let mut holder = Standalone::new(shapes.push_root());
+        set_all(&mut holder, &mut shapes, (0..4).map(Symbol));
+        let inline = holder.shape;
+        let base = account.retained();
+        let pressure = limit - base;
+        account.charge_memory(pressure).unwrap();
+        assert_eq!(
+            holder.set(&mut shapes, Symbol(4), int(4)),
+            Err(Raised::Stopped)
+        );
+        assert!(account.take_memory_denial());
+        assert_eq!(holder.shape, inline);
+        assert_eq!(holder.get(&shapes, Symbol(4)), None);
+        account.release_memory(pressure);
+        holder.set(&mut shapes, Symbol(4), int(4)).unwrap();
+        let first = holder.attributes.owned_bytes();
+        assert!(first > size_of::<Value>());
+        assert_eq!(account.retained(), base + first);
+        holder.remove(&mut shapes, Symbol(4)).unwrap();
+        assert_eq!(account.retained(), base + first);
+        holder.set(&mut shapes, Symbol(4), int(4)).unwrap();
+        holder.set(&mut shapes, Symbol(5), int(5)).unwrap();
+        assert_eq!(account.retained(), base + holder.attributes.owned_bytes());
     }
 
     #[test]

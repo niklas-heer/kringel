@@ -1334,7 +1334,7 @@ impl Heap {
         };
         // SAFETY: By rule 4 there is no other reference to the object, and `attributes`
         // does not overlap `Header::shape`.
-        let growth = unsafe { &mut *attributes }.push(new_value)?;
+        let growth = unsafe { &mut *attributes }.push_in(Some(&self.interrupt), new_value)?;
         // SAFETY: As above. Updated only after `push` succeeds.
         unsafe { (*object).shape = new_shape };
         if growth > 0 {
