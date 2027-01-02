@@ -4,8 +4,8 @@ use crate::error::Raised;
 use crate::heap::Interrupt;
 use std::sync::Arc;
 
-/// Counts capacity, including spare slots. Only buffers grown through this
-/// account are included so far. Keep the limit private until coverage is complete.
+/// Tracks a group of retained buffers, including spare slots. An attached
+/// account shares the engine limit with the heap and other groups.
 pub struct Memory {
     used: usize,
     limit: usize,

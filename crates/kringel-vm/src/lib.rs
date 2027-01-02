@@ -78,6 +78,7 @@ impl<C: CompilerProvider> ConfiguredEngine<C> {
                 collect_always: false,
             },
             step_limit: None,
+            memory_limit: usize::MAX,
             program_limit: 4096,
             stack_budget: vm::STACK_BUDGET,
         }
@@ -118,6 +119,9 @@ impl<C: CompilerProvider> ConfiguredEngine<C> {
     /// Returns `RunError::Limit(Limit::Programs)` before running a new program
     /// when the engine reaches its [program limit](EngineBuilder::program_limit).
     ///
+    /// Returns [`RunError::Limit`] when the engine exceeds its
+    /// [step budget](EngineBuilder::step_limit) or [memory budget](EngineBuilder::memory_limit).
+    ///
     /// If a stop is pending when the program raises an exception, the engine
     /// returns the exception. It copies stored text without calling Python.
     /// Messages that need Python formatting read `<exception formatting stopped>`.
@@ -150,6 +154,7 @@ pub struct ConfiguredBuilder<C, const FALLIBLE: bool = false> {
     provider: PhantomData<C>,
     options: Options,
     step_limit: Option<u64>,
+    memory_limit: usize,
     program_limit: usize,
     stack_budget: usize,
 }
@@ -223,25 +228,43 @@ impl<C: CompilerProvider, const FALLIBLE: bool> ConfiguredBuilder<C, FALLIBLE> {
         self.fallible()
     }
 
+    /// Limits storage retained by this engine in bytes, starting at setup.
+    /// The budget persists across calls. It includes linked code, objects,
+    /// backing buffers, stack slots, caches and roots. When a buffer grows,
+    /// both the old and new allocations must fit until the copy completes.
+    ///
+    /// This does not bound process memory. It excludes allocator overhead,
+    /// thread stacks, host inputs and outputs, writer buffers, Rust closure
+    /// captures and temporary workspace such as the compiler's scratch space.
+    ///
+    /// After this call, `build` returns a result. Exceeding the budget returns
+    /// [`RunError::Limit`] with [`Limit::Memory`]. Python cannot catch it.
+    #[must_use]
+    pub fn memory_limit(mut self, bytes: usize) -> ConfiguredBuilder<C, true> {
+        self.memory_limit = bytes;
+        self.fallible()
+    }
+
     fn fallible(self) -> ConfiguredBuilder<C, true> {
         ConfiguredBuilder {
             modules: self.modules,
             provider: self.provider,
             options: self.options,
             step_limit: self.step_limit,
+            memory_limit: self.memory_limit,
             program_limit: self.program_limit,
             stack_budget: self.stack_budget,
         }
     }
 
-    fn create(self) -> ConfiguredEngine<C> {
+    fn create(self) -> Result<ConfiguredEngine<C>, RunError> {
         interpreter::verify_tail_calls();
-        let mut vm = Vm::new(self.options);
+        let mut vm = Vm::try_new(self.options, self.memory_limit)?;
         vm.interpreter.program_limit = self.program_limit;
         vm.stack_budget = self.stack_budget;
         vm.step_limit = self.step_limit;
         vm.compiler = C::COMPILER;
-        ConfiguredEngine(vm, PhantomData)
+        Ok(ConfiguredEngine(vm, PhantomData))
     }
 }
 
@@ -258,6 +281,7 @@ impl<C: CompilerProvider> ConfiguredBuilder<C> {
     #[must_use]
     pub fn build(self) -> ConfiguredEngine<C> {
         self.create()
+            .unwrap_or_else(|_| std::alloc::handle_alloc_error(std::alloc::Layout::new::<Vm>()))
     }
 }
 
@@ -266,10 +290,11 @@ impl<C: CompilerProvider> ConfiguredBuilder<C, true> {
     ///
     /// # Errors
     ///
+    /// Returns a memory limit error if setup exceeds the budget.
     /// Drops the engine if any [registration](ConfiguredEngine::register) fails.
     pub fn build(mut self) -> Result<ConfiguredEngine<C>, HostError> {
         let modules = std::mem::take(&mut self.modules);
-        let mut engine = self.create();
+        let mut engine = self.create()?;
         for module in modules {
             engine.register(module)?;
         }

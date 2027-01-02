@@ -195,7 +195,7 @@ impl Vm {
         let first_constant = interpreter.constants.len();
         let first_code = interpreter.codes.len();
         let doc_slot = self
-            .link_program(program.program(), module, binding)
+            .link_program(program, module, binding)
             .inspect_err(|_| {
                 let interpreter = &mut self.interpreter;
                 interpreter.codes.truncate(first_code);
@@ -219,11 +219,12 @@ impl Vm {
 
     fn link_program(
         &mut self,
-        program: &Program,
+        verified: &VerifiedProgram,
         module: Value,
         binding: Option<Binding>,
     ) -> Result<usize, Raised> {
         let interpreter = &mut self.interpreter;
+        let program = verified.program();
         let functions = program.functions.len();
         let constants = program
             .constants
@@ -282,9 +283,28 @@ impl Vm {
             self.interpreter.constants.push(value);
         }
         let mut pending = self.interpreter.memory.staging();
-        // The weak key retains the allocation, even after the host drops its tables.
-        pending.charge(size_of::<Program>())?;
-        pending.charge(program.file_name.len())?;
+        // All module links share the same weak allocation. The host can
+        // drop the original tables, but the allocation and counters stay.
+        let counters = size_of::<[usize; 2]>();
+        if pending.account().is_some() {
+            let identity = verified.identity();
+            if !self
+                .interpreter
+                .programs
+                .iter()
+                .any(|link| link.identity == identity)
+            {
+                pending.charge(counters + size_of::<Program>())?;
+            }
+        }
+        // Each link shares one Arc<str> across all its functions.
+        pending.charge(
+            counters
+                + program
+                    .file_name
+                    .len()
+                    .next_multiple_of(align_of::<usize>()),
+        )?;
         let file: Arc<str> = program.file_name.as_str().into();
         for function in &program.functions {
             let code = self.load_function(function, &tables, &file, &mut pending)?;

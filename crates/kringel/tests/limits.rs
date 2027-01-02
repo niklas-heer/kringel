@@ -47,3 +47,84 @@ fn neither_an_exception_handler_nor_a_rust_callback_can_hide_exhaustion() {
     }
     engine.close().unwrap();
 }
+
+#[test]
+fn setup_and_module_registration_share_the_memory_budget() {
+    assert!(matches!(
+        Engine::builder().memory_limit(0).build(),
+        Err(HostError::Run(RunError::Limit(Limit::Memory)))
+    ));
+    let mut engine = Engine::builder()
+        .memory_limit(1 << 20)
+        .step_limit(1000)
+        .build()
+        .unwrap();
+    let parent = engine.register(Module::new("tools")).unwrap();
+    let mut oversized = Module::new("tools.extra");
+    oversized.value("data", "x".repeat(1 << 20)).unwrap();
+    assert!(matches!(
+        engine.register(oversized),
+        Err(HostError::Run(RunError::Limit(Limit::Memory)))
+    ));
+    engine.collect().unwrap();
+    engine
+        .run_in(&parent, &compile("value = 7", "parent.py").unwrap())
+        .unwrap();
+    engine.register(Module::new("tools.extra")).unwrap();
+    engine
+        .run(&compile("import tools.extra\nassert tools.value == 7", "main.py").unwrap())
+        .unwrap();
+}
+
+#[test]
+fn memory_survives_calls_and_collection_frees_space_for_retry() {
+    let code = compile(
+        "data = []\ndef keep(): data.append('x' * 32768)\ndef clear(): data.clear()\ndef count(): return len(data)",
+        "retain.py",
+    ).unwrap();
+    let mut engine = Engine::builder().memory_limit(1 << 20).build().unwrap();
+    engine.run(&code).unwrap();
+    let mut count = 0;
+    while count < 40 {
+        match engine.call::<()>("keep", ()) {
+            Ok(()) => count += 1,
+            Err(HostError::Run(RunError::Limit(Limit::Memory))) => break,
+            other => panic!("unexpected result {other:?}"),
+        }
+    }
+    assert!((1..40).contains(&count));
+    assert_eq!(engine.call::<i64>("count", ()).unwrap(), count);
+    engine.call::<()>("clear", ()).unwrap();
+    engine.collect().unwrap();
+    engine.call::<()>("keep", ()).unwrap();
+    assert_eq!(engine.call::<i64>("count", ()).unwrap(), 1);
+    engine.close().unwrap();
+}
+
+#[test]
+fn a_nested_callback_cannot_swallow_a_memory_limit() {
+    let mut tools = Module::new("tools");
+    tools
+        .try_function("ignore", &[], |ctx: &mut Context<'_>| {
+            let _ = ctx.call::<()>("allocate", ());
+            Ok(())
+        })
+        .unwrap();
+    let mut engine = Engine::builder()
+        .module(tools)
+        .memory_limit(1 << 20)
+        .build()
+        .unwrap();
+    let program = compile(
+        "import tools\ndef allocate():\n    try: x = [0] * 1000000\n    except BaseException: pass\ndef ok(): return 42\ndef nested(): tools.ignore()",
+        "nested.py",
+    ).unwrap();
+    engine.run(&program).unwrap();
+    for name in ["allocate", "nested"] {
+        assert!(matches!(
+            engine.call::<()>(name, ()),
+            Err(HostError::Run(RunError::Limit(Limit::Memory)))
+        ));
+        assert_eq!(engine.call::<i64>("ok", ()).unwrap(), 42);
+    }
+}

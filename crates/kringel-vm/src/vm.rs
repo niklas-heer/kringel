@@ -37,6 +37,7 @@
 //! - the result of `fold`,
 //! - and everything that one of these holds.
 
+#[cfg(test)]
 use std::alloc::{Layout, handle_alloc_error};
 use std::cell::{Cell, OnceCell};
 #[cfg(not(miri))]
@@ -121,6 +122,7 @@ pub struct Vm {
 }
 
 impl Vm {
+    #[cfg(test)]
     pub fn new(options: Options) -> Self {
         Self::try_new(options, usize::MAX)
             .unwrap_or_else(|_| handle_alloc_error(Layout::new::<Self>()))

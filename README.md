@@ -65,6 +65,12 @@ Use `Engine::builder().step_limit(100_000).build()?` to limit how much work one 
 
 When the budget runs out, Kringel returns `RunError::Limit(Limit::Steps)`. Python cannot catch it. A step budget does not limit elapsed time. A Rust callback doing blocking work can check `Context::check_stop()` for a stop request from another thread.
 
+Use `Engine::builder().memory_limit(8 * 1024 * 1024).build()?` to give the engine 8 MiB. Setup counts toward the limit. The budget covers Python objects, linked code, caches, stacks of Python frames, handles and spare capacity. When a buffer grows, the old and new buffers must both fit until the copy finishes.
+
+The budget persists across calls. If a reservation fails, Kringel returns `RunError::Limit(Limit::Memory)`. Python cannot catch it. Earlier assignments still stand. Drop unused handles and call `engine.collect()?` to reclaim unreachable objects.
+
+Process memory can be higher. The budget excludes allocator overhead, thread stacks, host inputs and outputs, writer buffers, Rust closure captures and temporary workspace such as the compiler's scratch space.
+
 Rust callers can inspect an uncaught error through `PythonError`. Its `type_name` names the Python class. Its `kind` is `Some(ErrorKind)` for a built-in exception and `None` for a user-defined class. The traceback and the chain of earlier errors remain available after the engine is dropped.
 
 ## License
