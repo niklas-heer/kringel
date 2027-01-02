@@ -67,3 +67,11 @@ fn check_syntax_does_not_run_the_file() {
             .success()
     );
 }
+
+#[test]
+fn library_edge_cases() {
+    let out = host().arg("tests/libraries.py").output().unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(out.stdout, b"library checks passed\n");
+    assert_eq!(out.stderr, b"");
+}

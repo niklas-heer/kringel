@@ -8,7 +8,12 @@ use kringel_compiler::{CompileMode, compile_with_mode};
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 const USAGE: &str =
     "usage: kipferl-kringel [-c CODE | FILE] [ARGS...] | --check-syntax [--] FILE... | --version";
-const MODULES: &[(&str, &str)] = &[];
+const MODULES: &[(&str, &str)] = &[
+    ("bisect", include_str!("../python/bisect.py")),
+    ("contextlib", include_str!("../python/contextlib.py")),
+    ("heapq", include_str!("../python/heapq.py")),
+    ("itertools", include_str!("../python/itertools.py")),
+];
 
 fn main() -> ExitCode {
     match run() {
