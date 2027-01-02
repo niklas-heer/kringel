@@ -1,6 +1,6 @@
 # Kringel prototype design
 
-Status: approved by Niklas on 2026-12-31, including the limits and the later cleanup. [Step 1](../plans/2026-12-31-step-1-speed.md) passed on 2026-12-31, and its [results](../../../evidence/step-1-results.md) have the numbers. [Step 2](../plans/2026-12-31-step-2-objects.md) passed on 2027-01-01, with these [results](../../../evidence/step-2-results.md).
+Status: approved by Niklas on 2026-12-31, including the limits and the later cleanup. [Step 1](../plans/2026-12-31-step-1-speed.md) passed on 2026-12-31, and its [results](../../../evidence/step-1-results.md) have the numbers. [Step 2](../plans/2026-12-31-step-2-objects.md) passed on 2027-01-01, with these [results](../../../evidence/step-2-results.md). [Step 3](../plans/2027-01-01-step-3-control-flow.md) passed on 2027-01-02. Its [final measurements](../../../evidence/step-3-results.md#final-measurements) cover the review fixes.
 
 ## Summary
 
@@ -99,7 +99,7 @@ Start with a mark-and-sweep garbage collector. Reference counting adds work to e
 
 This makes cleanup later than in CPython in two cases:
 
-- **Abandoned generators.** After `for x in items(): break`, CPython runs the generator's `finally` block immediately. Kringel schedules cleanup at the next collection or during orderly shutdown. The [step 3 plan](../plans/2027-01-01-step-3-control-flow.md#collection-and-shutdown) proposes an explicit `Engine::close` so the host can interrupt Python cleanup. Dropping the engine or stopping a run skips pending Python cleanup.
+- **Abandoned generators.** After `for x in items(): break`, CPython runs the generator's `finally` block immediately. Kringel schedules cleanup at the next collection or during orderly shutdown. The host can interrupt Python cleanup during [`Engine::close`](../plans/2027-01-01-step-3-control-flow.md#collection-and-shutdown). Dropping the engine or stopping a run skips pending Python cleanup.
 - **Unreachable files.** They stay open until the next collection. `with` still closes them immediately. When Kringel gains files, it must also flush them at shutdown.
 
 PocketPy also collects later, so Kipferl scripts already live with this for files. `__del__` is not supported.

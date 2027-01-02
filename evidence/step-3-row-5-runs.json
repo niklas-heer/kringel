@@ -1,0 +1,256 @@
+[
+  {
+    "build": {
+      "pocketpy": "c4590f6679b68409ccbc37a014185f711e9ebec2cfc777e328eb605482989165",
+      "runner": "5f824eff112f06816a40a24a6175eb6ea7d1bfa663813e5cd0e30ef9fc525628",
+      "compiler": "5f1ef0540ffebe021e4edd2ed62cddb0e32fc5f71c9a0f8cfaa06128c3e79967",
+      "benchmark.py": "0bece9346c69e2f6191008c30685f3c3583c8541dcbaac98f6619b96297c5777",
+      "benchmarks/hello.py": "0ca9091eb4e31fb1ab24c8c5de92a08e4e5f402919f82ea3ca784f38534f03f3",
+      "benchmarks/fib.py": "76679c98784adef504b9ef0d54e1fefdc1f3cfadac5a2da32294354a308654a1",
+      "benchmarks/loop.py": "b26add73d92f8f24b2b334b9639962e427e6e594009b3244536c78a626c462ea",
+      "benchmarks/containers.py": "a8e4ec0c71523b6592635df8ba427faa4d584c10e7e94d9878b60bd0d8d49528",
+      "benchmarks/methods.py": "403ebe0d77809e8f6ed2c965f4b4aa6632150e72b8f7f1223a78ea0928337fa6",
+      "benchmarks/strings.py": "05d5a01d9018bad8bb06972fc1df75d8e6ff5f0d4a7ab1229d301c0cb6f45701",
+      "benchmarks/churn.py": "d13ae7b4524cc80a8844fa9ad6e9586a16e7f01c5d0dd03922a4627d9350698d"
+    },
+    "runs": [
+      {
+        "size": 1266800,
+        "load_average": 5.3095703125,
+        "cores": 12,
+        "busy": false,
+        "programs": {
+          "hello": {
+            "pocketpy": {
+              "milliseconds": 3.751999931409955,
+              "peak_megabytes": 4.292608
+            },
+            "kringel": {
+              "milliseconds": 3.4315830562263727,
+              "peak_megabytes": 2.441216
+            }
+          },
+          "fib": {
+            "pocketpy": {
+              "milliseconds": 33.553624991327524,
+              "peak_megabytes": 4.276224
+            },
+            "kringel": {
+              "milliseconds": 11.604249943047762,
+              "peak_megabytes": 2.4576
+            }
+          },
+          "loop": {
+            "pocketpy": {
+              "milliseconds": 49.80354197323322,
+              "peak_megabytes": 4.292608
+            },
+            "kringel": {
+              "milliseconds": 13.036917196586728,
+              "peak_megabytes": 2.4576
+            }
+          },
+          "containers": {
+            "pocketpy": {
+              "milliseconds": 56.14112503826618,
+              "peak_megabytes": 15.81056
+            },
+            "kringel": {
+              "milliseconds": 15.69579099304974,
+              "peak_megabytes": 5.24288
+            }
+          },
+          "methods": {
+            "pocketpy": {
+              "milliseconds": 24.103916017338634,
+              "peak_megabytes": 4.292608
+            },
+            "kringel": {
+              "milliseconds": 8.752125082537532,
+              "peak_megabytes": 2.670592
+            }
+          },
+          "strings": {
+            "pocketpy": {
+              "milliseconds": 23.352290969341993,
+              "peak_megabytes": 17.006592
+            },
+            "kringel": {
+              "milliseconds": 12.152290903031826,
+              "peak_megabytes": 16.809984
+            }
+          },
+          "churn": {
+            "pocketpy": {
+              "milliseconds": 43.87187515385449,
+              "peak_megabytes": 32.800768
+            },
+            "kringel": {
+              "milliseconds": 16.546792117878795,
+              "peak_megabytes": 3.85024
+            }
+          }
+        },
+        "load_average_at_end": 5.12451171875
+      },
+      {
+        "size": 1266800,
+        "load_average": 5.12451171875,
+        "cores": 12,
+        "busy": false,
+        "programs": {
+          "hello": {
+            "pocketpy": {
+              "milliseconds": 3.772708121687174,
+              "peak_megabytes": 4.292608
+            },
+            "kringel": {
+              "milliseconds": 3.392500104382634,
+              "peak_megabytes": 2.441216
+            }
+          },
+          "fib": {
+            "pocketpy": {
+              "milliseconds": 33.863583113998175,
+              "peak_megabytes": 4.276224
+            },
+            "kringel": {
+              "milliseconds": 11.580750113353133,
+              "peak_megabytes": 2.473984
+            }
+          },
+          "loop": {
+            "pocketpy": {
+              "milliseconds": 49.57454092800617,
+              "peak_megabytes": 4.276224
+            },
+            "kringel": {
+              "milliseconds": 12.906375108286738,
+              "peak_megabytes": 2.441216
+            }
+          },
+          "containers": {
+            "pocketpy": {
+              "milliseconds": 55.75125012546778,
+              "peak_megabytes": 15.794176
+            },
+            "kringel": {
+              "milliseconds": 15.666082967072725,
+              "peak_megabytes": 5.226496
+            }
+          },
+          "methods": {
+            "pocketpy": {
+              "milliseconds": 23.92562502063811,
+              "peak_megabytes": 4.308992
+            },
+            "kringel": {
+              "milliseconds": 8.712833048775792,
+              "peak_megabytes": 2.670592
+            }
+          },
+          "strings": {
+            "pocketpy": {
+              "milliseconds": 23.000000044703484,
+              "peak_megabytes": 16.973824
+            },
+            "kringel": {
+              "milliseconds": 12.0751669164747,
+              "peak_megabytes": 16.809984
+            }
+          },
+          "churn": {
+            "pocketpy": {
+              "milliseconds": 44.157749973237514,
+              "peak_megabytes": 31.834112
+            },
+            "kringel": {
+              "milliseconds": 16.639749985188246,
+              "peak_megabytes": 3.85024
+            }
+          }
+        },
+        "load_average_at_end": 5.12451171875
+      },
+      {
+        "size": 1266800,
+        "load_average": 5.12451171875,
+        "cores": 12,
+        "busy": false,
+        "programs": {
+          "hello": {
+            "pocketpy": {
+              "milliseconds": 3.646541852504015,
+              "peak_megabytes": 4.292608
+            },
+            "kringel": {
+              "milliseconds": 3.3051250502467155,
+              "peak_megabytes": 2.441216
+            }
+          },
+          "fib": {
+            "pocketpy": {
+              "milliseconds": 33.497832948341966,
+              "peak_megabytes": 4.276224
+            },
+            "kringel": {
+              "milliseconds": 11.538582853972912,
+              "peak_megabytes": 2.4576
+            }
+          },
+          "loop": {
+            "pocketpy": {
+              "milliseconds": 49.57662499509752,
+              "peak_megabytes": 4.276224
+            },
+            "kringel": {
+              "milliseconds": 13.03204195573926,
+              "peak_megabytes": 2.441216
+            }
+          },
+          "containers": {
+            "pocketpy": {
+              "milliseconds": 56.15829210728407,
+              "peak_megabytes": 15.826944
+            },
+            "kringel": {
+              "milliseconds": 15.19087515771389,
+              "peak_megabytes": 5.24288
+            }
+          },
+          "methods": {
+            "pocketpy": {
+              "milliseconds": 23.72433291748166,
+              "peak_megabytes": 4.308992
+            },
+            "kringel": {
+              "milliseconds": 8.390959119424224,
+              "peak_megabytes": 2.670592
+            }
+          },
+          "strings": {
+            "pocketpy": {
+              "milliseconds": 23.358375066891313,
+              "peak_megabytes": 16.990208
+            },
+            "kringel": {
+              "milliseconds": 11.756999883800745,
+              "peak_megabytes": 16.809984
+            }
+          },
+          "churn": {
+            "pocketpy": {
+              "milliseconds": 44.33258296921849,
+              "peak_megabytes": 32.735232
+            },
+            "kringel": {
+              "milliseconds": 16.636874992400408,
+              "peak_megabytes": 3.833856
+            }
+          }
+        },
+        "load_average_at_end": 5.0341796875
+      }
+    ]
+  }
+]

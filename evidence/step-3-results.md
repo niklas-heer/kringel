@@ -1,6 +1,6 @@
 # Step 3 measurements
 
-Build `1fb1044` passed the [checks after review](#checks-after-review). The [last measured build](#imports-delegation-and-coroutines), `28a1033`, passed the size, speed and memory limits and 24 of 25 feature checks. Its runner was 1,250,256 bytes. We still need to measure the review fixes before starting step 4. The [plan](../docs/superpowers/plans/2027-01-01-step-3-control-flow.md) lists the limits.
+**Step 3 passed on 2027-01-02.** The 1,266,800-byte runner met every size, speed and memory limit in [three consecutive runs](step-3-row-5-runs.json). It passed 24 of 25 feature checks. Only `import threading` failed, as the [plan](../docs/superpowers/plans/2027-01-01-step-3-control-flow.md) allows. The [checks after review](#checks-after-review) and [final measurements](#final-measurements) support proceeding to step 4, the Rust embedding API.
 
 ## Exception objects and bytecode format 3
 
@@ -99,3 +99,31 @@ Build `1fb1044` passed 2,821 Python cases in both release dispatch modes. Addres
 The [control-flow generator](../scripts/random_programs/control_flow.py) now varies which generator handles the error. It also passes exception classes to custom iterators and closes children independently of their parents. All 5,000 programs at seed 3 matched CPython 3.12 with forced collection. At seed 1 the ordinary mix gave 4,414 matches, 449 expected unsupported cases and 137 memory-only checks. Neither run found an unexpected difference.
 
 Build `1fb1044` has 49,294 lines of Rust under `crates/*/src` excluding tests. Removing blank lines and lines that start with a comment leaves 40,651 lines.
+
+## Final measurements
+
+We measured commit `4f83b86` on the same 12-core Apple M2 Pro. Only the report changed after the [tested runtime](https://github.com/niklas-heer/kringel/actions/runs/53207971712) at `1fb1044`. Both source and compiled files passed the same [24 feature checks](step-3-row-5-comparison.json) on macOS and Linux. The prototype excludes threads.
+
+The review fixes added 16,544 bytes to the runner, leaving 233,200 bytes under the limit. The compiler grew by 16,528 bytes to 2,574,288 bytes. The Mac was busy after compilation, so we waited before timing the saved binaries. The first three timed runs passed. We verified the hashes of both binaries, PocketPy and the benchmark files against the [raw runs](step-3-row-5-runs.json).
+
+Kringel took less time than PocketPy on all seven required programs. Times include startup. Each time is the median of the three run medians. Memory is the highest peak across the runs.
+
+| Program | PocketPy time | Kringel time | PocketPy peak | Kringel peak |
+|---|---:|---:|---:|---:|
+| `hello` | 3.75 ms | 3.39 ms | 4.3 MB | 2.4 MB |
+| `fib` | 33.55 ms | 11.58 ms | 4.3 MB | 2.5 MB |
+| `loop` | 49.58 ms | 13.03 ms | 4.3 MB | 2.5 MB |
+| `containers` | 56.14 ms | 15.67 ms | 15.8 MB | 5.2 MB |
+| `methods` | 23.93 ms | 8.71 ms | 4.3 MB | 2.7 MB |
+| `strings` | 23.35 ms | 12.08 ms | 17.0 MB | 16.8 MB |
+| `churn` | 44.16 ms | 16.64 ms | 32.8 MB | 3.9 MB |
+
+In [seven alternating trials](step-3-row-5-comparison.json) against `28a1033`, the median paired time for `hello` rose by 0.039 ms. The median paired change was under 1% in either direction for each of the six longer programs.
+
+PocketPy caught exceptions faster. Kringel ran the generator loop and context managers faster. Each Kringel time stayed within 5% of its first baseline. These [additional programs](README.md) use the median of seven timed runs. We counted instructions separately.
+
+| Program | PocketPy time | Kringel time | PocketPy peak | Kringel peak | PocketPy million instructions | Kringel million instructions |
+|---|---:|---:|---:|---:|---:|---:|
+| Exceptions | 15.81 ms | 19.18 ms | 16.6 MB | 3.8 MB | 160.1 | 288.5 |
+| Generators | 9.58 ms | 6.71 ms | 4.3 MB | 2.6 MB | 103.1 | 76.4 |
+| Context managers | 10.51 ms | 8.67 ms | 4.3 MB | 3.8 MB | 109.9 | 101.2 |
