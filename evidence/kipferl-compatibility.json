@@ -1,0 +1,386 @@
+{
+  "python": "3.12.14",
+  "baseline": 1725,
+  "passed": 406,
+  "complete": [
+    "argparse",
+    "bisect",
+    "contextlib",
+    "heapq",
+    "io",
+    "json",
+    "csv",
+    "itertools"
+  ],
+  "no_baseline": [
+    "toml"
+  ],
+  "modules": {
+    "argparse": {
+      "baseline": 26,
+      "baseline_failed": 0,
+      "passed": 26,
+      "failed_or_process_errors": 0,
+      "skipped": 0
+    },
+    "array": {
+      "baseline": 69,
+      "baseline_failed": 0,
+      "passed": 0,
+      "failed_or_process_errors": 1,
+      "skipped": 0
+    },
+    "binascii": {
+      "baseline": 55,
+      "baseline_failed": 0,
+      "passed": 0,
+      "failed_or_process_errors": 1,
+      "skipped": 0
+    },
+    "bisect": {
+      "baseline": 58,
+      "baseline_failed": 0,
+      "passed": 58,
+      "failed_or_process_errors": 0,
+      "skipped": 5
+    },
+    "collections": {
+      "baseline": 49,
+      "baseline_failed": 0,
+      "passed": 0,
+      "failed_or_process_errors": 1,
+      "skipped": 0
+    },
+    "configparser": {
+      "baseline": 26,
+      "baseline_failed": 0,
+      "passed": 0,
+      "failed_or_process_errors": 0,
+      "skipped": 1
+    },
+    "contextlib": {
+      "baseline": 10,
+      "baseline_failed": 0,
+      "passed": 10,
+      "failed_or_process_errors": 0,
+      "skipped": 4
+    },
+    "dataclasses": {
+      "baseline": 8,
+      "baseline_failed": 0,
+      "passed": 0,
+      "failed_or_process_errors": 0,
+      "skipped": 0
+    },
+    "enum": {
+      "baseline": 13,
+      "baseline_failed": 0,
+      "passed": 0,
+      "failed_or_process_errors": 0,
+      "skipped": 0
+    },
+    "errno": {
+      "baseline": 38,
+      "baseline_failed": 0,
+      "passed": 0,
+      "failed_or_process_errors": 1,
+      "skipped": 0
+    },
+    "hashlib": {
+      "baseline": 29,
+      "baseline_failed": 0,
+      "passed": 0,
+      "failed_or_process_errors": 1,
+      "skipped": 0
+    },
+    "heapq": {
+      "baseline": 42,
+      "baseline_failed": 0,
+      "passed": 42,
+      "failed_or_process_errors": 0,
+      "skipped": 0
+    },
+    "io": {
+      "baseline": 100,
+      "baseline_failed": 0,
+      "passed": 100,
+      "failed_or_process_errors": 0,
+      "skipped": 0
+    },
+    "json": {
+      "baseline": 70,
+      "baseline_failed": 0,
+      "passed": 70,
+      "failed_or_process_errors": 0,
+      "skipped": 1
+    },
+    "math": {
+      "baseline": 82,
+      "baseline_failed": 0,
+      "passed": 0,
+      "failed_or_process_errors": 1,
+      "skipped": 0
+    },
+    "operator": {
+      "baseline": 111,
+      "baseline_failed": 0,
+      "passed": 0,
+      "failed_or_process_errors": 0,
+      "skipped": 1
+    },
+    "os": {
+      "baseline": 45,
+      "baseline_failed": 0,
+      "passed": 0,
+      "failed_or_process_errors": 1,
+      "skipped": 0
+    },
+    "random": {
+      "baseline": 46,
+      "baseline_failed": 0,
+      "passed": 0,
+      "failed_or_process_errors": 1,
+      "skipped": 0
+    },
+    "re": {
+      "baseline": 79,
+      "baseline_failed": 0,
+      "passed": 0,
+      "failed_or_process_errors": 1,
+      "skipped": 0
+    },
+    "struct": {
+      "baseline": 68,
+      "baseline_failed": 0,
+      "passed": 0,
+      "failed_or_process_errors": 1,
+      "skipped": 0
+    },
+    "sys": {
+      "baseline": 58,
+      "baseline_failed": 0,
+      "passed": 43,
+      "failed_or_process_errors": 2,
+      "skipped": 0
+    },
+    "time": {
+      "baseline": 42,
+      "baseline_failed": 0,
+      "passed": 0,
+      "failed_or_process_errors": 1,
+      "skipped": 0
+    },
+    "urllib_parse": {
+      "baseline": 24,
+      "baseline_failed": 0,
+      "passed": 0,
+      "failed_or_process_errors": 0,
+      "skipped": 1
+    },
+    "uuid": {
+      "baseline": 18,
+      "baseline_failed": 0,
+      "passed": 0,
+      "failed_or_process_errors": 0,
+      "skipped": 1
+    },
+    "base64": {
+      "baseline": 18,
+      "baseline_failed": 0,
+      "passed": 0,
+      "failed_or_process_errors": 1,
+      "skipped": 0
+    },
+    "copy": {
+      "baseline": 33,
+      "baseline_failed": 0,
+      "passed": 0,
+      "failed_or_process_errors": 1,
+      "skipped": 0
+    },
+    "csv": {
+      "baseline": 24,
+      "baseline_failed": 0,
+      "passed": 24,
+      "failed_or_process_errors": 0,
+      "skipped": 0
+    },
+    "datetime": {
+      "baseline": 21,
+      "baseline_failed": 0,
+      "passed": 0,
+      "failed_or_process_errors": 1,
+      "skipped": 0
+    },
+    "fnmatch": {
+      "baseline": 55,
+      "baseline_failed": 0,
+      "passed": 0,
+      "failed_or_process_errors": 1,
+      "skipped": 0
+    },
+    "functools": {
+      "baseline": 40,
+      "baseline_failed": 0,
+      "passed": 0,
+      "failed_or_process_errors": 1,
+      "skipped": 0
+    },
+    "glob": {
+      "baseline": 4,
+      "baseline_failed": 0,
+      "passed": 0,
+      "failed_or_process_errors": 1,
+      "skipped": 0
+    },
+    "gzip": {
+      "baseline": 6,
+      "baseline_failed": 0,
+      "passed": 0,
+      "failed_or_process_errors": 0,
+      "skipped": 0
+    },
+    "hmac": {
+      "baseline": 4,
+      "baseline_failed": 0,
+      "passed": 0,
+      "failed_or_process_errors": 0,
+      "skipped": 0
+    },
+    "http.client": {
+      "baseline": 9,
+      "baseline_failed": 0,
+      "passed": 0,
+      "failed_or_process_errors": 0,
+      "skipped": 0
+    },
+    "itertools": {
+      "baseline": 33,
+      "baseline_failed": 0,
+      "passed": 33,
+      "failed_or_process_errors": 0,
+      "skipped": 0
+    },
+    "logging": {
+      "baseline": 39,
+      "baseline_failed": 0,
+      "passed": 0,
+      "failed_or_process_errors": 1,
+      "skipped": 0
+    },
+    "pathlib": {
+      "baseline": 40,
+      "baseline_failed": 0,
+      "passed": 0,
+      "failed_or_process_errors": 0,
+      "skipped": 1
+    },
+    "secrets": {
+      "baseline": 8,
+      "baseline_failed": 0,
+      "passed": 0,
+      "failed_or_process_errors": 0,
+      "skipped": 0
+    },
+    "shutil": {
+      "baseline": 6,
+      "baseline_failed": 0,
+      "passed": 0,
+      "failed_or_process_errors": 1,
+      "skipped": 0
+    },
+    "signal": {
+      "baseline": 15,
+      "baseline_failed": 0,
+      "passed": 0,
+      "failed_or_process_errors": 1,
+      "skipped": 0
+    },
+    "sqlite3": {
+      "baseline": 2,
+      "baseline_failed": 0,
+      "passed": 0,
+      "failed_or_process_errors": 0,
+      "skipped": 0
+    },
+    "statistics": {
+      "baseline": 28,
+      "baseline_failed": 0,
+      "passed": 0,
+      "failed_or_process_errors": 1,
+      "skipped": 0
+    },
+    "subprocess": {
+      "baseline": 28,
+      "baseline_failed": 0,
+      "passed": 0,
+      "failed_or_process_errors": 1,
+      "skipped": 0
+    },
+    "tarfile": {
+      "baseline": 7,
+      "baseline_failed": 0,
+      "passed": 0,
+      "failed_or_process_errors": 0,
+      "skipped": 0
+    },
+    "tempfile": {
+      "baseline": 9,
+      "baseline_failed": 0,
+      "passed": 0,
+      "failed_or_process_errors": 1,
+      "skipped": 0
+    },
+    "textwrap": {
+      "baseline": 24,
+      "baseline_failed": 0,
+      "passed": 0,
+      "failed_or_process_errors": 1,
+      "skipped": 0
+    },
+    "tomllib": {
+      "baseline": 4,
+      "baseline_failed": 0,
+      "passed": 0,
+      "failed_or_process_errors": 0,
+      "skipped": 0
+    },
+    "toml": {
+      "baseline": 0,
+      "baseline_failed": 0,
+      "passed": 0,
+      "failed_or_process_errors": 0,
+      "skipped": 1
+    },
+    "typing": {
+      "baseline": 43,
+      "baseline_failed": 0,
+      "passed": 0,
+      "failed_or_process_errors": 1,
+      "skipped": 0
+    },
+    "unittest": {
+      "baseline": 40,
+      "baseline_failed": 0,
+      "passed": 0,
+      "failed_or_process_errors": 0,
+      "skipped": 1
+    },
+    "xml.etree.ElementTree": {
+      "baseline": 12,
+      "baseline_failed": 0,
+      "passed": 0,
+      "failed_or_process_errors": 0,
+      "skipped": 0
+    },
+    "zipfile": {
+      "baseline": 7,
+      "baseline_failed": 0,
+      "passed": 0,
+      "failed_or_process_errors": 0,
+      "skipped": 0
+    }
+  },
+  "generate_report_matches": true,
+  "csv_summary_matches": true
+}
