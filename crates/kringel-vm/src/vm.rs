@@ -64,8 +64,7 @@ use crate::value::{MaybeValue, Value};
 /// How much of the Rust stack nested calls can use, in bytes. The last call needs some room
 /// after that, and so does the host before the first one. [`crate::Engine::run`] therefore asks
 /// for a stack of 2 MB. Threads that Rust starts have that much, but others can have less.
-#[cfg(not(miri))]
-const STACK_BUDGET: usize = 1 << 20;
+pub const STACK_BUDGET: usize = 1 << 20;
 
 /// Miri has no real stack addresses, so it counts the nested calls.
 #[cfg(miri)]
@@ -103,6 +102,7 @@ pub struct Vm {
     no_collection: usize,
     /// A collection was requested while they were forbidden.
     collection_is_due: bool,
+    pub(crate) stack_budget: usize,
     /// An address in the Rust stack near the start of the run.
     #[cfg(not(miri))]
     stack_start: usize,
@@ -136,6 +136,7 @@ impl Vm {
             #[cfg(miri)]
             stack_depth: 0,
             active_reprs: Vec::new(),
+            stack_budget: STACK_BUDGET,
         };
         if vm.set_up().is_err() {
             // Without the built-in objects, nothing works.
@@ -166,6 +167,7 @@ impl Vm {
             collection_is_due: false,
             stack_start: stack_address(),
             active_reprs: Vec::new(),
+            stack_budget: STACK_BUDGET,
         }
     }
 
@@ -661,7 +663,7 @@ impl Vm {
         self.check_stop()?;
         #[cfg(miri)]
         {
-            if self.stack_depth >= MAX_MIRI_DEPTH {
+            if self.stack_budget == 0 || self.stack_depth >= MAX_MIRI_DEPTH {
                 return Err(Raised::recursion_error_in(context));
             }
             self.stack_depth = self.stack_depth.saturating_add(1);
@@ -671,7 +673,7 @@ impl Vm {
         }
         #[cfg(not(miri))]
         {
-            if self.stack_start.abs_diff(stack_address()) > STACK_BUDGET {
+            if self.stack_start.abs_diff(stack_address()) >= self.stack_budget {
                 return Err(Raised::recursion_error_in(context));
             }
             body(self)

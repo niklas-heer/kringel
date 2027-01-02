@@ -50,6 +50,7 @@ impl Engine {
                 collect_always: false,
             },
             program_limit: 4096,
+            stack_budget: vm::STACK_BUDGET,
         }
     }
 
@@ -111,6 +112,7 @@ impl Engine {
 pub struct EngineBuilder {
     options: Options,
     program_limit: usize,
+    stack_budget: usize,
 }
 
 impl EngineBuilder {
@@ -126,6 +128,18 @@ impl EngineBuilder {
     #[must_use]
     pub const fn recursion_limit(mut self, frames: usize) -> Self {
         self.options.recursion_limit = frames;
+        self
+    }
+
+    /// Reduces the Rust stack allowance for nested calls. The default and
+    /// maximum are 1 MiB. Zero rejects every guarded call with `RecursionError`.
+    ///
+    /// The engine measures stack use from the outer Rust entry. Allow another
+    /// 1 MiB of headroom for the caller and for work between checks. This
+    /// setting cannot limit how much stack a host function uses on its own.
+    #[must_use]
+    pub fn rust_stack_limit(mut self, bytes: usize) -> Self {
+        self.stack_budget = bytes.min(vm::STACK_BUDGET);
         self
     }
 
@@ -162,6 +176,7 @@ impl EngineBuilder {
         interpreter::verify_tail_calls();
         let mut vm = Vm::new(self.options);
         vm.interpreter.program_limit = self.program_limit;
+        vm.stack_budget = self.stack_budget;
         Engine(vm)
     }
 }

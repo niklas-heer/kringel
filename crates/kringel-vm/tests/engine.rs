@@ -642,6 +642,22 @@ fn recursion_limit_can_change() {
     assert_eq!(error.traceback, []);
 }
 
+#[test]
+fn the_host_can_reduce_the_rust_stack_allowance() {
+    // Formatting a list can re-enter Python through an element's __repr__.
+    let code = print_after(vec![abc(Op::BuildList, 1, 1, 0)], 1, vec![]);
+    let mut vm = Engine::builder().rust_stack_limit(0).build();
+    let error = python_error(vm.run(&code));
+    assert_eq!(error.kind, Some(ErrorKind::RecursionError));
+    // Plain bytecode still runs after hitting the guard.
+    vm.run(&set_global(7)).unwrap();
+    let mut other = Engine::builder()
+        .output(io::sink())
+        .rust_stack_limit(usize::MAX)
+        .build();
+    other.run(&code).unwrap();
+}
+
 /// Both functions have the most registers there can be, so the stack must grow.
 #[test]
 fn the_stack_grows_for_large_frames() {
