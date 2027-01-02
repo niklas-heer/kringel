@@ -613,7 +613,10 @@ fn syntax_message(vm: &mut Vm, object: Value, message: Value) -> Result<Value, R
     let [filename, lineno, ..] = vm.object::<ExceptionObject>(object)?.location();
     let file = vm.heap.str(filename).map(|name| {
         let path = name.as_str();
-        path.rsplit(std::path::is_separator).next().unwrap_or(path)
+        // CPython strips only the native separator, even on Windows.
+        path.rsplit(std::path::MAIN_SEPARATOR)
+            .next()
+            .unwrap_or(path)
     });
     let line = (vm.type_of(lineno) == TypeId::INT).then(|| match vm.as_int(lineno) {
         Some(super::int::IntRef::Small(line)) => line,

@@ -131,6 +131,9 @@ for a in (A(), B()):
     except AttributeError as error:
         print(error is failure, error.name, error.obj is a)
 # ---
+for filename in ('pkg/demo.py', r'pkg\demo.py', r'pkg/one\two.py'):
+    print(SyntaxError('bad input', (filename, 2, 4, 'x =\n')))
+# ---
 print(TabError.__mro__)
 class MissingBlock(IndentationError):
     pass
