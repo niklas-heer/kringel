@@ -683,3 +683,54 @@ fn generator_cleanup_stop_in_native_code_does_not_reach_the_next_run() {
     assert_eq!(vm.run(&fib(3)), Ok(()));
     assert_eq!(output.take(), "2\n");
 }
+
+#[test]
+fn repeated_class_creation_consumes_ids_even_for_the_same_program() {
+    let (mut vm, _) = new_vm(true);
+    let code = program(
+        &["C"],
+        vec![Constant::Str("C".to_owned()), Constant::Tuple(vec![])],
+        vec![
+            module(
+                3,
+                vec![
+                    wide(Op::MakeFunction, 0, 1),
+                    wide(Op::LoadConst, 1, 0),
+                    wide(Op::LoadConst, 2, 1),
+                    abc(Op::MakeClass, 0, 0, 0),
+                    wide(Op::StoreGlobal, 0, 0),
+                    abc(Op::Return, 0, 0, 0),
+                ],
+            ),
+            function(
+                "C",
+                1,
+                &["namespace"],
+                1,
+                vec![wide(Op::LoadInt, 0, 0), abc(Op::Return, 0, 0, 0)],
+            ),
+        ],
+    );
+    vm.types.class_limit = TypeId::BUILT_IN_COUNT + 2;
+    let name = vm.intern("C");
+    vm.run(&code).unwrap();
+    let first = vm.interpreter.global(name);
+    let old = vm.call(first, &[]).unwrap();
+    let table = &mut vm.interpreter;
+    let retained = table.handles.insert(old, &mut table.memory).unwrap();
+    vm.run(&code).unwrap();
+    let second = vm.interpreter.global(name);
+    assert_ne!(first, second);
+    vm.collect();
+    let Err(RunError::Python(error)) = vm.run(&code) else {
+        panic!("expected class table exhaustion");
+    };
+    assert_eq!(error.kind, Some(ErrorKind::MemoryError));
+    assert_eq!(vm.interpreter.global(name), second);
+    let old = vm.interpreter.handles.resolve(&retained).unwrap();
+    assert_eq!(vm.type_value(vm.type_of(old)), first);
+    let another = vm.call(first, &[]).unwrap();
+    assert_eq!(vm.type_of(another), vm.type_of(old));
+    assert!(TypeId::from_index(65_535).is_ok());
+    assert!(TypeId::from_index(65_536).is_err());
+}

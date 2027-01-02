@@ -1050,6 +1050,8 @@ fn compute_built_in_table() -> BuiltInTable {
 
 /// The types of one engine. A [`TypeId`] is an index into this table.
 pub struct TypeTable {
+    #[cfg(test)]
+    pub(crate) class_limit: usize,
     types: Vec<TypeObject>,
     /// The Python `type` object for each `TypeId`, allocated lazily for unnamed built-ins.
     values: Vec<Cell<Value>>,
@@ -1087,6 +1089,8 @@ impl TypeTable {
         Self {
             types,
             values: vec![Cell::new(Value::UNSET); TypeId::BUILT_IN_COUNT],
+            #[cfg(test)]
+            class_limit: usize::MAX,
             class_epoch: 1,
         }
     }
@@ -1097,6 +1101,8 @@ impl TypeTable {
         Self {
             types: Vec::new(),
             values: Vec::new(),
+            #[cfg(test)]
+            class_limit: usize::MAX,
             class_epoch: 1,
         }
     }
@@ -1163,6 +1169,11 @@ impl TypeTable {
 
     /// The number that the next new class gets.
     pub fn next_id(&self) -> Result<TypeId, Raised> {
+        // Exercise exhaustion without allocating all 65,536 types under Miri.
+        #[cfg(test)]
+        if self.types.len() >= self.class_limit {
+            return Err(Raised::memory_error());
+        }
         TypeId::from_index(self.types.len())
     }
 
