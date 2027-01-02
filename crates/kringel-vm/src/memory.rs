@@ -1,0 +1,143 @@
+//! Storage retained by one engine across entries.
+
+use crate::error::Raised;
+
+/// Counts capacity, including spare slots. Only buffers grown through this
+/// account are included so far. Keep the limit private until coverage is complete.
+pub struct Memory {
+    used: usize,
+    limit: usize,
+}
+
+impl Memory {
+    pub const fn new(limit: usize) -> Self {
+        Self { used: 0, limit }
+    }
+
+    /// Make room for more entries in a persistent table. Start with an empty
+    /// vector and route all its growth through the same account.
+    pub fn reserve<T>(&mut self, values: &mut Vec<T>, additional: usize) -> Result<(), Raised> {
+        let needed = values
+            .len()
+            .checked_add(additional)
+            .ok_or_else(Raised::memory_error)?;
+        if needed <= values.capacity() {
+            return Ok(());
+        }
+        let capacity = needed.max(values.capacity().saturating_mul(2));
+        let _ = self.with_capacity::<T>(capacity)?;
+        // Keep the original buffer intact until the replacement fits. The
+        // allocator can give us more slots than requested.
+        let mut replacement = Vec::new();
+        replacement
+            .try_reserve_exact(capacity)
+            .map_err(|_| Raised::memory_error())?;
+        let peak = self.with_capacity::<T>(replacement.capacity())?;
+        let old = values
+            .capacity()
+            .checked_mul(size_of::<T>())
+            .ok_or_else(Raised::memory_error)?;
+        let retained = peak.checked_sub(old).ok_or_else(Raised::memory_error)?;
+        replacement.append(values);
+        *values = replacement;
+        self.used = retained;
+        Ok(())
+    }
+
+    fn with_capacity<T>(&self, capacity: usize) -> Result<usize, Raised> {
+        capacity
+            .checked_mul(size_of::<T>())
+            .and_then(|bytes| self.used.checked_add(bytes))
+            .filter(|&total| total <= self.limit)
+            .ok_or_else(Raised::memory_error)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Memory;
+    use crate::Engine;
+    use crate::interpreter::programs::{abc, module, program, wide};
+    use kringel_bytecode::Op;
+
+    #[test]
+    fn global_storage_survives_entries_and_moves_with_the_engine() {
+        let mut engine = Engine::builder().build();
+        let other = Engine::builder().build();
+        let start = other.0.interpreter.memory.used;
+        let names: Vec<_> = (0..256).map(|i| format!("name{i}")).collect();
+        let names: Vec<_> = names.iter().map(String::as_str).collect();
+        let body = module(1, vec![wide(Op::LoadInt, 0, 7), abc(Op::Return, 0, 0, 0)]);
+        let code = program(&names, vec![], vec![body]);
+        engine.run(&code).unwrap();
+        let grown = engine.0.interpreter.memory.used;
+        assert!(grown > start);
+        std::thread::spawn(move || {
+            engine.run(&code).unwrap();
+            assert_eq!(engine.0.interpreter.memory.used, grown);
+        })
+        .join()
+        .unwrap();
+        assert_eq!(other.0.interpreter.memory.used, start);
+    }
+
+    #[test]
+    fn a_failed_second_reservation_does_not_publish_a_global_slot() {
+        let mut engine = Engine::builder().build();
+        let vm = &mut engine.0;
+        let mut table = crate::interpreter::Interpreter::new();
+        table.memory.limit = size_of::<crate::value::Value>();
+        let name = vm.intern("pending");
+        let value = crate::value::Value::NONE;
+        assert!(table.set_global(name, value).is_err());
+        assert_eq!(table.global(name), crate::value::Value::UNSET);
+        assert_eq!(table.memory.used, size_of::<crate::value::Value>());
+        table.memory.limit = usize::MAX;
+        table.set_global(name, value).unwrap();
+        assert_eq!(table.global(name), value);
+    }
+
+    #[test]
+    fn growth_charges_spare_capacity_and_releases_the_old_buffer() {
+        let mut memory = Memory::new(12);
+        let mut values = Vec::<u8>::new();
+        memory.reserve(&mut values, 4).unwrap();
+        assert_eq!(memory.used, 4);
+        values.extend([1, 2, 3, 4]);
+        memory.reserve(&mut values, 1).unwrap();
+        assert_eq!(memory.used, 8);
+        assert_eq!(values, [1, 2, 3, 4]);
+        values.clear();
+        memory.reserve(&mut values, 8).unwrap();
+        assert_eq!(memory.used, 8);
+
+        let mut other = Vec::<u16>::new();
+        memory.reserve(&mut other, 2).unwrap();
+        assert_eq!(memory.used, 12);
+    }
+
+    #[test]
+    fn failed_replacement_preserves_contents_capacity_and_charge() {
+        let mut memory = Memory::new(11);
+        let mut values = Vec::<u8>::new();
+        memory.reserve(&mut values, 4).unwrap();
+        values.extend([1, 2, 3, 4]);
+        // A replacement needs space for the original four bytes and eight new ones.
+        assert!(memory.reserve(&mut values, 1).is_err());
+        assert_eq!(values, [1, 2, 3, 4]);
+        assert_eq!(values.capacity(), 4);
+        assert_eq!(memory.used, 4);
+        assert!(memory.reserve(&mut values, usize::MAX).is_err());
+        assert_eq!(memory.used, 4);
+    }
+
+    #[test]
+    fn impossible_layouts_do_not_consume_space() {
+        let mut memory = Memory::new(usize::MAX);
+        let mut values = Vec::<u64>::new();
+        assert!(memory.reserve(&mut values, usize::MAX).is_err());
+        assert!(memory.reserve(&mut values, usize::MAX / 8).is_err());
+        assert_eq!(memory.used, 0);
+        assert_eq!(values.capacity(), 0);
+    }
+}

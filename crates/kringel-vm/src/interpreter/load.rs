@@ -75,6 +75,9 @@ impl Interpreter {
     }
 
     fn add_global(&mut self, name: Symbol, built_in: Value) -> Result<usize, Raised> {
+        // Neither push may fail after the name has acquired a slot.
+        self.memory.reserve(&mut self.globals, 1)?;
+        self.memory.reserve(&mut self.is_own, 1)?;
         self.built_ins.set(name, built_in)?;
         self.is_own.push(false);
         self.globals.push(built_in);

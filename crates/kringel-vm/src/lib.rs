@@ -6,6 +6,7 @@ mod format;
 mod heap;
 mod int;
 mod interpreter;
+mod memory;
 mod native;
 mod protocol;
 mod table;
