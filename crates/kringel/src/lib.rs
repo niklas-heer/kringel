@@ -30,4 +30,16 @@ impl kringel_vm::CompilerProvider for Features {
 /// Runs verified programs and retains their globals between calls.
 pub type Engine = kringel_vm::ConfiguredEngine<Features>;
 /// Settings for a new [`Engine`].
-pub type EngineBuilder = kringel_vm::ConfiguredBuilder<Features>;
+///
+/// The default builder returns an [`Engine`] directly. Adding a module,
+/// a step limit or a memory limit produces an `EngineBuilder<true>`.
+/// Its `build()` returns `Result<Engine, HostError>`.
+///
+/// ```
+/// use kringel::{Engine, EngineBuilder};
+/// let settings: EngineBuilder<true> = Engine::builder().step_limit(100);
+/// let engine = settings.build()?;
+/// # Ok::<(), kringel::HostError>(())
+/// ```
+pub type EngineBuilder<const FALLIBLE: bool = false> =
+    kringel_vm::ConfiguredBuilder<Features, FALLIBLE>;
