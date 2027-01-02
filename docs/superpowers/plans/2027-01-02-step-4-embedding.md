@@ -1,8 +1,8 @@
 # Step 4 implementation plan
 
-**Draft for review, 2027-01-02.**
+**Reviewed and revised, 2027-01-02.**
 
-A Rust program should be able to load one compiled Python file into two engines, call Python functions and expose Rust functions to Python. Each engine owns its Python objects. Review this plan before implementation.
+A Rust program should be able to load one compiled Python file into two engines, call Python functions and expose Rust functions to Python. Each engine owns its Python objects.
 
 Follow the [approved design](../specs/2026-12-31-kringel-prototype-design.md) and compare each row with the [step 3 results](../../../evidence/step-3-results.md#final-measurements). Keep the existing source and bytecode commands working. An application that only loads bytecode must still build without Ruff. Leave filesystem imports, the standard library, an event loop, threads inside Python, publishing and the switch in Kipferl for later.
 
@@ -102,13 +102,21 @@ The runner has 233,200 bytes left. These estimates are for the stripped runner, 
 
 | Row | Estimated growth | Measurements that could reveal a regression |
 |---|---:|---|
-| 1. Handles and program lifetime | 30,000 bytes | Startup, retained memory after repeated runs and collection time with many handles |
+| 1a. Memory accounting for new storage | 10,000 bytes | Startup, retained capacity and failed reservations |
+| 1b. Handles and program lifetime | 30,000 bytes | Startup, retained memory after repeated runs and collection time with many handles |
 | 2. Calls and conversions | 25,000 bytes | Calls into Python, `fib` and large nested return values |
 | 3. Modules and callbacks | 50,000 bytes | Global reads, module function calls, `methods` and `churn` |
-| 4. Limits and optional compilation | 85,000 bytes | All seven programs with accounting off, then with generous limits |
+| 4a. Complete memory and step accounting | 45,000 bytes | All seven programs with accounting off, then with generous limits |
+| 4b. Optional compilation | 30,000 bytes | Both binary sizes, startup and repeated compilation |
 | 5. Acceptance | 0 bytes | Rerun the whole comparison on one build |
 
-### 1. Establish object ownership and repeated execution
+### 1a. Count storage across calls
+
+Start with a private memory account owned by each engine. Keep it across calls, stops, failures and thread changes. Test the account with small limits before adding caches and roots. Each new table must use it from the start. Only expose the memory limit once row 4a covers existing storage too.
+
+Check size arithmetic and reserve the full growth before changing state. Use fallible allocation and predictable capacity requests. Reconcile the charge with the actual capacity, including spare slots. When replacing a buffer, allow for both allocations while both exist. Undo reservations on failure. Credit only storage actually released. Clearing a vector leaves its capacity charged. Test exact fits, overflow, failed growth, refunds, engine isolation and repeated retained allocations across entries.
+
+### 1b. Establish object ownership and repeated execution
 
 **Rooted handles.** Add a root table next to the exception roots in `kringel-vm`. Keep all raw Value objects inside their VM. A public handle owns an opaque token that identifies the engine and a live slot. The table retains a weak token and traces its value while a strong token exists. Validate token identity as well as the slot before use. Cloning a handle keeps the object alive. Dropping the last handle needs no access to the VM and runs no Python. A stale token must never match a reused slot, even after the original engine has been dropped.
 
@@ -118,27 +126,31 @@ Test clones, drops on another thread, a handle that outlives its engine, repeate
 
 **Program lifetime.** Today every run adds boxed Code objects and constants. Share an immutable verified program between engines. Cache the linked result by program identity and target namespace within an engine. Never key a cache by a borrowed address whose allocation can disappear. Keep instructions, inline caches, symbols and Python constants specific to the engine. A cache hit must still execute the module body, restore its docstring and preserve the existing rules for globals. Roll back incomplete loads.
 
-Use a shared allocation for VerifiedProgram clones. Compare allocation identities and keep at least a weak reference for the lifetime of a cache key. Independently verified copies have distinct identities. Keep published code and constant tables until engine drop. Add `EngineBuilder::program_limit(usize)` with a default of 4,096 distinct program and namespace pairs. Check for a hit first. Reject the next new pair with `RunError::Limit(Limit::Programs)` before executing the body. A count bound does not bound bytes. Charge retained storage to the memory budget in row 4.
+Use a shared allocation for VerifiedProgram clones. Compare allocation identities and keep at least a weak reference for the lifetime of a cache key. Independently verified copies have distinct identities. Keep published code and constant tables until engine drop. Add `EngineBuilder::program_limit(usize)` with a default of 4,096 distinct program and namespace pairs. Check for a hit first. Reject the next new pair with `RunError::Limit(Limit::Programs)` before executing the body. A count bound does not bound bytes. Charge retained storage from the first link. Check linked namespace, constant and code indexes before dispatch. Keep engine-specific indexes out of stored files. Bump the format version and reject old files if the representation changes.
 
 Stage a link before publishing it. Reserve and check every index, keep staged constants rooted and commit code, constants, global slots, docstring and cache entry together. A failed link consumes no program slot and leaves previous bindings intact. Interned names and unused capacity may remain and still count toward memory. Once the body starts, keep the link and all assignments already executed even if Python raises.
 
-Class creation has its own lifetime bound of 65,536 type IDs including built-ins. Executing `class C: pass` again consumes another ID even on a cache hit. Keep the existing MemoryError at exhaustion. Never recycle published class or code IDs. Test both bounds with small artificial limits and a failed link followed by a successful retry. Retain an old callable, traceback and suspended generator and use them after each failure.
+Class creation has its own lifetime bound of 65,536 type IDs including built-ins. Executing `class C: pass` again consumes another ID even on a cache hit. Keep the existing MemoryError at exhaustion. Never recycle published class or code IDs. Test both bounds with small artificial limits and a failed link followed by a successful retry. Retain an old callable, traceback and suspended generator and use them under Miri after distinct loads, collection and each failure.
 
 Report peak and retained bytes after 10,000 calls and 10,000 runs of the same program. Separately load distinct programs to the bound. Include discarded classes, interned names, a large temporary stack and a large collection followed by small workloads.
 
 ### 2. Add Rust calls and conversions
 
+Before enabling reentry, create one outer entry state with a remaining step count and a persistent stop or limit reason. Only the outer entry starts a new step budget. Nested callbacks, resumptions, exception formatting and cleanup share it. Frame depth and Rust stack exhaustion still raise catchable RecursionError. Keep the 1 MiB default Rust recursion allowance and require another 1 MiB of headroom on entry. Allow hosts to reduce the allowance. Check before crossing into Rust or reentering Python. Document that a Rust callback must reserve space for its own stack use.
+
 Implement top-level Rust calls with the same reset, stop, error conversion and finalization rules as run. A nested call must preserve the caller's frames, reserved registers, active exception and generator owners. Use the existing rooted call path. Never retain a reference into a register array or table across a call that can grow it. Do not suppress collection for the whole callback.
 
 Root the callee and every converted value as soon as it exists, including partial containers, keys and the keyword dictionary. `call_values` protects the positional registers but expects the caller to keep that dictionary alive. Transfer the result to a temporary root before releasing argument roots. Keep it through conversion and cleanup until an owned result or a public handle takes over. Restore the previous root depth on every exit. Under Miri, pass a fresh keyword-only list through a callback that calls Python and forces collection before reading it again.
 
-Latch an observed stop or host limit on the outer entry. Check the latch after every callback, even when Rust catches the nested error and returns success. Refuse further nested work and bypass Python handlers and cleanup. Consume the request once at the outer boundary. Preserve the existing rule for an exception already raised when a stop arrives. Test ignored nested cancellation, a bare except, a clean next entry and rethrow of an exception whose `__str__` records calls.
+Latch an observed stop or host limit on the outer entry. Check the latch after every callback, even when Rust catches the nested error and returns success. Refuse further nested work and bypass Python handlers and cleanup. Consume the request once at the outer boundary. If an exception already exists when a stop arrives, return its stored text, chain and traceback without invoking Python. Retain the current placeholder for messages that would require formatting. Test interrupted cleanup and a suspended handler across an interrupted entry. Test ignored nested cancellation, a bare except, a clean next entry and rethrow of an exception whose `__str__` records calls.
 
 Provide checked conversions for signed and unsigned integers, floats, booleans, strings, bytes, lists, tuples, dictionaries, None and handles. Use an explicit bytes type so a byte string differs from a list of integers. Keep bool distinct from int. Test exact boundaries, overflow, Unicode, duplicate keys after conversion, recursive containers and failure halfway through a nested result. Report the failing argument or element. Use handles for identity and cycles.
 
 Test external calls to a Python function, a bound method, a class and a callable instance. Compare argument failures, positional-only and keyword-only arguments, defaults, errors raised in descriptors and chained errors with CPython 3.12. Confirm reuse after each failure.
 
 ### 3. Register modules and capturing Rust functions
+
+Fix the compiler boundary before implementing namespaces. Give the VM an optional compiler function taking source, filename and mode and returning a verified program or a diagnostic with kind, message and location. Define the interface without Ruff types. Have the public kringel crate install the adapter during engine construction when its compiler feature is enabled. Keep the VM independent of the compiler. Build the runner separately so Cargo feature unification cannot add the compiler to it.
 
 Reuse the private registry and import instructions from step 3. Add a traced host callable with an owned name and a Send closure. Store the callback in a way that permits a nested Python call without borrowing the heap or an engine table across that call. One option is an engine-owned callback slot from which a mutable closure is temporarily taken. Reject recursive use of the same active mutable callback with RuntimeError. Restore the slot on all exits, including unwinding builds. Never hold a mutex while entering Python. Drop captured Rust state exactly once.
 
@@ -148,13 +160,21 @@ Use `run_in` to execute one program in two modules. Retain both functions, mutat
 
 Run the example in both modes. Add a Python to Rust to Python call where the inner function raises while an outer exception is being handled. Check context, identity, stack growth and subsequent reuse. Test alternating recursion across the language boundary on a small Rust stack.
 
-### 4. Enforce host limits and support the optional compiler
+### 4a. Complete host limits
 
-Expose limits for recursion, Rust stack use, execution steps and engine memory. Separate the normal fast path from accounting and measure the cost with limits disabled and enabled. Start one budget for each top-level Rust entry. Nested callbacks, resumptions, exception formatting and cleanup share it. Define which instruction and native loop units consume steps. Cover backward jumps, calls, iterator loops, unpacking and finalizers. A host callback that blocks in Rust must cooperate with cancellation. Document that boundary.
+Expose optional step and engine memory limits through fallible construction. Charge engine setup too. Retain the existing per-object bound. Return `RunError::Limit(Limit::Memory)` or `RunError::Limit(Limit::Steps)` without running Python or allocating to report the failure. Keep the one-shot stop contract. Test simultaneous stop and failure, interruption during close and successful reuse after a failed entry.
 
-Reserve memory before growth with checked arithmetic. Include heap allocations, slab pages, backing buffers, large integers, register storage, code, constants, symbols, classes, caches and host roots. Define what the limit counts, how shared storage is charged and which host allocations it excludes. Test failed reservations with small artificial budgets. Avoid uncontrolled allocations in tests. Keep enough state to report the limit to Rust without calling Python. Test engine recovery, a simultaneous stop and error, and a stop during close. Preserve the existing one-shot stop contract. If a separate run-specific cancellation token is added, test late cancellation independently.
+Count heap objects, slab pages, backing buffers, large integers, registers, frames, suspended state, code, constants, symbols, classes, caches, callback slots and roots. Charge each allocation once per engine that retains it. Include the full retained share of immutable code in each such engine. Exclude allocator metadata, thread stacks, host inputs and outputs, Rust closure captures, writer buffers and temporary compiler workspace. Document these exclusions. The budget limits engine storage, not process memory. Count VM-owned source copies and compiler results. Keep the compiler's nesting checks and separate 16 MiB stack.
 
-The design also requires Python eval, exec and compile. The compiler currently rejects these names as missing built-ins. Test both feature configurations. With the compiler disabled, using them must raise RuntimeError with an actionable explanation. With it enabled, support expression and statement compilation, verified code objects, separate namespaces and source locations. Test local and global binding behavior against CPython. Never substitute the main module for a caller's requested scope. Keep parser dependencies out of the bytecode runner.
+Reserve register, frame, owner and handler capacity before moving any suspended state. Test denial at each growth point with a small limit. Confirm that the program counter, registers, delegated generator, handlers and owner state are intact and resume successfully after space is freed. Also test failed linking and repeated calls that retain globals until the budget runs out.
+
+Charge one step before each bytecode instruction, including fast calls and backward jumps. Charge one more per exception-handler transfer, per native iteration over an item and per finalizer started. Include unpacking, iterator processing and native loops that can repeat without fetching bytecode. Do not charge a fast call a second time for dispatch. A budget of N allows exactly N charged operations. Test the handler cycle from `handler_cycle_checks_interrupts_and_slots_stay_rooted` without external cancellation. Check exact boundaries in both dispatch modes. A blocking Rust callback must cooperate with cancellation.
+
+### 4b. Enable optional compilation
+
+Remove eval, exec and compile from the missing built-ins list. Install ordinary shadowable built-ins in both configurations. Without the compiler hook, calling them raises RuntimeError explaining how to enable the compiler feature. With the hook, support expression and statement compilation, verified code objects, separate namespaces and source locations. Resolve names in the supplied scopes, including when a function outlives the eval or exec that defined it. Match CPython 3.12 for implicit caller locals, explicit globals and locals, code object reuse, shadowing and syntax error locations.
+
+Run identical stored files through separately built binaries with and without the feature. Check both dependency trees and verify the stripped runner contains no parser. Test malformed and deeply nested input through the guarded compiler entry.
 
 ### 5. Decide whether the prototype passes
 
@@ -162,8 +182,8 @@ Start from the step 3 runner at 1,266,800 bytes. There are 233,200 bytes left un
 
 Run the full checks in both dispatch modes, including all step 3 regressions through `1fb1044`. Run with forced collection, Miri, AddressSanitizer and the Linux, macOS and Windows jobs. Exercise the public example with and without the compiler. Inspect the dependency tree for cc, cmake and bindgen. Build from a clean target directory with CC and CXX pointing to failing commands. Keep the system linker available.
 
-Run the two ten-minute file-format tests from the design in bounded processes on Linux after limits work. Record elapsed time, seeds and outcomes. Compare the language cases with CPython and rerun both 5,000-program suites. Include stored programs that exercise host roots, nested exceptions, suspended generators and interrupted cleanup.
+Run the two file-format checks separately on Linux for ten minutes each. Feed random bytes to the loader. In the second run, mutate valid files and execute accepted programs under VM step and memory limits. Apply independent process limits to both. Record elapsed time, seeds and outcomes. Investigate crashes and timeouts before claiming a pass. List a normal, edge and error case for each supported feature. Compare output and exception types with CPython 3.12 and rerun both 5,000-program suites. Include stored programs that exercise host roots, nested exceptions, suspended generators and interrupted cleanup.
 
-Time the seven programs on a quiet Apple Silicon Mac. Require three consecutive passes within five runs, at least 24 feature checks and only the permitted threading failure. Record the extra control-flow benchmarks, Rust line count and size with the compiler. Report the ARM64 Linux musl results and the MicroPython comparison separately. Keep the underlying data and all failed attempts in evidence.
+Use the same stripped runner on a quiet Apple Silicon Mac. Run the existing `evidence/measure.py` gate with accounting disabled and repeat with generous limits enabled to quantify overhead. Record both sets separately. Each default run must pass all 15 checks, including peak memory for every program. Require three consecutive passing default runs within five attempts, at least 24 feature checks and only the permitted threading failure. Record the extra control-flow benchmarks, Rust line count and size with the compiler. Report the ARM64 Linux musl results and the MicroPython comparison separately. Keep the underlying data and all failed attempts in evidence.
 
-Obtain two independent reviews of the proposal before building and two of the finished change. Repeat affected checks on each correction. Report any unmet criterion. Passing the prototype leads to a separate design for Kipferl.
+Both proposal reviews are addressed above. Obtain two independent reviews of the finished change. Repeat affected checks on each correction. Report any unmet criterion. Passing the prototype leads to a separate design for Kipferl.
