@@ -144,6 +144,26 @@ fn generator_creation_and_activation_check_each_destination_before_moving_values
 }
 
 #[test]
+fn a_close_denied_before_activation_retries_on_the_next_drain() {
+    let limit = usize::MAX - 1;
+    let mut vm = Vm::try_new(crate::Engine::builder().options, limit).unwrap();
+    vm.run(&generator_program(256)).unwrap();
+    let name = vm.intern("owner").unwrap();
+    let owner = vm.interpreter.global(name);
+    vm.resume(owner, ResumeInput::Send(Value::NONE)).unwrap();
+    vm.interpreter.shrink_stack().unwrap();
+    let held = limit.strict_sub(vm.interrupt().retained());
+    vm.interrupt().charge_memory(held).unwrap();
+    assert_eq!(vm.close(), Err(RunError::Limit(crate::Limit::Memory)));
+    assert_eq!(vm.heap.pending_finalizers(), 1);
+    assert!(vm.object::<Generator>(owner).unwrap().state == GeneratorState::Suspended);
+    vm.interrupt().release_memory(held);
+    vm.collect_idle().unwrap();
+    assert_eq!(vm.heap.pending_finalizers(), 0);
+    assert!(vm.object::<Generator>(owner).unwrap().state == GeneratorState::Closed);
+}
+
+#[test]
 fn suspended_handlers_move_only_after_both_reservations_succeed() {
     let (mut vm, _) = new_vm(false);
     let code = generator_program(2);

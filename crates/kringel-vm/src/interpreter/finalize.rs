@@ -111,6 +111,18 @@ impl Vm {
                 self.charge_step().map_err(|_| RunError::Stopped)?;
                 let result = self.with_roots(&[owner], |vm| vm.resume(owner, ResumeInput::Close));
                 if let Err(failure) = result {
+                    // A failed reservation can prevent close from entering
+                    // the saved frame. Keep the owner rooted for a later drain.
+                    if self.interrupt().memory_denied() {
+                        if self
+                            .heap
+                            .get::<Generator>(owner)
+                            .is_some_and(|g| g.state == GeneratorState::Suspended)
+                        {
+                            self.heap.retry_finalizer(owner);
+                        }
+                        return Err(RunError::Stopped);
+                    }
                     // The Rust stack guard can also reject entry before
                     // the saved frame moves. Retry after the caller returns.
                     if mode == Cleanup::Automatic
