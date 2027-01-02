@@ -71,3 +71,19 @@ The first implementation checked the step counter on every instruction. That slo
 Each percentage is the median change in elapsed time from the first row over seven paired trials on the Apple Silicon Mac. The builds alternated which ran first. The revised build also includes the optional compiler interface. The first pair for that build ended at a load of 6.005. We kept it in the [raw data](step-4-step-counting.json) and repeated it below 6.
 
 The revised build showed no consistent slowdown. Trial times varied, especially on methods. These runs used the default settings. The cost of enforcing a budget still needs a separate measurement.
+
+## Modules and Rust callbacks
+
+The stripped runner at `d3b3f89` was 1,299,888 bytes. Modules and callbacks added 33,072 bytes against an estimate of 50,000. The CLI with the compiler grew by 32 bytes to 2,590,880.
+
+We alternated this build with `0f73faf` in seven paired trials on the same Mac. The median time changed by +0.24% on loop, −0.05% on methods and −0.13% on churn. Each workload had both faster and slower runs.
+
+The [Rust host](../crates/kringel-runner/examples/host_calls.rs) called each Python wrapper 100,000 times per process. Each wrapper added one to its argument through a second function. Here are the median costs over seven processes, including the call from Rust into Python and the return to Rust.
+
+| Function called by the wrapper | Time per call |
+|---|---:|
+| Python function in the main namespace | 102 ns |
+| Python function in the tools module | 134 ns |
+| Rust callback in the tools module | 162 ns |
+
+Calling the simpler increment function took 113 ns by name and 96 ns by handle. The first run of this comparison used a build from before the final lint fixes. Its binaries had the same sizes and different hashes, so we repeated all trials. The [raw data](step-4-row-3-comparison.json) includes both sets of readings.

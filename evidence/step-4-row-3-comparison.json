@@ -1,0 +1,1134 @@
+{
+  "builds": {
+    "steps-table": {
+      "commit": "0f73fafb5e1f6cf57b44ee5f9cf896bd2b8d7b39",
+      "runner": {
+        "bytes": 1266816,
+        "sha256": "0f297f8c58f3f355fb2f3687728a056a830635f0e9d9a9c96f45170561c4dce0"
+      },
+      "compiler": {
+        "bytes": 2590848,
+        "sha256": "8a15cf1ca89f7fb5686aec6d5daf40a40004421aaa72296d1993f029a79615cf"
+      }
+    },
+    "row-3-checked": {
+      "commit": "d3b3f8906485ed5267a7e609465dd3de2037a59f",
+      "runner": {
+        "bytes": 1299888,
+        "sha256": "dd3d9c26f0e895cdf4767e21b433c91d8661943672107a72f371481657311add"
+      },
+      "compiler": {
+        "bytes": 2590880,
+        "sha256": "8f256cdb3125f168cce57daefcbefa2cc038ac03424822dcacaa1412504bc5c8"
+      },
+      "host": {
+        "bytes": 1316544,
+        "sha256": "a4e9492e340a3ee4019c3c3a4b8d6c940c0d49e53b055428055657bfbe5b53d0"
+      }
+    }
+  },
+  "trials": [
+    {
+      "load_average": 5.1181640625,
+      "cores": 12,
+      "busy": false,
+      "programs": {
+        "loop": {
+          "steps-table": {
+            "milliseconds": 12.85333395935595,
+            "peak_megabytes": 2.408448
+          },
+          "row-3-checked": {
+            "milliseconds": 12.883999850600958,
+            "peak_megabytes": 2.424832
+          }
+        },
+        "methods": {
+          "steps-table": {
+            "milliseconds": 7.979958085343242,
+            "peak_megabytes": 2.62144
+          },
+          "row-3-checked": {
+            "milliseconds": 8.127208100631833,
+            "peak_megabytes": 2.62144
+          }
+        },
+        "churn": {
+          "steps-table": {
+            "milliseconds": 16.27254206687212,
+            "peak_megabytes": 3.801088
+          },
+          "row-3-checked": {
+            "milliseconds": 16.251416876912117,
+            "peak_megabytes": 3.833856
+          }
+        }
+      },
+      "load_average_at_end": 5.3486328125
+    },
+    {
+      "load_average": 5.3486328125,
+      "cores": 12,
+      "busy": false,
+      "programs": {
+        "loop": {
+          "row-3-checked": {
+            "milliseconds": 12.877707835286856,
+            "peak_megabytes": 2.408448
+          },
+          "steps-table": {
+            "milliseconds": 13.131957966834307,
+            "peak_megabytes": 2.408448
+          }
+        },
+        "methods": {
+          "row-3-checked": {
+            "milliseconds": 8.215165929868817,
+            "peak_megabytes": 2.62144
+          },
+          "steps-table": {
+            "milliseconds": 8.285457966849208,
+            "peak_megabytes": 2.62144
+          }
+        },
+        "churn": {
+          "row-3-checked": {
+            "milliseconds": 16.335208201780915,
+            "peak_megabytes": 3.833856
+          },
+          "steps-table": {
+            "milliseconds": 16.62037498317659,
+            "peak_megabytes": 3.801088
+          }
+        }
+      },
+      "load_average_at_end": 5.3486328125
+    },
+    {
+      "load_average": 5.3486328125,
+      "cores": 12,
+      "busy": false,
+      "programs": {
+        "loop": {
+          "steps-table": {
+            "milliseconds": 12.736208969727159,
+            "peak_megabytes": 2.424832
+          },
+          "row-3-checked": {
+            "milliseconds": 12.844708049669862,
+            "peak_megabytes": 2.408448
+          }
+        },
+        "methods": {
+          "steps-table": {
+            "milliseconds": 8.277583867311478,
+            "peak_megabytes": 2.62144
+          },
+          "row-3-checked": {
+            "milliseconds": 8.273374987766147,
+            "peak_megabytes": 2.62144
+          }
+        },
+        "churn": {
+          "steps-table": {
+            "milliseconds": 16.69900002889335,
+            "peak_megabytes": 3.801088
+          },
+          "row-3-checked": {
+            "milliseconds": 17.28033320978284,
+            "peak_megabytes": 3.817472
+          }
+        }
+      },
+      "load_average_at_end": 5.3486328125
+    },
+    {
+      "load_average": 5.3486328125,
+      "cores": 12,
+      "busy": false,
+      "programs": {
+        "loop": {
+          "row-3-checked": {
+            "milliseconds": 13.16558406688273,
+            "peak_megabytes": 2.408448
+          },
+          "steps-table": {
+            "milliseconds": 12.801832985132933,
+            "peak_megabytes": 2.424832
+          }
+        },
+        "methods": {
+          "row-3-checked": {
+            "milliseconds": 8.424417115747929,
+            "peak_megabytes": 2.62144
+          },
+          "steps-table": {
+            "milliseconds": 8.36408301256597,
+            "peak_megabytes": 2.62144
+          }
+        },
+        "churn": {
+          "row-3-checked": {
+            "milliseconds": 16.807249980047345,
+            "peak_megabytes": 3.817472
+          },
+          "steps-table": {
+            "milliseconds": 16.941208159551024,
+            "peak_megabytes": 3.817472
+          }
+        }
+      },
+      "load_average_at_end": 5.3486328125
+    },
+    {
+      "load_average": 5.3486328125,
+      "cores": 12,
+      "busy": false,
+      "programs": {
+        "loop": {
+          "steps-table": {
+            "milliseconds": 13.123958138749003,
+            "peak_megabytes": 2.424832
+          },
+          "row-3-checked": {
+            "milliseconds": 13.045999919995666,
+            "peak_megabytes": 2.424832
+          }
+        },
+        "methods": {
+          "steps-table": {
+            "milliseconds": 8.538416121155024,
+            "peak_megabytes": 2.62144
+          },
+          "row-3-checked": {
+            "milliseconds": 8.663582848384976,
+            "peak_megabytes": 2.605056
+          }
+        },
+        "churn": {
+          "steps-table": {
+            "milliseconds": 17.42816693149507,
+            "peak_megabytes": 3.817472
+          },
+          "row-3-checked": {
+            "milliseconds": 17.100875033065677,
+            "peak_megabytes": 3.833856
+          }
+        }
+      },
+      "load_average_at_end": 5.3203125
+    },
+    {
+      "load_average": 5.3203125,
+      "cores": 12,
+      "busy": false,
+      "programs": {
+        "loop": {
+          "row-3-checked": {
+            "milliseconds": 13.473542174324393,
+            "peak_megabytes": 2.408448
+          },
+          "steps-table": {
+            "milliseconds": 13.537040911614895,
+            "peak_megabytes": 2.408448
+          }
+        },
+        "methods": {
+          "row-3-checked": {
+            "milliseconds": 8.31212499178946,
+            "peak_megabytes": 2.605056
+          },
+          "steps-table": {
+            "milliseconds": 8.368459064513445,
+            "peak_megabytes": 2.62144
+          }
+        },
+        "churn": {
+          "row-3-checked": {
+            "milliseconds": 17.143542179837823,
+            "peak_megabytes": 3.817472
+          },
+          "steps-table": {
+            "milliseconds": 17.03945896588266,
+            "peak_megabytes": 3.833856
+          }
+        }
+      },
+      "load_average_at_end": 5.3203125
+    },
+    {
+      "load_average": 5.3203125,
+      "cores": 12,
+      "busy": false,
+      "programs": {
+        "loop": {
+          "steps-table": {
+            "milliseconds": 13.104583136737347,
+            "peak_megabytes": 2.408448
+          },
+          "row-3-checked": {
+            "milliseconds": 13.208082877099514,
+            "peak_megabytes": 2.408448
+          }
+        },
+        "methods": {
+          "steps-table": {
+            "milliseconds": 8.496333844959736,
+            "peak_megabytes": 2.62144
+          },
+          "row-3-checked": {
+            "milliseconds": 8.359957952052355,
+            "peak_megabytes": 2.62144
+          }
+        },
+        "churn": {
+          "steps-table": {
+            "milliseconds": 16.721165971830487,
+            "peak_megabytes": 3.817472
+          },
+          "row-3-checked": {
+            "milliseconds": 16.85562520287931,
+            "peak_megabytes": 3.817472
+          }
+        }
+      },
+      "load_average_at_end": 5.3203125
+    }
+  ],
+  "host": [
+    {
+      "load_average": 5.3203125,
+      "load_average_at_end": 5.3203125,
+      "measurements": {
+        "name": {
+          "iterations": 100000,
+          "total_ns": 11330042
+        },
+        "handle": {
+          "iterations": 100000,
+          "total_ns": 9551417
+        },
+        "nested": {
+          "iterations": 1000,
+          "total_ns": 25029292
+        },
+        "collect": {
+          "iterations": 100,
+          "total_ns": 901250
+        },
+        "collect_10000": {
+          "iterations": 100,
+          "total_ns": 3759250
+        },
+        "main_global": {
+          "iterations": 100000,
+          "total_ns": 10234250
+        },
+        "module_global": {
+          "iterations": 100000,
+          "total_ns": 13336291
+        },
+        "rust_callback": {
+          "iterations": 100000,
+          "total_ns": 16197875
+        }
+      }
+    },
+    {
+      "load_average": 5.3203125,
+      "load_average_at_end": 5.3203125,
+      "measurements": {
+        "name": {
+          "iterations": 100000,
+          "total_ns": 11384334
+        },
+        "handle": {
+          "iterations": 100000,
+          "total_ns": 9368083
+        },
+        "nested": {
+          "iterations": 1000,
+          "total_ns": 24439500
+        },
+        "collect": {
+          "iterations": 100,
+          "total_ns": 929792
+        },
+        "collect_10000": {
+          "iterations": 100,
+          "total_ns": 3629584
+        },
+        "main_global": {
+          "iterations": 100000,
+          "total_ns": 10071875
+        },
+        "module_global": {
+          "iterations": 100000,
+          "total_ns": 13132750
+        },
+        "rust_callback": {
+          "iterations": 100000,
+          "total_ns": 15921916
+        }
+      }
+    },
+    {
+      "load_average": 5.3203125,
+      "load_average_at_end": 5.3203125,
+      "measurements": {
+        "name": {
+          "iterations": 100000,
+          "total_ns": 11200750
+        },
+        "handle": {
+          "iterations": 100000,
+          "total_ns": 9631458
+        },
+        "nested": {
+          "iterations": 1000,
+          "total_ns": 24362750
+        },
+        "collect": {
+          "iterations": 100,
+          "total_ns": 945041
+        },
+        "collect_10000": {
+          "iterations": 100,
+          "total_ns": 3706500
+        },
+        "main_global": {
+          "iterations": 100000,
+          "total_ns": 9841958
+        },
+        "module_global": {
+          "iterations": 100000,
+          "total_ns": 13393792
+        },
+        "rust_callback": {
+          "iterations": 100000,
+          "total_ns": 16136458
+        }
+      }
+    },
+    {
+      "load_average": 5.3203125,
+      "load_average_at_end": 5.3203125,
+      "measurements": {
+        "name": {
+          "iterations": 100000,
+          "total_ns": 11442334
+        },
+        "handle": {
+          "iterations": 100000,
+          "total_ns": 9521583
+        },
+        "nested": {
+          "iterations": 1000,
+          "total_ns": 25070416
+        },
+        "collect": {
+          "iterations": 100,
+          "total_ns": 935917
+        },
+        "collect_10000": {
+          "iterations": 100,
+          "total_ns": 3769750
+        },
+        "main_global": {
+          "iterations": 100000,
+          "total_ns": 10363625
+        },
+        "module_global": {
+          "iterations": 100000,
+          "total_ns": 13606958
+        },
+        "rust_callback": {
+          "iterations": 100000,
+          "total_ns": 16286084
+        }
+      }
+    },
+    {
+      "load_average": 5.3203125,
+      "load_average_at_end": 5.3203125,
+      "measurements": {
+        "name": {
+          "iterations": 100000,
+          "total_ns": 10954708
+        },
+        "handle": {
+          "iterations": 100000,
+          "total_ns": 9669709
+        },
+        "nested": {
+          "iterations": 1000,
+          "total_ns": 24563541
+        },
+        "collect": {
+          "iterations": 100,
+          "total_ns": 876584
+        },
+        "collect_10000": {
+          "iterations": 100,
+          "total_ns": 3684542
+        },
+        "main_global": {
+          "iterations": 100000,
+          "total_ns": 9967416
+        },
+        "module_global": {
+          "iterations": 100000,
+          "total_ns": 13182916
+        },
+        "rust_callback": {
+          "iterations": 100000,
+          "total_ns": 16228041
+        }
+      }
+    },
+    {
+      "load_average": 5.3203125,
+      "load_average_at_end": 5.3203125,
+      "measurements": {
+        "name": {
+          "iterations": 100000,
+          "total_ns": 11266542
+        },
+        "handle": {
+          "iterations": 100000,
+          "total_ns": 9876083
+        },
+        "nested": {
+          "iterations": 1000,
+          "total_ns": 24311042
+        },
+        "collect": {
+          "iterations": 100,
+          "total_ns": 873417
+        },
+        "collect_10000": {
+          "iterations": 100,
+          "total_ns": 3617250
+        },
+        "main_global": {
+          "iterations": 100000,
+          "total_ns": 10533417
+        },
+        "module_global": {
+          "iterations": 100000,
+          "total_ns": 13572917
+        },
+        "rust_callback": {
+          "iterations": 100000,
+          "total_ns": 16525667
+        }
+      }
+    },
+    {
+      "load_average": 5.3203125,
+      "load_average_at_end": 5.3203125,
+      "measurements": {
+        "name": {
+          "iterations": 100000,
+          "total_ns": 11406667
+        },
+        "handle": {
+          "iterations": 100000,
+          "total_ns": 9698542
+        },
+        "nested": {
+          "iterations": 1000,
+          "total_ns": 24838500
+        },
+        "collect": {
+          "iterations": 100,
+          "total_ns": 906583
+        },
+        "collect_10000": {
+          "iterations": 100,
+          "total_ns": 3708375
+        },
+        "main_global": {
+          "iterations": 100000,
+          "total_ns": 10311708
+        },
+        "module_global": {
+          "iterations": 100000,
+          "total_ns": 13391791
+        },
+        "rust_callback": {
+          "iterations": 100000,
+          "total_ns": 16357167
+        }
+      }
+    }
+  ],
+  "rejected": [],
+  "before_lint_fixes": {
+    "builds": {
+      "steps-table": {
+        "commit": "0f73fafb5e1f6cf57b44ee5f9cf896bd2b8d7b39",
+        "runner": {
+          "bytes": 1266816,
+          "sha256": "0f297f8c58f3f355fb2f3687728a056a830635f0e9d9a9c96f45170561c4dce0"
+        },
+        "compiler": {
+          "bytes": 2590848,
+          "sha256": "8a15cf1ca89f7fb5686aec6d5daf40a40004421aaa72296d1993f029a79615cf"
+        }
+      },
+      "row-3": {
+        "measured_tree": "da391d1e5f75e7eab4195fb71d483ff7441b4458",
+        "runner": {
+          "bytes": 1299888,
+          "sha256": "04bb61b8123433c11ef7ae440d9b7fc0d5560e68966c669e0123ebbdee7ffbce"
+        },
+        "compiler": {
+          "bytes": 2590880,
+          "sha256": "7dfbb25ed3ad32b5e3539d1f24be7d7d377a00d08cce7176366ca90c21ec615c"
+        },
+        "host": {
+          "bytes": 1316544,
+          "sha256": "d5b7578347f902d7accbf06c163c96c395311b459c9a3354b1bc9152762fc642"
+        }
+      }
+    },
+    "trials": [
+      {
+        "load_average": 4.92041015625,
+        "cores": 12,
+        "busy": false,
+        "programs": {
+          "loop": {
+            "steps-table": {
+              "milliseconds": 16.149832867085934,
+              "peak_megabytes": 2.424832
+            },
+            "row-3": {
+              "milliseconds": 16.74650004133582,
+              "peak_megabytes": 2.441216
+            }
+          },
+          "methods": {
+            "steps-table": {
+              "milliseconds": 8.61804187297821,
+              "peak_megabytes": 2.637824
+            },
+            "row-3": {
+              "milliseconds": 8.55229189619422,
+              "peak_megabytes": 2.654208
+            }
+          },
+          "churn": {
+            "steps-table": {
+              "milliseconds": 16.629332909360528,
+              "peak_megabytes": 3.801088
+            },
+            "row-3": {
+              "milliseconds": 16.455749981105328,
+              "peak_megabytes": 3.817472
+            }
+          }
+        },
+        "load_average_at_end": 5.4873046875
+      },
+      {
+        "load_average": 5.4873046875,
+        "cores": 12,
+        "busy": false,
+        "programs": {
+          "loop": {
+            "row-3": {
+              "milliseconds": 13.181041227653623,
+              "peak_megabytes": 2.424832
+            },
+            "steps-table": {
+              "milliseconds": 13.104208977892995,
+              "peak_megabytes": 2.408448
+            }
+          },
+          "methods": {
+            "row-3": {
+              "milliseconds": 8.293499937281013,
+              "peak_megabytes": 2.62144
+            },
+            "steps-table": {
+              "milliseconds": 8.474207948893309,
+              "peak_megabytes": 2.62144
+            }
+          },
+          "churn": {
+            "row-3": {
+              "milliseconds": 16.681832959875464,
+              "peak_megabytes": 3.833856
+            },
+            "steps-table": {
+              "milliseconds": 16.660832799971104,
+              "peak_megabytes": 3.817472
+            }
+          }
+        },
+        "load_average_at_end": 5.4873046875
+      },
+      {
+        "load_average": 5.4873046875,
+        "cores": 12,
+        "busy": false,
+        "programs": {
+          "loop": {
+            "steps-table": {
+              "milliseconds": 13.1073750089854,
+              "peak_megabytes": 2.408448
+            },
+            "row-3": {
+              "milliseconds": 13.121624942868948,
+              "peak_megabytes": 2.424832
+            }
+          },
+          "methods": {
+            "steps-table": {
+              "milliseconds": 8.379583014175296,
+              "peak_megabytes": 2.637824
+            },
+            "row-3": {
+              "milliseconds": 8.527375059202313,
+              "peak_megabytes": 2.62144
+            }
+          },
+          "churn": {
+            "steps-table": {
+              "milliseconds": 16.532375011593103,
+              "peak_megabytes": 3.817472
+            },
+            "row-3": {
+              "milliseconds": 16.551333013921976,
+              "peak_megabytes": 3.817472
+            }
+          }
+        },
+        "load_average_at_end": 5.4873046875
+      },
+      {
+        "load_average": 5.4873046875,
+        "cores": 12,
+        "busy": false,
+        "programs": {
+          "loop": {
+            "row-3": {
+              "milliseconds": 13.065417064353824,
+              "peak_megabytes": 2.424832
+            },
+            "steps-table": {
+              "milliseconds": 13.084708014503121,
+              "peak_megabytes": 2.408448
+            }
+          },
+          "methods": {
+            "row-3": {
+              "milliseconds": 8.461416931822896,
+              "peak_megabytes": 2.637824
+            },
+            "steps-table": {
+              "milliseconds": 8.458000142127275,
+              "peak_megabytes": 2.62144
+            }
+          },
+          "churn": {
+            "row-3": {
+              "milliseconds": 16.98129205033183,
+              "peak_megabytes": 3.833856
+            },
+            "steps-table": {
+              "milliseconds": 16.75937487743795,
+              "peak_megabytes": 3.833856
+            }
+          }
+        },
+        "load_average_at_end": 5.4873046875
+      },
+      {
+        "load_average": 5.4873046875,
+        "cores": 12,
+        "busy": false,
+        "programs": {
+          "loop": {
+            "steps-table": {
+              "milliseconds": 13.210415840148926,
+              "peak_megabytes": 2.424832
+            },
+            "row-3": {
+              "milliseconds": 13.193082995712757,
+              "peak_megabytes": 2.441216
+            }
+          },
+          "methods": {
+            "steps-table": {
+              "milliseconds": 8.401500061154366,
+              "peak_megabytes": 2.62144
+            },
+            "row-3": {
+              "milliseconds": 8.471542038023472,
+              "peak_megabytes": 2.637824
+            }
+          },
+          "churn": {
+            "steps-table": {
+              "milliseconds": 18.29004194587469,
+              "peak_megabytes": 3.833856
+            },
+            "row-3": {
+              "milliseconds": 18.07216601446271,
+              "peak_megabytes": 3.866624
+            }
+          }
+        },
+        "load_average_at_end": 5.7685546875
+      },
+      {
+        "load_average": 5.7685546875,
+        "cores": 12,
+        "busy": false,
+        "programs": {
+          "loop": {
+            "row-3": {
+              "milliseconds": 13.269874965772033,
+              "peak_megabytes": 2.408448
+            },
+            "steps-table": {
+              "milliseconds": 13.28704203478992,
+              "peak_megabytes": 2.408448
+            }
+          },
+          "methods": {
+            "row-3": {
+              "milliseconds": 8.966624969616532,
+              "peak_megabytes": 2.637824
+            },
+            "steps-table": {
+              "milliseconds": 10.073916986584663,
+              "peak_megabytes": 2.637824
+            }
+          },
+          "churn": {
+            "row-3": {
+              "milliseconds": 16.761832870543003,
+              "peak_megabytes": 3.817472
+            },
+            "steps-table": {
+              "milliseconds": 16.873500077053905,
+              "peak_megabytes": 3.801088
+            }
+          }
+        },
+        "load_average_at_end": 5.7685546875
+      },
+      {
+        "load_average": 5.7685546875,
+        "cores": 12,
+        "busy": false,
+        "programs": {
+          "loop": {
+            "steps-table": {
+              "milliseconds": 14.081333065405488,
+              "peak_megabytes": 2.424832
+            },
+            "row-3": {
+              "milliseconds": 14.26812494173646,
+              "peak_megabytes": 2.441216
+            }
+          },
+          "methods": {
+            "steps-table": {
+              "milliseconds": 9.14624985307455,
+              "peak_megabytes": 2.62144
+            },
+            "row-3": {
+              "milliseconds": 8.856458822265267,
+              "peak_megabytes": 2.62144
+            }
+          },
+          "churn": {
+            "steps-table": {
+              "milliseconds": 18.681792076677084,
+              "peak_megabytes": 3.85024
+            },
+            "row-3": {
+              "milliseconds": 21.330708172172308,
+              "peak_megabytes": 3.85024
+            }
+          }
+        },
+        "load_average_at_end": 5.7685546875
+      }
+    ],
+    "host": [
+      {
+        "load_average": 5.95068359375,
+        "load_average_at_end": 5.95068359375,
+        "measurements": {
+          "name": {
+            "iterations": 100000,
+            "total_ns": 11394167
+          },
+          "handle": {
+            "iterations": 100000,
+            "total_ns": 9783125
+          },
+          "nested": {
+            "iterations": 1000,
+            "total_ns": 25513125
+          },
+          "collect": {
+            "iterations": 100,
+            "total_ns": 904666
+          },
+          "collect_10000": {
+            "iterations": 100,
+            "total_ns": 3797417
+          },
+          "main_global": {
+            "iterations": 100000,
+            "total_ns": 10484834
+          },
+          "module_global": {
+            "iterations": 100000,
+            "total_ns": 13478708
+          },
+          "rust_callback": {
+            "iterations": 100000,
+            "total_ns": 16418750
+          }
+        }
+      },
+      {
+        "load_average": 5.95068359375,
+        "load_average_at_end": 5.95068359375,
+        "measurements": {
+          "name": {
+            "iterations": 100000,
+            "total_ns": 11437125
+          },
+          "handle": {
+            "iterations": 100000,
+            "total_ns": 9839708
+          },
+          "nested": {
+            "iterations": 1000,
+            "total_ns": 24909708
+          },
+          "collect": {
+            "iterations": 100,
+            "total_ns": 910917
+          },
+          "collect_10000": {
+            "iterations": 100,
+            "total_ns": 3848667
+          },
+          "main_global": {
+            "iterations": 100000,
+            "total_ns": 10367208
+          },
+          "module_global": {
+            "iterations": 100000,
+            "total_ns": 13672500
+          },
+          "rust_callback": {
+            "iterations": 100000,
+            "total_ns": 16613125
+          }
+        }
+      },
+      {
+        "load_average": 5.95068359375,
+        "load_average_at_end": 5.95068359375,
+        "measurements": {
+          "name": {
+            "iterations": 100000,
+            "total_ns": 11416666
+          },
+          "handle": {
+            "iterations": 100000,
+            "total_ns": 9659417
+          },
+          "nested": {
+            "iterations": 1000,
+            "total_ns": 24794291
+          },
+          "collect": {
+            "iterations": 100,
+            "total_ns": 939875
+          },
+          "collect_10000": {
+            "iterations": 100,
+            "total_ns": 3746292
+          },
+          "main_global": {
+            "iterations": 100000,
+            "total_ns": 10336541
+          },
+          "module_global": {
+            "iterations": 100000,
+            "total_ns": 13537417
+          },
+          "rust_callback": {
+            "iterations": 100000,
+            "total_ns": 16490042
+          }
+        }
+      },
+      {
+        "load_average": 5.95068359375,
+        "load_average_at_end": 5.95068359375,
+        "measurements": {
+          "name": {
+            "iterations": 100000,
+            "total_ns": 11547875
+          },
+          "handle": {
+            "iterations": 100000,
+            "total_ns": 9795417
+          },
+          "nested": {
+            "iterations": 1000,
+            "total_ns": 24954375
+          },
+          "collect": {
+            "iterations": 100,
+            "total_ns": 933708
+          },
+          "collect_10000": {
+            "iterations": 100,
+            "total_ns": 3715458
+          },
+          "main_global": {
+            "iterations": 100000,
+            "total_ns": 10528500
+          },
+          "module_global": {
+            "iterations": 100000,
+            "total_ns": 13719834
+          },
+          "rust_callback": {
+            "iterations": 100000,
+            "total_ns": 16984417
+          }
+        }
+      },
+      {
+        "load_average": 5.95068359375,
+        "load_average_at_end": 5.95068359375,
+        "measurements": {
+          "name": {
+            "iterations": 100000,
+            "total_ns": 11366958
+          },
+          "handle": {
+            "iterations": 100000,
+            "total_ns": 9819959
+          },
+          "nested": {
+            "iterations": 1000,
+            "total_ns": 25109000
+          },
+          "collect": {
+            "iterations": 100,
+            "total_ns": 902083
+          },
+          "collect_10000": {
+            "iterations": 100,
+            "total_ns": 3707792
+          },
+          "main_global": {
+            "iterations": 100000,
+            "total_ns": 10426833
+          },
+          "module_global": {
+            "iterations": 100000,
+            "total_ns": 13494709
+          },
+          "rust_callback": {
+            "iterations": 100000,
+            "total_ns": 16509292
+          }
+        }
+      },
+      {
+        "load_average": 5.95068359375,
+        "load_average_at_end": 5.95068359375,
+        "measurements": {
+          "name": {
+            "iterations": 100000,
+            "total_ns": 11397708
+          },
+          "handle": {
+            "iterations": 100000,
+            "total_ns": 9918000
+          },
+          "nested": {
+            "iterations": 1000,
+            "total_ns": 25238750
+          },
+          "collect": {
+            "iterations": 100,
+            "total_ns": 917375
+          },
+          "collect_10000": {
+            "iterations": 100,
+            "total_ns": 3806708
+          },
+          "main_global": {
+            "iterations": 100000,
+            "total_ns": 10509084
+          },
+          "module_global": {
+            "iterations": 100000,
+            "total_ns": 13636958
+          },
+          "rust_callback": {
+            "iterations": 100000,
+            "total_ns": 16983875
+          }
+        }
+      },
+      {
+        "load_average": 5.95068359375,
+        "load_average_at_end": 5.95068359375,
+        "measurements": {
+          "name": {
+            "iterations": 100000,
+            "total_ns": 11547166
+          },
+          "handle": {
+            "iterations": 100000,
+            "total_ns": 9752625
+          },
+          "nested": {
+            "iterations": 1000,
+            "total_ns": 24809833
+          },
+          "collect": {
+            "iterations": 100,
+            "total_ns": 915167
+          },
+          "collect_10000": {
+            "iterations": 100,
+            "total_ns": 3945167
+          },
+          "main_global": {
+            "iterations": 100000,
+            "total_ns": 10385167
+          },
+          "module_global": {
+            "iterations": 100000,
+            "total_ns": 13527666
+          },
+          "rust_callback": {
+            "iterations": 100000,
+            "total_ns": 16650500
+          }
+        }
+      }
+    ],
+    "rejected": []
+  }
+}
