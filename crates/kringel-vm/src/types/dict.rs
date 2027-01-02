@@ -52,7 +52,7 @@ pub static TYPE: TypeSpec = TypeSpec {
         }),
         &NativeSpec::new("clear", Parameters::SELF, |vm, args| {
             let dict = args.receiver(vm);
-            vm.object_mut::<Dict>(dict)?.table.clear();
+            vm.change_table::<Dict, _>(dict, Table::clear_in)?;
             Ok(Value::NONE)
         }),
         &NativeSpec::new("copy", Parameters::SELF, |vm, args| {
@@ -589,9 +589,7 @@ pub fn insert_new<T: Hashed>(
     let table = vm.object_mut::<T>(owner)?.table_mut();
     if table.has_room() {
         // This is faster, because the memory stays the same.
-        return table
-            .insert_new(hash, key, item)
-            .map_err(|_| Raised::memory_error());
+        return table.insert_new(hash, key, item);
     }
     insert_new_grow::<T>(vm, owner, hash, key, item)
 }
@@ -605,10 +603,18 @@ fn insert_new_grow<T: Hashed>(
     key: Value,
     item: T::Item,
 ) -> Result<(), Raised> {
-    let added = vm.change(owner, |owner: &mut T| {
-        owner.table_mut().insert_new(hash, key, item)
-    })?;
-    added.map_err(|_| Raised::memory_error())
+    vm.change_table::<T, _>(owner, |table, account| {
+        table.insert_in(account, hash, key, item)
+    })?
+}
+
+/// Removing the last entry can grow a running iterator's move history.
+pub fn remove_index<T: Hashed>(
+    vm: &mut Vm,
+    owner: Value,
+    index: usize,
+) -> Result<Option<(Value, T::Item)>, Raised> {
+    vm.change_table::<T, _>(owner, |table, account| table.remove_in(account, index))?
 }
 
 /// Removes an entry with a known hash and returns what the table stores for it.
@@ -621,7 +627,7 @@ pub fn remove_entry<T: Hashed>(
     let Some(index) = find::<T>(vm, owner, hash, key)? else {
         return Ok(None);
     };
-    let removed = vm.object_mut::<T>(owner)?.table_mut().remove(index);
+    let removed = remove_index::<T>(vm, owner, index)?;
     Ok(removed.map(|(_, item)| item))
 }
 
@@ -827,9 +833,10 @@ pub fn insert(vm: &mut Vm, dict: Value, key: Value, value: Value) -> Result<Opti
 /// `del dict[key]`, which returns the old value, or `None` if the key is missing. No
 /// subclass can change this.
 pub fn remove(vm: &mut Vm, dict: Value, key: Value) -> Result<Option<Value>, Raised> {
-    let index = find_key(vm, dict, key)?;
-    let table = &mut vm.object_mut::<Dict>(dict)?.table;
-    let removed = index.and_then(|index| table.remove(index));
+    let Some(index) = find_key(vm, dict, key)? else {
+        return Ok(None);
+    };
+    let removed = remove_index::<Dict>(vm, dict, index)?;
     Ok(removed.map(|(_, value)| value))
 }
 
@@ -844,8 +851,10 @@ fn copy(vm: &mut Vm, dict: Value) -> Result<Value, Raised> {
     }
     if is_plain(vm, dict) {
         vm.charge_items(len(vm, dict)?)?;
-        let table = vm.object::<Dict>(dict)?.table.try_compact_clone();
-        let table = table.map_err(|_| Raised::memory_error())?;
+        let table = vm
+            .object::<Dict>(dict)?
+            .table
+            .copy_for_heap(vm.interrupt())?;
         return vm.heap.try_alloc(Dict { table });
     }
     let copy = try_new(vm)?;
@@ -966,9 +975,11 @@ fn merge_dict<const UNIQUE: bool>(
     if table.len() > 0 && len(vm, dict)? == 0 {
         // All keys are different already, so none of them must be compared.
         vm.charge_items(table.len())?;
-        let copy = vm.object::<Dict>(other)?.table.try_compact_clone();
-        let copy = copy.map_err(|_| Raised::memory_error())?;
-        vm.change(dict, |dict: &mut Dict| dict.table.replace(copy))?;
+        let copy = vm
+            .object::<Dict>(other)?
+            .table
+            .copy_for_heap(vm.interrupt())?;
+        vm.change_table::<Dict, _>(dict, |table, account| table.replace_in(account, copy))??;
         return Ok(None);
     }
     let mut walk = Walk::new::<Dict>(vm, other)?;
@@ -1114,7 +1125,7 @@ fn pop(vm: &mut Vm, args: Args) -> Result<Value, Raised> {
 /// `dict.popitem`
 fn pop_item(vm: &mut Vm, args: Args) -> Result<Value, Raised> {
     let dict = args.receiver(vm);
-    let Some(last) = vm.object_mut::<Dict>(dict)?.table.pop_last() else {
+    let Some(last) = vm.change_table::<Dict, _>(dict, Table::pop_in)?? else {
         let key = vm.heap.alloc_str("popitem(): dictionary is empty")?;
         return Err(Raised::key_error(vm, key));
     };
@@ -1323,7 +1334,7 @@ fn different_items(vm: &mut Vm, left: Value, right: Value) -> Result<Value, Rais
             && vm.equal(value, entry.item)?
         {
             // No program knows `rest`, so the index is still right.
-            vm.object_mut::<Dict>(rest)?.table.remove(index);
+            remove_index::<Dict>(vm, rest, index)?;
             return Ok(());
         }
         add_pair(vm, entry)

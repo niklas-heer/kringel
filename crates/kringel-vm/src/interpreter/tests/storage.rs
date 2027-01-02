@@ -329,3 +329,30 @@ fn heap_budget_keeps_saved_handlers_and_registers_charged_until_close() {
     vm.heap.release_generator(owner);
     assert_eq!(vm.interrupt().retained(), before - 2 * size_of::<Value>());
 }
+
+#[test]
+fn table_budget_denied_global_name_does_not_publish_a_slot() {
+    use crate::heap::Interrupt;
+    use crate::types::shape::Symbol;
+    use std::sync::Arc;
+
+    const LIMIT: usize = usize::MAX - 1;
+    let account = Arc::new(Interrupt::with_memory_limit(LIMIT));
+    let mut memory = Memory::new(usize::MAX);
+    memory.attach(&account).unwrap();
+    let mut table = Interpreter::try_new(memory).unwrap();
+    table.memory.reserve(&mut table.globals, 1).unwrap();
+    table.memory.reserve(&mut table.is_own, 1).unwrap();
+    let held = LIMIT.strict_sub(account.retained());
+    account.charge_memory(held).unwrap();
+    let name = Symbol(123);
+    assert_eq!(table.set_global(name, Value::TRUE), Err(Raised::Stopped));
+    assert!(account.take_memory_denial());
+    assert!(table.globals.is_empty() && table.is_own.is_empty());
+    assert_eq!(table.built_ins.position(name), None);
+    account.release_memory(held);
+    table.set_global(name, Value::TRUE).unwrap();
+    assert_eq!(table.global(name), Value::TRUE);
+    drop(table);
+    assert_eq!(account.retained(), 0);
+}

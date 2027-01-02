@@ -997,16 +997,14 @@ impl Attributes {
         let before = self.owned_bytes();
         let mut table = Table::new();
         let total = names.len().saturating_add(usize::from(extra.is_some()));
-        table.try_reserve(total).map_err(out_of_memory)?;
+        table.try_reserve(total)?;
         for (index, name) in names.enumerate() {
             let (hash, key) = table_key(name);
-            table
-                .insert_new(hash, key, self.slot(index))
-                .map_err(out_of_memory)?;
+            table.insert_new(hash, key, self.slot(index))?;
         }
         if let Some((name, value)) = extra {
             let (hash, key) = table_key(name);
-            table.insert_new(hash, key, value).map_err(out_of_memory)?;
+            table.insert_new(hash, key, value)?;
         }
         *self = Self::new();
         self.overflow = Some(Box::new(Overflow::Table {
@@ -1064,13 +1062,15 @@ impl Attributes {
         }
         let before = table.owned_bytes();
         let (hash, key) = table_key(name);
-        table.insert_new(hash, key, value).map_err(out_of_memory)?;
+        table.insert_new(hash, key, value)?;
         Ok(table.owned_bytes().saturating_sub(before))
     }
 
     pub(crate) fn remove_in_table(&mut self, name: Symbol) -> Option<Value> {
         let index = self.find_in_table(name)?;
-        self.table_mut()?.remove(index).map(|(_, value)| value)
+        self.table_mut()?
+            .remove_unwatched(index)
+            .map(|(_, value)| value)
     }
 
     pub(crate) fn names_in_table(&self) -> Vec<Symbol> {

@@ -144,10 +144,7 @@ impl Vm {
         if !all_exact_str {
             return Ok(None);
         }
-        let table = source
-            .table
-            .try_compact_clone()
-            .map_err(|_| Raised::memory_error())?;
+        let table = source.table.copy_for_heap(self.interrupt())?;
         Ok(Some(self.heap.try_alloc(Dict { table })?))
     }
 

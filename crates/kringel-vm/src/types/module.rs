@@ -221,3 +221,44 @@ pub fn reserved(name: &str) -> bool {
             | "__annotations__"
     )
 }
+
+#[test]
+fn table_budget_failed_publication_leaves_registry_and_parent_ready_for_retry() {
+    use crate::{Engine, Limit, RunError};
+
+    const LIMIT: usize = usize::MAX - 1;
+    let mut vm = Vm::try_new(Engine::builder().options, LIMIT).unwrap();
+    let namespace = dict::try_new(&vm).unwrap();
+    let parent = vm.module_name("pkg").unwrap();
+    let pending = vm.prepare_module(&parent, namespace).unwrap();
+    let held = LIMIT.strict_sub(vm.interrupt().retained());
+    vm.interrupt().charge_memory(held).unwrap();
+    let error = pending.publish(&mut vm).unwrap_err();
+    assert_eq!(vm.run_error(error), RunError::Limit(Limit::Memory));
+    assert_eq!(vm.registered("pkg"), None);
+    vm.interrupt().release_memory(held);
+    vm.register_module("pkg", namespace).unwrap();
+
+    // Fill the parent's four entries, including __name__. The registry
+    // has room for the child, but the parent's dictionary must grow.
+    for key in 0..3 {
+        dict::insert(&mut vm, namespace, Value::from_i32(key), Value::NONE).unwrap();
+    }
+    let child = vm.module_name("pkg.child").unwrap();
+    let child_namespace = dict::try_new(&vm).unwrap();
+    let pending = vm.prepare_module(&child, child_namespace).unwrap();
+    let before = vm.interrupt().retained();
+    let held = LIMIT.strict_sub(before);
+    vm.interrupt().charge_memory(held).unwrap();
+    let error = pending.publish(&mut vm).unwrap_err();
+    assert_eq!(vm.run_error(error), RunError::Limit(Limit::Memory));
+    assert!(vm.check_stop().is_ok());
+    assert_eq!(vm.registered("pkg.child"), None);
+    vm.interrupt().release_memory(held);
+    assert_eq!(vm.interrupt().retained(), before);
+    let key = vm.symbol_value(vm.find_symbol("child").unwrap()).unwrap();
+    assert_eq!(dict::get(&mut vm, namespace, key), Ok(None));
+    let value = vm.register_module("pkg.child", child_namespace).unwrap();
+    assert_eq!(vm.registered("pkg.child"), Some(value));
+    assert_eq!(dict::get(&mut vm, namespace, key), Ok(Some(value)));
+}

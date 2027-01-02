@@ -150,7 +150,7 @@ impl Vm {
             types: TypeTable::new(&interrupt).map_err(|_| RunError::Limit(Limit::Memory))?,
             shapes: Shapes::new(),
             interpreter,
-            modules: NameTable::new(),
+            modules: NameTable::tracked(&interrupt),
             compiler: None,
             in_entry: false,
             step_limit: None,
@@ -713,6 +713,27 @@ impl Vm {
         Ok(result)
     }
 
+    /// The table reserves space against the engine limit before mutation.
+    /// Separately report growth to the collector, just as in [`Self::change`].
+    pub(crate) fn change_table<T: crate::types::dict::Hashed, R>(
+        &mut self,
+        owner: Value,
+        change: impl FnOnce(&mut Table<T::Item>, &Interrupt) -> R,
+    ) -> Result<R, Raised> {
+        let table = self
+            .heap
+            .get_mut::<T>(owner)
+            .ok_or_else(wrong_object)?
+            .table_mut();
+        let before = table.owned_bytes();
+        let result = change(table, &self.interrupt);
+        let grown = table.owned_bytes().saturating_sub(before);
+        if grown > 0 {
+            self.heap.grew(grown);
+        }
+        Ok(result)
+    }
+
     /// Creates an exact `int`.
     #[inline]
     pub fn try_int(
@@ -845,7 +866,7 @@ impl Vm {
             return Ok(symbol);
         }
         let value = self.heap.alloc_str(name)?;
-        self.symbols.add(hash, value)
+        self.symbols.add(&self.interrupt, hash, value)
     }
 
     /// Returns the symbol of a Python string, interning it without copying into a `String`.
@@ -866,7 +887,7 @@ impl Vm {
         } else {
             self.heap.alloc_str(slice)?
         };
-        self.symbols.add(hash, stored)
+        self.symbols.add(&self.interrupt, hash, stored)
     }
 
     /// Returns the symbol of a name that is already interned. No object has an attribute
@@ -1056,15 +1077,14 @@ impl Symbols {
         self.last_dynamic.set((name, symbol));
     }
 
-    fn add(&mut self, hash: i64, name: Value) -> Result<Symbol, Raised> {
+    fn add(&mut self, account: &Interrupt, hash: i64, name: Value) -> Result<Symbol, Raised> {
         let symbol = self
             .dynamic
             .len()
             .checked_add(Special::COUNT)
             .and_then(|number| u32::try_from(number).ok())
             .ok_or_else(Raised::memory_error)?;
-        let added = self.dynamic.insert_new(hash, name, ());
-        added.map_err(|_| Raised::memory_error())?;
+        self.dynamic.insert_in(account, hash, name, ())?;
         Ok(Symbol(symbol))
     }
 
@@ -1162,4 +1182,27 @@ impl Vm {
     pub fn symbol_count(&self) -> usize {
         Special::COUNT.saturating_add(self.symbols.dynamic.len())
     }
+}
+
+#[test]
+fn table_budget_dynamic_symbol_growth_can_retry_the_same_name() {
+    const LIMIT: usize = usize::MAX - 1;
+    let mut vm = Vm::try_new(crate::Engine::builder().options, LIMIT).unwrap();
+    while vm.symbols.dynamic.has_room() {
+        vm.intern(&format!("extra_{}", vm.symbol_count())).unwrap();
+    }
+    let count = vm.symbol_count();
+    let key = vm.heap.alloc_str("pending_symbol").unwrap();
+    let before = vm.interrupt().retained();
+    let held = LIMIT.strict_sub(before);
+    vm.interrupt().charge_memory(held).unwrap();
+    assert_eq!(vm.intern_value(key), Err(Raised::Stopped));
+    assert!(vm.interrupt().take_memory_denial());
+    assert_eq!(vm.find_symbol("pending_symbol"), None);
+    assert_eq!(vm.symbol_count(), count);
+    vm.interrupt().release_memory(held);
+    let symbol = vm.intern_value(key).unwrap();
+    assert!(vm.interrupt().retained() > before);
+    assert_eq!(vm.find_symbol("pending_symbol"), Some(symbol));
+    assert_eq!(vm.symbol_value(symbol), Ok(key));
 }

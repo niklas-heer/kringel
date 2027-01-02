@@ -144,12 +144,18 @@ mod entries {
         vm.run(&code).unwrap();
         let linked = vm.interrupt().retained();
         assert!(linked > setup);
-        let mut vm = Vm::try_new(options(), linked.checked_sub(1).unwrap()).unwrap();
+        // Setup can peak above the final linked size while the symbol
+        // table grows. Leave one byte too little only after setup.
+        let mut vm = Vm::try_new(options(), usize::MAX - 1).unwrap();
+        let held = usize::MAX.strict_sub(linked);
+        vm.interrupt().charge_memory(held).unwrap();
         assert_eq!(vm.run(&code), Err(RunError::Limit(Limit::Memory)));
-        assert!(vm.interrupt().retained() < linked);
+        assert!(vm.interrupt().retained().strict_sub(held) < linked);
         assert!(vm.check_stop().is_ok());
         assert_eq!(vm.run(&code), Err(RunError::Limit(Limit::Memory)));
         assert_eq!(vm.with_entry::<_, RunError>(|_| Ok(42)), Ok(42));
+        vm.interrupt().release_memory(held);
+        vm.run(&code).unwrap();
     }
 
     #[test]

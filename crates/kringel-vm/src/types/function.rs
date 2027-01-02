@@ -544,7 +544,7 @@ impl Vm {
         let Some((index, value)) = self.find_name(attributes, self.symbol_value(name)?) else {
             return Ok(None);
         };
-        self.object_mut::<Dict>(attributes)?.table.remove(index);
+        dict::remove_index::<Dict>(self, attributes, index)?;
         Ok(Some(value))
     }
 }

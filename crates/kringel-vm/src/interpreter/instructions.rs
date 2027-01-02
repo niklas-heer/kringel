@@ -171,14 +171,12 @@ pub(super) fn unknown_instruction() -> Raised {
 }
 
 /// Creates a table for a display, reserving room up front when it does not fit inline.
-fn table_for<V: Copy>(count: usize) -> Result<Table<V>, Raised> {
-    let mut table = Table::new();
+fn table_for<V: Copy>(vm: &Vm, count: usize) -> Result<Table<V>, Raised> {
     if count > 8 {
-        table
-            .try_reserve(count)
-            .map_err(|_| Raised::memory_error())?;
+        Table::for_heap(vm.interrupt(), count)
+    } else {
+        Ok(Table::new())
     }
-    Ok(table)
 }
 
 /// Collections.
@@ -199,7 +197,7 @@ impl Vm {
             Op::BuildTuple => self.heap.alloc_tuple(self.set_values(b, count)?),
             Op::BuildSet => {
                 let set = self.heap.try_alloc(Set {
-                    table: table_for(count)?,
+                    table: table_for(self, count)?,
                 })?;
                 self.without_collection(|vm| {
                     for index in 0..c {
@@ -212,7 +210,7 @@ impl Vm {
             }
             Op::BuildDict => {
                 let dict = self.heap.try_alloc(Dict {
-                    table: table_for(count)?,
+                    table: table_for(self, count)?,
                 })?;
                 self.without_collection(|vm| {
                     for index in 0..c {
@@ -737,7 +735,7 @@ impl Vm {
         let Some((index, _)) = self.find_name(namespace, key) else {
             return Err(self.name_error(name));
         };
-        self.object_mut::<Dict>(namespace)?.table.remove(index);
+        dict::remove_index::<Dict>(self, namespace, index)?;
         Ok(())
     }
 }
@@ -928,8 +926,7 @@ impl Vm {
         let table = self
             .object::<Dict>(dict)?
             .table
-            .try_compact_clone()
-            .map_err(|_| Raised::memory_error())?;
+            .copy_for_heap(self.interrupt())?;
         self.heap.try_alloc(Dict { table })
     }
 

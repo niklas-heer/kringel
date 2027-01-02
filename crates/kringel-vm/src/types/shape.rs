@@ -303,7 +303,7 @@ impl Attributes {
                 return Ok(0);
             }
             if let Some(next_shape) = shapes.try_with_name(*shape, name)? {
-                let growth = self.push_in(shapes.memory.account(), value)?;
+                let growth = self.push_in(shapes.memory.account().map(AsRef::as_ref), value)?;
                 *shape = next_shape;
                 return Ok(growth);
             }

@@ -441,7 +441,7 @@ impl Vm {
     /// Copies the entries of a namespace that become attributes.
     fn entries_from(&mut self, namespace: Value, pending: &mut Memory) -> Result<Entries, Raised> {
         let mut entries = Entries {
-            attributes: NameTable::new(),
+            attributes: NameTable::tracked(self.interrupt()),
             qualified_name: None,
             cell: None,
         };

@@ -601,21 +601,40 @@ impl PropertySpec {
 }
 
 /// Names with values, in the order in which they were added.
-pub struct NameTable(Table<Value>);
+pub struct NameTable {
+    table: Table<Value>,
+    account: Option<Arc<Interrupt>>,
+}
+
+// A class can fail to publish after its namespace is populated. The charge
+// follows that namespace into the type table or is refunded on failure.
+impl Drop for NameTable {
+    fn drop(&mut self) {
+        if let Some(account) = &self.account {
+            account.release_memory(self.table.owned_bytes());
+        }
+    }
+}
 
 impl NameTable {
     pub const fn new() -> Self {
-        Self(Table::new())
+        Self {
+            table: Table::new(),
+            account: None,
+        }
     }
 
-    pub fn with_capacity(count: usize) -> Result<Self, Raised> {
-        let mut table = Table::new();
-        if count > 0 {
-            table
-                .try_reserve(count)
-                .map_err(|_| Raised::memory_error())?;
+    pub(crate) fn tracked(account: &Arc<Interrupt>) -> Self {
+        Self {
+            table: Table::new(),
+            account: account.tracks_memory().then(|| Arc::clone(account)),
         }
-        Ok(Self(table))
+    }
+
+    fn with_capacity(account: &Arc<Interrupt>, count: usize) -> Result<Self, Raised> {
+        let mut names = Self::tracked(account);
+        names.table.reserve_in(account, count)?;
+        Ok(names)
     }
 
     /// Returns where a name is. Positions can change when a name is removed, and when one is
@@ -624,7 +643,7 @@ impl NameTable {
     pub fn position(&self, name: Symbol) -> Option<usize> {
         let (hash, key) = name_key(name);
         // Every name has another hash, so the first candidate is the right one.
-        self.0
+        self.table
             .candidate(hash, &mut Search::new())
             .filter(|&(_, candidate)| candidate == key)
             .map(|(index, _)| index)
@@ -632,12 +651,12 @@ impl NameTable {
 
     #[inline]
     pub fn get(&self, name: Symbol) -> Option<Value> {
-        let (_, _, value) = self.0.entry(self.position(name)?)?;
+        let (_, _, value) = self.table.entry(self.position(name)?)?;
         Some(value)
     }
 
     pub fn entry(&self, position: usize) -> Option<(Symbol, Value)> {
-        let (_, key, value) = self.0.entry(position)?;
+        let (_, key, value) = self.table.entry(position)?;
         let number = key.as_small_int().and_then(|key| u32::try_from(key).ok())?;
         Some((Symbol(number), value))
     }
@@ -651,25 +670,28 @@ impl NameTable {
     /// Changes the value of a name or adds it at the end, returning the previous value.
     pub(crate) fn replace(&mut self, name: Symbol, value: Value) -> Result<Option<Value>, Raised> {
         if let Some(position) = self.position(name) {
-            let old = self.0.entry(position).map(|(_, _, old)| old);
-            self.0.set(position, value);
+            let old = self.table.entry(position).map(|(_, _, old)| old);
+            self.table.set(position, value);
             return Ok(old);
         }
         let (hash, key) = name_key(name);
-        let added = self.0.insert_new(hash, key, value);
-        added.map_err(|_| Raised::memory_error())?;
+        if let Some(account) = &self.account {
+            self.table.insert_in(account, hash, key, value)?;
+        } else {
+            self.table.insert_new(hash, key, value)?;
+        }
         Ok(None)
     }
 
     pub fn remove(&mut self, name: Symbol) -> Option<Value> {
-        let (_, value) = self.0.remove(self.position(name)?)?;
+        let (_, value) = self.table.remove_unwatched(self.position(name)?)?;
         Some(value)
     }
 
     pub fn iter(&self) -> impl Iterator<Item = (Symbol, Value)> {
         let mut from = 0;
         std::iter::from_fn(move || {
-            let position = self.0.next_index(from)?;
+            let position = self.table.next_index(from)?;
             from = position.saturating_add(1);
             self.entry(position)
         })
@@ -1592,7 +1614,7 @@ impl Vm {
             .saturating_add(usize::from(spec.new.is_some()))
             .saturating_add(spec.properties.len())
             .saturating_add(usize::from(!spec.hashable));
-        let mut attributes = NameTable::with_capacity(count)?;
+        let mut attributes = NameTable::with_capacity(self.interrupt(), count)?;
         for &method in spec.methods {
             let function = NativeFunction {
                 function: method,

@@ -17,9 +17,12 @@
     reason = "a table has at most MAX_BYTES, so all counts and indexes fit into 32 bits"
 )]
 
-use std::collections::TryReserveError;
-
+use crate::error::Raised;
+use crate::heap::Interrupt;
 use crate::value::Value;
+
+/// Temporary tables are charged by the heap when their owner is allocated.
+static UNTRACKED: Interrupt = Interrupt::with_memory_limit(usize::MAX);
 
 /// A table with at most this many entries, counting gaps, has no positions.
 const SMALL: usize = 8;
@@ -47,7 +50,7 @@ const REBUILT: u32 = 1 << 31;
 /// each [`candidate`](Self::candidate) and compares the keys itself.
 ///
 /// An index stays valid until the entry is removed or [`version`](Self::version)
-/// changes. [`remove`](Self::remove) never moves other entries.
+/// changes. [`remove_in`](Self::remove_in) never moves other entries.
 #[derive(Debug)]
 pub struct Table<V> {
     entries: Vec<Entry<V>>,
@@ -60,8 +63,9 @@ pub struct Table<V> {
     version: u32,
     /// Two for each move that a loop can notice, and [`WATCHED`].
     moves: u32,
-    /// `None` if no loop was running at any move.
-    history: Option<Box<History>>,
+    /// Only needed when a running loop must distinguish a partial move
+    /// from a full one. The array lets us allocate the box fallibly via Vec.
+    history: Option<Box<[History; 1]>>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -99,13 +103,8 @@ impl History {
         while self.0.last().is_some_and(|last| last.first >= new.first) {
             self.0.pop();
         }
-        if self.0.try_reserve(1).is_ok() {
-            self.0.push(new);
-        } else if let Some(oldest) = self.0.first_mut() {
-            // Without memory, one move stands for all. That can only cause an error too many.
-            oldest.number = new.number;
-            self.0.truncate(1);
-        }
+        debug_assert!(self.0.len() < self.0.capacity());
+        self.0.push(new);
     }
 
     /// Returns the smallest index of all moves after `since`.
@@ -194,6 +193,14 @@ const fn usable(slots: usize) -> usize {
     slots * 2 / 3
 }
 
+fn buffer<T>(capacity: usize) -> Result<Vec<T>, Raised> {
+    let mut values = Vec::new();
+    values
+        .try_reserve_exact(capacity)
+        .map_err(|_| Raised::memory_error())?;
+    Ok(values)
+}
+
 impl<V> Default for Table<V> {
     fn default() -> Self {
         Self::new()
@@ -230,11 +237,15 @@ impl<V: Copy> Table<V> {
     /// Fails if there is not enough memory or if the table would be too large. The
     /// table then stays as it was.
     #[inline]
-    pub fn try_reserve(&mut self, more: usize) -> Result<(), TryReserveError> {
+    pub fn try_reserve(&mut self, more: usize) -> Result<(), Raised> {
+        self.reserve_in(&UNTRACKED, more)
+    }
+
+    pub fn reserve_in(&mut self, account: &Interrupt, more: usize) -> Result<(), Raised> {
         if more <= self.room() && more <= self.entries.capacity() - self.entries.len() {
             return Ok(());
         }
-        self.grow(more)
+        self.grow(account, more)
     }
 
     /// Returns the next entry with this hash, or `None` after the last one.
@@ -343,10 +354,21 @@ impl<V: Copy> Table<V> {
     ///
     /// Fails like [`try_reserve`](Self::try_reserve). The table then stays as it was.
     #[inline]
-    pub fn insert_new(&mut self, hash: i64, key: Value, value: V) -> Result<(), TryReserveError> {
+    pub fn insert_new(&mut self, hash: i64, key: Value, value: V) -> Result<(), Raised> {
+        self.insert_in(&UNTRACKED, hash, key, value)
+    }
+
+    #[inline]
+    pub fn insert_in(
+        &mut self,
+        account: &Interrupt,
+        hash: i64,
+        key: Value,
+        value: V,
+    ) -> Result<(), Raised> {
         debug_assert!(key != Value::UNSET, "this key marks a gap");
         if !self.has_room() {
-            self.grow(1)?;
+            self.grow(account, 1)?;
         }
         if let Some(positions) = &mut self.positions {
             let index = self.entries.len() as u32;
@@ -386,12 +408,38 @@ impl<V: Copy> Table<V> {
         Some(std::mem::replace(&mut entry.value, value))
     }
 
+    /// Name and attribute tables never have Python iterators, so their
+    /// removal cannot require history storage or fail during rollback.
+    pub fn remove_unwatched(&mut self, index: usize) -> Option<(Value, V)> {
+        debug_assert_eq!(self.moves & WATCHED, 0);
+        self.remove_ready(index)
+    }
+
+    #[cfg(test)]
+    pub fn remove(&mut self, index: usize) -> Option<(Value, V)> {
+        self.remove_in(&UNTRACKED, index).unwrap()
+    }
+
     /// Removes an entry and returns its key and value. Other entries do not move.
     ///
     /// This leaves a gap, except for the entry at the very end. So a key that comes and goes
     /// leaves nothing behind, and loops inside each other can do this at any depth. The next
     /// new entry gets the same index, so this counts as a move for a loop that is past it.
-    pub fn remove(&mut self, index: usize) -> Option<(Value, V)> {
+    pub fn remove_in(
+        &mut self,
+        account: &Interrupt,
+        index: usize,
+    ) -> Result<Option<(Value, V)>, Raised> {
+        if index.checked_add(1) == Some(self.entries.len())
+            && self.moves & WATCHED != 0
+            && self.entry(index).is_some()
+        {
+            self.reserve_move(account, index)?;
+        }
+        Ok(self.remove_ready(index))
+    }
+
+    fn remove_ready(&mut self, index: usize) -> Option<(Value, V)> {
         let entry = self
             .entries
             .get_mut(index)
@@ -411,13 +459,19 @@ impl<V: Copy> Table<V> {
         Some(removed)
     }
 
-    /// Removes the last entry and returns its key and value.
-    ///
-    /// It also drops the gaps after it. Otherwise, emptying a table with this could search
-    /// through more and more gaps.
-    pub fn pop_last(&mut self) -> Option<(Value, V)> {
-        let last = self.last_index()?;
-        let removed = self.remove(last);
+    #[cfg(test)]
+    fn pop_last(&mut self) -> Option<(Value, V)> {
+        self.pop_in(&UNTRACKED).unwrap()
+    }
+
+    /// Removes the last entry and returns its key and value. Truncate
+    /// trailing gaps so successive pops take linear time in total.
+    pub fn pop_in(&mut self, account: &Interrupt) -> Result<Option<(Value, V)>, Raised> {
+        let Some(last) = self.last_index() else {
+            return Ok(None);
+        };
+        self.reserve_move(account, last)?;
+        let removed = self.remove_ready(last);
         // Another version than after `remove`. An update of another dictionary accepts a removed
         // entry but not this, like `CPython`.
         self.changed();
@@ -425,7 +479,7 @@ impl<V: Copy> Table<V> {
             self.entries.truncate(last);
             self.moved(last);
         }
-        removed
+        Ok(removed)
     }
 
     /// Visits every live entry in insertion order, skipping removed gaps.
@@ -442,7 +496,7 @@ impl<V: Copy> Table<V> {
     ///
     /// This walks over the gaps before that entry. So removing the first entry again
     /// and again takes quadratic time. To empty a table step by step, as `set.pop()`
-    /// does, use [`pop_last`](Self::pop_last).
+    /// does, use [`pop_in`](Self::pop_in).
     #[inline]
     pub fn next_index(&self, from: usize) -> Option<usize> {
         self.next_entry(from).map(|(index, ..)| index)
@@ -528,10 +582,45 @@ impl<V: Copy> Table<V> {
         if self.moves == since {
             return false;
         }
-        let history = self.history.as_ref();
-        let first = history.map_or(0, |history| history.first_since(since));
+        let history = self.history.as_deref();
+        let first = history.map_or(0, |[history]| history.first_since(since));
         // An entry between the two has moved to this place, or it is new.
         first < index && self.next_index(first).is_some_and(|found| found < index)
+    }
+
+    /// Reserve before deleting or compacting. A move at zero supersedes
+    /// every earlier move, so even clear and replacement never need space.
+    fn reserve_move(&mut self, account: &Interrupt, first: usize) -> Result<(), Raised> {
+        if first == 0 || self.moves & WATCHED == 0 {
+            return Ok(());
+        }
+        if let Some([history]) = self.history.as_deref_mut() {
+            if history.0.is_empty() {
+                account.reserve_storage(&mut history.0, 2)?;
+            } else if self.moves != u32::MAX
+                && history
+                    .0
+                    .last()
+                    .is_some_and(|last| last.first < first as u32)
+            {
+                account.reserve_storage(&mut history.0, 1)?;
+            }
+            return Ok(());
+        }
+
+        // Include a sentinel for watchers older than this history.
+        account.check_memory(size_of::<History>() + size_of::<[Move; 4]>())?;
+        let moves = buffer(4)?;
+        let mut boxed = buffer(1)?;
+        let bytes = size_of::<History>() + moves.capacity() * size_of::<Move>();
+        boxed.push(History(moves));
+        let history = boxed
+            .into_boxed_slice()
+            .try_into()
+            .map_err(|_| Raised::unset())?;
+        account.charge_memory(bytes)?;
+        self.history = Some(history);
+        Ok(())
     }
 
     /// Notes that the entries from `first` on are not where they were.
@@ -539,7 +628,7 @@ impl<V: Copy> Table<V> {
         let first = first as u32;
         if self.moves & WATCHED == 0 {
             // Every loop has missed the last move too. So only a smaller index is news.
-            if let Some(history) = &mut self.history
+            if let Some([history]) = self.history.as_deref_mut()
                 && history.0.last().is_some_and(|last| first < last.first)
             {
                 let number = self.moves;
@@ -549,26 +638,34 @@ impl<V: Copy> Table<V> {
         }
         self.moves = self.moves.wrapping_add(1);
         let number = self.moves;
+        let Some([history]) = self.history.as_deref_mut() else {
+            debug_assert_eq!(first, 0);
+            return;
+        };
         if number == 0 {
-            // The numbers start again. For a loop from before, everything has moved. Only after
-            // 2**31 more moves, such a loop could miss one. It would then skip an entry or see
-            // one twice.
-            self.history = None;
+            // Numbers wrapped. Older watchers must assume everything moved.
+            history.0.clear();
         }
-        let history = self.history.get_or_insert_default();
         if history.0.is_empty() {
-            // An older move is only missing here if there was no memory for it.
-            let number = number.saturating_sub(2);
-            history.add(Move { number, first: 0 });
+            if first == 0 {
+                return;
+            }
+            history.add(Move {
+                number: number.saturating_sub(2),
+                first: 0,
+            });
         }
-        // It is still empty if there is no memory. Then every move counts from index 0 on.
-        if !history.0.is_empty() {
-            history.add(Move { number, first });
-        }
+        history.add(Move { number, first });
     }
 
-    /// Removes all entries and frees their memory.
+    #[cfg(test)]
     pub fn clear(&mut self) {
+        self.clear_in(&UNTRACKED);
+    }
+
+    /// Release entries and positions but keep any iterator history.
+    pub fn clear_in(&mut self, account: &Interrupt) {
+        let released = self.storage_bytes();
         let live = self.live;
         if live > 0 {
             // One more than removing every entry, so that an update can tell the two apart.
@@ -581,6 +678,7 @@ impl<V: Copy> Table<V> {
         self.positions = None;
         self.live = 0;
         self.free_slots = SMALL as u32 | REBUILT;
+        account.release_memory(released);
     }
 
     /// Copies the table. Entries keep their indexes.
@@ -588,13 +686,11 @@ impl<V: Copy> Table<V> {
     /// # Errors
     ///
     /// Fails if there is not enough memory.
-    pub fn try_clone(&self) -> Result<Self, TryReserveError> {
-        let mut entries = Vec::new();
-        entries.try_reserve_exact(self.entries.len())?;
+    fn try_clone(&self) -> Result<Self, Raised> {
+        let mut entries = buffer(self.entries.len())?;
         entries.extend_from_slice(&self.entries);
         let positions = if let Some(present) = &self.positions {
-            let mut positions = Vec::new();
-            positions.try_reserve_exact(present.len())?;
+            let mut positions = buffer(present.len())?;
             positions.extend_from_slice(present);
             Some(positions.into_boxed_slice())
         } else {
@@ -611,38 +707,57 @@ impl<V: Copy> Table<V> {
         })
     }
 
-    /// Copies the table without its gaps, so entries can get other indexes.
-    ///
-    /// # Errors
-    ///
-    /// Fails if there is not enough memory.
-    pub fn try_compact_clone(&self) -> Result<Self, TryReserveError> {
-        let live = self.live;
-        if live == 0 {
+    /// Preflight temporary storage. The heap charges the actual capacity
+    /// on allocation, or the destination charges it on replacement.
+    pub fn for_heap(account: &Interrupt, count: usize) -> Result<Self, Raised> {
+        let mut table = Self::new();
+        table.reserve_in(account, count)?;
+        account.release_memory(table.owned_bytes());
+        Ok(table)
+    }
+
+    #[cfg(test)]
+    fn try_compact_clone(&self) -> Result<Self, Raised> {
+        self.copy_for_heap(&UNTRACKED)
+    }
+
+    pub fn copy_for_heap(&self, account: &Interrupt) -> Result<Self, Raised> {
+        if self.live == 0 {
             return Ok(Self::new());
         }
         // A table can have far more slots than it needs after many entries were taken.
         if self.end() == self.len() && self.slots() / 8 <= self.len() {
+            account.check_memory(
+                self.len() * size_of::<Entry<V>>() + self.slots() * size_of::<u32>(),
+            )?;
             return self.try_clone();
         }
-        let mut entries = Vec::new();
-        entries.try_reserve_exact(self.len())?;
-        entries.extend(self.entries.iter().filter(|entry| entry.is_live()));
-        let mut clone = Self {
-            entries,
-            live,
-            ..Self::new()
-        };
-        // This only creates the positions, because there are no gaps.
-        clone.rebuild(0, MAX_BYTES)?;
+        let mut clone = Self::for_heap(account, self.len())?;
+        for entry in self.entries.iter().filter(|entry| entry.is_live()) {
+            clone.insert_new(entry.hash, entry.key, entry.value)?;
+        }
         Ok(clone)
+    }
+
+    /// The copy is not charged yet. The two tables coexist until the swap.
+    pub fn replace_in(&mut self, account: &Interrupt, new: Self) -> Result<(), Raised> {
+        account.charge_memory(new.owned_bytes())?;
+        self.transfer_in(account, new);
+        Ok(())
+    }
+
+    /// Both tables are charged. Keep the destination's iterator history.
+    pub fn transfer_in(&mut self, account: &Interrupt, new: Self) {
+        let released = self.storage_bytes() + new.history_bytes();
+        self.replace(new);
+        account.release_memory(released);
     }
 
     /// Puts another table in place of this one and changes the version.
     ///
     /// Never assign a table over another one. Both can have the same version, and a
     /// lookup that is still running would then go on with an outdated [`Search`].
-    pub fn replace(&mut self, new: Self) {
+    fn replace(&mut self, new: Self) {
         if self.end() > 0 {
             self.moved(0);
         }
@@ -656,15 +771,18 @@ impl<V: Copy> Table<V> {
         self.changed();
     }
 
-    /// Returns how many bytes the table has allocated.
-    ///
-    /// Removing an entry can make the history a little longer. The callers do not report that
-    /// to the heap, so it counts from the next collection on.
     pub fn owned_bytes(&self) -> usize {
-        let history = self.history.as_ref().map_or(0, |history| {
+        self.storage_bytes() + self.history_bytes()
+    }
+
+    fn history_bytes(&self) -> usize {
+        self.history.as_deref().map_or(0, |[history]| {
             size_of::<History>() + history.0.capacity() * size_of::<Move>()
-        });
-        self.entries.capacity() * size_of::<Entry<V>>() + self.slots() * size_of::<u32>() + history
+        })
+    }
+
+    const fn storage_bytes(&self) -> usize {
+        self.entries.capacity() * size_of::<Entry<V>>() + self.slots() * size_of::<u32>()
     }
 
     /// Returns the number of positions, which is 0 for a small table.
@@ -697,9 +815,9 @@ impl<V: Copy> Table<V> {
     }
 
     #[cold]
-    fn grow(&mut self, more: usize) -> Result<(), TryReserveError> {
+    fn grow(&mut self, account: &Interrupt, more: usize) -> Result<(), Raised> {
         if more > self.room() {
-            return self.rebuild(more, MAX_BYTES);
+            return self.rebuild(account, more, MAX_BYTES);
         }
         // Only the list of entries is too short. That is so for a new small table
         // and for a clone, which has no spare memory.
@@ -709,16 +827,34 @@ impl<V: Copy> Table<V> {
         } else {
             self.limit()
         };
-        self.entries.try_reserve_exact(capacity - len)
+        if !account.tracks_memory() {
+            return self
+                .entries
+                .try_reserve_exact(capacity - len)
+                .map_err(|_| Raised::memory_error());
+        }
+        account.check_memory(capacity * size_of::<Entry<V>>())?;
+        let mut entries = buffer(capacity)?;
+        account.charge_memory(entries.capacity() * size_of::<Entry<V>>())?;
+        let old = self.entries.capacity() * size_of::<Entry<V>>();
+        entries.append(&mut self.entries);
+        self.entries = entries;
+        account.release_memory(old);
+        Ok(())
     }
 
     /// Drops the gaps and the removed slots, and chooses a new size of at most
     /// `max_bytes`. Only tests use another limit than [`MAX_BYTES`].
-    fn rebuild(&mut self, more: usize, max_bytes: usize) -> Result<(), TryReserveError> {
+    fn rebuild(
+        &mut self,
+        account: &Interrupt,
+        more: usize,
+        max_bytes: usize,
+    ) -> Result<(), Raised> {
         let live = self.len();
         let wanted = live.saturating_add(more);
         if wanted > max_bytes / size_of::<Entry<V>>() {
-            return self.too_large();
+            return Err(Raised::memory_error());
         }
         let fits = |&(slots, capacity): &(usize, usize)| {
             slots * size_of::<u32>() + capacity * size_of::<Entry<V>>() <= max_bytes
@@ -737,25 +873,53 @@ impl<V: Copy> Table<V> {
                 .find(fits)
         };
         let Some((slots, capacity)) = size else {
-            return self.too_large();
+            return Err(Raised::memory_error());
         };
 
-        // Get all memory first, so that a failure changes nothing.
-        let mut positions = Vec::new();
-        positions.try_reserve_exact(slots)?;
         let first_gap = if self.end() > live {
             self.entries.iter().position(|entry| !entry.is_live())
         } else {
             None
         };
-        if capacity < self.entries.capacity() {
-            let mut entries = Vec::new();
-            entries.try_reserve_exact(capacity)?;
+        // A watched compaction may still fail when reserving move history.
+        // Only grow in place when no fallible operation will follow it.
+        let old = self.entries.capacity();
+        let in_place = !account.tracks_memory()
+            && capacity > old
+            && (first_gap.is_none() || self.moves & WATCHED == 0);
+        let replace = capacity != old && !in_place;
+        let entry_bytes = if replace {
+            capacity * size_of::<Entry<V>>()
+        } else {
+            0
+        };
+        let position_bytes = slots * size_of::<u32>();
+        account.check_memory(position_bytes + entry_bytes)?;
+        let mut positions = buffer(slots)?;
+        let mut charge = position_bytes;
+        let mut released = self.slots() * size_of::<u32>();
+        let replacement = if replace {
+            let entries = buffer(capacity)?;
+            charge += entries.capacity() * size_of::<Entry<V>>();
+            released += old * size_of::<Entry<V>>();
+            Some(entries)
+        } else {
+            if in_place {
+                self.entries
+                    .try_reserve_exact(capacity - self.entries.len())
+                    .map_err(|_| Raised::memory_error())?;
+            }
+            None
+        };
+        account.charge_memory(charge)?;
+        if let Some(first) = first_gap {
+            self.reserve_move(account, first)
+                .inspect_err(|_| account.release_memory(charge))?;
+        }
+        if let Some(mut entries) = replacement {
             entries.extend(self.entries.iter().filter(|entry| entry.is_live()));
             self.entries = entries;
         } else {
-            let missing = capacity - self.entries.len();
-            self.entries.try_reserve_exact(missing)?;
             self.entries.retain(Entry::is_live);
         }
 
@@ -775,15 +939,10 @@ impl<V: Copy> Table<V> {
             SMALL as u32
         };
         self.positions = (slots > 0).then(|| positions.into_boxed_slice());
+        account.release_memory(released);
         self.free_slots |= REBUILT;
         self.changed();
         Ok(())
-    }
-
-    /// Returns the error for a request that no machine can fulfil. Rust offers no
-    /// other way to create it.
-    fn too_large(&mut self) -> Result<(), TryReserveError> {
-        self.entries.try_reserve(usize::MAX)
     }
 }
 
@@ -871,6 +1030,97 @@ mod tests {
             next = table.previous_index(index);
         }
         keys
+    }
+
+    #[test]
+    fn table_budget_covers_both_buffers_and_a_watched_rebuild() {
+        // Eight small entries grow to 21 entries and 32 positions.
+        let small = 8 * 24;
+        let large = 21 * 24 + 32 * 4;
+        let account = Interrupt::with_memory_limit(small + large);
+        let mut table = Table::new();
+        for key in 0..8 {
+            table.insert_in(&account, key, int(key), -key).unwrap();
+        }
+        assert_eq!(account.retained(), small);
+        let version = table.version();
+        account.charge_memory(1).unwrap();
+        assert_eq!(
+            table.insert_in(&account, 8, int(8), -8),
+            Err(Raised::Stopped)
+        );
+        assert!(account.take_memory_denial());
+        assert_eq!((table.version(), account.retained()), (version, small + 1));
+        assert_eq!(keys(&table), (0..8).collect::<Vec<_>>());
+        account.release_memory(1);
+        for key in 8..21 {
+            table.insert_in(&account, key, int(key), -key).unwrap();
+        }
+        assert_eq!(account.retained(), large);
+
+        // A smaller replacement fits, but cannot yet record the first gap.
+        for index in 1..20 {
+            table.remove_in(&account, index).unwrap();
+        }
+        let since = table.watch();
+        let version = table.version();
+        assert_eq!(
+            table.insert_in(&account, 21, int(21), -21),
+            Err(Raised::Stopped)
+        );
+        assert!(account.take_memory_denial());
+        assert_eq!(account.retained(), large);
+        assert_eq!(
+            (table.version(), table.moves(), table.end()),
+            (version, since, 21)
+        );
+        assert_eq!(keys(&table), [0, 20]);
+
+        // Removing the first key too makes this a full move. No new
+        // history allocation is needed on retry.
+        table.remove_in(&account, 0).unwrap();
+        table.insert_in(&account, 21, int(21), -21).unwrap();
+        assert_eq!(account.retained(), small);
+        assert!(table.has_moved(1, since));
+        assert_eq!(keys(&table), [20, 21]);
+        table.clear_in(&account);
+        assert_eq!(account.retained(), 0);
+    }
+
+    #[test]
+    fn table_budget_denied_history_growth_keeps_the_last_entry() {
+        let entries = 8 * 24;
+        let history = size_of::<History>() + 4 * size_of::<Move>();
+        let growth = 8 * size_of::<Move>();
+        let account = Interrupt::with_memory_limit(entries + history + growth);
+        let mut table = Table::new();
+        table.reserve_in(&account, 8).unwrap();
+        table.insert_in(&account, 0, int(0), 0).unwrap();
+        for key in 1..=4 {
+            table.insert_in(&account, key, int(key), key).unwrap();
+            let since = table.watch();
+            if key == 1 || key == 4 {
+                // Deny the initial box and the later vector replacement in turn.
+                let held = if key == 1 { growth + 1 } else { 1 };
+                account.charge_memory(held).unwrap();
+                let before = (table.version(), account.retained());
+                assert_eq!(table.pop_in(&account), Err(Raised::Stopped));
+                assert!(account.take_memory_denial());
+                assert_eq!((table.version(), account.retained()), before);
+                assert_eq!(table.moves(), since);
+                assert_eq!(
+                    table.entry(usize::try_from(key).unwrap()),
+                    Some((key, int(key), key))
+                );
+                account.release_memory(held);
+            }
+            assert_eq!(table.pop_in(&account).unwrap(), Some((int(key), key)));
+            table.insert_in(&account, key, int(key), key).unwrap();
+        }
+        assert_eq!(account.retained(), entries + size_of::<History>() + growth);
+        table.clear_in(&account);
+        assert_eq!(account.retained(), size_of::<History>() + growth);
+        assert_eq!(account.retained(), table.owned_bytes());
     }
 
     #[test]
@@ -1152,13 +1402,13 @@ mod tests {
         // The table is full, and a larger one is not allowed.
         let limit = table.owned_bytes();
         assert_eq!(table.room(), 0);
-        assert!(table.rebuild(1, limit).is_err());
+        assert!(table.rebuild(&UNTRACKED, 1, limit).is_err());
         assert_eq!(keys(&table), (0..42).collect::<Vec<_>>());
 
         for key in 42..60 {
             table.remove(table.next_index(0).unwrap()).unwrap();
             assert_eq!(table.room(), 0);
-            table.rebuild(1, limit).unwrap();
+            table.rebuild(&UNTRACKED, 1, limit).unwrap();
             add(&mut table, key);
             assert_eq!(table.owned_bytes(), limit);
             assert_eq!(keys(&table), (key - 41..=key).collect::<Vec<_>>());
@@ -1182,7 +1432,7 @@ mod tests {
         assert_eq!(table.watch(), start);
         assert!(!table.has_moved(100, start));
 
-        table.rebuild(1, MAX_BYTES).unwrap();
+        table.rebuild(&UNTRACKED, 1, MAX_BYTES).unwrap();
         let later = table.watch();
         assert_ne!(later, start);
         assert!(!table.has_moved(40, start));
@@ -1233,7 +1483,7 @@ mod tests {
         assert!(table.history.is_none());
         table.watch();
         churn(&mut table);
-        let length = |table: &Table<i64>| table.history.as_ref().unwrap().0.len();
+        let length = |table: &Table<i64>| table.history.as_ref().unwrap()[0].0.len();
         assert!(length(&table) <= 2);
         for _ in 0..1000 {
             table.watch();

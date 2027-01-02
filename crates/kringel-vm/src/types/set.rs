@@ -270,7 +270,9 @@ pub fn update(vm: &mut Vm, set: Value, iterable: Value) -> Result<(), Raised> {
         if len(vm, set)? == 0 {
             // All items are different already, so none of them must be compared.
             let table = clone_table(vm, iterable)?;
-            return vm.change(set, |set: &mut Set| set.table.replace(table));
+            return vm.change_table::<Set, _>(set, |target, account| {
+                target.replace_in(account, table)
+            })?;
         }
         return each_entry::<Set>(vm, iterable, &mut |vm, entry| {
             insert_entry::<Set>(vm, set, entry.hash, entry.key, ())?;
@@ -360,8 +362,7 @@ fn new_like(vm: &Vm, model: Value, table: Table<()>) -> Result<Value, Raised> {
 
 fn clone_table(vm: &mut Vm, set: Value) -> Result<Table<()>, Raised> {
     vm.charge_items(len(vm, set)?)?;
-    let table = vm.object::<Set>(set)?.table.try_compact_clone();
-    table.map_err(|_| Raised::memory_error())
+    vm.object::<Set>(set)?.table.copy_for_heap(vm.interrupt())
 }
 
 fn duplicate(vm: &mut Vm, set: Value) -> Result<Value, Raised> {
@@ -370,15 +371,14 @@ fn duplicate(vm: &mut Vm, set: Value) -> Result<Value, Raised> {
 }
 
 fn clear(vm: &mut Vm, set: Value) -> Result<(), Raised> {
-    vm.object_mut::<Set>(set)?.table.clear();
-    Ok(())
+    vm.change_table::<Set, _>(set, Table::clear_in)
 }
 
 /// Moves all items of a new set, which nothing else uses, to an old one. A lookup in the
-/// old set can be running, so this needs [`Table::replace`].
+/// old set can be running, so this needs [`Table::transfer_in`].
 fn take_items(vm: &mut Vm, set: Value, new: Value) -> Result<(), Raised> {
     let table = mem::take(&mut vm.object_mut::<Set>(new)?.table);
-    vm.change(set, |set: &mut Set| set.table.replace(table))
+    vm.change_table::<Set, _>(set, |target, account| target.transfer_in(account, table))
 }
 
 /// Returns the smaller set first. For two of the same size, that is `right`, as in
@@ -507,7 +507,7 @@ fn discard(vm: &mut Vm, set: Value, item: Value) -> Result<bool, Raised> {
     let Some(index) = find_item(vm, set, item)? else {
         return Ok(false);
     };
-    let removed = vm.object_mut::<Set>(set)?.table.remove(index);
+    let removed = dict::remove_index::<Set>(vm, set, index)?;
     Ok(removed.is_some())
 }
 
@@ -515,7 +515,7 @@ fn discard(vm: &mut Vm, set: Value, item: Value) -> Result<bool, Raised> {
 /// quadratic time.
 fn pop(vm: &mut Vm, args: Args) -> Result<Value, Raised> {
     let set = args.receiver(vm);
-    let last = vm.object_mut::<Set>(set)?.table.pop_last();
+    let last = vm.change_table::<Set, _>(set, Table::pop_in)??;
     let last = last.map(|(item, ())| item);
     if let Some(value) = last {
         return Ok(value);
@@ -818,4 +818,37 @@ fn size_changed(vm: &mut Vm, iterator: Value) -> Raised {
         *size = SIZE_CHANGED;
     }
     Raised::new(ErrorKind::RuntimeError, "Set changed size during iteration")
+}
+
+#[test]
+fn table_budget_transfers_a_live_set_without_charging_twice() {
+    const LIMIT: usize = usize::MAX - 1;
+    let mut vm = Vm::try_new(crate::Engine::builder().options, LIMIT).unwrap();
+    let target = try_new(&vm).unwrap();
+    let source = try_new(&vm).unwrap();
+    let base = vm.interrupt().retained();
+    add(&mut vm, target, Value::from_i32(42)).unwrap();
+    for key in 0..9 {
+        add(&mut vm, source, Value::from_i32(key)).unwrap();
+    }
+    let bytes = 21_usize.strict_mul(16).strict_add(32 * 4);
+    assert_eq!(
+        vm.interrupt().retained(),
+        base.strict_add(bytes).strict_add(4 * 16)
+    );
+    let held = LIMIT.strict_sub(vm.interrupt().retained());
+    vm.interrupt().charge_memory(held).unwrap();
+    take_items(&mut vm, target, source).unwrap();
+    vm.interrupt().release_memory(held);
+    assert_eq!(vm.interrupt().retained(), base.strict_add(bytes));
+    assert_eq!(len(&vm, source), Ok(0));
+    assert_eq!(len(&vm, target), Ok(9));
+    update(&mut vm, source, target).unwrap();
+    assert_eq!(
+        vm.interrupt().retained(),
+        base.strict_add(bytes).strict_add(9 * 16 + 32 * 4)
+    );
+    clear(&mut vm, source).unwrap();
+    clear(&mut vm, target).unwrap();
+    assert_eq!(vm.interrupt().retained(), base);
 }

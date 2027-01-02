@@ -321,6 +321,9 @@ impl Interpreter {
         stack.resize(FIRST_STACK_SIZE, Value::UNSET);
         Ok(Self {
             handles: crate::handle::Handles::default(),
+            built_ins: memory
+                .account()
+                .map_or_else(NameTable::new, NameTable::tracked),
             memory,
             stack,
             reserved_end: 0,
@@ -337,7 +340,6 @@ impl Interpreter {
             constants: Vec::new(),
             globals: Vec::new(),
             is_own: Vec::new(),
-            built_ins: NameTable::new(),
             class_cell: Value::UNSET,
         })
     }
@@ -432,7 +434,8 @@ impl Interpreter {
 
     /// Every value that the program can still reach from here.
     fn roots(&mut self) -> impl Iterator<Item = Value> {
-        self.error_roots.reclaim(self.memory.account());
+        self.error_roots
+            .reclaim(self.memory.account().map(AsRef::as_ref));
         // The registers after this position are garbage, and some of them hold values
         // that an earlier collection has freed.
         self.stack
