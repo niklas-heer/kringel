@@ -16,6 +16,7 @@ impl<T: IntoPython> Encode for Vec<T> {
         vm.with_registers(1, &[list], |vm, _| {
             for (index, item) in self.into_iter().enumerate() {
                 vm.check_stop()?;
+                vm.charge_step()?;
                 let value = encode(vm, item).map_err(|e| e.at(&format!("[{index}]")))?;
                 list::append(vm, list, value)?;
                 vm.maybe_collect();
@@ -38,6 +39,7 @@ impl<T: FromPython> Decode for Vec<T> {
             .map_err(|_| Raised::memory_error())?;
         for index in 0..count {
             vm.check_stop()?;
+            vm.charge_step()?;
             let item = vm
                 .object::<List>(value)?
                 .items
@@ -112,6 +114,7 @@ fn encode_dict<K: IntoPython, V: IntoPython>(
     vm.with_registers(3, &[dict], |vm, start| {
         for (index, (key, value)) in entries.into_iter().enumerate() {
             vm.check_stop()?;
+            vm.charge_step()?;
             let key = encode(vm, key).map_err(|e| e.at(&format!("[{index}].key")))?;
             vm.interpreter.set_register(start.saturating_add(1), key);
             let value = encode(vm, value).map_err(|e| e.at(&format!("[{index}].value")))?;
@@ -137,6 +140,7 @@ fn decode_dict<K: FromPython, V: FromPython>(
     let mut next = 0;
     for index in 0..dict.table.len() {
         vm.check_stop()?;
+        vm.charge_step()?;
         let (slot, _, key, item) = vm
             .object::<Dict>(value)?
             .table

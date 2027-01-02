@@ -14,6 +14,43 @@ fn a_zero_step_limit_rejects_the_first_instruction() {
 }
 
 #[test]
+fn converting_each_list_item_or_dictionary_entry_costs_a_step() {
+    let mut vm = Engine::builder().step_limit(2).build().unwrap();
+    assert_eq!(vm.call::<usize>("len", (vec![1, 2],)).unwrap(), 2);
+    for result in [
+        vm.call::<usize>("len", (vec![1, 2, 3],)),
+        vm.call::<usize>("len", ([(1, 2), (3, 4), (5, 6)],)),
+    ] {
+        assert!(matches!(
+            result,
+            Err(HostError::Run(RunError::Limit(Limit::Steps)))
+        ));
+    }
+
+    let mut tools = Module::new("tools");
+    tools.function("many", || vec![1; 100]).unwrap();
+    let mut vm = Engine::builder()
+        .step_limit(40)
+        .module(tools)
+        .build()
+        .unwrap();
+    vm.run(
+        &compile(
+            "import tools\ndef items(): return [0] * 100\ndef via_rust(): return tools.many()",
+            "items.py",
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    for name in ["items", "via_rust"] {
+        assert!(matches!(
+            vm.call::<Vec<i32>>(name, ()),
+            Err(HostError::Run(RunError::Limit(Limit::Steps)))
+        ));
+    }
+}
+
+#[test]
 fn neither_an_exception_handler_nor_a_rust_callback_can_hide_exhaustion() {
     let mut tools = Module::new("tools");
     tools
