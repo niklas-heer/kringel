@@ -16,8 +16,8 @@
 //!    function in a `Box`, so pointers into `instructions` and `sites` stay valid even when
 //!    another program is loaded. `globals` is read through the engine where used rather than
 //!    cached across calls, so loading another program while one runs cannot dangle it.
-//!    For other modules, the registry roots every defining module for as long as
-//!    its code can run, including through suspended frames.
+//!    Each link roots its defining module or globals dictionary for as
+//!    long as its code can run, including through suspended frames.
 //! 3. The registers of every frame are inside `stack`, and all of `stack` is
 //!    initialized. With active frames, only [`Interpreter::grow_stack`] moves the stack.
 //!    The main loop reloads its pointer after calling built-in code that can grow it.
@@ -38,6 +38,7 @@ mod call;
 mod collect;
 mod context;
 mod delegate;
+mod dynamic;
 mod finalize;
 mod instructions;
 mod items;
@@ -284,6 +285,7 @@ pub struct Interpreter {
     frames: Vec<Frame>,
     /// Only frames that use dynamic execution need a locals mapping.
     local_maps: Vec<(usize, Value)>,
+    builtins_dict: Value,
     /// The object of each frame of the kind [`FrameKind::Init`], in the same order. A
     /// register cannot keep it: `__init__` can assign to `self`, and the functions that it
     /// calls use the registers after its own.
@@ -338,6 +340,7 @@ impl Interpreter {
             reserved_end: 0,
             frames: Vec::new(),
             local_maps: Vec::new(),
+            builtins_dict: Value::UNSET,
             new_objects: Vec::new(),
             handled: Vec::new(),
             error_roots: crate::error::ErrorRoots::default(),
@@ -476,7 +479,7 @@ impl Interpreter {
             .chain(&self.handled)
             .chain(&self.constants)
             .chain(&self.globals)
-            .chain([&self.class_cell])
+            .chain([&self.class_cell, &self.builtins_dict])
             .copied()
             .chain(self.local_maps.iter().map(|&(_, value)| value))
             .chain(self.programs.iter().map(|link| link.module))

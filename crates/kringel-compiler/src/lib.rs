@@ -16,10 +16,10 @@ use std::thread;
 use kringel_bytecode::VerifiedProgram;
 use ruff_python_ast::{Mod, ModModule, PythonVersion};
 use ruff_python_parser::{Mode, ParseOptions, Parsed, parse_unchecked};
-use ruff_text_size::{Ranged, TextSize};
+use ruff_text_size::{Ranged, TextRange, TextSize};
 use scope::Scopes;
 
-pub use kringel_bytecode::{CompileError, CompileErrorKind, CompileMode};
+pub use kringel_bytecode::{CompileError, CompileErrorKind, CompileMode, SyntaxLocation};
 pub use scope::{Place, Preparation, ScopeKind};
 
 /// Parsing, compiling and dropping the syntax tree use recursion. The nesting
@@ -61,6 +61,7 @@ fn compile_on_stack(
         line: 1,
         kind: CompileErrorKind::Unsupported,
         message,
+        location: None,
     };
     thread::scope(|scope| {
         thread::Builder::new()
@@ -119,7 +120,9 @@ fn parse(source: &Source<'_>, mode: Mode) -> Result<Parsed<Mod>, CompileError> {
     if let Some(position) = source.text.find('\0') {
         // Ruff accepts these in comments and strings.
         let position = TextSize::try_from(position).unwrap_or_default();
-        return Err(source.syntax(position, "source code cannot contain null bytes"));
+        let mut error = source.syntax(position, "source code cannot contain null bytes");
+        error.location = None;
+        return Err(error);
     }
     match (indentation::check(source), parse_syntax(source, mode)) {
         // The first error in the file counts.
@@ -127,6 +130,20 @@ fn parse(source: &Source<'_>, mode: Mode) -> Result<Parsed<Mod>, CompileError> {
         (Err(error), _) | (Ok(()), Err(error)) => Err(error),
         (Ok(()), Ok(module)) => Ok(module),
     }
+    .map_err(|mut error| {
+        if let Some(location) = &mut error.location
+            && location.text.is_none()
+        {
+            let mut text = source.line_text(location.line).to_owned();
+            // The file grammar adds a final newline even for a string that
+            // ends in the middle of a statement.
+            if mode == Mode::Module && !text.ends_with('\n') {
+                text.push('\n');
+            }
+            location.text = Some(text);
+        }
+        error
+    })
 }
 
 /// What the compiler knows about the names in one scope. Only for tests.
@@ -221,18 +238,89 @@ impl<'source> Source<'source> {
         u32::try_from(lines_before).map_or(u32::MAX, |lines| lines.saturating_add(1))
     }
 
+    fn line_start(&self, line: u32) -> usize {
+        line.checked_sub(2)
+            .and_then(|index| self.line_ends.get(usize::try_from(index).ok()?))
+            .map_or(0, |end| end.saturating_add(1))
+    }
+
+    fn line_text(&self, line: u32) -> &str {
+        self.text
+            .get(self.line_start(line)..)
+            .unwrap_or_default()
+            .split_inclusive('\n')
+            .next()
+            .unwrap_or_default()
+    }
+
+    fn offset(&self, line: u32, position: TextSize) -> u32 {
+        let prefix = self
+            .text
+            .get(self.line_start(line)..position.to_usize())
+            .unwrap_or_default();
+        u32::try_from(prefix.chars().count())
+            .unwrap_or(u32::MAX)
+            .saturating_add(1)
+    }
+
     fn error(
         &self,
         position: TextSize,
         kind: CompileErrorKind,
         message: impl Into<String>,
     ) -> CompileError {
+        let line = self.line(position);
+        let location =
+            (kind != CompileErrorKind::Unsupported).then(|| Box::new(self.location(position)));
         CompileError {
             file: self.file_name.to_owned(),
-            line: self.line(position),
+            line,
             kind,
             message: message.into(),
+            location,
         }
+    }
+
+    fn location(&self, position: TextSize) -> SyntaxLocation {
+        let line = self.line(position);
+        let offset = self.offset(line, position);
+        SyntaxLocation {
+            line,
+            offset,
+            end_line: line,
+            end_offset: i64::from(offset).saturating_add(1),
+            text: None,
+            message: None,
+        }
+    }
+
+    fn syntax_range(&self, range: TextRange, message: impl Into<String>) -> CompileError {
+        let mut error = self.syntax(range.start(), message);
+        if !range.is_empty()
+            && let Some(location) = &mut error.location
+        {
+            let last = range
+                .end()
+                .checked_sub(TextSize::new(1))
+                .unwrap_or_default();
+            location.end_line = self.line(last);
+            location.end_offset = i64::from(self.offset(location.end_line, range.end()));
+        }
+        error
+    }
+
+    /// Tokenizer errors quote the line without its newline.
+    fn token_error(&self, position: TextSize, message: String) -> CompileError {
+        let mut error = self.syntax(position, message);
+        if let Some(location) = &mut error.location {
+            location.end_offset = i64::from(location.offset);
+            location.text = Some(
+                self.line_text(location.line)
+                    .trim_end_matches('\n')
+                    .to_owned(),
+            );
+        }
+        error
     }
 
     fn syntax(&self, position: TextSize, message: impl Into<String>) -> CompileError {

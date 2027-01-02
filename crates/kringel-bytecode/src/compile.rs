@@ -21,6 +21,23 @@ pub struct CompileError {
     pub line: u32,
     pub kind: CompileErrorKind,
     pub message: String,
+    /// Details for Python code that catches a compilation failure. The command
+    /// line keeps the original diagnostic above.
+    pub location: Option<Box<SyntaxLocation>>,
+}
+
+/// The source span in a Python `SyntaxError`. Offsets count characters from
+/// one. Python also uses 0 and -1 when there is no token to underline.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SyntaxLocation {
+    pub line: u32,
+    pub offset: u32,
+    pub end_line: u32,
+    pub end_offset: i64,
+    /// Parser errors include the offending line. Later scope errors omit it.
+    pub text: Option<String>,
+    /// Python's wording when it differs from the compiler diagnostic.
+    pub message: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -43,6 +60,7 @@ impl fmt::Display for CompileError {
             line,
             kind,
             message,
+            ..
         } = self;
         let kind = match kind {
             CompileErrorKind::Syntax => "SyntaxError",

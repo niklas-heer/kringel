@@ -29,7 +29,6 @@ const MISSING_BUILT_INS: &[&str] = &[
     "FutureWarning",
     "IOError",
     "ImportWarning",
-    "IndentationError",
     "InterruptedError",
     "IsADirectoryError",
     "NotADirectoryError",
@@ -39,10 +38,8 @@ const MISSING_BUILT_INS: &[&str] = &[
     "ReferenceError",
     "ResourceWarning",
     "RuntimeWarning",
-    "SyntaxError",
     "SyntaxWarning",
     "SystemError",
-    "TabError",
     "TimeoutError",
     "UnicodeTranslateError",
     "UnicodeWarning",
@@ -62,12 +59,9 @@ const MISSING_BUILT_INS: &[&str] = &[
     "anext",
     "breakpoint",
     "bytearray",
-    "compile",
     "complex",
     "copyright",
     "credits",
-    "eval",
-    "exec",
     "exit",
     "globals",
     "help",
@@ -98,8 +92,8 @@ import builtins
 names = set(dir(builtins)) | set(globals()) | {'__file__', '__cached__'}
 here = '''
     None True False __doc__ __name__ builtins
-    Ellipsis NotImplemented abs all any ascii bin bool bytes callable chr classmethod
-    delattr dict dir divmod enumerate filter float format frozenset getattr hasattr hash hex
+    Ellipsis NotImplemented abs all any ascii bin bool bytes callable chr classmethod compile
+    delattr dict dir divmod enumerate eval exec filter float format frozenset getattr hasattr hash hex
     id int isinstance issubclass iter len list map max min next object oct ord pow print
     property range repr reversed round set setattr slice sorted staticmethod str sum super
     tuple type vars zip
@@ -108,6 +102,7 @@ here = '''
     ImportError IndexError KeyError KeyboardInterrupt LookupError
     MemoryError ModuleNotFoundError NameError NotImplementedError OSError
     OverflowError RecursionError RuntimeError StopAsyncIteration StopIteration
+    SyntaxError IndentationError TabError
     SystemExit TypeError UnboundLocalError UnicodeDecodeError UnicodeEncodeError
     UnicodeError ValueError ZeroDivisionError ConnectionError
 '''

@@ -21,20 +21,38 @@ pub fn from_ruff(source: &Source<'_>, parsed: &Parsed<Mod>) -> Option<CompileErr
 fn describe(source: &Source<'_>, parsed: &Parsed<Mod>, error: &ParseError) -> CompileError {
     let start = error.location.start();
     if let Some((position, message)) = wrong_target(source, parsed.syntax(), error) {
+        if position == start {
+            return source.syntax_range(error.location, message);
+        }
         return source.syntax(position, message);
     }
-    let message = match &error.error {
-        ParseErrorType::UnexpectedIndentation => {
-            // The location is the space before the code. It can have several lines.
-            let end = error.location.end();
-            return source.error(end, CompileErrorKind::Indentation, "unexpected indent");
+    let expression = matches!(parsed.syntax(), Mod::Expression(_));
+    if error.error == ParseErrorType::UnexpectedIndentation
+        || expression
+            && parsed
+                .tokens()
+                .first()
+                .is_some_and(|token| token.kind() == TokenKind::Indent)
+    {
+        // The indentation can span several lines. Python points at its last space.
+        let mut diagnostic = source.error(
+            error.location.end(),
+            CompileErrorKind::Indentation,
+            "unexpected indent",
+        );
+        if let Some(location) = &mut diagnostic.location {
+            location.offset = location.offset.saturating_sub(1);
+            location.end_offset = -1;
         }
+        return diagnostic;
+    }
+    let message = match &error.error {
         ParseErrorType::Lexical(LexicalErrorType::IndentationError) => {
             return indentation::unknown_level(source, start);
         }
         // Ruff has no type for this error. A test notices if the text changes.
         ParseErrorType::OtherError(text) if text.starts_with("Expected an indented block") => {
-            return source.error(start, CompileErrorKind::Indentation, text);
+            return missing_block(source, parsed.tokens(), error.location, text);
         }
         ParseErrorType::OtherError(text) if text.starts_with("Only single target") => {
             text.replacen('O', "o", 1)
@@ -47,14 +65,7 @@ fn describe(source: &Source<'_>, parsed: &Parsed<Mod>, error: &ParseError) -> Co
             wrong_keyword(source, error.location)
         }
         ParseErrorType::InvalidStarredExpressionUsage => {
-            let before = source.text.get(..start.to_usize()).unwrap_or_default();
-            // CPython has two messages for this.
-            let verb = if before.trim_end().ends_with('(') {
-                "cannot"
-            } else {
-                "can't"
-            };
-            format!("{verb} use starred expression here")
+            return invalid_star(source, parsed.tokens(), error.location);
         }
         ParseErrorType::PositionalAfterKeywordArgument => {
             "positional argument follows keyword argument".to_owned()
@@ -81,7 +92,123 @@ fn describe(source: &Source<'_>, parsed: &Parsed<Mod>, error: &ParseError) -> Co
         }
         other => wrong_parameters(parsed, error).map_or_else(|| other.to_string(), str::to_owned),
     };
-    source.syntax(start, message)
+    let mut diagnostic = source.syntax_range(error.location, message);
+    if let Some(location) = &mut diagnostic.location {
+        location.message = python_message(&error.error).map(str::to_owned);
+        // At end of input the expression grammar has no implicit newline token.
+        if expression && start.to_usize() == source.text.len() {
+            location.line = source.line(start.checked_sub(TextSize::new(1)).unwrap_or_default());
+            if source.text.is_empty() {
+                location.line = 0;
+            }
+            location.end_line = location.line;
+            location.offset = 0;
+            location.end_offset = 0;
+        }
+    }
+    diagnostic
+}
+
+/// Keep Ruff's more detailed explanations for the command line.
+fn python_message(error: &ParseErrorType) -> Option<&'static str> {
+    match error {
+        ParseErrorType::ExpectedExpression
+        | ParseErrorType::UnexpectedExpressionToken
+        | ParseErrorType::SimpleStatementsOnSameLine
+        | ParseErrorType::SimpleAndCompoundStatementOnSameLine
+        | ParseErrorType::Lexical(LexicalErrorType::UnrecognizedToken { .. }) => {
+            Some("invalid syntax")
+        }
+        ParseErrorType::OtherError(text) if text.starts_with("Expected an identifier") => {
+            Some("invalid syntax")
+        }
+        ParseErrorType::ExpectedToken {
+            expected: TokenKind::Colon,
+            found: TokenKind::Newline,
+        } => Some("expected ':'"),
+        ParseErrorType::ExpectedToken {
+            expected: TokenKind::Colon,
+            ..
+        } => Some("invalid syntax"),
+        _ => None,
+    }
+}
+
+fn invalid_star(source: &Source<'_>, tokens: &Tokens, range: TextRange) -> CompileError {
+    let previous = tokens
+        .before(range.start())
+        .iter()
+        .rev()
+        .find(|token| !token.kind().is_trivia())
+        .map(Token::kind);
+    let before = source
+        .text
+        .get(..range.start().to_usize())
+        .unwrap_or_default();
+    let verb = if before.trim_end().ends_with('(') {
+        "cannot"
+    } else {
+        "can't"
+    };
+    let message = format!("{verb} use starred expression here");
+    // After an operator, the star alone is already a syntax error.
+    if previous.is_some_and(|kind| {
+        kind.is_arithmetic()
+            || kind.is_bitwise_or_shift()
+            || matches!(kind, TokenKind::And | TokenKind::Or | TokenKind::Not)
+    }) {
+        let mut diagnostic = source.syntax(range.start(), message);
+        if let Some(location) = &mut diagnostic.location {
+            location.message = Some("invalid syntax".to_owned());
+        }
+        return diagnostic;
+    }
+    source.syntax_range(range, message)
+}
+
+fn missing_block(
+    source: &Source<'_>,
+    tokens: &Tokens,
+    range: TextRange,
+    text: &str,
+) -> CompileError {
+    let mut diagnostic = source.syntax_range(range, text);
+    diagnostic.kind = CompileErrorKind::Indentation;
+    if let Some(location) = &mut diagnostic.location {
+        // A clause can span lines or be followed by comments before the next statement.
+        let header = tokens
+            .before(range.start())
+            .iter()
+            .rev()
+            .skip_while(|token| token.kind() != TokenKind::Colon)
+            .take_while(|token| {
+                !matches!(
+                    token.kind(),
+                    TokenKind::Newline | TokenKind::Indent | TokenKind::Dedent
+                )
+            })
+            .last()
+            .map_or(location.line, |token| source.line(token.start()));
+        let clause = text
+            .trim_start_matches("Expected an indented block after ")
+            .replace("`class` definition", "class definition")
+            .replace(" clause", " statement")
+            .replace(" block", " statement")
+            .replace('`', "'");
+        location.message = Some(format!(
+            "expected an indented block after {clause} on line {header}"
+        ));
+        let start = range.start().to_usize();
+        if start == source.text.len() || source.text.as_bytes().get(start) == Some(&b'\n') {
+            let last = source.text.strip_suffix('\n').unwrap_or(&source.text);
+            let end = TextSize::try_from(last.len()).unwrap_or_default();
+            location.line = source.line(end);
+            location.offset = source.offset(location.line, end);
+            location.end_line = location.line;
+            location.end_offset = -1;
+        }
+    }
+    diagnostic
 }
 
 /// Describes a target that cannot be assigned or deleted like `CPython`, and says where

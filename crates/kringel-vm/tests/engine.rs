@@ -323,9 +323,9 @@ fn missing_name() {
 fn missing_built_in() {
     let body = vec![wide(Op::LoadGlobal, 0, 0), abc(Op::Return, 0, 0, 0)];
     assert_raises(
-        &program(&["eval"], vec![], vec![module(1, body)]),
+        &program(&["open"], vec![], vec![module(1, body)]),
         ErrorKind::NotImplementedError,
-        "the built-in name 'eval' is not supported yet",
+        "the built-in name 'open' is not supported yet",
     );
 }
 

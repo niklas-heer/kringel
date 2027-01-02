@@ -85,3 +85,11 @@ The class of an error and its message are the same in both, except for the cases
 | One object of more than 4 GiB | possible | `MemoryError` | Lengths fit into 32 bits, and a typing mistake cannot freeze the computer. |
 | Creating classes repeatedly | unused classes can be collected | `MemoryError` after 65,536 types, including built-ins | Each class gets a 16-bit identifier for the life of the engine. Running the same class statement again creates another class. |
 | `repr` or `hash` of a long collection whose items create garbage | frees it at once | frees it at the end | The garbage collector cannot run in the middle. |
+
+## Dynamic compilation
+
+The Rust host chooses whether to include the compiler. Without it, calling `eval`, `exec` or `compile` raises `RuntimeError`. Programs can still assign those names.
+
+With the compiler, `compile` accepts the `eval` and `exec` modes. Interactive `single` mode, nonzero flags and optimization levels above zero are unsupported. Source bytes must be UTF-8. Kringel creates code objects for expressions and statement suites. It does not expose a function's code object or accept closure cells through `exec`.
+
+Each new source compilation creates a new program. The engine retains linked instructions and their globals until you drop it. For repeated work, compile once and reuse the code object with the same globals. You can pass different locals on every call.

@@ -75,10 +75,9 @@ pub fn check(source: &Source<'_>) -> Result<(), CompileError> {
         }
         match token {
             TokenKind::EndOfFile => {
-                return brackets.last().map_or(Ok(()), |open| {
-                    let message = format!("'{}' was never closed", text(open.token));
-                    Err(source.syntax(open.position, message))
-                });
+                return brackets
+                    .last()
+                    .map_or(Ok(()), |open| Err(unclosed(source, open)));
             }
             // The parser continues after a wrong bracket as if it was missing. The
             // brackets before it would then still be open.
@@ -158,6 +157,25 @@ pub fn check(source: &Source<'_>) -> Result<(), CompileError> {
     }
 }
 
+fn unclosed(source: &Source<'_>, open: &OpenBracket) -> CompileError {
+    let message = format!("'{}' was never closed", text(open.token));
+    let mut error = source.syntax(open.position, message);
+    // In a malformed call or definition like `def f(:`, Python rejects the
+    // colon before it reaches the end of the input.
+    if let Some(location) = &mut error.location {
+        location.end_offset = 0;
+        if let Some(rest) = source.text.get(open.position.to_usize()..)
+            && let Some(after) = rest.strip_prefix('(').map(str::trim_ascii_start)
+            && after.starts_with(':')
+            && let Ok(position) = TextSize::try_from(source.text.len().saturating_sub(after.len()))
+        {
+            **location = source.location(position);
+            location.message = Some("invalid syntax".to_owned());
+        }
+    }
+    error
+}
+
 /// Compares a closing bracket with the last open one.
 fn check_bracket(
     source: &Source<'_>,
@@ -182,7 +200,7 @@ fn check_bracket(
         }
         None => format!("unmatched '{}'", text(close)),
     };
-    Err(source.syntax(position, message))
+    Err(source.token_error(position, message))
 }
 
 const fn closing(open: TokenKind) -> Option<TokenKind> {
@@ -264,5 +282,5 @@ fn check_closed(source: &Source<'_>, string: TextRange) -> Result<(), CompileErr
     let last = string.end().checked_sub(TextSize::new(1));
     let line = source.line(last.unwrap_or_default());
     let message = format!("unterminated {kind} literal (detected at line {line})");
-    Err(source.syntax(string.start(), message))
+    Err(source.token_error(string.start(), message))
 }

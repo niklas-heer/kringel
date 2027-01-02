@@ -100,6 +100,12 @@ impl Memory {
         self.used = self.used.saturating_sub(bytes);
     }
 
+    /// Take over storage already charged to the same engine by a heap object.
+    pub(crate) const fn adopt_from_heap(&mut self, bytes: usize) {
+        debug_assert!(bytes <= self.limit.saturating_sub(self.used));
+        self.used = self.used.saturating_add(bytes);
+    }
+
     pub(crate) fn release(&mut self, bytes: usize) {
         self.transfer(bytes);
         if let Some(account) = &self.account {

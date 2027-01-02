@@ -37,6 +37,7 @@
 )]
 
 mod cached;
+mod code;
 mod objects;
 mod slab;
 #[cfg(test)]
@@ -54,6 +55,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 
 use num_bigint::BigInt;
 
+pub use code::CodeObject;
 pub use objects::{
     Attributes, BoundMethod, Bytes, CellObject, ClassMethod, CoroutineWrapper, Dict, DictPart,
     DictView, ExceptionObject, Float, Function, FunctionDetails, Generator, GeneratorState,
@@ -181,6 +183,7 @@ crate::error::exceptions!(built_in_types! {
     COROUTINE = "coroutine",
     COROUTINE_WRAPPER = "coroutine_wrapper",
     HOST_FUNCTION = "rust_function",
+    CODE = "code",
 });
 
 /// Requests to the interpreter, which another thread can make too.
@@ -280,6 +283,7 @@ macro_rules! with_all_kinds {
             Iterator: IteratorObject,
             Cell: CellObject,
             Function: Function,
+            Code: CodeObject,
             NativeFunction: NativeFunction,
             HostFunction: HostFunction,
             BoundMethod: BoundMethod,
@@ -399,6 +403,7 @@ const fn type_matches_kind(type_id: TypeId, kind: Kind) -> bool {
         | TypeId::FILTER => Some(Kind::Iterator),
         TypeId::CELL => Some(Kind::Cell),
         TypeId::FUNCTION => Some(Kind::Function),
+        TypeId::CODE => Some(Kind::Code),
         TypeId::HOST_FUNCTION => Some(Kind::HostFunction),
         TypeId::BUILT_IN_FUNCTION | TypeId::METHOD_DESCRIPTOR => Some(Kind::NativeFunction),
         TypeId::BOUND_METHOD | TypeId::BUILT_IN_METHOD | TypeId::METHOD_WRAPPER => {

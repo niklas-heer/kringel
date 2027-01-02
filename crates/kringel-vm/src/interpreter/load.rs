@@ -155,6 +155,15 @@ impl Vm {
         module: Value,
         program: &VerifiedProgram,
     ) -> Result<usize, StartError> {
+        self.load_into(module, program, false)
+    }
+
+    pub(super) fn load_into(
+        &mut self,
+        module: Value,
+        program: &VerifiedProgram,
+        dynamic: bool,
+    ) -> Result<usize, StartError> {
         let identity = program.identity();
         let interpreter = &self.interpreter;
         if let Some(link) = interpreter
@@ -164,6 +173,9 @@ impl Vm {
             .find(|link| link.identity == identity && link.module == module)
         {
             let body = link.body;
+            if dynamic {
+                return Ok(body);
+            }
             let doc = interpreter
                 .codes
                 .get(body)
@@ -181,7 +193,7 @@ impl Vm {
             return Err(StartError::Limit(Limit::Programs));
         }
 
-        let binding = if module == Value::UNSET {
+        let binding = if dynamic || module == Value::UNSET {
             None
         } else {
             let namespace = self.object::<Module>(module)?.namespace;
@@ -195,7 +207,7 @@ impl Vm {
         let first_constant = interpreter.constants.len();
         let first_code = interpreter.codes.len();
         let doc_slot = self
-            .link_program(program, module, binding)
+            .link_program(program, module, binding, dynamic)
             .inspect_err(|_| {
                 let interpreter = &mut self.interpreter;
                 interpreter.codes.truncate(first_code);
@@ -222,6 +234,7 @@ impl Vm {
         verified: &VerifiedProgram,
         module: Value,
         binding: Option<Binding>,
+        dynamic: bool,
     ) -> Result<usize, Raised> {
         let interpreter = &mut self.interpreter;
         let program = verified.program();
@@ -256,6 +269,9 @@ impl Vm {
                 self.interpreter
                     .set_built_in(name, self.try_type_value(kind.type_id())?)?;
             }
+            if matches!(text.as_str(), "eval" | "exec" | "compile") {
+                self.dynamic_builtin(text)?;
+            }
             globals.push(if module == Value::UNSET {
                 self.interpreter.global_slot(name)?
             } else {
@@ -283,28 +299,7 @@ impl Vm {
             self.interpreter.constants.push(value);
         }
         let mut pending = self.interpreter.memory.staging();
-        // All module links share the same weak allocation. The host can
-        // drop the original tables, but the allocation and counters stay.
-        let counters = size_of::<[usize; 2]>();
-        if pending.account().is_some() {
-            let identity = verified.identity();
-            if !self
-                .interpreter
-                .programs
-                .iter()
-                .any(|link| link.identity == identity)
-            {
-                pending.charge(counters + size_of::<Program>())?;
-            }
-        }
-        // Each link shares one Arc<str> across all its functions.
-        pending.charge(
-            counters
-                + program
-                    .file_name
-                    .len()
-                    .next_multiple_of(align_of::<usize>()),
-        )?;
+        self.charge_link(&mut pending, verified, dynamic)?;
         let file: Arc<str> = program.file_name.as_str().into();
         for function in &program.functions {
             let code = self.load_function(function, &tables, &file, &mut pending)?;
@@ -325,10 +320,42 @@ impl Vm {
             binding
                 .store(self, doc)
                 .inspect_err(|_| self.interpreter.memory.release(staged))?;
-        } else {
+        } else if !dynamic {
             self.interpreter.assign_global(doc_slot, doc);
         }
         Ok(doc_slot)
+    }
+
+    fn charge_link(
+        &self,
+        pending: &mut Memory,
+        verified: &VerifiedProgram,
+        dynamic: bool,
+    ) -> Result<(), Raised> {
+        let program = verified.program();
+        // All module links share the same weak allocation. The host can
+        // drop the original tables, but the allocation and counters stay.
+        let counters = size_of::<[usize; 2]>();
+        if !dynamic && pending.account().is_some() {
+            let identity = verified.identity();
+            if !self
+                .interpreter
+                .programs
+                .iter()
+                .any(|link| link.identity == identity)
+            {
+                pending.charge(counters + size_of::<Program>())?;
+            }
+        }
+        // Each link shares one Arc<str> across all its functions.
+        pending.charge(
+            counters
+                + program
+                    .file_name
+                    .len()
+                    .next_multiple_of(align_of::<usize>()),
+        )?;
+        Ok(())
     }
 
     /// Creates the value of a constant. The earlier constants of the program are already

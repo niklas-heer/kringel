@@ -130,3 +130,32 @@ for a in (A(), B()):
         getattr(a, "x")
     except AttributeError as error:
         print(error is failure, error.name, error.obj is a)
+# ---
+print(TabError.__mro__)
+class MissingBlock(IndentationError):
+    pass
+for cls in (SyntaxError, IndentationError, TabError, MissingBlock):
+    e = cls('bad input', ('pkg/demo.py', 2, 4, 'x =\n', 2, 5))
+    print(e, repr(e), e.args, vars(e))
+    print(e.msg, e.filename, e.lineno, e.offset, repr(e.text))
+    print(e.end_lineno, e.end_offset, e.print_file_and_line)
+    e.msg = 'changed'
+    e.print_file_and_line = 1
+    del e.filename
+    print(e, e.args, e.print_file_and_line)
+    try:
+        raise e
+    except SyntaxError as caught:
+        print(caught is e)
+# ---
+for e in (SyntaxError(), SyntaxError('bad'), SyntaxError('bad', ['x.py', None, 1, None])):
+    print(e, e.msg, e.filename, e.lineno, e.offset, e.text, e.end_lineno, e.end_offset)
+for count in (3, 5, 7):
+    try:
+        SyntaxError('bad', range(count))
+    except TypeError as error:
+        print(error)
+# ---
+# raises: TypeError
+class Conflict(SyntaxError, OSError):
+    pass

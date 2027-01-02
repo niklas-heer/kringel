@@ -411,19 +411,19 @@ fn parameters_are_counted() {
 #[test]
 fn a_class_body_can_set_a_name_that_kringel_does_not_have() {
     for source in [
-        "class C:\n eval = 1\n eval",
-        "class C:\n while 1:\n  eval\n  eval = 1",
+        "class C:\n open = 1\n open",
+        "class C:\n while 1:\n  open\n  open = 1",
     ] {
         assert!(compile(source).is_ok(), "{source}");
     }
     for source in [
-        "class C:\n eval",
-        "class C:\n eval = 1\nclass D:\n eval",
-        "class C:\n eval = 1\n def f(self): eval",
+        "class C:\n open",
+        "class C:\n open = 1\nclass D:\n open",
+        "class C:\n open = 1\n def f(self): open",
     ] {
         let error = compile(source).unwrap_err();
         assert_eq!(
-            error.message, "the built-in name 'eval' is not supported yet",
+            error.message, "the built-in name 'open' is not supported yet",
             "{source}"
         );
     }

@@ -588,13 +588,23 @@ impl Vm {
     /// defining module on the code so a resumed frame needs no special setup.
     fn module_global(&mut self, instruction: Instruction) -> Result<(), Raised> {
         let frame = self.interpreter.frames.last().ok_or_else(Raised::unset)?;
-        let namespace = self.globals_mapping(frame.code().module);
+        let module = frame.code().module;
+        let namespace = self.globals_mapping(module);
         let name = Symbol(u32::try_from(!instruction.value()).map_err(|_| Raised::unset())?);
         let key = self.symbol_value(name)?;
         match instruction.op {
             Op::LoadNamespace => {
                 let value = match dict::get(self, namespace, key)? {
                     Some(value) => value,
+                    None if self.heap.get::<Dict>(module).is_some() => {
+                        let special = self.intern("__builtins__")?;
+                        let builtins = self
+                            .find_name(namespace, self.symbol_value(special)?)
+                            .map_or(Value::UNSET, |(_, value)| value);
+                        self.find_name(builtins, key)
+                            .map(|(_, value)| value)
+                            .ok_or_else(|| self.missing_name(self.symbol_name(name)))?
+                    }
                     None => match self.interpreter.built_ins.get(name) {
                         Some(value) if value != Value::UNSET => value,
                         _ if self.symbol_name(name) == "__name__" => {

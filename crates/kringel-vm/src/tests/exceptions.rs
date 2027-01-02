@@ -316,3 +316,105 @@ fn memory_denial_during_exception_reporting_preserves_the_original_root() {
     assert_eq!(account.retained(), live);
     drop(error);
 }
+
+#[test]
+fn compilation_errors_keep_their_context_and_source_details() {
+    use kringel_bytecode::{CompileError, CompileErrorKind, SyntaxLocation};
+
+    let (mut vm, _) = new_vm(true);
+    let outer = vm.materialize(Raised::value_error("outer")).unwrap();
+    vm.interpreter.handled.push(outer);
+    for (diagnostic, kind) in [
+        (CompileErrorKind::Syntax, ErrorKind::SyntaxError),
+        (CompileErrorKind::Indentation, ErrorKind::IndentationError),
+        (CompileErrorKind::Tab, ErrorKind::TabError),
+    ] {
+        let error = CompileError {
+            file: "pkg/test.py".to_owned(),
+            kind: diagnostic,
+            message: "compiler message".to_owned(),
+            line: 2,
+            location: Some(Box::new(SyntaxLocation {
+                line: 2,
+                offset: 7,
+                end_line: 2,
+                end_offset: 8,
+                text: Some("café =\n".to_owned()),
+                message: Some("invalid syntax".to_owned()),
+            })),
+        };
+        let raised = vm.compilation_error(error, "pass\ncafé =");
+        vm.collect();
+        assert!(vm.is_error(&raised, ErrorKind::SyntaxError));
+        let exc = vm.materialize(raised.clone()).unwrap();
+        assert_eq!(vm.type_of(exc), kind.type_id());
+        assert_eq!(vm.get_attr_str(exc, "__context__"), Ok(outer));
+        let args = vm.get_attr_str(exc, "args").unwrap();
+        let &[msg, details] = vm.tuple(args).unwrap() else {
+            panic!()
+        };
+        assert_eq!(vm.get_attr_str(exc, "msg"), Ok(msg));
+        assert_eq!(vm.heap.str(msg).unwrap().as_str(), "invalid syntax");
+        let fields = vm.tuple(details).unwrap();
+        let &[file, line, offset, source, end_line, end_offset] = fields else {
+            panic!()
+        };
+        assert_eq!(vm.heap.str(file).unwrap().as_str(), "pkg/test.py");
+        assert_eq!(vm.heap.str(source).unwrap().as_str(), "café =\n");
+        assert_eq!(
+            [line, offset, end_line, end_offset],
+            [int(2), int(7), int(2), int(8)]
+        );
+        for (name, value) in [
+            "filename",
+            "lineno",
+            "offset",
+            "text",
+            "end_lineno",
+            "end_offset",
+        ]
+        .into_iter()
+        .zip(fields.to_vec())
+        {
+            assert_eq!(vm.get_attr_str(exc, name), Ok(value));
+        }
+        let RunError::Python(report) = vm.run_error(raised) else {
+            panic!()
+        };
+        assert_eq!(report.kind, Some(kind));
+        assert_eq!(report.message, "invalid syntax (test.py, line 2)");
+        assert_eq!(report.chain[0].kind, Some(ErrorKind::ValueError));
+    }
+}
+
+#[test]
+fn compilation_failures_without_a_location() {
+    use kringel_bytecode::{CompileError, CompileErrorKind};
+
+    let (mut vm, _) = new_vm(true);
+    let error = CompileError {
+        file: "test.py".to_owned(),
+        kind: CompileErrorKind::Syntax,
+        message: "source code cannot contain null bytes".to_owned(),
+        line: 1,
+        location: None,
+    };
+    let raised = vm.compilation_error(error.clone(), "x\0");
+    let exc = vm.materialize(raised).unwrap();
+    let msg = vm.get_attr_str(exc, "msg").unwrap();
+    assert_eq!(
+        vm.heap.str(msg).unwrap().as_str(),
+        "source code string cannot contain null bytes"
+    );
+    assert_eq!(vm.get_attr_str(exc, "filename"), Ok(Value::NONE));
+    let args = vm.get_attr_str(exc, "args").unwrap();
+    assert_eq!(vm.tuple(args).unwrap(), &[msg]);
+    let unsupported = CompileError {
+        kind: CompileErrorKind::Unsupported,
+        message: "a complex number is not supported yet".to_owned(),
+        ..error
+    };
+    let raised = vm.compilation_error(unsupported, "1j");
+    assert!(vm.is_error(&raised, ErrorKind::NotImplementedError));
+    assert!(!vm.is_error(&raised, ErrorKind::SyntaxError));
+}

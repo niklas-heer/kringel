@@ -9,7 +9,7 @@
 
 pub use kringel_bytecode::{LoadError, VerifiedProgram, load};
 #[cfg(feature = "compiler")]
-pub use kringel_compiler::{CompileError, CompileErrorKind, compile};
+pub use kringel_compiler::{CompileError, CompileErrorKind, SyntaxLocation, compile};
 pub use kringel_vm::{
     Arguments, Bytes, CallbackError, ChainLink, ChainedError, Context, ConversionError, EmptyTuple,
     ErrorKind, FromPython, Handle, HostError, IntoPython, Limit, Module, PythonError, RunError,

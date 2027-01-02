@@ -153,8 +153,13 @@ fn defining_name(vm: &Vm, function: Value) -> Result<Value, Raised> {
     let module = vm.interpreter.defining_module(code);
     if module == Value::UNSET {
         vm.heap.alloc_str("__main__")
+    } else if let Some(owner) = vm.heap.get::<Module>(module) {
+        Ok(owner.name)
     } else {
-        Ok(vm.object::<Module>(module)?.name)
+        let key = vm.heap.alloc_str_ascii("__name__")?;
+        Ok(vm
+            .find_name(module, key)
+            .map_or(Value::NONE, |(_, value)| value))
     }
 }
 

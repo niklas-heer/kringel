@@ -35,6 +35,10 @@ Use `with` for context managers and `match` for patterns and guards. Generators 
 
 Calling an `async def` function creates a coroutine. Python code can drive it with `send`, `throw` and `close`. It can suspend during `await` or `async with`. Kringel has no event loop.
 
+With the `compiler` feature, Python can call `eval`, `exec` and `compile`. For example, `code = compile("price * units", "cost.py", "eval")` creates a reusable code object. Call `eval(code, {"price": 7, "units": 6})` to get 42. A function created by `exec` keeps its globals when the call returns.
+
+The standalone runner can load the same stored program. Calling a compiler built-in there raises `RuntimeError` with instructions for enabling the compiler. To limit a stored program to one million steps and 8 MiB of engine storage, run `kringel-run --limits 1000000 8388608 program.kringel`.
+
 Absolute imports look up modules in a private registry for each engine. The command-line programs start with an empty registry. They raise `ModuleNotFoundError` for unknown names, including standard library modules.
 
 Kringel reports unsupported syntax for async generators, async comprehensions, `async for`, relative imports, star imports and future imports. It also excludes exception groups, `except*`, generic type parameters, `type` statements and unpacking generic aliases.

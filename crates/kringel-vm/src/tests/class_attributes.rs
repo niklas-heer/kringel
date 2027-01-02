@@ -17,6 +17,7 @@ found = {name: getattr(__builtins__, name) for name in named.split()}
 found.update((name, cls) for name, cls in vars(__builtins__).items()
              if isinstance(cls, type) and issubclass(cls, BaseException))
 found["traceback"] = types.TracebackType
+found["code"] = types.CodeType
 found["generator"] = types.GeneratorType
 found["module"] = types.ModuleType
 # Rust callbacks expose the same attributes as native functions in CPython.

@@ -16,6 +16,7 @@ pub fn decode<'bytes>(bytes: &'bytes [u8], file_name: &str) -> Result<&'bytes st
         line,
         kind,
         message,
+        location: None,
     };
     let undecodable = |bytes: &[u8], position: usize, encoding: &str| {
         let byte = bytes.get(position).copied().unwrap_or_default();

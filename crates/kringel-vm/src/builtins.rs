@@ -1,5 +1,7 @@
 //! The built-in functions.
 
+mod dynamic;
+
 use std::{io, iter, mem};
 
 use crate::error::{ErrorKind, Raised};
@@ -14,6 +16,18 @@ use crate::vm::Vm;
 
 /// `heap/objects.rs` knows a [`NativeSpec`] by this name.
 pub use crate::native::NativeSpec as BuiltInFunction;
+
+// Most stored programs never request a compiler. Delay allocating these
+// functions and their names until a program or the host looks one up.
+pub static DYNAMIC: &[NativeSpec] = &[
+    NativeSpec::new("compile", dynamic::COMPILE, dynamic::compile),
+    NativeSpec::new("eval", dynamic::RUN, dynamic::eval),
+    NativeSpec::new(
+        "exec",
+        dynamic::RUN.keyword_only(&["closure"]),
+        dynamic::exec,
+    ),
+];
 
 pub static BUILT_INS: &[NativeSpec] = &[
     NativeSpec::new("print", PRINT, print),

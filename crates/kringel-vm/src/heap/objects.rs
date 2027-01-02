@@ -335,6 +335,7 @@ heap_type! {
         pub send_reg: u16,
         pub registers: Box<[Value]>,
         pub handled: Vec<Value>,
+        pub locals: Value,
         pub delegate: Value,
         pub delegate_pc: Option<u32>,
         /// The outer `GeneratorExit` while a delegate handles its own close.
@@ -365,6 +366,7 @@ impl Generator {
         self.function = Value::UNSET;
         self.registers = Box::default();
         self.handled = Vec::new();
+        self.locals = Value::UNSET;
         self.clear_delegate();
         self.needs_cleanup = false;
     }
@@ -402,7 +404,10 @@ heap_type! {
         pub has_winerror: bool,
         /// Even explicit None prevents an enclosing lookup from replacing the details.
         pub has_lookup_details: bool,
-        /// `StopIteration.value`, `SystemExit.code`, `ImportError.msg` or `OSError.winerror`.
+        /// Exception classes with incompatible layouts share these slots.
+        /// See `syntax_fields!` for the fields of a `SyntaxError`.
+        /// The first holds `StopIteration.value`, `SystemExit.code`,
+        /// `ImportError.msg`, `SyntaxError.msg` or `OSError.winerror`.
         pub value: Value,
         pub name: Value,
         pub obj: Value,

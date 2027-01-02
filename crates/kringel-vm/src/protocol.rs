@@ -26,9 +26,9 @@ use crate::interpreter::{ResumeInput, ResumeResult};
 use crate::types::int::IntRef;
 use crate::types::str::TextBuilder;
 use crate::types::{
-    Comparison, Operator, Special, UnaryOperator, annotations, bool, bytes, class, dict, float,
-    function, int, is_built_in, iterators, list, none, proxy, range, set, slice, str, super_type,
-    tuple,
+    Comparison, Operator, Special, UnaryOperator, annotations, bool, bytes, class, code, dict,
+    float, function, int, is_built_in, iterators, list, none, proxy, range, set, slice, str,
+    super_type, tuple,
 };
 use crate::value::{MaybeBool, MaybeLen, MaybeValue, Truth, Value};
 use crate::vm::Vm;
@@ -717,6 +717,7 @@ impl Vm {
             TypeId::FLOAT => float::repr(self, value),
             TypeId::STR => str::repr(self, value),
             TypeId::BYTES => bytes::repr(self, value),
+            TypeId::CODE => code::repr(self, value),
             TypeId::FUNCTION
             | TypeId::HOST_FUNCTION
             | TypeId::BUILT_IN_FUNCTION

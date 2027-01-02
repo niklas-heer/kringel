@@ -698,7 +698,7 @@ fn unsupported_features_are_named() {
         ("'a' '\\U0000dfff'", 1, "a string with a surrogate"),
         ("f'\\ud800'", 1, "a string with a surrogate"),
         ("f'{x:\\ud800}'", 1, "a string with a surrogate"),
-        ("\nx = eval('a')", 2, "the built-in name 'eval'"),
+        ("\nx = input('a')", 2, "the built-in name 'input'"),
         ("print(__file__)", 1, "the built-in name '__file__'"),
         ("print(__debug__)", 1, "the built-in name '__debug__'"),
         // Code that never runs is checked too.
@@ -727,11 +727,11 @@ fn unsupported_features_are_named() {
 fn a_missing_built_in_that_the_file_assigns_fails_when_it_is_read() {
     for (source, name) in [
         ("print(open(1, 2))\nopen = 3", "open"),
-        ("if 0: eval = 1\nprint(eval(-1))", "eval"),
-        ("print(exec)\nexec = 1", "exec"),
+        ("if 0: input = 1\nprint(input(-1))", "input"),
+        ("print(help)\nhelp = 1", "help"),
         ("print(__file__)\n__file__ = 1", "__file__"),
     ] {
-        let line = if name == "eval" { 2 } else { 1 };
+        let line = if name == "input" { 2 } else { 1 };
         assert_eq!(
             kringel(source),
             format!(
@@ -815,4 +815,92 @@ fn invalid_patterns_match_cpython() {
         "match x:\n case {9007199254740992.0: _, 9007199254740992: _}: pass",
         "match x:\n case {'a': _, 'a': _}: pass",
     ]);
+}
+
+#[test]
+fn syntax_locations_match_cpython_in_both_grammars() {
+    use kringel_compiler::{CompileMode, compile_with_mode};
+
+    let cases = [
+        ("eval", ""),
+        ("eval", "1 +"),
+        ("eval", "1 +\n"),
+        ("eval", "name = 1"),
+        ("eval", "pass"),
+        ("eval", "1\n2"),
+        ("eval", "  1"),
+        ("eval", "(1"),
+        ("exec", "x ="),
+        ("exec", "x = 1\r\ncafé = \r\n"),
+        ("exec", "a = 1\rif :\r"),
+        ("exec", "if True"),
+        ("exec", "if True:\n"),
+        ("exec", "if True:\npass"),
+        ("exec", "class C:\npass"),
+        ("exec", "def f():\n"),
+        ("exec", "    x = 1"),
+        ("exec", "if 1:\n    pass\n  pass"),
+        ("exec", "if 1:\n\tpass\n        pass"),
+        ("exec", "a = ("),
+        ("exec", "x = )\n"),
+        ("exec", "x = 'hello"),
+        ("exec", "return 2"),
+        ("exec", "break"),
+        ("exec", "if True print(1)"),
+        ("exec", "if True:\n#comment\n"),
+        ("exec", "if (True\n):\n"),
+        ("exec", "if 1:\n    if 2:\n    pass"),
+        ("exec", "def f(\n):\npass"),
+        ("exec", "1 = 2"),
+        ("exec", "π = ("),
+        ("exec", "π = )"),
+        ("exec", "bad syntax"),
+        ("exec", "x = ?"),
+        ("eval", "# no expression\n"),
+        ("eval", "1 + * 2"),
+        ("exec", "def broken(:\n"),
+        ("exec", "if True:\n    pass\nelse:\npass"),
+    ];
+    let inputs: Vec<_> = cases
+        .iter()
+        .map(|(mode, text)| format!("{mode}:{text}"))
+        .collect();
+    let inputs: Vec<_> = inputs.iter().map(String::as_str).collect();
+    let script = r#"
+import sys
+results = []
+for case in sys.stdin.buffer.read().decode().split("\0"):
+    mode, text = case.split(":", 1)
+    try:
+        compile(text, "app.py", mode)
+    except SyntaxError as e:
+        results.append(f"{type(e).__name__} {e.msg} {e.lineno} {e.offset} {e.end_lineno} {e.end_offset} {e.text}")
+    else:
+        results.append("no error")
+sys.stdout.buffer.write("\0".join(results).encode())
+"#;
+    let mut differences = Vec::new();
+    for ((mode, source), expected) in cases.into_iter().zip(python(script, &inputs)) {
+        let grammar = if mode == "eval" {
+            CompileMode::Expression
+        } else {
+            CompileMode::Statements
+        };
+        let error = compile_with_mode(source, "app.py", grammar).unwrap_err();
+        let loc = error.location.unwrap();
+        let actual = format!(
+            "{:?}Error {} {} {} {} {} {}",
+            error.kind,
+            loc.message.unwrap_or(error.message),
+            loc.line,
+            loc.offset,
+            loc.end_line,
+            loc.end_offset,
+            loc.text.as_deref().unwrap_or("None")
+        );
+        if actual != expected {
+            differences.push(format!("{mode} {source:?}: {actual:?} != {expected:?}"));
+        }
+    }
+    assert!(differences.is_empty(), "{}", differences.join("\n"));
 }

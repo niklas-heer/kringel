@@ -91,7 +91,7 @@ impl Lowering<'_> {
     }
 
     /// Assigns a text to a name.
-    fn store_text(&mut self, position: TextSize, name: &str, text: &str) -> Lowered {
+    pub(super) fn store_text(&mut self, position: TextSize, name: &str, text: &str) -> Lowered {
         let mark = self.body.next_register;
         let register = self.push_text(position, text)?;
         self.body.next_register = mark;

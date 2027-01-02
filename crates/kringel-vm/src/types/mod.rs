@@ -21,6 +21,7 @@ pub mod bool;
 pub mod build;
 pub mod bytes;
 pub mod class;
+pub mod code;
 mod coroutine;
 pub mod descriptor;
 pub mod dict;
@@ -2129,6 +2130,7 @@ crate::error::exceptions!(built_in_types! {
     &coroutine::TYPE,
     &coroutine::WRAPPER,
     &function::HOST_FUNCTION,
+    &code::TYPE,
 });
 
 const _: () = assert!(BUILT_IN_TYPES.len() == TypeId::BUILT_IN_COUNT);

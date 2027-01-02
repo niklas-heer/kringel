@@ -30,6 +30,7 @@ macro_rules! exceptions {
             FloatingPointError = FLOATING_POINT_ERROR : ARITHMETIC_ERROR,
             GeneratorExit = GENERATOR_EXIT : BASE_EXCEPTION,
             ImportError = IMPORT_ERROR : EXCEPTION,
+            IndentationError = INDENTATION_ERROR : SYNTAX_ERROR,
             IndexError = INDEX_ERROR : LOOKUP_ERROR,
             KeyError = KEY_ERROR : LOOKUP_ERROR,
             KeyboardInterrupt = KEYBOARD_INTERRUPT : BASE_EXCEPTION,
@@ -44,7 +45,9 @@ macro_rules! exceptions {
             RuntimeError = RUNTIME_ERROR : EXCEPTION,
             StopAsyncIteration = STOP_ASYNC_ITERATION : EXCEPTION,
             StopIteration = STOP_ITERATION : EXCEPTION,
+            SyntaxError = SYNTAX_ERROR : EXCEPTION,
             SystemExit = SYSTEM_EXIT : BASE_EXCEPTION,
+            TabError = TAB_ERROR : INDENTATION_ERROR,
             TypeError = TYPE_ERROR : EXCEPTION,
             UnboundLocalError = UNBOUND_LOCAL_ERROR : NAME_ERROR,
             UnicodeDecodeError = UNICODE_DECODE_ERROR : UNICODE_ERROR,
@@ -483,7 +486,15 @@ impl Vm {
                 } else {
                     self.heap.alloc_tuple(&[self.heap.alloc_str(&message)?])?
                 };
-                let value = self.try_alloc_as(ExceptionObject::new(args), kind.type_id())?;
+                let mut object = ExceptionObject::new(args);
+                if matches!(
+                    kind,
+                    ErrorKind::SyntaxError | ErrorKind::IndentationError | ErrorKind::TabError
+                ) && let Some(&[message]) = self.tuple(args)
+                {
+                    object.value = message;
+                }
+                let value = self.try_alloc_as(object, kind.type_id())?;
                 self.attach_context(value);
                 Ok(value)
             }

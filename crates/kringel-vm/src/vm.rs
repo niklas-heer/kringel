@@ -291,7 +291,7 @@ impl Vm {
     }
 
     #[cold]
-    fn exhaust(&mut self, limit: Limit) -> Raised {
+    pub(crate) fn exhaust(&mut self, limit: Limit) -> Raised {
         self.exhausted.get_or_insert(limit);
         self.interrupt.request_stop();
         Raised::Stopped

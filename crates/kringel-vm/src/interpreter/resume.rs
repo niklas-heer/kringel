@@ -59,6 +59,7 @@ impl Vm {
                 send_reg: 0,
                 registers,
                 handled: Vec::new(),
+                locals: Value::UNSET,
                 delegate: Value::UNSET,
                 delegate_pc: None,
                 closing: Value::UNSET,
@@ -126,6 +127,9 @@ impl Vm {
         if !g.handled.is_empty() {
             stack.memory.reserve(&mut stack.handled, g.handled.len())?;
         }
+        if g.locals != Value::UNSET {
+            stack.memory.reserve(&mut stack.local_maps, 1)?;
+        }
         stack.make_room(end)?;
         let slots = stack.stack.get_mut(base..end).ok_or_else(Raised::unset)?;
         slots.copy_from_slice(&g.registers);
@@ -144,6 +148,10 @@ impl Vm {
         }
         stack.running.push(owner);
         stack.frames.push(frame);
+        if g.locals != Value::UNSET {
+            stack.local_maps.push((stack.frames.len(), g.locals));
+            g.locals = Value::UNSET;
+        }
         g.state = GeneratorState::Running;
         Ok(next)
     }
@@ -189,6 +197,7 @@ impl Vm {
             .extend(stack.handled.drain(frame.exception_base()..));
         g.pc = index.saturating_add(1);
         g.send_reg = send_reg;
+        g.locals = stack.local_mapping().unwrap_or(Value::UNSET);
         g.state = GeneratorState::Suspended;
         g.needs_cleanup = !g.handled.is_empty() || frame.code().handler(index).is_some();
         let extra = g.handled.capacity().saturating_sub(old_capacity);

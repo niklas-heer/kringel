@@ -131,6 +131,38 @@ const OS: &[PropertySpec] = &[
         }),
     ),
 ];
+// A SyntaxError cannot also be an OSError, ImportError or Unicode codec
+// error (see solid). Reuse their traced slots without growing every exception.
+// Keep the descriptor names and the order in SyntaxError.args[1] together.
+macro_rules! syntax_fields {
+    ($($name:literal => $slot:ident,)+) => {
+        const SYNTAX: &[PropertySpec] = &[
+            field!("msg", value),
+            $(field!($name, $slot),)+
+            field!("print_file_and_line", encoding),
+        ];
+
+        impl ExceptionObject {
+            const fn set_location(&mut self, fields: [Value; 6]) {
+                [$(self.$slot,)+] = fields;
+            }
+
+            const fn location(&self) -> [Value; 6] {
+                [$(self.$slot,)+]
+            }
+        }
+    };
+}
+
+syntax_fields! {
+    "filename" => filename,
+    "lineno" => errno,
+    "offset" => path,
+    "text" => reason,
+    "end_lineno" => filename2,
+    "end_offset" => name_from,
+}
+
 const IMPORT: &[PropertySpec] = &[
     field!("name", name),
     field!("path", path),
@@ -204,6 +236,7 @@ pub const fn spec(id: TypeId, base: TypeId) -> TypeSpec {
             TypeId::STOP_ITERATION => STOP,
             TypeId::SYSTEM_EXIT => EXIT,
             TypeId::IMPORT_ERROR => IMPORT,
+            TypeId::SYNTAX_ERROR => SYNTAX,
             TypeId::UNICODE_DECODE_ERROR | TypeId::UNICODE_ENCODE_ERROR => UNICODE,
             TypeId::OS_ERROR => OS,
             _ => &[],
@@ -233,6 +266,7 @@ pub fn solid(id: TypeId, mro: &[TypeId]) -> TypeId {
                     | TypeId::NAME_ERROR
                     | TypeId::ATTRIBUTE_ERROR
                     | TypeId::IMPORT_ERROR
+                    | TypeId::SYNTAX_ERROR
                     | TypeId::OS_ERROR
                     | TypeId::UNICODE_DECODE_ERROR
                     | TypeId::UNICODE_ENCODE_ERROR
@@ -419,6 +453,13 @@ fn init(vm: &mut Vm, args: Args) -> Result<Value, Raised> {
         || vm.is_subclass(id, TypeId::UNICODE_ENCODE_ERROR)
     {
         init_unicode(vm, object, items)?;
+    } else if vm.is_subclass(id, TypeId::SYNTAX_ERROR) {
+        if count > 0 {
+            vm.object_mut::<ExceptionObject>(object)?.value = first;
+        }
+        if let &[_, details] = tuple::items(vm, items) {
+            init_syntax(vm, object, details)?;
+        }
     } else if vm.is_subclass(id, TypeId::OS_ERROR) && (2..=5).contains(&count) {
         let filename = args.rest(vm, 2).unwrap_or(Value::NONE);
         let second = args.rest(vm, 1).unwrap_or(Value::NONE);
@@ -461,6 +502,32 @@ fn init(vm: &mut Vm, args: Args) -> Result<Value, Raised> {
         }
     }
     Ok(Value::NONE)
+}
+
+fn init_syntax(vm: &mut Vm, object: Value, details: Value) -> Result<(), Raised> {
+    let details = tuple::from_iterable(vm, details, TypeId::TUPLE)?;
+    let items = tuple::items(vm, details);
+    let fields = match *items {
+        [file, line, offset, text] => [file, line, offset, text, Value::NONE, Value::NONE],
+        [file, line, offset, text, end_line, end_offset] => {
+            [file, line, offset, text, end_line, end_offset]
+        }
+        [_, _, _, _, _] => {
+            return Err(Raised::type_error(
+                "end_offset must be provided when end_lineno is provided",
+            ));
+        }
+        _ => {
+            let count = items.len();
+            let limit = if count < 4 { "least 4" } else { "most 6" };
+            return Err(Raised::type_error(format!(
+                "function takes at {limit} arguments ({count} given)"
+            )));
+        }
+    };
+    vm.object_mut::<ExceptionObject>(object)?
+        .set_location(fields);
+    Ok(())
 }
 
 fn init_unicode(vm: &mut Vm, object: Value, items: Value) -> Result<(), Raised> {
@@ -520,6 +587,9 @@ pub fn display(vm: &mut Vm, object: Value) -> Result<Value, Raised> {
     {
         return unicode_message(vm, object);
     }
+    if vm.is_subclass(id, TypeId::SYNTAX_ERROR) {
+        return syntax_message(vm, object, exc.value);
+    }
     if vm.is_subclass(id, TypeId::OS_ERROR)
         && (exc.has_winerror || exc.errno != Value::NONE || exc.strerror != Value::NONE)
     {
@@ -535,6 +605,28 @@ pub fn display(vm: &mut Vm, object: Value) -> Result<Value, Raised> {
         &[value] => vm.str(value),
         _ => vm.str(args),
     }
+}
+
+fn syntax_message(vm: &mut Vm, object: Value, message: Value) -> Result<Value, Raised> {
+    let message = vm.str(message)?;
+    // Formatting the message can run Python and change the location.
+    let [filename, lineno, ..] = vm.object::<ExceptionObject>(object)?.location();
+    let file = vm.heap.str(filename).map(|name| {
+        let path = name.as_str();
+        path.rsplit(std::path::is_separator).next().unwrap_or(path)
+    });
+    let line = (vm.type_of(lineno) == TypeId::INT).then(|| match vm.as_int(lineno) {
+        Some(super::int::IntRef::Small(line)) => line,
+        _ => -1,
+    });
+    let msg = str::read(vm, message)?.as_str();
+    let result = match (file, line) {
+        (Some(file), Some(line)) => format!("{msg} ({file}, line {line})"),
+        (None, Some(line)) => format!("{msg} (line {line})"),
+        (Some(file), None) => format!("{msg} ({file})"),
+        (None, None) => return Ok(message),
+    };
+    vm.heap.alloc_str(&result)
 }
 
 fn os_message(vm: &mut Vm, object: Value) -> Result<Value, Raised> {
@@ -623,3 +715,63 @@ pub static TRACEBACK: TypeSpec = TypeSpec {
     missing: "tb_frame",
     ..TypeSpec::built_in(TypeId::TRACEBACK)
 };
+
+impl Vm {
+    /// Build a rooted exception without calling a Python constructor while an
+    /// earlier exception may still be active.
+    #[cold]
+    pub(crate) fn compilation_error(
+        &self,
+        error: kringel_bytecode::CompileError,
+        source: &str,
+    ) -> Raised {
+        use kringel_bytecode::CompileErrorKind;
+
+        let kind = match error.kind {
+            CompileErrorKind::Syntax => ErrorKind::SyntaxError,
+            CompileErrorKind::Indentation => ErrorKind::IndentationError,
+            CompileErrorKind::Tab => ErrorKind::TabError,
+            CompileErrorKind::Unsupported => {
+                return Raised::new(ErrorKind::NotImplementedError, error.message);
+            }
+        };
+        let Some(location) = error.location else {
+            // CPython rejects null bytes before parsing, without a location.
+            let message = if source.contains('\0') {
+                "source code string cannot contain null bytes".to_owned()
+            } else {
+                error.message
+            };
+            return Raised::new(kind, message);
+        };
+        let message = location.message.as_deref().unwrap_or(&error.message);
+        self.syntax_exception(kind, message, &error.file, &location)
+            .unwrap_or_else(std::convert::identity)
+    }
+
+    fn syntax_exception(
+        &self,
+        kind: ErrorKind,
+        message: &str,
+        filename: &str,
+        location: &kringel_bytecode::SyntaxLocation,
+    ) -> Result<Raised, Raised> {
+        let message = self.heap.alloc_str(message)?;
+        let fields = [
+            self.heap.alloc_str(filename)?,
+            self.try_int(location.line)?,
+            self.try_int(location.offset)?,
+            match &location.text {
+                Some(text) => self.heap.alloc_str(text)?,
+                None => Value::NONE,
+            },
+            self.try_int(location.end_line)?,
+            self.try_int(location.end_offset)?,
+        ];
+        let details = self.heap.alloc_tuple(&fields)?;
+        Ok(self.structured_error(kind, &[message, details], |exc| {
+            exc.value = message;
+            exc.set_location(fields);
+        }))
+    }
+}

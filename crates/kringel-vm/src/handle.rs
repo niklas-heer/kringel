@@ -76,6 +76,12 @@ impl crate::vm::Vm {
         {
             return Ok(value);
         }
+        if let Some(value) = self
+            .dynamic_builtin(name)
+            .map_err(|error| HostError::Run(self.run_error(error)))?
+        {
+            return Ok(value);
+        }
         // The host can request an exception class before linking any program.
         let kind = ErrorKind::ALL
             .iter()

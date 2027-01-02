@@ -83,21 +83,34 @@ fn check_line(
     if line == block {
         return Ok(());
     }
-    Err(source.error(
+    let mut error = source.error(
         position,
         CompileErrorKind::Tab,
         "inconsistent use of tabs and spaces in indentation",
-    ))
+    );
+    if let Some(location) = &mut error.location {
+        location.offset = 1;
+        location.end_offset = 0;
+    }
+    Err(error)
 }
 
 /// The error for a line that is indented less than the line before it, but not as
 /// much as any open block.
 pub fn unknown_level(source: &Source<'_>, position: TextSize) -> CompileError {
-    source.error(
+    let mut error = source.error(
         position,
         CompileErrorKind::Indentation,
         "unindent does not match any outer indentation level",
-    )
+    );
+    if let Some(location) = &mut error.location {
+        let line = source.line_text(location.line).trim_end_matches('\n');
+        location.offset = u32::try_from(line.chars().count())
+            .unwrap_or(u32::MAX)
+            .saturating_add(1);
+        location.end_offset = -1;
+    }
+    error
 }
 
 /// Measures the space at the start of the text and returns its length in bytes too.

@@ -55,8 +55,14 @@ pub fn lower(source: &Source<'_>, syntax: Mod, dynamic: bool) -> Result<Program,
         lowering.return_value(node.value.start(), Some(&node.value))?;
     } else {
         lowering.create_annotations(TextSize::new(0), body)?;
+        if let Some(doc) = functions::doc_string(body) {
+            if dynamic {
+                lowering.store_text(doc.start(), "__doc__", doc.value.to_str())?;
+            } else {
+                lowering.body.doc = Some(doc.value.to_str().to_owned());
+            }
+        }
         lowering.statements(body)?;
-        lowering.body.doc = functions::doc_string(body).map(|doc| doc.value.to_str().to_owned());
     }
     let end = body.last().map_or(TextSize::new(0), Ranged::start);
     let main = lowering.finish_scope(end)?;
@@ -349,7 +355,7 @@ impl<'source> Lowering<'source> {
     }
 
     fn syntax(&self, node: &impl Ranged, message: &str) -> CompileError {
-        self.module.source.syntax(node.start(), message)
+        self.module.source.syntax_range(node.range(), message)
     }
 }
 
