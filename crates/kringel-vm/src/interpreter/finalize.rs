@@ -20,14 +20,10 @@ enum Cleanup {
 
 impl Vm {
     pub(crate) fn collect_idle(&mut self) -> Result<(), RunError> {
-        self.reset();
-        if self.take_stop_request() {
-            self.heap.abandon_generators();
-            return Err(RunError::Stopped);
-        }
-        self.collect();
-        let result = self.drain(Cleanup::Collect);
-        self.interpreter.reset();
+        let result = self.with_entry(|vm| {
+            vm.collect();
+            vm.drain(Cleanup::Collect)
+        });
         // Keep ordinary scratch space between calls. A single large argument
         // list should not pin a large register buffer after an explicit collection.
         if self.interpreter.stack.len() > 4096 {
@@ -37,8 +33,7 @@ impl Vm {
     }
 
     pub(crate) fn close(&mut self) -> Result<(), RunError> {
-        self.reset();
-        self.drain(Cleanup::Shutdown)
+        self.with_entry(|vm| vm.drain(Cleanup::Shutdown))
     }
 
     pub(super) fn drain_finalizers(&mut self) -> Result<(), RunError> {
@@ -63,7 +58,7 @@ impl Vm {
         self.interpreter.draining = false;
         // Native loops observe a stop without consuming it. This may be
         // the last drain of a run, with no later dispatch to clear it.
-        if self.take_stop_request() || matches!(result, Err(RunError::Stopped)) {
+        if self.poll_stop() || matches!(result, Err(RunError::Stopped)) {
             self.heap.abandon_generators();
             return Err(RunError::Stopped);
         }
@@ -73,7 +68,7 @@ impl Vm {
     fn drain_rounds(&mut self, mode: Cleanup) -> Result<(), RunError> {
         let mut first = Ok(());
         for round in 0..=MAX_ROUNDS {
-            if self.take_stop_request() {
+            if self.poll_stop() {
                 return Err(RunError::Stopped);
             }
             if mode == Cleanup::Shutdown {
@@ -95,7 +90,7 @@ impl Vm {
             }
             self.heap.order_finalizers();
             for index in (0..count).rev() {
-                if self.take_stop_request() {
+                if self.poll_stop() {
                     return Err(RunError::Stopped);
                 }
                 let Some(owner) = self.heap.take_finalizer(index) else {

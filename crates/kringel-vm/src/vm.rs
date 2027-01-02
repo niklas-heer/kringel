@@ -52,7 +52,7 @@ use std::sync::Arc;
 
 use num_bigint::BigInt;
 
-use crate::error::Raised;
+use crate::error::{Raised, RunError};
 use crate::heap::{Heap, HeapType, Interrupt, NativeFunction, NativeKind, TypeId};
 use crate::interpreter::Interpreter;
 use crate::native::{Keywords, NativeSpec};
@@ -93,6 +93,9 @@ pub struct Vm {
     pub shapes: Shapes,
     pub interpreter: Interpreter,
     pub modules: NameTable,
+    /// Only the outer host entry consumes a stop. A callback can reenter
+    /// the interpreter and ignore its result.
+    in_entry: bool,
     options: Options,
     interrupt: Arc<Interrupt>,
     symbols: Symbols,
@@ -122,6 +125,7 @@ impl Vm {
             shapes: Shapes::new(),
             interpreter: Interpreter::new(),
             modules: NameTable::new(),
+            in_entry: false,
             options,
             interrupt,
             symbols: Symbols::new(),
@@ -150,6 +154,7 @@ impl Vm {
             shapes: Shapes::new(),
             interpreter: Interpreter::new(),
             modules: NameTable::new(),
+            in_entry: false,
             options: Options {
                 output: Box::new(io::sink()),
                 recursion_limit: 16,
@@ -182,9 +187,33 @@ impl Vm {
         self.interpreter.set_built_in(name, function)
     }
 
+    /// Starts a host operation on an idle VM. Calls made from Python share
+    /// this entry, including the Rust stack origin and any pending stop.
+    pub fn with_entry<T, E: From<RunError>>(
+        &mut self,
+        body: impl FnOnce(&mut Self) -> Result<T, E>,
+    ) -> Result<T, E> {
+        self.reset();
+        if self.take_stop_request() {
+            self.heap.abandon_generators();
+            return Err(RunError::Stopped.into());
+        }
+        self.in_entry = true;
+        let result = body(self);
+        self.in_entry = false;
+        self.interpreter.reset();
+        if self.take_stop_request() {
+            self.heap.abandon_generators();
+            // An exception already in flight takes precedence.
+            return result.and(Err(RunError::Stopped.into()));
+        }
+        result
+    }
+
     /// Prepares for a new run. Something can be left over from the last one if the output
     /// panicked and the host continued.
     pub fn reset(&mut self) {
+        self.in_entry = false;
         self.abandon_to(0);
         self.interpreter.reset();
         self.symbols.clear_cache();
@@ -657,6 +686,16 @@ impl Vm {
             return Err(Raised::Stopped);
         }
         Ok(())
+    }
+
+    /// Leave the request visible to all nested calls until the host receives
+    /// the result. A standalone dispatch without a host entry is resumable.
+    pub fn poll_stop(&self) -> bool {
+        if self.in_entry {
+            self.interrupt.is_stop_requested()
+        } else {
+            self.take_stop_request()
+        }
     }
 
     /// Uses up a request to stop, and returns whether there was one.

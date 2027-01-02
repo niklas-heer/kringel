@@ -82,20 +82,14 @@ use crate::vm::Vm;
 /// Running programs.
 impl Vm {
     pub fn run(&mut self, program: &VerifiedProgram) -> Result<(), RunError> {
-        self.reset();
-        // The program may not contain a call or a loop, which check this too.
-        if self.take_stop_request() {
-            self.heap.abandon_generators();
-            return Err(RunError::Stopped);
-        }
-        let result = match self.start(program) {
-            Ok(()) => self.execute(),
-            Err(StartError::Limit(limit)) => return Err(RunError::Limit(limit)),
-            Err(StartError::Raised(error)) => Err(error),
-        };
-        let result = self.finish(result);
-        self.interpreter.reset();
-        result
+        self.with_entry(|vm| {
+            let result = match vm.start(program) {
+                Ok(()) => vm.execute(),
+                Err(StartError::Limit(limit)) => return Err(RunError::Limit(limit)),
+                Err(StartError::Raised(error)) => Err(error),
+            };
+            vm.finish(result)
+        })
     }
 
     /// Loads a program and adds a frame for its module body.
@@ -107,13 +101,12 @@ impl Vm {
         Ok(self.interpreter.push_module(index)?)
     }
 
-    /// Ends a run: uses up a stop request so it cannot stop the next program. An exception
-    /// wins over the request, because its details would be lost.
+    /// Finishes an entry without letting a concurrent stop hide an exception.
     pub(super) fn finish(&mut self, result: Result<Value, Raised>) -> Result<(), RunError> {
         // Leave the stop visible until the error chain has been copied.
         // Formatting a user exception must not restart Python after a stop.
         let result = result.map(|_| ()).map_err(|error| self.run_error(error));
-        if self.take_stop_request() || matches!(result, Err(RunError::Stopped)) {
+        if self.poll_stop() || matches!(result, Err(RunError::Stopped)) {
             self.heap.abandon_generators();
             return result.and(Err(RunError::Stopped));
         }
@@ -127,10 +120,10 @@ impl Vm {
     fn handle_interrupts(&mut self, next: *const LinkedInstruction) -> bool {
         self.set_next(next);
         self.maybe_collect();
-        if self.take_stop_request() {
+        if self.poll_stop() {
             return true;
         }
-        self.drain_finalizers().is_err() || self.take_stop_request()
+        self.drain_finalizers().is_err() || self.poll_stop()
     }
 
     fn set_next(&mut self, next: *const LinkedInstruction) {

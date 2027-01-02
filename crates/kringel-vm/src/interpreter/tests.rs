@@ -745,3 +745,53 @@ fn explicit_collection_releases_an_oversized_idle_stack() {
     vm.run(&fib(3)).unwrap();
     assert_eq!(output.take(), "2\n");
 }
+
+#[test]
+fn a_native_callback_cannot_swallow_a_nested_stop() {
+    use crate::native::{Keywords, NativeSpec, Parameters};
+    static STOP: NativeSpec = NativeSpec::new("stop", Parameters::NONE, |vm, _| {
+        vm.interrupt().request_stop();
+        Ok(Value::NONE)
+    });
+    static IGNORE: NativeSpec = NativeSpec::new("ignore", Parameters::NONE, |vm, _| {
+        let name = vm.intern("inner");
+        let inner = vm.interpreter.global(name);
+        let result = vm.call_values(inner, None, &[], Keywords::None);
+        assert_eq!(result, Err(Raised::Stopped));
+        Ok(Value::NONE)
+    });
+    let (mut vm, output) = new_vm(true);
+    vm.add_function(&IGNORE).unwrap();
+    vm.add_function(&STOP).unwrap();
+    let inner = function(
+        "inner",
+        0,
+        &[],
+        1,
+        vec![
+            wide(Op::LoadGlobal, 0, 3),
+            abc(Op::Call, 0, 0, 0),
+            abc(Op::Return, 0, 0, 0),
+        ],
+    );
+    let body = module(
+        1,
+        vec![
+            wide(Op::MakeFunction, 0, 1),
+            wide(Op::StoreGlobal, 0, 0),
+            wide(Op::LoadGlobal, 0, 1),
+            abc(Op::Call, 0, 0, 0),
+            wide(Op::LoadGlobal, 0, 2),
+            abc(Op::Call, 0, 0, 0),
+            abc(Op::Return, 0, 0, 0),
+        ],
+    );
+    let code = program(
+        &["inner", "ignore", "print", "stop"],
+        vec![],
+        vec![body, inner],
+    );
+    assert_eq!(vm.run(&code), Err(RunError::Stopped));
+    assert_eq!(vm.run(&fib(3)), Ok(()));
+    assert_eq!(output.take(), "2\n");
+}
