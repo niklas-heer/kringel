@@ -30,7 +30,7 @@ use std::alloc::{self, Layout};
 use std::cell::{Cell, RefCell};
 use std::ptr;
 
-use super::{Header, SLAB_MASK, SLAB_SHIFT};
+use super::{Header, Interrupt, SLAB_MASK, SLAB_SHIFT};
 use crate::value::MIN_ALIGNMENT;
 
 /// Whether objects up to [`MAX_SLAB_SIZE`] bytes come from slabs instead of one global
@@ -147,7 +147,7 @@ impl SizeClass {
     }
 
     #[inline]
-    fn alloc(&self) -> Option<*mut u8> {
+    fn alloc(&self, account: &Interrupt) -> Option<*mut u8> {
         let head = self.free.get();
         if !head.is_null() {
             // SAFETY: Every node on `self.free` points to a free, aligned slot in a live
@@ -167,25 +167,23 @@ impl SizeClass {
             self.live.set(self.live.get() + 1);
             return Some(bump);
         }
-        self.alloc_from_new_slab()
+        self.alloc_from_new_slab(account)
     }
 
     #[cold]
     #[inline(never)]
-    fn alloc_from_new_slab(&self) -> Option<*mut u8> {
+    fn alloc_from_new_slab(&self, account: &Interrupt) -> Option<*mut u8> {
         let max_slots = (MAX_SLAB_BYTES / self.slot_size).max(INITIAL_SLOTS);
         let slots = self.next_slots.get().clamp(INITIAL_SLOTS, max_slots);
         let bytes = slots.checked_mul(self.slot_size)?;
         let layout = Layout::from_size_align(bytes, SLAB_ALIGNMENT).ok()?;
+        let mut slabs = self.slabs.borrow_mut();
+        account.reserve_storage(&mut slabs, 1).ok()?;
+        account.charge_memory(bytes).ok()?;
         // SAFETY: `bytes >= INITIAL_SLOTS * 32 > 0`.
         let base = unsafe { alloc::alloc(layout) };
         if base.is_null() {
-            return None;
-        }
-        let mut slabs = self.slabs.borrow_mut();
-        if slabs.try_reserve(1).is_err() {
-            // SAFETY: `base` was just allocated with `layout` and is not stored.
-            unsafe { alloc::dealloc(base, layout) };
+            account.release_memory(bytes);
             return None;
         }
         let addr = base.addr();
@@ -353,8 +351,8 @@ impl Slabs {
     }
 
     #[inline]
-    pub(super) fn alloc(&self, class: usize) -> Option<*mut u8> {
-        self.classes.get(class)?.alloc()
+    pub(super) fn alloc(&self, class: usize, account: &Interrupt) -> Option<*mut u8> {
+        self.classes.get(class)?.alloc(account)
     }
 
     /// Returns a slot to the free list of `class`.
@@ -436,7 +434,6 @@ impl Slabs {
         }
     }
 
-    #[cfg(test)]
     pub(super) fn slab_bytes(&self) -> usize {
         self.classes.iter().map(|pool| pool.slab_bytes.get()).sum()
     }

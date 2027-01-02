@@ -2473,3 +2473,56 @@ mod model {
         }
     }
 }
+
+#[test]
+fn heap_budget_denies_a_new_object_before_linking_and_refunds_after_collection() {
+    let text = "a".repeat(256);
+    let account = Arc::new(Interrupt::with_memory_limit(usize::MAX - 1));
+    let first = Heap::new(Arc::clone(&account));
+    first.alloc_str(&text).unwrap();
+    let size = account.retained();
+    assert!(size > text.len());
+
+    let account = Arc::new(Interrupt::with_memory_limit(size));
+    let mut heap = Heap::new(Arc::clone(&account));
+    let live = heap.alloc_str(&text).unwrap();
+    assert_eq!(account.retained(), size);
+    assert_eq!(heap.alloc_tuple(&[Value::NONE; 36]), Err(Raised::Stopped));
+    assert!(account.take_memory_denial());
+    assert_eq!(heap.live_objects(), 1);
+    collect(&mut heap, iter::once(live));
+    assert_eq!(account.retained(), size);
+    collect(&mut heap, iter::empty());
+    assert_eq!(account.retained(), 0);
+    heap.alloc_str(&text).unwrap();
+    assert_eq!(account.retained(), size);
+}
+
+#[test]
+fn heap_budget_charges_each_slab_once_and_keeps_its_directory() {
+    if !slab::USE_SLABS {
+        return;
+    }
+    let account = Arc::new(Interrupt::with_memory_limit(usize::MAX - 1));
+    let mut heap = Heap::new(Arc::clone(&account));
+    let first = heap.alloc_str("first").unwrap();
+    let charge = account.retained();
+    let page = heap.slabs.slab_bytes();
+    assert!(page > 0 && charge > page);
+    heap.alloc_str("other").unwrap();
+    assert_eq!(account.retained(), charge);
+    collect(&mut heap, iter::once(first));
+    assert_eq!(account.retained(), charge);
+    collect(&mut heap, iter::empty());
+    assert_eq!(account.retained(), charge.strict_sub(page));
+    heap.alloc_str("again").unwrap();
+    assert_eq!(account.retained(), charge);
+
+    let account = Arc::new(Interrupt::with_memory_limit(charge.strict_sub(1)));
+    let heap = Heap::new(Arc::clone(&account));
+    assert_eq!(heap.alloc_str("small"), Err(Raised::Stopped));
+    assert!(account.take_memory_denial());
+    assert_eq!(heap.slabs.slab_bytes(), 0);
+    assert_eq!(heap.live_objects(), 0);
+    assert_eq!(account.retained(), charge.strict_sub(page));
+}

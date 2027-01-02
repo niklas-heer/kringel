@@ -58,6 +58,37 @@ impl Interrupt {
         Ok(())
     }
 
+    /// Grow a retained buffer. Keep the old contents until the replacement
+    /// fits, including any spare capacity the allocator supplied.
+    pub(crate) fn reserve_storage<T>(
+        &self,
+        items: &mut Vec<T>,
+        extra: usize,
+    ) -> Result<(), Raised> {
+        if extra <= items.capacity().saturating_sub(items.len()) {
+            return Ok(());
+        }
+        if !self.tracks_memory() {
+            return items.try_reserve(extra).map_err(|_| Raised::memory_error());
+        }
+        let count = items
+            .len()
+            .checked_add(extra)
+            .ok_or_else(|| self.deny_memory())?;
+        let capacity = count.max(items.capacity().saturating_mul(2));
+        self.check_memory(capacity.saturating_mul(size_of::<T>()))?;
+        let mut replacement = Vec::new();
+        replacement
+            .try_reserve_exact(capacity)
+            .map_err(|_| Raised::memory_error())?;
+        self.charge_memory(replacement.capacity().saturating_mul(size_of::<T>()))?;
+        let old = items.capacity().saturating_mul(size_of::<T>());
+        replacement.append(items);
+        *items = replacement;
+        self.release_memory(old);
+        Ok(())
+    }
+
     pub(crate) fn release_memory(&self, bytes: usize) {
         if self.tracks_memory() {
             let old = self.retained();

@@ -424,7 +424,7 @@ impl Heap {
         let Some(class) = slab::class_index(size) else {
             return Err(memory_error());
         };
-        let raw = self.slabs.alloc(class).ok_or_else(memory_error)?;
+        let raw = self.slab_slot(class)?;
         let slab_flag = slab::flag_for_class(class);
         let object = raw.cast::<Prefix>();
         let header = self.new_header(

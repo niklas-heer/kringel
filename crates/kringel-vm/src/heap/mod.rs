@@ -1013,7 +1013,18 @@ impl Heap {
         Some(value)
     }
 
-    /// Allocates non-zero memory for a variable-size object (string or tuple), serving
+    #[inline]
+    fn slab_slot(&self, class: usize) -> Result<*mut u8, Raised> {
+        self.slabs.alloc(class, &self.interrupt).ok_or_else(|| {
+            if self.interrupt.memory_denied() {
+                Raised::Stopped
+            } else {
+                memory_error()
+            }
+        })
+    }
+
+    /// Allocates non-zero memory for an object, serving
     /// objects up to 64 bytes from slabs when enabled. Returns `(memory, slab_flag)`.
     #[inline]
     fn alloc_buffer(&self, layout: Layout) -> Result<(*mut u8, u8), Raised> {
@@ -1024,12 +1035,14 @@ impl Heap {
         if slab::USE_SLABS
             && let Some(class) = slab::class_index(layout.size())
         {
-            let memory = self.slabs.alloc(class).ok_or_else(memory_error)?;
+            let memory = self.slab_slot(class)?;
             return Ok((memory, slab::flag_for_class(class)));
         }
-        // SAFETY: Every variable-size object has a non-empty prefix, so the size is not 0.
+        self.interrupt.charge_memory(layout.size())?;
+        // SAFETY: The object includes a header, so the size is not 0.
         let memory = unsafe { alloc::alloc(layout) };
         if memory.is_null() {
+            self.interrupt.release_memory(layout.size());
             return Err(memory_error());
         }
         Ok((memory, 0))
@@ -1050,6 +1063,7 @@ impl Heap {
         } else {
             // SAFETY: `memory` came from `alloc::alloc(layout)` and is not linked.
             unsafe { alloc::dealloc(memory, layout) };
+            self.interrupt.release_memory(layout.size());
         }
     }
 
@@ -1587,7 +1601,22 @@ impl Heap {
             self.live_objects.set(self.live_objects.get() - 1);
             // SAFETY: The object is live and no longer in the list. No root reaches it,
             // so by the contract of `collect` nothing uses it again.
+            let released = if self.interrupt.tracks_memory() {
+                // SAFETY: The object was just unlinked and remains live until
+                // free_tracked_object. Slab slots stay charged to their page.
+                unsafe {
+                    if slab::class_from_flags((*object).flags).is_some() {
+                        0
+                    } else {
+                        layout_of(object).size()
+                    }
+                }
+            } else {
+                0
+            };
+            // SAFETY: The object is live, unlinked and unreachable as above.
             unsafe { free_tracked_object(&self.slabs, object) };
+            self.interrupt.release_memory(released);
         }
         // Sweep plain slab objects without invoking any drop logic.
         let mut link: *mut *mut Header = self.plain_first.as_ptr();
@@ -1615,6 +1644,7 @@ impl Heap {
             }
         }
         if slab::USE_SLABS {
+            let before = self.slabs.slab_bytes();
             // SAFETY: All remaining live objects are in `plain_first` or `tracked_first`,
             // and `&mut self` rules out any other references.
             unsafe {
@@ -1624,6 +1654,8 @@ impl Heap {
                     self.threshold,
                 );
             }
+            self.interrupt
+                .release_memory(before.saturating_sub(self.slabs.slab_bytes()));
         }
     }
 }
