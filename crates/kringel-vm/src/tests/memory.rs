@@ -139,7 +139,7 @@ fn fold_ends_early_with_a_break() {
 fn a_value_in_a_rust_variable_does_not_survive_a_fold() {
     let (mut vm, _) = new_vm(true);
     let items = list(&vm, vec![int(1)]);
-    vm.with_registers(1, &[items], |vm, _| {
+    vm.with_reserved_registers(1, &[items], |vm, _| {
         vm.maybe_collect();
         let before = vm.heap.live_objects();
         let _forgotten = text(vm, "forgotten");
@@ -162,7 +162,8 @@ fn a_value_in_a_rust_variable_does_not_survive_a_fold() {
         assert!(failed.is_err());
         vm.maybe_collect();
         assert_eq!(vm.heap.live_objects(), before);
-    });
+    })
+    .unwrap();
     assert_at_rest(&vm);
 }
 
@@ -231,7 +232,7 @@ fn collections_are_allowed_again_after_an_error() {
 fn the_stack_can_move_during_a_call_from_the_main_loop() {
     let (mut vm, output) = new_vm(true);
     let grow = native!("grow", ANY, |vm, args| {
-        vm.with_registers(3_000, &[], |vm, _| vm.maybe_collect());
+        vm.with_reserved_registers(3_000, &[], |vm, _| vm.maybe_collect())?;
         Ok(args.rest(vm, 0).unwrap_or(Value::NONE))
     });
     vm.add_function(grow).unwrap();
@@ -261,7 +262,7 @@ fn the_stack_can_move_during_a_call_from_the_main_loop() {
 fn the_stack_can_move_during_an_operator() {
     let (mut vm, output) = new_vm(true);
     let grow = native!("grow", ANY, |vm, args| {
-        vm.with_registers(3_000, &[], |vm, _| vm.maybe_collect());
+        vm.with_reserved_registers(3_000, &[], |vm, _| vm.maybe_collect())?;
         Ok(match args.rest_len() {
             1 => Value::TRUE,
             _ => vm.int(1_i64 << 60),
@@ -285,7 +286,7 @@ fn the_stack_can_move_during_an_operator() {
         ];
         let constants = vec![kringel_bytecode::Constant::Str("text".to_owned())];
         let main = program(&["print", "x"], constants, vec![module(5, main)]);
-        vm.interpreter.shrink_stack();
+        vm.interpreter.shrink_stack().unwrap();
         assert_eq!(vm.run(&main), Ok(()));
         let expected = match op {
             Op::Neg => "True text\n",
@@ -360,7 +361,7 @@ fn contains_in_registers_collects_between_items() {
     let stop = vm.big_int((num_bigint::BigInt::from(1_u128 << 70)) + 30_u32);
     let range = vm.call(range_type, &[start, stop]).unwrap();
     let needle = text(&vm, "x");
-    vm.with_registers(2, &[range, needle], |vm, _| {
+    vm.with_reserved_registers(2, &[range, needle], |vm, _| {
         vm.maybe_collect();
         let before = vm.heap.live_objects();
         let found = vm.contains_in_registers(range, needle);
@@ -368,7 +369,8 @@ fn contains_in_registers_collects_between_items() {
         // Without collections between items, 30 steps of a long range leave ~60 big ints.
         assert!(vm.heap.live_objects() <= before + 6);
         assert_eq!(show(vm, Ok(needle)), "'x'");
-    });
+    })
+    .unwrap();
     assert_at_rest(&vm);
 }
 
@@ -381,7 +383,7 @@ fn contains_in_registers_keeps_long_range_memory_bounded() {
     let stop = vm.big_int((num_bigint::BigInt::from(1_u128 << 70)) + 200_000_u32);
     let range = vm.call(range_type, &[start, stop]).unwrap();
     let needle = text(&vm, "x");
-    vm.with_registers(2, &[range, needle], |vm, _| {
+    vm.with_reserved_registers(2, &[range, needle], |vm, _| {
         let found = vm.contains_in_registers(range, needle);
         assert_eq!(found, Ok(crate::value::Truth::FALSE));
         assert!(
@@ -389,7 +391,8 @@ fn contains_in_registers_keeps_long_range_memory_bounded() {
             "heap grew to {} bytes",
             vm.heap.bytes()
         );
-    });
+    })
+    .unwrap();
     assert_at_rest(&vm);
 }
 

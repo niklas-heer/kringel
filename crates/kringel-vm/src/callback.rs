@@ -194,13 +194,15 @@ impl Context<'_> {
         args: impl Arguments,
         keywords: impl IntoIterator<Item = (&'a str, impl IntoPython)>,
     ) -> Result<R, CallbackError> {
-        self.vm.with_registers(1, &[], |vm, slot| {
-            match vm.invoke(callee, args, keywords, slot) {
-                Ok(result) => Ok(result),
-                Err(ConvertError::Raised(error)) => Err(CallbackError::capture(vm, error)),
-                Err(ConvertError::Host(error)) => Err(CallbackError::host(&error)),
-            }
-        })
+        self.vm
+            .with_reserved_registers(1, &[], |vm, slot| {
+                match vm.invoke(callee, args, keywords, slot) {
+                    Ok(result) => Ok(result),
+                    Err(ConvertError::Raised(error)) => Err(CallbackError::capture(vm, error)),
+                    Err(ConvertError::Host(error)) => Err(CallbackError::host(&error)),
+                }
+            })
+            .map_err(|error| CallbackError::capture(self.vm, error))?
     }
 }
 

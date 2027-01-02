@@ -139,11 +139,17 @@ impl Vm {
         if options.collect_always {
             interrupt.request_collection();
         }
+        let mut memory = crate::memory::Memory::new(usize::MAX);
+        memory
+            .attach(&interrupt)
+            .map_err(|_| RunError::Limit(Limit::Memory))?;
+        let interpreter =
+            Interpreter::try_new(memory).map_err(|_| RunError::Limit(Limit::Memory))?;
         let mut vm = Self {
             heap: Heap::new(Arc::clone(&interrupt)),
             types: TypeTable::new(),
             shapes: Shapes::new(),
-            interpreter: Interpreter::new(),
+            interpreter,
             modules: NameTable::new(),
             compiler: None,
             in_entry: false,
@@ -162,10 +168,6 @@ impl Vm {
             active_reprs: Vec::new(),
             stack_budget: STACK_BUDGET,
         };
-        vm.interpreter
-            .memory
-            .attach(&vm.interrupt)
-            .map_err(|_| RunError::Limit(Limit::Memory))?;
         vm.set_up().map_err(|_| RunError::Limit(Limit::Memory))?;
         Ok(vm)
     }

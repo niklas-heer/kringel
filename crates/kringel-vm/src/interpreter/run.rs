@@ -469,8 +469,11 @@ impl State {
             }
             let base = vm.interpreter.end_of_running_frame();
             let end = base + usize::from(code_ref.registers);
-            if end > vm.interpreter.stack.len() {
-                vm.interpreter.grow_stack(end);
+            if let Err(error) = vm.interpreter.reserve_frame() {
+                return self.fail(vm, error);
+            }
+            if let Err(error) = vm.interpreter.make_room(end) {
+                return self.fail(vm, error);
             }
             // SAFETY: An active frame is running.
             let current = unsafe { vm.interpreter.frames.last_mut().unwrap_unchecked() };
@@ -1534,13 +1537,14 @@ outlined_handlers! {
         }
         first -= 1;
         count += 1;
+        if let Err(error) = vm.interpreter.reserve_init() { return st.fail(vm, error); }
+        if let Err(error) = vm.interpreter.reserve_frame() { return st.fail(vm, error); }
         // SAFETY: An active frame is running.
         let current = unsafe { vm.interpreter.frames.last_mut().unwrap_unchecked() };
-        // SAFETY: Rule 1 keeps the instruction after a call inside the function.
-        current.next = unsafe { st.next.add(1) };
         let base = current.base + first;
         let end = base + usize::from(code.registers);
-        if end > vm.interpreter.stack.len() { vm.interpreter.grow_stack(end); }
+        if let Err(error) = vm.interpreter.make_room(end) { return st.fail(vm, error); }
+        vm.set_next(st.next.wrapping_add(1));
         // SAFETY: `end <= stack.len()`, so the new frame's registers are inside `stack`.
         st.registers = unsafe { vm.interpreter.stack.as_mut_ptr().add(base) };
         for index in count..usize::from(code.registers) {
@@ -2300,7 +2304,9 @@ fn check_tail_calls() -> bool {
     let main_ptr = ptr::from_ref(&*vm.interpreter.codes[0]);
     let next = vm.interpreter.codes[0].instructions.as_ptr();
     let sites = vm.interpreter.codes[0].sites.as_ptr();
-    vm.interpreter.frames.reserve(4);
+    if vm.interpreter.reserve_frame().is_err() {
+        return false;
+    }
     vm.interpreter.frames.push(Frame {
         next,
         code: main_ptr,

@@ -96,9 +96,16 @@ impl Interpreter {
 
     /// Returns an idle stack to its initial size. No frame or reserved
     /// register may refer to this buffer when it moves.
-    pub fn shrink_stack(&mut self) {
-        self.stack.truncate(super::FIRST_STACK_SIZE);
-        self.stack.shrink_to_fit();
+    pub fn shrink_stack(&mut self) -> Result<(), Raised> {
+        if self.stack.capacity() <= super::FIRST_STACK_SIZE {
+            return Ok(());
+        }
+        // No contents survive an idle collection. Free the old allocation
+        // first so even an engine at its limit can recover the space.
+        let bytes = self.stack.capacity() * size_of::<Value>();
+        self.stack = Vec::new();
+        self.memory.release(bytes);
+        self.grow_stack(super::FIRST_STACK_SIZE)
     }
 
     /// What `super()` needs to know about the innermost function. Returns `None` if it has no
@@ -136,10 +143,12 @@ impl Interpreter {
         self.frames.len()
     }
 
-    pub(super) fn make_room(&mut self, end: usize) {
+    #[inline]
+    pub(super) fn make_room(&mut self, end: usize) -> Result<(), Raised> {
         if end > self.stack.len() {
-            self.grow_stack(end);
+            self.grow_stack(end)?;
         }
+        Ok(())
     }
 
     /// Adds a frame whose first `given` registers are set already. The others become
@@ -150,7 +159,7 @@ impl Interpreter {
         code: *const Code,
         base: usize,
         given: usize,
-    ) {
+    ) -> Result<(), Raised> {
         let frame = Frame {
             next,
             code,
@@ -160,11 +169,13 @@ impl Interpreter {
             kind: FrameKind::Entry,
         };
         let end = frame.end();
-        self.make_room(end);
+        self.reserve_frame()?;
+        self.make_room(end)?;
         for register in self.stack.iter_mut().take(end).skip(base + given) {
             *register = Value::UNSET;
         }
         self.frames.push(frame);
+        Ok(())
     }
 
     /// Adds a frame for the module body with this position in `codes`.
@@ -175,8 +186,7 @@ impl Interpreter {
             .ok_or_else(super::load::too_many_programs)?;
         let (next, code) = (code.instructions.as_ptr(), ptr::from_ref::<Code>(code));
         let base = self.stack_end();
-        self.push_entry_frame(next, code, base, 0);
-        Ok(())
+        self.push_entry_frame(next, code, base, 0)
     }
 
     /// Removes the innermost frame.
@@ -215,11 +225,11 @@ impl Vm {
         count: usize,
         prefix: &[Value],
         rest: &[Value],
-    ) -> (usize, usize) {
+    ) -> Result<(usize, usize), Raised> {
         let interpreter = &mut self.interpreter;
         let start = interpreter.stack_end();
-        let end = start + count;
-        interpreter.make_room(end);
+        let end = start.checked_add(count).ok_or_else(Raised::memory_error)?;
+        interpreter.make_room(end)?;
         let slots = interpreter.stack.get_mut(start..end).unwrap_or_default();
         let first_len = prefix.len().min(slots.len());
         let second_len = rest.len().min(slots.len() - first_len);
@@ -238,7 +248,7 @@ impl Vm {
         }
         let outer = interpreter.reserved_end;
         interpreter.reserved_end = end;
-        (start, outer)
+        Ok((start, outer))
     }
 
     /// Reserves `count` registers above all others while `body` runs, and gives it the
@@ -246,16 +256,27 @@ impl Vm {
     ///
     /// A collection keeps what they hold. They end with `body`, also after an error.
     #[inline]
-    pub fn with_registers<R>(
+    pub fn with_registers<R, E: From<Raised>>(
+        &mut self,
+        count: usize,
+        values: &[Value],
+        body: impl FnOnce(&mut Self, usize) -> Result<R, E>,
+    ) -> Result<R, E> {
+        self.with_reserved_registers(count, values, body)?
+    }
+
+    /// Host and callback errors need the VM to translate a failed reservation.
+    #[inline]
+    pub(crate) fn with_reserved_registers<R>(
         &mut self,
         count: usize,
         values: &[Value],
         body: impl FnOnce(&mut Self, usize) -> R,
-    ) -> R {
-        let (start, outer) = self.reserve_registers(count, values, &[]);
+    ) -> Result<R, Raised> {
+        let (start, outer) = self.reserve_registers(count, values, &[])?;
         let result = body(self, start);
         self.interpreter.reserved_end = outer;
-        result
+        Ok(result)
     }
 
     /// Copies `count` registers from `start` on to new ones, with `first` in front of
@@ -265,8 +286,8 @@ impl Vm {
         first: Value,
         start: usize,
         count: usize,
-        body: impl FnOnce(&mut Self, usize) -> R,
-    ) -> R {
+        body: impl FnOnce(&mut Self, usize) -> Result<R, Raised>,
+    ) -> Result<R, Raised> {
         self.with_registers(count + 1, &[first], |vm, position| {
             for index in 0..count {
                 let value = vm.interpreter.register(start + index);
@@ -291,11 +312,11 @@ impl Vm {
     ) -> Result<Value, Raised> {
         let (count, start, outer) = if let Some(first) = first {
             let count = arguments.len() + 1;
-            let (start, outer) = self.reserve_registers(count + 1, &[callee, first], arguments);
+            let (start, outer) = self.reserve_registers(count + 1, &[callee, first], arguments)?;
             (count, start, outer)
         } else {
             let count = arguments.len();
-            let (start, outer) = self.reserve_registers(count + 1, &[callee], arguments);
+            let (start, outer) = self.reserve_registers(count + 1, &[callee], arguments)?;
             (count, start, outer)
         };
         self.can_collect(&[]);
@@ -314,7 +335,7 @@ impl Vm {
         arguments: &[Value],
     ) -> Result<Value, Raised> {
         let count = arguments.len() + 1;
-        let (start, outer) = self.reserve_registers(count, &[receiver], arguments);
+        let (start, outer) = self.reserve_registers(count, &[receiver], arguments)?;
         self.can_collect_but_keeps(&[entry]);
         let result = if self.heap.get::<Function>(entry).is_some() {
             let given = Given {
@@ -554,9 +575,8 @@ impl Vm {
         }
 
         let end = base + registers;
-        if end > self.interpreter.stack.len() {
-            self.interpreter.grow_stack(end);
-        }
+        self.interpreter.reserve_frame()?;
+        self.interpreter.make_room(end)?;
         if base != start {
             // SAFETY: `start + count <= stack.len()` was checked before growing `stack`, and
             // `base + count <= base + registers <= stack.len()`. `ptr::copy` permits overlaps.
@@ -618,6 +638,7 @@ impl Vm {
         if self.interpreter.depth() >= self.recursion_limit() {
             return Err(Raised::recursion_error());
         }
+        self.interpreter.reserve_frame()?;
         self.interpreter.frames.push(Frame {
             next: known.instructions.as_ptr(),
             code,
@@ -713,6 +734,7 @@ impl Vm {
         if self.heap.get::<Function>(init).is_none() {
             return self.initialize(object, position, count, keywords);
         }
+        self.interpreter.reserve_init()?;
         self.interpreter.set_register(position, object);
         let given = Given {
             start: position,
@@ -747,7 +769,7 @@ impl Vm {
         let first = self.interpreter.stack_end();
         let start = first + 1;
         let end = start + count;
-        self.interpreter.make_room(end);
+        self.interpreter.make_room(end)?;
         self.interpreter.set_register(first, Value::UNSET);
         if let Some(registers) = self.interpreter.stack.get_mut(start..end) {
             registers.copy_from_slice(items);
@@ -804,7 +826,7 @@ impl Vm {
     ) -> Result<Value, Raised> {
         let count = 1 + usize::from(value.is_some());
         let base = self.interpreter.end_of_running_frame();
-        self.interpreter.make_room(base + count);
+        self.interpreter.make_room(base + count)?;
         self.interpreter.set_register(base, object);
         if let Some(value) = value {
             self.interpreter.set_register(base + 1, value);

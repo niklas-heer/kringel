@@ -184,3 +184,52 @@ fn garbage_from_a_called_object_is_collected() {
     vm.collect();
     assert!(vm.heap.live_objects() <= before.strict_add(2));
 }
+
+#[test]
+fn storage_denial_before_init_leaves_no_constructor_frame() {
+    for slow in [false, true] {
+        let (mut vm, _) = new_vm(false);
+        let mut init = crate::interpreter::programs::function(
+            "__init__",
+            1,
+            &["self"],
+            2,
+            vec![wide(Op::LoadSpecial, 1, 0), abc(Op::Return, 1, 0, 0)],
+        );
+        init.has_rest = slow;
+        if slow {
+            init.locals.push("args".to_owned());
+        }
+        let init = python(&mut vm, vec![init]).remove(0);
+        let id = class(&mut vm, "C", TypeId::OBJECT, &[("__init__", init)]);
+        let name = vm.intern("C");
+        vm.interpreter
+            .set_global(name, vm.type_value(TypeId::OBJECT))
+            .unwrap();
+        let code = program(
+            &["C", "result"],
+            vec![],
+            vec![module(
+                1,
+                vec![
+                    wide(Op::LoadGlobal, 0, 0),
+                    abc(Op::Call, 0, 0, 0),
+                    wide(Op::StoreGlobal, 0, 1),
+                    abc(Op::Return, 0, 0, 0),
+                ],
+            )],
+        );
+        vm.run(&code).unwrap();
+        vm.interpreter.set_global(name, vm.type_value(id)).unwrap();
+        let memory = &mut vm.interpreter.memory;
+        memory.set_limit(memory.used());
+        assert!(vm.run(&code).is_err());
+        assert_at_rest(&vm);
+        vm.interpreter.memory.set_limit(usize::MAX);
+        vm.run(&code).unwrap();
+        let result = vm.intern("result");
+        let value = vm.interpreter.global(result);
+        assert_eq!(vm.type_of(value), id);
+        assert_at_rest(&vm);
+    }
+}

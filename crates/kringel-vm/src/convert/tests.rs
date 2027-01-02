@@ -83,14 +83,15 @@ fn outer_tuple_supplies_arguments_and_nested_tuples_are_values() {
     assert!(convert::<_, (i32,)>(vm, (1, 2)).is_err());
     assert!(convert::<_, (i32,)>(vm, vec![1]).is_err());
     let args = arguments(vm, (EmptyTuple, ("one",), (2, 3), (4, 5, 6))).unwrap();
-    vm.with_registers(args.len(), &args, |vm, _| {
+    vm.with_reserved_registers(args.len(), &args, |vm, _| {
         vm.can_collect(&args);
         assert_eq!(args.len(), 4);
         for (index, &value) in args.iter().enumerate() {
             assert_eq!(vm.tuple(value).unwrap().len(), index);
         }
         assert_eq!(decode::<(String,)>(vm, args[1]).unwrap().0, "one");
-    });
+    })
+    .unwrap();
 }
 
 #[test]
@@ -172,10 +173,12 @@ fn handles_preserve_a_recursive_list() {
     let vm = &mut vm();
     let cycle = list::new(vm, Vec::new());
     list::append(vm, cycle, cycle).unwrap();
-    let handle = vm.with_registers(1, &[cycle], |vm, _| {
-        assert!(decode::<Vec<Vec<i32>>>(vm, cycle).is_err());
-        decode::<Vec<Handle>>(vm, cycle).unwrap().pop().unwrap()
-    });
+    let handle = vm
+        .with_reserved_registers(1, &[cycle], |vm, _| {
+            assert!(decode::<Vec<Vec<i32>>>(vm, cycle).is_err());
+            decode::<Vec<Handle>>(vm, cycle).unwrap().pop().unwrap()
+        })
+        .unwrap();
     vm.can_collect(&[cycle]);
     assert_eq!(encode(vm, handle).unwrap(), cycle);
 }

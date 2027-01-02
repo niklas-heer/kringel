@@ -31,6 +31,7 @@ impl Interpreter {
         if depth >= frame.code().instructions.len() || self.exception_depth() == u32::MAX {
             return Err(invalid_depth());
         }
+        self.memory.reserve(&mut self.handled, 1)?;
         self.handled.push(value);
         Ok(())
     }

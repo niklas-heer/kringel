@@ -7,6 +7,8 @@ use super::*;
 use crate::error::{ErrorKind, Raised, RunError};
 use crate::vm::{Options, Vm};
 
+mod storage;
+
 /// 2^60 is too large for a small integer, so it lives on the heap.
 const BIG: &str = "1000000000000000";
 
@@ -554,7 +556,7 @@ fn generator_finalizer_grows_stack_collects_and_resurrects_once() {
     vm.collect();
     assert_eq!(vm.heap.pending_finalizers(), 1);
     assert_eq!(output.take(), "");
-    vm.interpreter.shrink_stack();
+    vm.interpreter.shrink_stack().unwrap();
 
     // The interrupt happens immediately after entering this handler.
     // The interrupted exception must survive, without becoming the context
@@ -745,7 +747,7 @@ fn repeated_class_creation_consumes_ids_even_for_the_same_program() {
 #[test]
 fn explicit_collection_releases_an_oversized_idle_stack() {
     let (mut vm, output) = new_vm(false);
-    vm.interpreter.make_room(8192);
+    vm.interpreter.make_room(8192).unwrap();
     vm.collect_idle().unwrap();
     assert_eq!(vm.interpreter.stack.len(), FIRST_STACK_SIZE);
     assert_eq!(vm.interpreter.stack.capacity(), FIRST_STACK_SIZE);

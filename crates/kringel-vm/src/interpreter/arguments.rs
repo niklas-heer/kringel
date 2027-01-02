@@ -71,7 +71,7 @@ impl Vm {
             Value::UNSET
         };
         self.interpreter
-            .make_room(base + usize::from(code.registers));
+            .make_room(base + usize::from(code.registers))?;
         if base != start {
             for index in 0..taken {
                 self.interpreter.copy_register(start + index, base + index);

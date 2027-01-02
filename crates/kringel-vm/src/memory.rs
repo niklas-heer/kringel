@@ -94,6 +94,16 @@ impl Memory {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) const fn used(&self) -> usize {
+        self.used
+    }
+
+    #[cfg(test)]
+    pub(crate) const fn set_limit(&mut self, limit: usize) {
+        self.limit = limit;
+    }
+
     /// Count a fixed allocation before creating it.
     pub fn charge(&mut self, bytes: usize) -> Result<(), Raised> {
         let next = self.with_capacity::<u8>(bytes)?;
@@ -152,12 +162,15 @@ mod tests {
         let mut engine = Engine::builder().build();
         let vm = &mut engine.0;
         let mut table = crate::interpreter::Interpreter::new();
-        table.memory.limit = size_of::<crate::value::Value>();
+        table.memory.limit = table
+            .memory
+            .used
+            .strict_add(size_of::<crate::value::Value>());
         let name = vm.intern("pending");
         let value = crate::value::Value::NONE;
         assert!(table.set_global(name, value).is_err());
         assert_eq!(table.global(name), crate::value::Value::UNSET);
-        assert_eq!(table.memory.used, size_of::<crate::value::Value>());
+        assert_eq!(table.memory.used, table.memory.limit);
         table.memory.limit = usize::MAX;
         table.set_global(name, value).unwrap();
         assert_eq!(table.global(name), value);

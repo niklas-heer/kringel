@@ -36,14 +36,22 @@ impl Vm {
             .stack
             .get_mut(base..end)
             .ok_or_else(Raised::unset)?;
-        let registers = Box::from(&*slots);
-        slots.fill(Value::UNSET);
+        // The heap counts the saved registers with the generator. Check the
+        // allocation against the same limit before clearing the live slots.
+        let mut registers = Vec::new();
+        self.interpreter
+            .memory
+            .reserve(&mut registers, slots.len())?;
+        let bytes = registers.capacity().saturating_mul(size_of::<Value>());
+        registers.extend_from_slice(slots);
+        let registers = registers.into_boxed_slice();
+        self.interpreter.memory.release(bytes);
         let id = if code.kind == kringel_bytecode::FunctionKind::Coroutine {
             TypeId::COROUTINE
         } else {
             TypeId::GENERATOR
         };
-        self.heap.try_alloc_generator(
+        let owner = self.heap.try_alloc_generator(
             Generator {
                 function,
                 code: code.id,
@@ -59,7 +67,9 @@ impl Vm {
                 finalized: false,
             },
             id,
-        )
+        )?;
+        slots.fill(Value::UNSET);
+        Ok(owner)
     }
 
     /// Check every limit before moving values or changing the owner's state.
@@ -107,7 +117,16 @@ impl Vm {
             kind,
         };
         let end = frame.end();
-        stack.make_room(end);
+        // Reserve even deferred handlers now. The child pops back to this
+        // exception depth before finish_send or unwind restores the parent.
+        stack.reserve_frame()?;
+        if stack.running.len() == stack.running.capacity() {
+            stack.memory.reserve(&mut stack.running, 1)?;
+        }
+        if !g.handled.is_empty() {
+            stack.memory.reserve(&mut stack.handled, g.handled.len())?;
+        }
+        stack.make_room(end)?;
         let slots = stack.stack.get_mut(base..end).ok_or_else(Raised::unset)?;
         slots.copy_from_slice(&g.registers);
         if g.state == GeneratorState::Suspended
@@ -159,9 +178,13 @@ impl Vm {
             .stack
             .get_mut(frame.base..frame.end())
             .ok_or_else(Raised::unset)?;
+        let count = stack.handled.len().saturating_sub(frame.exception_base());
+        let old_capacity = g.handled.capacity();
+        if count > old_capacity.saturating_sub(g.handled.len()) {
+            stack.memory.reserve(&mut g.handled, count)?;
+        }
         g.registers.copy_from_slice(regs);
         regs.fill(Value::UNSET);
-        let old_capacity = g.handled.capacity();
         g.handled
             .extend(stack.handled.drain(frame.exception_base()..));
         g.pc = index.saturating_add(1);
@@ -169,7 +192,11 @@ impl Vm {
         g.state = GeneratorState::Suspended;
         g.needs_cleanup = !g.handled.is_empty() || frame.code().handler(index).is_some();
         let extra = g.handled.capacity().saturating_sub(old_capacity);
-        self.heap.grew(extra.saturating_mul(size_of::<Value>()));
+        if extra != 0 {
+            let bytes = extra.saturating_mul(size_of::<Value>());
+            stack.memory.release(bytes);
+            self.heap.grew(bytes);
+        }
         stack.running.pop();
         stack.pop_frame().ok_or_else(Raised::unset)
     }

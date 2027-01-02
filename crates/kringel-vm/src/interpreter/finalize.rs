@@ -27,7 +27,11 @@ impl Vm {
         // Keep ordinary scratch space between calls. A single large argument
         // list should not pin a large register buffer after an explicit collection.
         if self.interpreter.stack.len() > 4096 {
-            self.interpreter.shrink_stack();
+            let shrunk = self
+                .interpreter
+                .shrink_stack()
+                .map_err(|error| self.run_error(error));
+            return result.and(shrunk);
         }
         result
     }
@@ -52,9 +56,17 @@ impl Vm {
             return Ok(());
         }
         self.interpreter.draining = true;
-        self.interpreter.interrupted = std::mem::take(&mut self.interpreter.handled);
+        // Keep both charged buffers. A nested close needs a separate exception stack.
+        std::mem::swap(
+            &mut self.interpreter.interrupted,
+            &mut self.interpreter.handled,
+        );
         let result = self.drain_rounds(mode);
-        self.interpreter.handled = std::mem::take(&mut self.interpreter.interrupted);
+        self.interpreter.handled.clear();
+        std::mem::swap(
+            &mut self.interpreter.interrupted,
+            &mut self.interpreter.handled,
+        );
         self.interpreter.draining = false;
         // Native loops observe a stop without consuming it. This may be
         // the last drain of a run, with no later dispatch to clear it.

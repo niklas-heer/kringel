@@ -263,7 +263,7 @@ fn long_searches_and_comparisons_free_garbage() {
     let all = list(&vm, vec![item; count]);
     let same = list(&vm, vec![Value::NONE; count]);
     let tuple = vm.heap.alloc_tuple(&vec![item; count]).unwrap();
-    vm.with_registers(3, &[all, same, tuple], |vm, _| {
+    vm.with_reserved_registers(3, &[all, same, tuple], |vm, _| {
         let is_small = |vm: &Vm| {
             let bytes = vm.heap.bytes();
             assert!(bytes < 4 << 20, "heap grew to {bytes} bytes");
@@ -276,7 +276,8 @@ fn long_searches_and_comparisons_free_garbage() {
         let result = vm.compare_in_registers(Comparison::Eq, all, same);
         assert_eq!(result, Ok(Value::TRUE));
         is_small(vm);
-    });
+    })
+    .unwrap();
     assert_at_rest(&vm);
 }
 

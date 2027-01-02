@@ -65,7 +65,9 @@ use load::LinkedInstruction;
 pub use load::CodeId;
 pub use run::verify_tail_calls;
 
+use crate::error::Raised;
 use crate::heap::TypeId;
+use crate::memory::Memory;
 use crate::types::NameTable;
 use crate::types::shape::{ShapeId, Symbol};
 use crate::value::Value;
@@ -267,7 +269,7 @@ const _: () = assert!(size_of::<Frame>() == 32);
 /// The registers, the frames and the loaded programs of one engine.
 pub struct Interpreter {
     pub(crate) handles: crate::handle::Handles,
-    pub(crate) memory: crate::memory::Memory,
+    pub(crate) memory: Memory,
     stack: Vec<Value>,
     /// The end of the registers that built-in code uses. Frames can be above it.
     reserved_end: usize,
@@ -307,11 +309,20 @@ pub struct Interpreter {
 }
 
 impl Interpreter {
+    #[cfg(any(test, kringel_tail_calls))]
     pub fn new() -> Self {
-        Self {
+        Self::try_new(Memory::new(usize::MAX))
+            .unwrap_or_else(|_| std::alloc::handle_alloc_error(std::alloc::Layout::new::<Self>()))
+    }
+
+    pub(crate) fn try_new(mut memory: Memory) -> Result<Self, Raised> {
+        let mut stack = Vec::new();
+        memory.reserve(&mut stack, FIRST_STACK_SIZE)?;
+        stack.resize(FIRST_STACK_SIZE, Value::UNSET);
+        Ok(Self {
             handles: crate::handle::Handles::default(),
-            memory: crate::memory::Memory::new(usize::MAX),
-            stack: vec![Value::UNSET; FIRST_STACK_SIZE],
+            memory,
+            stack,
             reserved_end: 0,
             frames: Vec::new(),
             new_objects: Vec::new(),
@@ -328,7 +339,7 @@ impl Interpreter {
             is_own: Vec::new(),
             built_ins: NameTable::new(),
             class_cell: Value::UNSET,
-        }
+        })
     }
 
     /// Replaces what [`Interpreter::class_cell`] holds. The old value is no root any more.
@@ -382,9 +393,26 @@ impl Interpreter {
     /// Makes room for at least `size` registers. This moves the stack.
     #[cold]
     #[inline(never)]
-    fn grow_stack(&mut self, size: usize) {
-        let size = size.max(self.stack.len().saturating_mul(2));
-        self.stack.resize(size, Value::UNSET);
+    fn grow_stack(&mut self, size: usize) -> Result<(), Raised> {
+        let additional = size.saturating_sub(self.stack.len());
+        self.memory.reserve(&mut self.stack, additional)?;
+        self.stack.resize(self.stack.capacity(), Value::UNSET);
+        Ok(())
+    }
+
+    #[inline]
+    fn reserve_frame(&mut self) -> Result<(), Raised> {
+        if self.frames.len() == self.frames.capacity() {
+            // Keep the first few calls in one allocation, as Vec::push did.
+            let additional = if self.frames.is_empty() { 4 } else { 1 };
+            self.memory.reserve(&mut self.frames, additional)?;
+        }
+        Ok(())
+    }
+
+    #[inline]
+    fn reserve_init(&mut self) -> Result<(), Raised> {
+        self.memory.reserve(&mut self.new_objects, 1)
     }
 
     /// Reads a register by its position in the stack. Outside the stack there are only

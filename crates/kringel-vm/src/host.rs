@@ -85,7 +85,7 @@ impl Vm {
         args: impl Arguments,
         keywords: impl IntoIterator<Item = (&'a str, impl IntoPython)>,
     ) -> Result<R, HostError> {
-        self.with_registers(1, &[], |vm, result_slot| {
+        self.with_reserved_registers(1, &[], |vm, result_slot| {
             let result = vm.invoke(callee, args, keywords, result_slot);
             match result {
                 Ok(value) => vm.finish(Ok(value)).map_err(HostError::Run),
@@ -96,6 +96,7 @@ impl Vm {
                 }
             }
         })
+        .unwrap_or_else(|error| self.finish(Err(error)).map_err(HostError::Run))
     }
 
     /// The caller reserves a register for the result through conversion and cleanup.
