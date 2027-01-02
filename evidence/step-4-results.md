@@ -41,3 +41,19 @@ The program cache and handles added 16,528 bytes to the runner. That leaves 216,
 | Handles and cache, `9606194` | 1,283,328 | 2,590,800 | +0.018 ms | −0.36% |
 
 Each change is the median of seven paired differences from the previous row on the Apple Silicon Mac. The two builds took turns going first. The hello program includes process startup. The loop column uses each pair's percentage change. The small differences varied across trials. The idle check rejected an earlier attempt when load rose to 9.4. The [raw trials and binary hashes](step-4-row-1-comparison.json) include all 14 accepted pairs.
+
+## Calls from Rust
+
+At `8bff19c`, calling a Python function that adds one to an integer took 107 ns by name and 90 ns by handle. The [host example](README.md#calls-from-rust) loaded the compiled program once per process. Each number below is the median of seven process means on the quiet Apple Silicon Mac. Calls by name ran first in each process.
+
+| Workload | Operations per process | Time per operation |
+|---|---:|---:|
+| Call by name | 100,000 | 107 ns |
+| Call by handle | 100,000 | 90 ns |
+| Copy and drop 1,000 nested tuples | 1,000 | 24.30 µs |
+| Collect with one handle | 100 | 8.93 µs |
+| Collect with 10,001 handles to the same function | 100 | 38.30 µs |
+
+The runner stayed at 1,283,328 bytes. The CLI with the compiler grew by 16 bytes to 2,590,816. These binaries do not call the new generic Rust methods. The separate host example exercises them.
+
+Seven paired runner trials alternated the order of `9606194` and `8bff19c`. The median change was −0.005 ms on hello and +0.26% on fib. The [raw data](step-4-row-2-comparison.json) includes the host timings, runner trials and file hashes.

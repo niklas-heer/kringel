@@ -1,0 +1,416 @@
+{
+  "builds": {
+    "row-1b": {
+      "commit": "96061949aafe6f1be7b0d907d6208c8d2f4ef584",
+      "runner": {
+        "bytes": 1283328,
+        "sha256": "c617674b876a7184fd22da8e0e51a48e31e192e059b321ded124c4687e3dc47f"
+      },
+      "compiler": {
+        "bytes": 2590800,
+        "sha256": "9a799c5d5af1ae0dad178b1c0745efd7d1841e887339169ce76e942ab80eaceb"
+      }
+    },
+    "row-2": {
+      "commit": "8bff19c3f5bab3e8eec520b252f6422ee0c329ec",
+      "runner": {
+        "bytes": 1283328,
+        "sha256": "813fc6e4fe1066b48be702384ff2e07be3e204771a4229ee83bc2b83bddbf0b2"
+      },
+      "compiler": {
+        "bytes": 2590816,
+        "sha256": "93249ca3b6ce688cbe6e372df4d9a9ff8cb299ad7bb55fa35f846b36feaf30e8"
+      },
+      "host": {
+        "bytes": 1299952,
+        "sha256": "8eb90a171ae9208430380e678f5650ef184be3a96c09e0aea5c92d7458f00b93"
+      },
+      "program": {
+        "bytes": 664,
+        "sha256": "dbe924ccdc62a04fbe20093cd6d4b3fd3a2ed200a0387c5bd332b546ed51f22e"
+      }
+    }
+  },
+  "trials": [
+    {
+      "load_average": 5.79150390625,
+      "cores": 12,
+      "busy": false,
+      "programs": {
+        "hello": {
+          "row-1b": {
+            "milliseconds": 3.108083037659526,
+            "peak_megabytes": 2.424832
+          },
+          "row-2": {
+            "milliseconds": 3.1046250369399786,
+            "peak_megabytes": 2.424832
+          }
+        },
+        "fib": {
+          "row-1b": {
+            "milliseconds": 16.663250047713518,
+            "peak_megabytes": 2.4576
+          },
+          "row-2": {
+            "milliseconds": 14.590959064662457,
+            "peak_megabytes": 2.473984
+          }
+        }
+      },
+      "load_average_at_end": 5.79150390625
+    },
+    {
+      "load_average": 5.79150390625,
+      "cores": 12,
+      "busy": false,
+      "programs": {
+        "hello": {
+          "row-2": {
+            "milliseconds": 3.1522081699222326,
+            "peak_megabytes": 2.424832
+          },
+          "row-1b": {
+            "milliseconds": 3.1570419669151306,
+            "peak_megabytes": 2.441216
+          }
+        },
+        "fib": {
+          "row-2": {
+            "milliseconds": 11.216791812330484,
+            "peak_megabytes": 2.490368
+          },
+          "row-1b": {
+            "milliseconds": 11.004375061020255,
+            "peak_megabytes": 2.4576
+          }
+        }
+      },
+      "load_average_at_end": 5.79150390625
+    },
+    {
+      "load_average": 5.79150390625,
+      "cores": 12,
+      "busy": false,
+      "programs": {
+        "hello": {
+          "row-1b": {
+            "milliseconds": 3.2025419641286135,
+            "peak_megabytes": 2.441216
+          },
+          "row-2": {
+            "milliseconds": 3.1588750425726175,
+            "peak_megabytes": 2.424832
+          }
+        },
+        "fib": {
+          "row-1b": {
+            "milliseconds": 11.3882499281317,
+            "peak_megabytes": 2.4576
+          },
+          "row-2": {
+            "milliseconds": 11.316583026200533,
+            "peak_megabytes": 2.4576
+          }
+        }
+      },
+      "load_average_at_end": 5.79150390625
+    },
+    {
+      "load_average": 5.79150390625,
+      "cores": 12,
+      "busy": false,
+      "programs": {
+        "hello": {
+          "row-2": {
+            "milliseconds": 3.1375838443636894,
+            "peak_megabytes": 2.424832
+          },
+          "row-1b": {
+            "milliseconds": 3.120916895568371,
+            "peak_megabytes": 2.441216
+          }
+        },
+        "fib": {
+          "row-2": {
+            "milliseconds": 11.213708901777864,
+            "peak_megabytes": 2.4576
+          },
+          "row-1b": {
+            "milliseconds": 11.185124982148409,
+            "peak_megabytes": 2.4576
+          }
+        }
+      },
+      "load_average_at_end": 5.79150390625
+    },
+    {
+      "load_average": 5.79150390625,
+      "cores": 12,
+      "busy": false,
+      "programs": {
+        "hello": {
+          "row-1b": {
+            "milliseconds": 3.2472501043230295,
+            "peak_megabytes": 2.441216
+          },
+          "row-2": {
+            "milliseconds": 3.313458990305662,
+            "peak_megabytes": 2.4576
+          }
+        },
+        "fib": {
+          "row-1b": {
+            "milliseconds": 11.133040999993682,
+            "peak_megabytes": 2.4576
+          },
+          "row-2": {
+            "milliseconds": 11.104749981313944,
+            "peak_megabytes": 2.4576
+          }
+        }
+      },
+      "load_average_at_end": 5.79150390625
+    },
+    {
+      "load_average": 5.79150390625,
+      "cores": 12,
+      "busy": false,
+      "programs": {
+        "hello": {
+          "row-2": {
+            "milliseconds": 3.315709065645933,
+            "peak_megabytes": 2.4576
+          },
+          "row-1b": {
+            "milliseconds": 3.4131668508052826,
+            "peak_megabytes": 2.441216
+          }
+        },
+        "fib": {
+          "row-2": {
+            "milliseconds": 11.293624993413687,
+            "peak_megabytes": 2.4576
+          },
+          "row-1b": {
+            "milliseconds": 11.239791987463832,
+            "peak_megabytes": 2.473984
+          }
+        }
+      },
+      "load_average_at_end": 5.96826171875
+    },
+    {
+      "load_average": 5.96826171875,
+      "cores": 12,
+      "busy": false,
+      "programs": {
+        "hello": {
+          "row-1b": {
+            "milliseconds": 3.4292920026928186,
+            "peak_megabytes": 2.424832
+          },
+          "row-2": {
+            "milliseconds": 3.3461248967796564,
+            "peak_megabytes": 2.424832
+          }
+        },
+        "fib": {
+          "row-1b": {
+            "milliseconds": 11.228667106479406,
+            "peak_megabytes": 2.4576
+          },
+          "row-2": {
+            "milliseconds": 11.268500005826354,
+            "peak_megabytes": 2.490368
+          }
+        }
+      },
+      "load_average_at_end": 5.96826171875
+    }
+  ],
+  "host_trials": [
+    {
+      "load_average": 5.79150390625,
+      "load_average_at_end": 5.79150390625,
+      "measurements": {
+        "name": {
+          "iterations": 100000,
+          "total_ns": 10663250
+        },
+        "handle": {
+          "iterations": 100000,
+          "total_ns": 8889541
+        },
+        "nested": {
+          "iterations": 1000,
+          "total_ns": 24432209
+        },
+        "collect": {
+          "iterations": 100,
+          "total_ns": 874166
+        },
+        "collect_10000": {
+          "iterations": 100,
+          "total_ns": 3829792
+        }
+      }
+    },
+    {
+      "load_average": 5.79150390625,
+      "load_average_at_end": 5.79150390625,
+      "measurements": {
+        "name": {
+          "iterations": 100000,
+          "total_ns": 11069291
+        },
+        "handle": {
+          "iterations": 100000,
+          "total_ns": 9361084
+        },
+        "nested": {
+          "iterations": 1000,
+          "total_ns": 24409291
+        },
+        "collect": {
+          "iterations": 100,
+          "total_ns": 929666
+        },
+        "collect_10000": {
+          "iterations": 100,
+          "total_ns": 3778500
+        }
+      }
+    },
+    {
+      "load_average": 5.79150390625,
+      "load_average_at_end": 5.79150390625,
+      "measurements": {
+        "name": {
+          "iterations": 100000,
+          "total_ns": 10743500
+        },
+        "handle": {
+          "iterations": 100000,
+          "total_ns": 8882166
+        },
+        "nested": {
+          "iterations": 1000,
+          "total_ns": 24059625
+        },
+        "collect": {
+          "iterations": 100,
+          "total_ns": 1025375
+        },
+        "collect_10000": {
+          "iterations": 100,
+          "total_ns": 4031833
+        }
+      }
+    },
+    {
+      "load_average": 5.79150390625,
+      "load_average_at_end": 5.79150390625,
+      "measurements": {
+        "name": {
+          "iterations": 100000,
+          "total_ns": 10725833
+        },
+        "handle": {
+          "iterations": 100000,
+          "total_ns": 9099583
+        },
+        "nested": {
+          "iterations": 1000,
+          "total_ns": 24952083
+        },
+        "collect": {
+          "iterations": 100,
+          "total_ns": 899000
+        },
+        "collect_10000": {
+          "iterations": 100,
+          "total_ns": 3782375
+        }
+      }
+    },
+    {
+      "load_average": 5.79150390625,
+      "load_average_at_end": 5.79150390625,
+      "measurements": {
+        "name": {
+          "iterations": 100000,
+          "total_ns": 10552875
+        },
+        "handle": {
+          "iterations": 100000,
+          "total_ns": 8995333
+        },
+        "nested": {
+          "iterations": 1000,
+          "total_ns": 24047583
+        },
+        "collect": {
+          "iterations": 100,
+          "total_ns": 891708
+        },
+        "collect_10000": {
+          "iterations": 100,
+          "total_ns": 3801958
+        }
+      }
+    },
+    {
+      "load_average": 5.79150390625,
+      "load_average_at_end": 5.79150390625,
+      "measurements": {
+        "name": {
+          "iterations": 100000,
+          "total_ns": 10998167
+        },
+        "handle": {
+          "iterations": 100000,
+          "total_ns": 9343583
+        },
+        "nested": {
+          "iterations": 1000,
+          "total_ns": 24299375
+        },
+        "collect": {
+          "iterations": 100,
+          "total_ns": 893209
+        },
+        "collect_10000": {
+          "iterations": 100,
+          "total_ns": 3848000
+        }
+      }
+    },
+    {
+      "load_average": 5.79150390625,
+      "load_average_at_end": 5.79150390625,
+      "measurements": {
+        "name": {
+          "iterations": 100000,
+          "total_ns": 10749583
+        },
+        "handle": {
+          "iterations": 100000,
+          "total_ns": 8979334
+        },
+        "nested": {
+          "iterations": 1000,
+          "total_ns": 24103333
+        },
+        "collect": {
+          "iterations": 100,
+          "total_ns": 887125
+        },
+        "collect_10000": {
+          "iterations": 100,
+          "total_ns": 3878875
+        }
+      }
+    }
+  ]
+}
