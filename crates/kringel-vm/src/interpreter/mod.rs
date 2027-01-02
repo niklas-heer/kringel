@@ -260,6 +260,7 @@ const _: () = assert!(size_of::<Frame>() == 32);
 
 /// The registers, the frames and the loaded programs of one engine.
 pub struct Interpreter {
+    pub(crate) handles: crate::handle::Handles,
     pub(crate) memory: crate::memory::Memory,
     stack: Vec<Value>,
     /// The end of the registers that built-in code uses. Frames can be above it.
@@ -299,6 +300,7 @@ pub struct Interpreter {
 impl Interpreter {
     pub fn new() -> Self {
         Self {
+            handles: crate::handle::Handles::default(),
             memory: crate::memory::Memory::new(usize::MAX),
             stack: vec![Value::UNSET; FIRST_STACK_SIZE],
             reserved_end: 0,
@@ -406,5 +408,6 @@ impl Interpreter {
             .copied()
             .chain(self.built_ins.iter().map(|(_, value)| value))
             .chain(self.error_roots.live())
+            .chain(self.handles.live())
     }
 }

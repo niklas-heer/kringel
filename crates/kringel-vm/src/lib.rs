@@ -3,6 +3,7 @@
 mod builtins;
 mod error;
 mod format;
+mod handle;
 mod heap;
 mod int;
 mod interpreter;
@@ -23,6 +24,7 @@ use std::sync::Arc;
 use kringel_bytecode::VerifiedProgram;
 
 pub use error::{ChainLink, ChainedError, ErrorKind, PythonError, RunError, TraceEntry};
+pub use handle::{Handle, HostError};
 use heap::Interrupt;
 use vm::{Options, Vm};
 

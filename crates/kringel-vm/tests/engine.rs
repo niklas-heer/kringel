@@ -1583,3 +1583,102 @@ fn stored_delegation_survives_stack_growth_and_collection() {
     vm.run(&code).unwrap();
     assert_eq!(output.take(), "[None, 42]\n");
 }
+
+fn clear_saved(vm: &mut Engine) {
+    vm.run(&program(
+        &["saved"],
+        vec![],
+        vec![module(
+            1,
+            vec![
+                wide(Op::LoadSpecial, 0, NONE),
+                wide(Op::StoreGlobal, 0, 0),
+                abc(Op::Return, 0, 0, 0),
+            ],
+        )],
+    ))
+    .unwrap();
+}
+
+#[test]
+fn handles_keep_a_suspended_generator_alive_until_the_last_clone_drops() {
+    let (mut vm, output) = engine();
+    vm.run(&suspended_generator(abc(Op::Reraise, 0, 0, 0)))
+        .unwrap();
+    let saved = vm.get("saved").unwrap();
+    let other = saved.clone();
+    clear_saved(&mut vm);
+    drop(saved);
+    vm.collect().unwrap();
+    assert_eq!(output.take(), "");
+    thread::spawn(move || {
+        assert!(other.belongs_to(&vm));
+        drop(other);
+        vm.collect().unwrap();
+        assert_eq!(output.take(), "7\n");
+        vm.collect().unwrap();
+        vm.close().unwrap();
+        assert_eq!(output.take(), "");
+    })
+    .join()
+    .unwrap();
+}
+
+#[test]
+fn handles_reject_other_engines_even_after_the_original_engine_closes() {
+    let (mut first, _) = engine();
+    let (mut second, _) = engine();
+    let one = first.get("print").unwrap();
+    let two = second.get("print").unwrap();
+    assert!(!one.belongs_to(&second));
+    assert!(!two.belongs_to(&first));
+    first.close().unwrap();
+    assert!(!one.belongs_to(&second));
+    thread::spawn(move || drop(one)).join().unwrap();
+    assert!(
+        matches!(second.get("missing"), Err(kringel_vm::HostError::UnknownGlobal(name)) if name == "missing")
+    );
+    assert!(two.belongs_to(&second));
+    second.stop_handle().stop();
+    assert_eq!(second.collect(), Err(RunError::Stopped));
+    second.collect().unwrap();
+}
+
+#[test]
+fn flushing_reports_the_writers_error() {
+    struct Broken;
+    impl Write for Broken {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Err(io::ErrorKind::BrokenPipe.into())
+        }
+    }
+
+    let mut vm = Engine::builder().output(Broken).build();
+    assert_eq!(vm.flush().unwrap_err().kind(), io::ErrorKind::BrokenPipe);
+    vm.run(&fib(FIB.0)).unwrap();
+}
+
+#[test]
+fn explicit_collection_reports_cleanup_failures_and_leaves_the_engine_usable() {
+    let (mut vm, output) = engine();
+    vm.run(&suspended_generator(abc(Op::RaiseAssertion, 0, 0, 0)))
+        .unwrap();
+    let saved = vm.get("saved").unwrap();
+    clear_saved(&mut vm);
+    vm.collect().unwrap();
+    assert_eq!(output.take(), "");
+    drop(saved);
+    assert_eq!(
+        python_error(vm.collect()).kind,
+        Some(ErrorKind::AssertionError)
+    );
+    assert_eq!(output.take(), "7\n");
+    vm.collect().unwrap();
+    assert!(vm.get("ValueError").unwrap().belongs_to(&vm));
+    vm.close().unwrap();
+    assert_eq!(output.take(), "");
+}

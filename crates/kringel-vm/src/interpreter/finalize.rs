@@ -11,24 +11,49 @@ use crate::vm::Vm;
 // owners already suspended when shutdown started.
 const MAX_ROUNDS: usize = 16;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Cleanup {
+    Automatic,
+    Collect,
+    Shutdown,
+}
+
 impl Vm {
-    pub(crate) fn close(&mut self) -> Result<(), RunError> {
+    pub(crate) fn collect_idle(&mut self) -> Result<(), RunError> {
         self.reset();
-        self.drain_finalizers(true)
+        if self.take_stop_request() {
+            self.heap.abandon_generators();
+            return Err(RunError::Stopped);
+        }
+        self.collect();
+        let result = self.drain(Cleanup::Collect);
+        self.interpreter.reset();
+        result
     }
 
-    pub(super) fn drain_finalizers(&mut self, shutdown: bool) -> Result<(), RunError> {
-        if self.interpreter.draining || (!shutdown && self.heap.pending_finalizers() == 0) {
+    pub(crate) fn close(&mut self) -> Result<(), RunError> {
+        self.reset();
+        self.drain(Cleanup::Shutdown)
+    }
+
+    pub(super) fn drain_finalizers(&mut self) -> Result<(), RunError> {
+        self.drain(Cleanup::Automatic)
+    }
+
+    fn drain(&mut self, mode: Cleanup) -> Result<(), RunError> {
+        if self.interpreter.draining
+            || (mode == Cleanup::Automatic && self.heap.pending_finalizers() == 0)
+        {
             return Ok(());
         }
         // Keep the entire batch rooted until a close can enter the VM.
         // Normal run completion drains any owners still waiting.
-        if !shutdown && self.interpreter.depth() >= self.recursion_limit() {
+        if mode == Cleanup::Automatic && self.interpreter.depth() >= self.recursion_limit() {
             return Ok(());
         }
         self.interpreter.draining = true;
         self.interpreter.interrupted = std::mem::take(&mut self.interpreter.handled);
-        let result = self.drain_rounds(shutdown);
+        let result = self.drain_rounds(mode);
         self.interpreter.handled = std::mem::take(&mut self.interpreter.interrupted);
         self.interpreter.draining = false;
         // Native loops observe a stop without consuming it. This may be
@@ -40,13 +65,13 @@ impl Vm {
         result
     }
 
-    fn drain_rounds(&mut self, shutdown: bool) -> Result<(), RunError> {
+    fn drain_rounds(&mut self, mode: Cleanup) -> Result<(), RunError> {
         let mut first = Ok(());
         for round in 0..=MAX_ROUNDS {
             if self.take_stop_request() {
                 return Err(RunError::Stopped);
             }
-            if shutdown {
+            if mode == Cleanup::Shutdown {
                 self.heap.queue_shutdown();
             }
             let count = self.heap.pending_finalizers();
@@ -54,7 +79,7 @@ impl Vm {
                 break;
             }
             if round == MAX_ROUNDS {
-                if shutdown {
+                if mode != Cleanup::Automatic {
                     let failure =
                         Raised::new(ErrorKind::RuntimeError, "generator cleanup did not finish");
                     first?;
@@ -75,7 +100,7 @@ impl Vm {
                 if let Err(failure) = result {
                     // The Rust stack guard can also reject entry before
                     // the saved frame moves. Retry after the caller returns.
-                    if !shutdown
+                    if mode == Cleanup::Automatic
                         && self.interpreter.depth() > 0
                         && self.is_error(&failure, ErrorKind::RecursionError)
                         && self
@@ -90,7 +115,7 @@ impl Vm {
                     if matches!(error, RunError::Stopped) {
                         return Err(error);
                     }
-                    if shutdown && first.is_ok() {
+                    if mode != Cleanup::Automatic && first.is_ok() {
                         first = Err(error);
                     } else {
                         let _ = writeln!(

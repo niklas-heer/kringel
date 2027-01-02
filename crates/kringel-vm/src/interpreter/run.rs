@@ -112,7 +112,7 @@ impl Vm {
             self.heap.abandon_generators();
             return result.and(Err(RunError::Stopped));
         }
-        let cleanup = self.drain_finalizers(false);
+        let cleanup = self.drain_finalizers();
         result.and(cleanup)
     }
 
@@ -125,7 +125,7 @@ impl Vm {
         if self.take_stop_request() {
             return true;
         }
-        self.drain_finalizers(false).is_err() || self.take_stop_request()
+        self.drain_finalizers().is_err() || self.take_stop_request()
     }
 
     fn set_next(&mut self, next: *const LinkedInstruction) {

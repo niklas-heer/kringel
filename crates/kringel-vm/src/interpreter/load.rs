@@ -107,10 +107,7 @@ impl Interpreter {
         }
         Ok(())
     }
-}
 
-#[cfg(test)]
-impl Interpreter {
     pub fn global(&self, name: Symbol) -> Value {
         let slot = self.built_ins.position(name);
         slot.and_then(|slot| self.globals.get(slot))

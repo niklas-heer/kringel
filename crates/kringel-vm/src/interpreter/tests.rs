@@ -649,7 +649,7 @@ fn generator_cleanup_retries_at_the_frame_limit() {
     vm.start(&fib(3)).unwrap();
     vm.collect();
     assert_eq!(vm.heap.pending_finalizers(), 1);
-    vm.drain_finalizers(false).unwrap();
+    vm.drain_finalizers().unwrap();
     assert_eq!(output.take(), "");
     vm.collect();
     vm.abandon_to(0);
