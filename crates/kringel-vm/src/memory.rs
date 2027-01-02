@@ -21,6 +21,10 @@ impl Memory {
         }
     }
 
+    pub(crate) fn account(&self) -> Option<&Interrupt> {
+        self.account.as_deref()
+    }
+
     /// Include capacity allocated before the account was attached.
     pub(crate) fn attach(&mut self, account: &Arc<Interrupt>) -> Result<(), Raised> {
         debug_assert!(self.account.is_none());

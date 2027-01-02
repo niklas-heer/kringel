@@ -175,7 +175,7 @@ pub fn str_proxy(vm: &mut Vm, proxy: Value) -> Result<Value, Raised> {
     // An attribute can lead back to the object, and each view makes a new copy. So this
     // remembers the object instead.
     let object = vm.object::<MappingProxy>(proxy)?.object;
-    if !vm.enter_repr(object) {
+    if !vm.enter_repr(object)? {
         return vm.heap.alloc_str("{...}");
     }
     let text = copy(vm, proxy).and_then(|copy| vm.repr(copy));

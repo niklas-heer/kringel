@@ -432,6 +432,7 @@ impl Interpreter {
 
     /// Every value that the program can still reach from here.
     fn roots(&mut self) -> impl Iterator<Item = Value> {
+        self.error_roots.reclaim(self.memory.account());
         // The registers after this position are garbage, and some of them hold values
         // that an earlier collection has freed.
         self.stack

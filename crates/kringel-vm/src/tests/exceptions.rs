@@ -284,3 +284,35 @@ fn an_explicit_raise_can_replace_context_without_creating_a_cycle() {
     };
     assert_eq!(error.chain, []);
 }
+
+#[test]
+fn memory_denial_during_exception_reporting_preserves_the_original_root() {
+    let limit = usize::MAX - 1;
+    let mut vm = Vm::try_new(crate::Engine::builder().options, limit).unwrap();
+    let exc = vm.materialize(Raised::value_error("original")).unwrap();
+    let error = vm.raise_object(exc);
+    let account = std::sync::Arc::clone(vm.interrupt());
+    let held = limit - account.retained();
+    account.charge_memory(held).unwrap();
+    assert_eq!(
+        vm.run_error(error.clone()),
+        RunError::Limit(crate::Limit::Memory)
+    );
+    assert!(!account.is_stop_requested());
+    assert_eq!(vm.enter_repr(exc), Err(Raised::Stopped));
+    assert!(account.take_memory_denial());
+    account.release_memory(held);
+    assert_eq!(vm.enter_repr(exc), Ok(true));
+    vm.leave_repr(exc);
+    vm.collect();
+    assert!(vm.is_error(&error, ErrorKind::ValueError));
+    assert!(matches!(vm.run_error(error.clone()), RunError::Python(p) if p.message == "original"));
+    vm.collect();
+    let live = account.retained();
+    let copy = vm.raise_object(exc);
+    assert_eq!(account.retained(), live + size_of::<[usize; 2]>());
+    drop(copy);
+    vm.collect();
+    assert_eq!(account.retained(), live);
+    drop(error);
+}

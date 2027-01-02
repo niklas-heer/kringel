@@ -1429,7 +1429,7 @@ pub fn repr(vm: &mut Vm, value: Value) -> Result<Value, Raised> {
 }
 
 pub fn write_repr(vm: &mut Vm, text: &mut TextBuilder, dict: Value) -> Result<(), Raised> {
-    if !vm.enter_repr(dict) {
+    if !vm.enter_repr(dict)? {
         return text.push(vm, "{...}");
     }
     let result = write_entries(vm, text, dict);
@@ -1513,7 +1513,7 @@ pub fn repr_view(vm: &mut Vm, view: Value) -> Result<Value, Raised> {
 }
 
 pub fn write_view_repr(vm: &mut Vm, text: &mut TextBuilder, view: Value) -> Result<(), Raised> {
-    if !vm.enter_repr(view) {
+    if !vm.enter_repr(view)? {
         return text.push(vm, "...");
     }
     let result = write_view_items(vm, text, view);

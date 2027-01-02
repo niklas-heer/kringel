@@ -222,7 +222,7 @@ pub fn repr(vm: &mut Vm, value: Value) -> Result<Value, Raised> {
 }
 
 pub fn write_repr(vm: &mut Vm, text: &mut TextBuilder, tuple: Value) -> Result<(), Raised> {
-    if !vm.enter_repr(tuple) {
+    if !vm.enter_repr(tuple)? {
         return text.push(vm, "(...)");
     }
     let end = if items(vm, tuple).len() == 1 {

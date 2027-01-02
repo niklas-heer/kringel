@@ -1195,7 +1195,7 @@ pub fn write_repr(vm: &mut Vm, text: &mut TextBuilder, list: Value) -> Result<()
     if items(vm, list).is_empty() {
         return text.push(vm, "[]");
     }
-    if !vm.enter_repr(list) {
+    if !vm.enter_repr(list)? {
         return text.push(vm, "[...]");
     }
     let result = text

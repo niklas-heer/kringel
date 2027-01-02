@@ -706,7 +706,7 @@ pub fn repr(vm: &mut Vm, value: Value) -> Result<Value, Raised> {
 }
 
 pub fn write_repr(vm: &mut Vm, text: &mut TextBuilder, set: Value) -> Result<(), Raised> {
-    let is_active = !vm.enter_repr(set);
+    let is_active = !vm.enter_repr(set)?;
     if is_active || len(vm, set)? == 0 {
         if !is_active {
             vm.leave_repr(set);

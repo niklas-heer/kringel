@@ -363,7 +363,7 @@ fn an_object_can_contain_itself() {
     let (mut vm, _) = new_vm(true);
     let repr = native!("__repr__", ANY, |vm, args| {
         let itself = args.rest(vm, 0).unwrap();
-        if !vm.enter_repr(itself) {
+        if !vm.enter_repr(itself)? {
             return vm.heap.alloc_str("[...]");
         }
         let name = vm.intern("item").unwrap();

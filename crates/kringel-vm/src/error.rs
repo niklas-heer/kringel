@@ -8,7 +8,7 @@ use std::{
     sync::{Arc, Weak},
 };
 
-use crate::heap::{ExceptionObject, Traceback, TypeId};
+use crate::heap::{ExceptionObject, Interrupt, Traceback, TypeId};
 use crate::value::Value;
 use crate::vm::Vm;
 
@@ -331,17 +331,41 @@ pub struct RootedException {
 pub struct ErrorRoots(RefCell<Vec<(Weak<()>, Value)>>);
 
 impl ErrorRoots {
-    fn insert(&self, value: Value) -> RootedException {
-        Self::register(&mut self.0.borrow_mut(), value)
+    const TOKEN_BYTES: usize = size_of::<[usize; 2]>();
+
+    fn insert(&self, account: &Interrupt, value: Value) -> Result<RootedException, Raised> {
+        Self::register(&mut self.0.borrow_mut(), account, value)
     }
 
-    fn register(roots: &mut Vec<(Weak<()>, Value)>, value: Value) -> RootedException {
-        let token = Arc::new(());
+    fn register(
+        roots: &mut Vec<(Weak<()>, Value)>,
+        account: &Interrupt,
+        value: Value,
+    ) -> Result<RootedException, Raised> {
         if roots.len() == roots.capacity() {
-            roots.retain(|(weak, _)| weak.strong_count() != 0);
+            Self::discard_dead(roots, Some(account));
+            account.reserve_storage(roots, 1)?;
         }
+        account.charge_memory(Self::TOKEN_BYTES)?;
+        let token = Arc::new(());
         roots.push((Arc::downgrade(&token), value));
-        RootedException { token, value }
+        Ok(RootedException { token, value })
+    }
+
+    fn discard_dead(roots: &mut Vec<(Weak<()>, Value)>, account: Option<&Interrupt>) {
+        let before = roots.len();
+        roots.retain(|(weak, _)| weak.strong_count() != 0);
+        if let Some(account) = account {
+            account.release_memory(
+                before
+                    .saturating_sub(roots.len())
+                    .saturating_mul(Self::TOKEN_BYTES),
+            );
+        }
+    }
+
+    pub(crate) fn reclaim(&mut self, account: Option<&Interrupt>) {
+        Self::discard_dead(self.0.get_mut(), account);
     }
 
     fn contains(&self, root: &RootedException) -> bool {
@@ -353,9 +377,7 @@ impl ErrorRoots {
     }
 
     pub(crate) fn live(&mut self) -> impl Iterator<Item = Value> {
-        let roots = self.0.get_mut();
-        roots.retain(|(weak, _)| weak.strong_count() != 0);
-        roots.iter().map(|&(_, value)| value)
+        self.0.get_mut().iter().map(|&(_, value)| value)
     }
 
     #[cfg(test)]
@@ -395,13 +417,21 @@ impl Vm {
         if self.heap.get::<ExceptionObject>(exc).is_none() {
             return Raised::type_error("exceptions must derive from BaseException");
         }
-        let root = ErrorRoots::register(self.interpreter.error_roots.0.get_mut(), exc);
-        Raised::Error(Box::new(Failure::Object(root)))
+        match ErrorRoots::register(
+            self.interpreter.error_roots.0.get_mut(),
+            &self.interrupt,
+            exc,
+        ) {
+            Ok(root) => Raised::Error(Box::new(Failure::Object(root))),
+            Err(error) => error,
+        }
     }
 
     fn root_error(&self, exc: Value) -> Raised {
-        let root = self.interpreter.error_roots.insert(exc);
-        Raised::Error(Box::new(Failure::Object(root)))
+        match self.interpreter.error_roots.insert(&self.interrupt, exc) {
+            Ok(root) => Raised::Error(Box::new(Failure::Object(root))),
+            Err(error) => error,
+        }
     }
 
     pub(crate) fn active_error(&self) -> Value {
@@ -506,14 +536,22 @@ impl Vm {
         })
     }
 
+    fn stop_reason(&self) -> RunError {
+        if self.idle_memory_denial() {
+            RunError::Limit(Limit::Memory)
+        } else {
+            RunError::Stopped
+        }
+    }
+
     #[cold]
     pub(crate) fn run_error(&mut self, error: Raised) -> RunError {
-        if self.idle_memory_denial() {
-            return RunError::Limit(Limit::Memory);
+        if self.interrupt.memory_denied() {
+            return self.stop_reason();
         }
         let mut value = match self.materialize(error) {
             Ok(value) => value,
-            Err(Raised::Stopped) => return RunError::Stopped,
+            Err(Raised::Stopped) => return self.stop_reason(),
             Err(Raised::Error(failure)) => {
                 // Allocation failed while constructing the exception, or a
                 // caller passed a token from another engine. Do not retry.
@@ -539,7 +577,10 @@ impl Vm {
             let Some(exc) = self.heap.get::<ExceptionObject>(value) else {
                 break;
             };
-            roots.push(self.interpreter.error_roots.insert(value));
+            let Ok(root) = self.interpreter.error_roots.insert(&self.interrupt, value) else {
+                return self.stop_reason();
+            };
+            roots.push(root);
             chain.push(ChainedError {
                 link,
                 type_name: self.type_name(value).to_owned(),
@@ -564,7 +605,7 @@ impl Vm {
             }
             let text = match self.str_in_registers(root.value) {
                 Ok(value) => self.heap.str(value).map_or("", |s| s.as_str()),
-                Err(Raised::Stopped) => return RunError::Stopped,
+                Err(Raised::Stopped) => return self.stop_reason(),
                 Err(Raised::Error(_)) => "<exception str() failed>",
             };
             text.clone_into(&mut detail.message);

@@ -813,13 +813,13 @@ impl Vm {
     /// already, because the object contains itself. The result is then `[...]` or similar.
     ///
     /// After `true`, call [`Vm::leave_repr`] in every case, also after an error.
-    #[must_use]
-    pub fn enter_repr(&mut self, value: Value) -> bool {
+    pub fn enter_repr(&mut self, value: Value) -> Result<bool, Raised> {
         if self.active_reprs.contains(&value) {
-            return false;
+            return Ok(false);
         }
+        self.interrupt.reserve_storage(&mut self.active_reprs, 1)?;
         self.active_reprs.push(value);
-        true
+        Ok(true)
     }
 
     pub fn leave_repr(&mut self, value: Value) {
