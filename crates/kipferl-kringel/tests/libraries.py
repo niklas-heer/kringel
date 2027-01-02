@@ -2,6 +2,7 @@
 from bisect import bisect_left, bisect_right, insort_left
 from contextlib import contextmanager, closing, suppress
 from heapq import heapify, heappop, heappushpop, nlargest
+import json
 from itertools import chain, count, islice, cycle, repeat
 
 
@@ -70,4 +71,23 @@ with suppress(RuntimeError):
     with closing(Resource()):
         raise RuntimeError("release me")
 assert events[-1] == "released"
+
+data = {"z": [True, None, -1.25e-3], "a": "café 🍩\n\x00"}
+encoded = json.dumps(data, sort_keys=True)
+assert encoded.startswith('{"a": "caf\\u00e9 \\ud83c\\udf69\\n\\u0000"')
+assert json.loads(encoded) == data
+assert json.loads(json.dumps(data, ensure_ascii=False)) == data
+assert json.loads('{"a":1,"a":2}') == {"a": 2}
+for broken in ["", "01", "1e", "-.5", "[1,]", "false true", '{"a" 1}', '"\\x01"', '"\\u123g"', '"\t"']:
+    expect(json.JSONDecodeError, json.loads, broken)
+try:
+    json.loads("[\n  !]")
+except json.JSONDecodeError as error:
+    assert (error.lineno, error.colno, error.pos) == (2, 3, 4)
+else:
+    raise AssertionError("invalid input accepted")
+circular = []
+circular.append(circular)
+expect(ValueError, json.dumps, circular)
+
 print("library checks passed")

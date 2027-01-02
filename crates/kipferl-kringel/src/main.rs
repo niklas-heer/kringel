@@ -20,6 +20,7 @@ const MODULES: &[(&str, &[u8])] = &[
     ("contextlib", bundled!("contextlib")),
     ("heapq", bundled!("heapq")),
     ("itertools", bundled!("itertools")),
+    ("json", bundled!("json")),
 ];
 
 fn main() -> ExitCode {
