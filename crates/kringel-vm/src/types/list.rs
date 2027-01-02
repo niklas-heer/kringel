@@ -165,10 +165,22 @@ fn append_to_full(vm: &mut Vm, list: Value, item: Value) -> Result<(), Raised> {
 
 /// Gets memory for `more` items, and tells the heap about it.
 fn make_room(vm: &mut Vm, list: Value, more: usize) -> Result<(), Raised> {
-    let count = len(vm, list)?.saturating_add(more);
+    let items = &vm.object::<List>(list)?.items;
+    let capacity = items.capacity();
+    let count = items.len().saturating_add(more);
+    if count <= capacity {
+        return Ok(());
+    }
     vm.reserve(count.saturating_mul(size_of::<Value>()))?;
-    let result = vm.change(list, |list: &mut List| list.items.try_reserve(more))?;
-    result.map_err(|_| Raised::memory_error())
+    let items = &mut vm
+        .heap
+        .get_mut::<List>(list)
+        .ok_or_else(Raised::unset)?
+        .items;
+    vm.interrupt.reserve_storage(items, more)?;
+    let growth = items.capacity().saturating_sub(capacity);
+    vm.heap.grew(growth.saturating_mul(size_of::<Value>()));
+    Ok(())
 }
 
 /// An empty vector with enough memory for the items of a new object.
@@ -460,7 +472,11 @@ impl Drop for SortRestore<'_> {
             let all = mem::take(hidden);
             if let Ok(object) = self.vm.object_mut::<List>(self.list) {
                 object.is_sorting = false;
+                let discarded = object.items.capacity();
                 object.items = all;
+                self.vm
+                    .interrupt()
+                    .release_memory(discarded.saturating_mul(size_of::<Value>()));
             }
         }
     }
@@ -486,8 +502,17 @@ fn sort(vm: &mut Vm, args: Args) -> Result<Value, Raised> {
         vm.object_mut::<List>(list)?.items = all;
         return Ok(Value::NONE);
     }
+    let hidden = match try_new(vm, Vec::new()) {
+        Ok(hidden) => hidden,
+        Err(error) => {
+            vm.object_mut::<List>(list)?.items = all;
+            return Err(error);
+        }
+    };
+    // Transfer the already charged buffer. Keep it until the sort succeeds,
+    // including across callbacks and collections.
+    vm.object_mut::<List>(hidden)?.items = all;
     vm.object_mut::<List>(list)?.is_sorting = true;
-    let hidden = try_new(vm, all)?;
     let mut restore = SortRestore {
         vm,
         list,
@@ -498,13 +523,17 @@ fn sort(vm: &mut Vm, args: Args) -> Result<Value, Raised> {
     restore.done = true;
     drop(restore);
     // No collection has happened since the end of the sort, so `hidden` is still there.
-    let (all, result) = match result {
-        Ok(sorted) => (sorted, Ok(Value::NONE)),
-        Err(raised) => (mem::take(items_mut(vm, hidden)?), Err(raised)),
-    };
+    let mut all = mem::take(items_mut(vm, hidden)?);
+    let result = result.map(|sorted| {
+        all.copy_from_slice(&sorted);
+        Value::NONE
+    });
     let object = vm.object_mut::<List>(list)?;
     let was_changed = !mem::take(&mut object.is_sorting);
+    let discarded = object.items.capacity();
     object.items = all;
+    vm.interrupt()
+        .release_memory(discarded.saturating_mul(size_of::<Value>()));
     if was_changed && result.is_ok() {
         return Err(Raised::value_error("list modified during sort"));
     }
@@ -1279,7 +1308,10 @@ fn read_new_items(vm: &mut Vm, iterable: Value) -> Result<Vec<Value>, Raised> {
     })?;
     // This has its own message, so it is not `extend`.
     let list = vm.with_roots(&[iterator], |vm| vm.list_from(iterator))?;
-    Ok(mem::take(items_mut(vm, list)?))
+    let items = mem::take(items_mut(vm, list)?);
+    vm.interrupt()
+        .release_memory(items.capacity().saturating_mul(size_of::<Value>()));
+    Ok(items)
 }
 
 /// Puts new items in the place of the old ones in `range`, which is inside of the list.

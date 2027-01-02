@@ -508,21 +508,26 @@ impl Vm {
                 list::extend(vm, list, iterator)
             })
         })?;
-        let mut items = std::mem::take(&mut self.object_mut::<List>(list)?.items);
+        let items = &self.heap.get::<List>(list).ok_or_else(Raised::unset)?.items;
         let given = items.len();
         let expected = before + after;
         if given < expected {
             return Err(too_few_to_unpack(expected, given));
         }
-        let tail = items.split_off(given - after);
-        let rest = items.split_off(before);
-        let size = rest.capacity() * size_of::<Value>();
-        self.object_mut::<List>(list)?.items = rest;
-        self.heap.grew(size);
-        let values = items.into_iter().chain([list]).chain(tail);
+        // Copy the outer items into their destination registers before
+        // closing the gap. The starred list keeps its original allocation.
+        let values = items
+            .iter()
+            .take(before)
+            .copied()
+            .chain([list])
+            .chain(items.iter().skip(given - after).copied());
         for (register, value) in (a..=u16::MAX).zip(values) {
             self.interpreter.set_local(register, value);
         }
+        let items = &mut self.object_mut::<List>(list)?.items;
+        items.truncate(given - after);
+        items.drain(..before);
         Ok(())
     }
 }
@@ -785,9 +790,12 @@ impl Vm {
                 "the program gives {count} cells to a function that needs {needed}"
             )));
         }
+        let old = size_of_val(self.object::<Function>(function)?.closure.as_ref());
+        self.interrupt().charge_memory(size_of_val(cells))?;
         let closure: Box<[Value]> = cells.into();
         self.heap.grew(size_of_val(closure.as_ref()));
         self.object_mut::<Function>(function)?.closure = closure;
+        self.interrupt().release_memory(old);
         Ok(())
     }
 

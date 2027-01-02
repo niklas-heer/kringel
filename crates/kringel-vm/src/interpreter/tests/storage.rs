@@ -309,3 +309,23 @@ fn cleanup_uses_a_separate_charged_handler_buffer() {
         );
     }
 }
+
+#[test]
+fn heap_budget_keeps_saved_handlers_and_registers_charged_until_close() {
+    let mut vm = Vm::try_new(crate::Engine::builder().options, usize::MAX - 1).unwrap();
+    vm.run(&generator_program(2)).unwrap();
+    let name = vm.intern("owner").unwrap();
+    let owner = vm.interpreter.global(name);
+    let after = vm
+        .activate(owner, 0, FrameKind::GeneratorEntry, Some(Value::NONE))
+        .unwrap()
+        .wrapping_add(1);
+    vm.interpreter.push_exception(Value::NONE).unwrap();
+    let before = vm.interrupt().retained();
+    vm.suspend_generator(after, 1).unwrap();
+    assert_eq!(vm.interrupt().retained(), before + size_of::<Value>());
+    vm.resume(owner, ResumeInput::Send(Value::NONE)).unwrap();
+    assert_eq!(vm.interrupt().retained(), before - 2 * size_of::<Value>());
+    vm.heap.release_generator(owner);
+    assert_eq!(vm.interrupt().retained(), before - 2 * size_of::<Value>());
+}

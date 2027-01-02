@@ -2526,3 +2526,55 @@ fn heap_budget_charges_each_slab_once_and_keeps_its_directory() {
     assert_eq!(heap.live_objects(), 0);
     assert_eq!(account.retained(), charge.strict_sub(page));
 }
+
+#[test]
+fn heap_budget_charges_spare_list_slots_and_large_digits_until_sweep() {
+    let account = Arc::new(Interrupt::with_memory_limit(usize::MAX - 1));
+    let mut heap = Heap::new(Arc::clone(&account));
+    let allocate = |heap: &Heap, slots, number| {
+        let list = heap
+            .try_alloc(List {
+                items: Vec::with_capacity(slots),
+                is_sorting: false,
+            })
+            .unwrap();
+        let int = heap.try_alloc(BigInt::from(number)).unwrap();
+        [list, int]
+    };
+    allocate(&heap, 0, 1_u128);
+    let bare = account.retained();
+    collect(&mut heap, iter::empty());
+    let idle = account.retained();
+    let roots = allocate(&heap, 32, u128::MAX);
+    let full = bare + 32 * size_of::<Value>() + 16;
+    assert_eq!(account.retained(), full);
+    collect(&mut heap, roots.into_iter());
+    assert_eq!(account.retained(), full);
+    collect(&mut heap, iter::empty());
+    assert_eq!(account.retained(), idle);
+}
+
+#[test]
+fn heap_budget_keeps_a_full_list_intact_until_its_replacement_fits() {
+    use crate::types::list;
+    let limit = usize::MAX - 1;
+    let mut vm = crate::Vm::try_new(crate::Engine::builder().options, limit).unwrap();
+    let account = Arc::clone(vm.interrupt());
+    let value = list::try_new(&vm, vec![Value::TRUE; 4]).unwrap();
+    let before = account.retained();
+    let replacement = 8 * size_of::<Value>();
+    let pressure = limit - before - replacement + 1;
+    account.charge_memory(pressure).unwrap();
+    assert_eq!(
+        list::append(&mut vm, value, Value::FALSE),
+        Err(Raised::Stopped)
+    );
+    assert!(account.take_memory_denial());
+    assert_eq!(list::items(&vm, value), &[Value::TRUE; 4]);
+    assert_eq!(account.retained(), before + pressure);
+    account.release_memory(1);
+    list::append(&mut vm, value, Value::FALSE).unwrap();
+    assert_eq!(list::items(&vm, value).last(), Some(&Value::FALSE));
+    account.release_memory(pressure - 1);
+    assert_eq!(account.retained(), before + 4 * size_of::<Value>());
+}

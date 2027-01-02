@@ -472,6 +472,10 @@ impl Vm {
         function: Value,
         change: impl FnOnce(&mut FunctionDetails),
     ) -> Result<(), Raised> {
+        if self.object::<Function>(function)?.details.is_none() {
+            self.interrupt()
+                .charge_memory(size_of::<FunctionDetails>())?;
+        }
         self.change(function, |function: &mut Function| {
             let details = function.details.get_or_insert_with(|| {
                 Box::new(FunctionDetails {

@@ -37,6 +37,15 @@ pub unsafe trait Trace {
 pub trait HeapType: HasKind + Trace + Send + 'static {
     /// The Python type of an object from [`Heap::try_alloc`](super::Heap::try_alloc).
     const TYPE: TypeId;
+
+    /// Normalize private capacities that are invisible to the engine.
+    #[inline]
+    fn for_account(self, _account: &super::Interrupt) -> Result<Self, Raised>
+    where
+        Self: Sized,
+    {
+        Ok(self)
+    }
 }
 
 /// Implements [`Trace`] for types that hold no values and own no memory.
@@ -207,10 +216,15 @@ unsafe impl Trace for BigInt {
 
     #[inline]
     fn owned_bytes(&self) -> usize {
-        // The digits have 64 bits each. The library does not tell how many more
-        // there is room for.
-        let digits = usize::try_from(self.bits().div_ceil(64)).unwrap_or(usize::MAX);
-        digits.saturating_mul(size_of::<u64>())
+        // num-bigint 0.5 stores one machine digit inline. Limited heaps
+        // compact longer values before retaining them (see for_account).
+        let digits =
+            usize::try_from(self.bits().div_ceil(u64::from(usize::BITS))).unwrap_or(usize::MAX);
+        if digits <= 1 {
+            0
+        } else {
+            digits.saturating_mul(size_of::<usize>())
+        }
     }
 }
 
@@ -416,6 +430,21 @@ heap_type! {
 
 impl HeapType for BigInt {
     const TYPE: TypeId = TypeId::INT;
+
+    #[allow(
+        clippy::redundant_clone,
+        reason = "cloning compacts the digit buffer to its charged size"
+    )]
+    fn for_account(self, account: &super::Interrupt) -> Result<Self, Raised> {
+        if account.tracks_memory() {
+            // num-bigint 0.5 clones from the active digits. Arithmetic can
+            // otherwise leave an arbitrarily large buffer behind a small value.
+            account.check_memory(self.owned_bytes())?;
+            Ok(self.clone())
+        } else {
+            Ok(self)
+        }
+    }
 }
 
 heap_type! {

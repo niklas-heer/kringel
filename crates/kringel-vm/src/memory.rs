@@ -86,9 +86,14 @@ impl Memory {
         Ok(std::mem::take(&mut pending.used))
     }
 
-    pub(crate) fn release(&mut self, bytes: usize) {
+    /// The heap takes over a buffer. The shared account still owns it.
+    pub(crate) const fn transfer(&mut self, bytes: usize) {
         debug_assert!(self.used >= bytes);
         self.used = self.used.saturating_sub(bytes);
+    }
+
+    pub(crate) fn release(&mut self, bytes: usize) {
+        self.transfer(bytes);
         if let Some(account) = &self.account {
             account.release_memory(bytes);
         }

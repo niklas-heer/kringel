@@ -194,7 +194,7 @@ impl Vm {
         let extra = g.handled.capacity().saturating_sub(old_capacity);
         if extra != 0 {
             let bytes = extra.saturating_mul(size_of::<Value>());
-            stack.memory.release(bytes);
+            stack.memory.transfer(bytes);
             self.heap.grew(bytes);
         }
         stack.running.pop();
@@ -202,10 +202,8 @@ impl Vm {
     }
 
     pub(super) fn release_running(&mut self) {
-        if let Some(owner) = self.interpreter.running.pop()
-            && let Some(g) = self.heap.get_mut::<Generator>(owner)
-        {
-            g.release();
+        if let Some(owner) = self.interpreter.running.pop() {
+            self.heap.release_generator(owner);
         }
     }
 
@@ -248,7 +246,7 @@ impl Vm {
                 )));
             }
             (GeneratorState::Created, ResumeInput::Close) => {
-                self.object_mut::<Generator>(owner)?.release();
+                self.heap.release_generator(owner);
                 return Ok(ResumeResult::Returned(Value::NONE));
             }
             (GeneratorState::Created, ResumeInput::Throw(exc, _)) => {
@@ -261,7 +259,7 @@ impl Vm {
                     next,
                 })?;
                 self.object_mut::<ExceptionObject>(exc)?.traceback = tb;
-                self.object_mut::<Generator>(owner)?.release();
+                self.heap.release_generator(owner);
                 return Err(self.raise_object(exc));
             }
             _ => {}

@@ -103,7 +103,7 @@ pub struct Vm {
     // outer host entry translates the latched reason into a public error.
     exhausted: Option<Limit>,
     options: Options,
-    interrupt: Arc<Interrupt>,
+    pub(crate) interrupt: Arc<Interrupt>,
     symbols: Symbols,
     /// Collections are forbidden while this is not 0.
     no_collection: usize,
@@ -639,15 +639,11 @@ impl Vm {
 
     /// Raises `MemoryError` if one object would need more than 4 GiB. Ask before you
     /// create a large one.
-    #[allow(
-        clippy::unused_self,
-        reason = "a limit for the whole engine can come later without changing the callers"
-    )]
     pub fn reserve(&self, bytes: usize) -> Result<(), Raised> {
         if bytes > MAX_OBJECT_BYTES {
             return Err(Raised::memory_error());
         }
-        Ok(())
+        self.interrupt.check_memory(bytes)
     }
 
     /// Creates an object with an exact built-in type or with a subclass of it.

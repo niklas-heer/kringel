@@ -578,7 +578,6 @@ const fn fixed_size(kind: Kind) -> usize {
 /// # Safety
 ///
 /// The pointer must belong to a live object, and no `&mut` to its data may exist.
-#[cfg(test)]
 unsafe fn size_of_object(object: *mut Header) -> usize {
     // SAFETY: The object is live.
     let (kind, layout) = unsafe { ((*object).kind, layout_of(object)) };
@@ -825,6 +824,7 @@ impl Heap {
         if type_id != T::TYPE {
             assert_type_matches_kind(type_id, T::KIND);
         }
+        let object = object.for_account(&self.interrupt)?;
         let bytes = size_of::<Object<T>>().saturating_add(object.owned_bytes());
         let shape = if has_uncacheable_shape(T::KIND) {
             ShapeId::IN_TABLE
@@ -867,6 +867,7 @@ impl Heap {
             );
             assert!(size_of::<ObjectWithAttributes<T>>().is_multiple_of(MIN_ALIGNMENT));
         };
+        let object = object.for_account(&self.interrupt)?;
         let bytes = size_of::<ObjectWithAttributes<T>>().saturating_add(object.owned_bytes());
         let shape = if has_uncacheable_shape(T::KIND) {
             ShapeId::IN_TABLE
@@ -923,7 +924,11 @@ impl Heap {
         // SAFETY: The caller guarantees `size` is a valid non-zero multiple of
         // `MIN_ALIGNMENT`.
         let layout = unsafe { Layout::from_size_align_unchecked(size, MIN_ALIGNMENT) };
-        let (raw, slab_flag) = self.alloc_buffer(layout)?;
+        let owned = bytes.saturating_sub(size);
+        self.interrupt.charge_memory(owned)?;
+        let (raw, slab_flag) = self
+            .alloc_buffer(layout)
+            .inspect_err(|_| self.interrupt.release_memory(owned))?;
         #[allow(
             clippy::cast_ptr_alignment,
             reason = "both slab slots and global layouts align to at least MIN_ALIGNMENT"
@@ -963,6 +968,7 @@ impl Heap {
             // SAFETY: `raw` came from `slabs` or `alloc` with `layout` and did not join
             // any list. Freshly initialized `Attributes` owns no heap memory.
             unsafe { self.free_unlinked(raw, layout, slab_flag) };
+            self.interrupt.release_memory(owned);
             return Err(memory_error());
         };
         Ok((value, memory))
@@ -1478,6 +1484,18 @@ impl Heap {
         generator: Generator,
         id: TypeId,
     ) -> Result<Value, Raised> {
+        self.interrupt.reserve_storage(&mut self.generators, 1)?;
+        // Every generator can enter the queue once. Collection itself
+        // must never need to reserve storage to enqueue an owner.
+        if self.interrupt.tracks_memory() {
+            let needed = self
+                .generators
+                .len()
+                .saturating_add(1)
+                .saturating_sub(self.finalizers.len());
+            self.interrupt
+                .reserve_storage(&mut self.finalizers, needed)?;
+        }
         let owner = self.try_alloc_with_type(generator, id)?;
         self.generators.push(owner);
         Ok(owner)
@@ -1551,6 +1569,14 @@ impl Heap {
         self.finalizers.push(owner);
     }
 
+    pub(crate) fn release_generator(&mut self, owner: Value) {
+        if let Some(generator) = self.get_mut::<Generator>(owner) {
+            let bytes = generator.owned_bytes();
+            generator.release();
+            self.interrupt.release_memory(bytes);
+        }
+    }
+
     pub fn abandon_generators(&mut self) {
         self.finalizers.clear();
         for index in 0..self.generators.len() {
@@ -1558,7 +1584,7 @@ impl Heap {
                 && let Some(g) = self.get_mut::<Generator>(owner)
                 && matches!(g.state, GeneratorState::Running | GeneratorState::Suspended)
             {
-                g.release();
+                self.release_generator(owner);
             }
         }
     }
@@ -1605,10 +1631,11 @@ impl Heap {
                 // SAFETY: The object was just unlinked and remains live until
                 // free_tracked_object. Slab slots stay charged to their page.
                 unsafe {
+                    let bytes = size_of_object(object);
                     if slab::class_from_flags((*object).flags).is_some() {
-                        0
+                        bytes.saturating_sub(layout_of(object).size())
                     } else {
-                        layout_of(object).size()
+                        bytes
                     }
                 }
             } else {
