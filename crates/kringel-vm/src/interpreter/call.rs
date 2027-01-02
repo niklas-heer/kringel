@@ -192,7 +192,7 @@ impl Interpreter {
     /// Removes the innermost frame.
     pub(super) fn pop_frame(&mut self) -> Option<Frame> {
         let frame = self.frames.pop()?;
-        self.forget_locals();
+        self.forget_mappings();
         self.handled.truncate(frame.exception_base());
         if frame.kind == FrameKind::Init {
             self.new_objects.pop();
@@ -532,7 +532,7 @@ impl Vm {
         let Some(code) = self.interpreter.code(func.code) else {
             return Ok(false);
         };
-        if !code.is_simple() {
+        if !code.is_simple() || func.builtins() != Value::UNSET {
             return Ok(false);
         }
         let positional = usize::from(code.positional);
@@ -625,7 +625,9 @@ impl Vm {
         result: u16,
         kind: FrameKind,
     ) -> Result<Started, Raised> {
-        let id = self.object::<Function>(function)?.code;
+        let func = self.object::<Function>(function)?;
+        let id = func.code;
+        let builtins = func.builtins();
         // By the rule of `CodeId`, the code is always there.
         let code = ptr::from_ref::<Code>(self.interpreter.code(id).ok_or_else(Raised::unset)?);
         // SAFETY: By rule 2 the code lives as long as the engine and does not move.
@@ -640,14 +642,21 @@ impl Vm {
             return Err(Raised::recursion_error());
         }
         self.interpreter.reserve_frame()?;
-        self.interpreter.frames.push(Frame {
+        let stack = &mut self.interpreter;
+        if builtins != Value::UNSET {
+            stack.memory.reserve(&mut stack.mappings, 1)?;
+        }
+        stack.frames.push(Frame {
             next: known.instructions.as_ptr(),
             code,
             base,
-            exc_base: self.interpreter.exception_depth(),
+            exc_base: stack.exception_depth(),
             result,
             kind,
         });
+        if builtins != Value::UNSET {
+            stack.push_mappings(Value::UNSET, builtins);
+        }
         Ok(Started::Frame)
     }
 }

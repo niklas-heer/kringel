@@ -149,18 +149,17 @@ pub static TYPE: TypeSpec = TypeSpec {
 };
 
 fn defining_name(vm: &Vm, function: Value) -> Result<Value, Raised> {
-    let code = vm.object::<Function>(function)?.code;
-    let module = vm.interpreter.defining_module(code);
-    if module == Value::UNSET {
-        vm.heap.alloc_str("__main__")
-    } else if let Some(owner) = vm.heap.get::<Module>(module) {
-        Ok(owner.name)
-    } else {
-        let key = vm.heap.alloc_str_ascii("__name__")?;
-        Ok(vm
-            .find_name(module, key)
-            .map_or(Value::NONE, |(_, value)| value))
+    let function = vm.object::<Function>(function)?;
+    if let Some(details) = details(function)
+        && details.module_name != Value::UNSET
+    {
+        return Ok(details.module_name);
     }
+    let module = vm.interpreter.defining_module(function.code);
+    Ok(vm
+        .heap
+        .get::<Module>(module)
+        .map_or(vm.interpreter.main_name, |owner| owner.name))
 }
 
 const NAME: PropertySpec = PropertySpec::new(
@@ -484,6 +483,8 @@ impl Vm {
         self.change(function, |function: &mut Function| {
             let details = function.details.get_or_insert_with(|| {
                 Box::new(FunctionDetails {
+                    module_name: Value::UNSET,
+                    builtins: Value::UNSET,
                     name: Value::UNSET,
                     qualified_name: Value::UNSET,
                     doc: Value::UNSET,

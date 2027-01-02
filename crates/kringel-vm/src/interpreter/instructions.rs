@@ -90,13 +90,7 @@ impl Vm {
                 Value::UNSET
             }
             Op::DeleteGlobal => return self.delete_global(instruction),
-            Op::MakeFunction => self.heap.try_alloc(Function {
-                code: CodeId(name.0),
-                defaults: Value::UNSET,
-                keyword_defaults: Value::UNSET,
-                closure: Box::default(),
-                details: None,
-            })?,
+            Op::MakeFunction => self.make_function(CodeId(name.0))?,
             Op::MakeCell => {
                 let value = match b {
                     0 => Value::UNSET,
@@ -597,10 +591,7 @@ impl Vm {
                 let value = match dict::get(self, namespace, key)? {
                     Some(value) => value,
                     None if self.heap.get::<Dict>(module).is_some() => {
-                        let special = self.intern("__builtins__")?;
-                        let builtins = self
-                            .find_name(namespace, self.symbol_value(special)?)
-                            .map_or(Value::UNSET, |(_, value)| value);
+                        let builtins = self.frame_builtins().ok_or_else(Raised::unset)?;
                         self.find_name(builtins, key)
                             .map(|(_, value)| value)
                             .ok_or_else(|| self.missing_name(self.symbol_name(name)))?
@@ -791,6 +782,45 @@ impl Vm {
 
 /// Functions and classes.
 impl Vm {
+    fn make_function(&mut self, code: CodeId) -> Result<Value, Raised> {
+        let module = self.interpreter.defining_module(code);
+        let default_name = self
+            .heap
+            .get::<Module>(module)
+            .map_or(self.interpreter.main_name, |owner| owner.name);
+        let module_name = if module == Value::UNSET {
+            let slot = self.interpreter.main_name_slot;
+            if self.interpreter.is_own.get(slot) == Some(&true) {
+                self.interpreter
+                    .globals
+                    .get(slot)
+                    .copied()
+                    .ok_or_else(Raised::unset)?
+            } else {
+                Value::NONE
+            }
+        } else {
+            let name = self.intern("__name__")?;
+            self.find_name(self.globals_mapping(module), self.symbol_value(name)?)
+                .map_or(Value::NONE, |(_, value)| value)
+        };
+        let builtins = self.builtins_for(module)?;
+        let function = self.heap.try_alloc(Function {
+            code,
+            defaults: Value::UNSET,
+            keyword_defaults: Value::UNSET,
+            closure: Box::default(),
+            details: None,
+        })?;
+        if builtins != Value::UNSET || module_name != default_name {
+            self.change_details(function, |details| {
+                details.module_name = module_name;
+                details.builtins = builtins;
+            })?;
+        }
+        Ok(function)
+    }
+
     /// Adds default values, annotations or cells to a function.
     fn complete_function(&mut self, instruction: Instruction) -> Result<(), Raised> {
         let Instruction { op, a, b, c } = instruction;

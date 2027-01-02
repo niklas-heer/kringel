@@ -209,7 +209,7 @@ impl Vm {
         self.set_up_built_ins()?;
         let main = self.heap.alloc_str_ascii("__main__")?;
         let name = self.intern("__name__")?;
-        self.interpreter.set_global(name, main)
+        self.interpreter.set_main_name(name, main)
     }
 
     /// Adds a function to the built-in names.

@@ -128,7 +128,7 @@ impl Vm {
             stack.memory.reserve(&mut stack.handled, g.handled.len())?;
         }
         if g.locals != Value::UNSET {
-            stack.memory.reserve(&mut stack.local_maps, 1)?;
+            stack.memory.reserve(&mut stack.mappings, 1)?;
         }
         stack.make_room(end)?;
         let slots = stack.stack.get_mut(base..end).ok_or_else(Raised::unset)?;
@@ -149,7 +149,7 @@ impl Vm {
         stack.running.push(owner);
         stack.frames.push(frame);
         if g.locals != Value::UNSET {
-            stack.local_maps.push((stack.frames.len(), g.locals));
+            stack.push_mappings(g.locals, Value::UNSET);
             g.locals = Value::UNSET;
         }
         g.state = GeneratorState::Running;

@@ -13,7 +13,7 @@ use kringel_bytecode::{
 
 use super::{Code, Interpreter, Site, SuperMethod};
 use crate::error::{ErrorKind, Limit, Raised};
-use crate::heap::{Bytes, Module};
+use crate::heap::{Bytes, Dict, Module};
 use crate::int::parse_int;
 use crate::memory::Memory;
 use crate::types::shape::Symbol;
@@ -102,6 +102,13 @@ impl Interpreter {
         {
             *global = value;
         }
+        Ok(())
+    }
+
+    pub(crate) fn set_main_name(&mut self, name: Symbol, value: Value) -> Result<(), Raised> {
+        self.main_name_slot = self.global_slot(name)?;
+        self.main_name = value;
+        self.assign_global(self.main_name_slot, value);
         Ok(())
     }
 
@@ -410,7 +417,9 @@ impl Vm {
             && function.keyword_only == 0
             && !function.has_rest
             && !function.has_keywords
-            && function.free.is_empty();
+            && function.free.is_empty()
+            // Explicit globals require the function's own builtins on the frame.
+            && self.heap.get::<Dict>(tables.module).is_none();
         let is_class_body = function.is_class_body();
         let super_method = if function.positional == 0 || is_class_body {
             None

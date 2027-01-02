@@ -332,6 +332,8 @@ fn all_objects() -> Vec<(Kind, Create)> {
             keyword_defaults: new(),
             closure: Box::new([new(), new()]),
             details: Some(Box::new(FunctionDetails {
+                module_name: new(),
+                builtins: new(),
                 name: new(),
                 qualified_name: new(),
                 doc: new(),
@@ -1351,6 +1353,8 @@ fn owned_memory_has_the_expected_size() {
         keyword_defaults: Value::UNSET,
         closure: pair(),
         details: Some(Box::new(FunctionDetails {
+            module_name: Value::UNSET,
+            builtins: Value::UNSET,
             name: Value::UNSET,
             qualified_name: Value::UNSET,
             doc: Value::UNSET,
@@ -1358,7 +1362,7 @@ fn owned_memory_has_the_expected_size() {
             attributes: Value::UNSET,
         })),
     };
-    assert_owns(function, 2 * 8 + 5 * 8);
+    assert_owns(function, 2 * 8 + size_of::<FunctionDetails>());
 }
 
 #[test]

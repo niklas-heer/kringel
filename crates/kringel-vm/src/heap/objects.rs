@@ -654,9 +654,12 @@ heap_type! {
 }
 
 traced_struct! {
-    /// The attributes of a function that calls do not use. An unset name or docstring
-    /// is still the one in the code.
+    /// Optional function state. An unset name or docstring still comes from the code.
     pub struct FunctionDetails {
+        /// The value of `__name__` at definition time, or unset for the default module.
+        pub module_name: Value,
+        /// The original builtins mapping of a function defined with explicit globals.
+        pub builtins: Value,
         pub name: Value,
         pub qualified_name: Value,
         pub doc: Value,
@@ -664,6 +667,14 @@ traced_struct! {
         pub annotations: Value,
         /// The `__dict__`: a dictionary, or unset.
         pub attributes: Value,
+    }
+}
+
+impl Function {
+    pub fn builtins(&self) -> Value {
+        self.details
+            .as_ref()
+            .map_or(Value::UNSET, |details| details.builtins)
     }
 }
 

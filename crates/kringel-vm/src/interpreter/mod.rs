@@ -274,6 +274,13 @@ struct Frame {
 
 const _: () = assert!(size_of::<Frame>() == 32);
 
+/// Only frames using dynamic execution need these mappings.
+struct FrameMappings {
+    depth: usize,
+    locals: Value,
+    builtins: Value,
+}
+
 /// The registers, the frames and the loaded programs of one engine.
 pub struct Interpreter {
     pub(crate) handles: crate::handle::Handles,
@@ -283,8 +290,10 @@ pub struct Interpreter {
     reserved_end: usize,
     /// The running functions. The innermost one is last.
     frames: Vec<Frame>,
-    /// Only frames that use dynamic execution need a locals mapping.
-    local_maps: Vec<(usize, Value)>,
+    mappings: Vec<FrameMappings>,
+    /// Keep the original name even when the program rebinds or deletes `__name__`.
+    pub(crate) main_name: Value,
+    main_name_slot: usize,
     builtins_dict: Value,
     /// The object of each frame of the kind [`FrameKind::Init`], in the same order. A
     /// register cannot keep it: `__init__` can assign to `self`, and the functions that it
@@ -339,7 +348,9 @@ impl Interpreter {
             stack,
             reserved_end: 0,
             frames: Vec::new(),
-            local_maps: Vec::new(),
+            mappings: Vec::new(),
+            main_name: Value::UNSET,
+            main_name_slot: usize::MAX,
             builtins_dict: Value::UNSET,
             new_objects: Vec::new(),
             handled: Vec::new(),
@@ -366,7 +377,7 @@ impl Interpreter {
     /// panicked and the host continued.
     pub fn reset(&mut self) {
         self.frames.clear();
-        self.local_maps.clear();
+        self.mappings.clear();
         self.running.clear();
         self.interrupted.clear();
         self.draining = false;
@@ -446,21 +457,49 @@ impl Interpreter {
         }
     }
 
-    fn local_mapping(&self) -> Option<Value> {
-        self.local_maps
+    fn frame_mappings(&self) -> Option<&FrameMappings> {
+        self.mappings
             .last()
-            .filter(|(depth, _)| *depth == self.frames.len())
-            .map(|&(_, value)| value)
+            .filter(|entry| entry.depth == self.frames.len())
+    }
+
+    fn local_mapping(&self) -> Option<Value> {
+        self.frame_mappings()
+            .map(|entry| entry.locals)
+            .filter(|&locals| locals != Value::UNSET)
+    }
+
+    fn set_local_mapping(&mut self, locals: Value) -> Result<(), Raised> {
+        if let Some(entry) = self
+            .mappings
+            .last_mut()
+            .filter(|entry| entry.depth == self.frames.len())
+        {
+            entry.locals = locals;
+        } else {
+            self.memory.reserve(&mut self.mappings, 1)?;
+            self.push_mappings(locals, Value::UNSET);
+        }
+        Ok(())
+    }
+
+    /// The caller reserves space before committing the new frame.
+    fn push_mappings(&mut self, locals: Value, builtins: Value) {
+        self.mappings.push(FrameMappings {
+            depth: self.frames.len(),
+            locals,
+            builtins,
+        });
     }
 
     #[inline]
-    fn forget_locals(&mut self) {
+    fn forget_mappings(&mut self) {
         if self
-            .local_maps
+            .mappings
             .last()
-            .is_some_and(|(depth, _)| *depth > self.frames.len())
+            .is_some_and(|entry| entry.depth > self.frames.len())
         {
-            self.local_maps.pop();
+            self.mappings.pop();
         }
     }
 
@@ -479,9 +518,13 @@ impl Interpreter {
             .chain(&self.handled)
             .chain(&self.constants)
             .chain(&self.globals)
-            .chain([&self.class_cell, &self.builtins_dict])
+            .chain([&self.class_cell, &self.builtins_dict, &self.main_name])
             .copied()
-            .chain(self.local_maps.iter().map(|&(_, value)| value))
+            .chain(
+                self.mappings
+                    .iter()
+                    .flat_map(|entry| [entry.locals, entry.builtins]),
+            )
             .chain(self.programs.iter().map(|link| link.module))
             .chain(self.built_ins.iter().map(|(_, value)| value))
             .chain(self.error_roots.live())

@@ -2,7 +2,7 @@
 
 use super::{Scope, load::StartError};
 use crate::error::{ErrorKind, Raised};
-use crate::heap::{CellObject, CodeObject, Dict};
+use crate::heap::{CellObject, CodeObject, Dict, Function, Generator};
 use crate::types::{Special, dict};
 use crate::value::Value;
 use crate::vm::Vm;
@@ -48,10 +48,11 @@ impl Vm {
                 .ok_or_else(Raised::unset)?
                 .transfer_identity_charge(&mut vm.interpreter.memory);
             drop(program);
+            let builtins = vm.builtins_for(globals)?;
             let stack = &mut vm.interpreter;
-            stack.memory.reserve(&mut stack.local_maps, 1)?;
+            stack.memory.reserve(&mut stack.mappings, 1)?;
             stack.push_module(body)?;
-            stack.local_maps.push((stack.frames.len(), locals));
+            stack.push_mappings(locals, builtins);
             let result = vm.execute();
             vm.abandon_to(depth);
             result
@@ -102,9 +103,7 @@ impl Vm {
             existing
         } else {
             let table = dict::try_new(self)?;
-            let stack = &mut self.interpreter;
-            stack.memory.reserve(&mut stack.local_maps, 1)?;
-            stack.local_maps.push((stack.frames.len(), table));
+            self.interpreter.set_local_mapping(table)?;
             table
         };
         // CPython 3.12 refreshes fast locals before each implicit lookup.
@@ -144,11 +143,40 @@ impl Vm {
         Ok(namespace)
     }
 
+    /// A generator already keeps its function alive across yields.
+    pub(super) fn frame_builtins(&self) -> Option<Value> {
+        let stack = &self.interpreter;
+        let builtins = if stack.frames.last()?.kind.is_generator() {
+            let generator = self.heap.get::<Generator>(*stack.running.last()?)?;
+            self.heap.get::<Function>(generator.function)?.builtins()
+        } else {
+            stack.frame_mappings()?.builtins
+        };
+        (builtins != Value::UNSET).then_some(builtins)
+    }
+
+    /// Capture the mapping itself. Later changes to its entries remain visible.
+    pub(super) fn builtins_for(&mut self, globals: Value) -> Result<Value, Raised> {
+        if self.heap.get::<Dict>(globals).is_none() {
+            return Ok(Value::UNSET);
+        }
+        let name = self.intern("__builtins__")?;
+        let key = self.symbol_value(name)?;
+        if let Some((_, value)) = self.find_name(globals, key) {
+            return Ok(self.globals_mapping(value));
+        }
+        // Code can delete `__builtins__` before defining a nested function.
+        Ok(self.frame_builtins().unwrap_or(Value::UNSET))
+    }
+
     fn provide_builtins(&mut self, globals: Value) -> Result<(), Raised> {
         let name = self.intern("__builtins__")?;
         let key = self.symbol_value(name)?;
         if self.find_name(globals, key).is_some() {
             return Ok(());
+        }
+        if let Some(builtins) = self.frame_builtins() {
+            return dict::insert(self, globals, key, builtins).map(drop);
         }
         if self.interpreter.builtins_dict == Value::UNSET {
             for spec in crate::builtins::DYNAMIC {
@@ -170,6 +198,9 @@ impl Vm {
                 let value = self.try_type_value(kind.type_id())?;
                 dict::insert(self, table, name, value)?;
             }
+            let name = self.intern("__name__")?;
+            let value = self.heap.alloc_str_ascii("builtins")?;
+            dict::insert(self, table, self.symbol_value(name)?, value)?;
             self.interpreter.builtins_dict = table;
         }
         dict::insert(self, globals, key, self.interpreter.builtins_dict)?;
