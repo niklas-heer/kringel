@@ -43,14 +43,16 @@ Call `greet` by name and by handle. Keep a handle to it across a collection. Usi
 
 Make the example an integration test. Start by compiling it against the current public API and record what is missing. Add a smaller test for each change before implementing it.
 
-## Proposed public API
+## Public API
 
-Keep `Engine::builder().build()`, `Engine::run(&VerifiedProgram)`, `Engine::close(self)`, `StopHandle`, `compile` and `load`. Add the following operations through the public kringel crate. Names are provisional.
+Keep `Engine::builder().build()`, `Engine::run(&VerifiedProgram)`, `Engine::close(self)`, `StopHandle`, `compile` and `load`. Export the following operations from the public kringel crate.
 
 | Operation | Contract |
 |---|---|
-| `Module::new(name)`, `module.function(name, callback)`, `module.value(name, value)` | Build an owned registration. Report duplicate or invalid names before publishing a module. |
-| `engine.register(module)` | Install the module in that engine. Require an existing parent for a dotted name. Return a handle on success. |
+| `Module::new(name)`, `module.function(name, callback)?`, `module.value(name, value)?` | Own the name and entries. Reject empty or duplicate members and reserved metadata before adding an entry. |
+| `Engine::builder().module(tools).build()?` | Adding a module returns a builder with fallible construction. Register modules in order. Drop the whole engine on failure. The original builder without modules still returns an Engine directly. |
+| `engine.register(module)?` | Return a Handle. Reject empty name components, duplicate modules and missing parents. On failure publish neither a registry entry nor a child attribute. |
+| `engine.run_in(&module, &program)?` | Execute the body in the registered module identified by this handle. Reject a foreign handle or a non-module before linking. |
 | `engine.call("greet", ("Ada",))` | Look up a callable in the main namespace. Convert arguments and the result using the requested Rust types. |
 | `engine.get("greet")`, `engine.call_handle(&handle, args)` | Keep object identity across calls, even if a later assignment replaces the global. |
 | `engine.collect()`, `engine.flush()` | Collect when no Python frame is active and run pending cleanup, or flush the configured writer. Report failures. |
@@ -65,9 +67,32 @@ engine.collect()?;
 let again: (u64, String) = engine.call_handle(&greet, ("Ada",))?;
 ```
 
-Treat a Rust tuple in the argument position as a positional argument list. A nested tuple is one Python tuple. Use `()` for zero arguments and for a None return. Provide a separate call accepting keyword pairs. Reject duplicate keyword names before entering a callback. Keep Rust conversion errors distinct from errors that the called Python function raised.
+Use sealed `IntoPython` and `FromPython` traits. Accept borrowed strings on input. Return owned Rust values or handles. A separate `Arguments` trait treats an outer tuple as positional arguments. Use `()` for zero arguments, `((),)` for one None and `(EmptyTuple,)` for one empty tuple. As results, `()` accepts only None and `EmptyTuple` accepts only an empty tuple. A nested nonempty tuple is one Python tuple.
 
-Keep `RunError::Python` and `RunError::Stopped` distinguishable. Use a separate public host error for a wrong engine, bad registration or conversion failure. Define the conversion from callback errors to catchable Python exceptions. A stop or exhausted host budget must reach Rust even through a bare except.
+Give Engine and Context the same `call`, `call_handle`, `call_kw` and `call_handle_kw` forms. The keyword forms take a third argument of type `impl IntoIterator<Item = (&'a str, V)>` with `V: IntoPython`. Reject repeated names before dispatch. Top-level calls return `Result<R, HostError>` with `R: FromPython`. Distinguish invalid handles, registration and conversion errors from `HostError::Run(RunError)`. Preserve `RunError::Python` and `RunError::Stopped`.
+
+Compile and run these registration forms in integration tests.
+
+```rust
+let mut tools = Module::new("tools");
+tools.function("upper", |text: String| text.to_uppercase())?;
+let prefix = String::from("A: ");
+tools.try_function("shout", &["name"], move |_: &mut Context<'_>, name: String| {
+    if name.is_empty() {
+        return Err(CallbackError::value_error("empty"));
+    }
+    Ok(format!("{prefix}{}", name.to_uppercase()))
+})?;
+tools.try_function("again", &["x"], |ctx: &mut Context<'_>, x: i64| {
+    let result: i64 = ctx.call("double", (x,))?;
+    Ok(result)
+})?;
+let mut engine = Engine::builder().module(tools).build()?;
+```
+
+Implement typed adapters by arity, starting with zero through four arguments. Use `FnMut(A, ...) -> R` for positional-only `function`. Use `FnMut(&mut Context<'_>, A, ...) -> Result<R, CallbackError>` for `try_function`. Both require `Send + 'static`, owned `FromPython` arguments and an `IntoPython` result. Copy parameter names on registration and check uniqueness and arity. Bind positional values first, then keywords by name. Missing, duplicate, unexpected or mistyped arguments raise TypeError. Integer overflow raises OverflowError. Reject foreign handles even inside containers. Report invalid callback results as TypeError. Test None and empty tuple in both directions and a foreign handle deep inside a list of tuples. Provide explicit ValueError and RuntimeError constructors.
+
+Context calls return `Result<R, CallbackError>`. Keep a nested Python exception in a rooted, engine-checked handle including its traceback, cause and context. Propagating it with `?` must raise that very object without calling `__str__`. Map nested host conversion failures to TypeError or OverflowError and invalid handles to RuntimeError. Format a PythonError only at the outer Rust boundary. Never allow a callback to turn a consumed stop or exhausted budget into success.
 
 ## Work in order
 
@@ -89,13 +114,25 @@ The runner has 233,200 bytes left. These estimates are for the stripped runner, 
 
 Test clones, drops on another thread, a handle that outlives its engine, repeated slot reuse, forced collection and a suspended generator reachable only by handle. Check that Engine stays Send and requires exclusive access. Keep the stop handle usable from another thread.
 
+**Thread changes.** Refresh the Rust stack origin on every idle entry that can run Python, including collection, registration, calls and close. Reentry keeps the original stack origin and depth. Context borrows the active VM for the duration of one callback and implements neither Send nor Sync. Add compile-fail tests for escaping the callback and moving a Context to a scoped thread. Move a populated engine, immediately collect an abandoned generator on the new thread, call a retained function and close there.
+
 **Program lifetime.** Today every run adds boxed Code objects and constants. Share an immutable verified program between engines. Cache the linked result by program identity and target namespace within an engine. Never key a cache by a borrowed address whose allocation can disappear. Keep instructions, inline caches, symbols and Python constants specific to the engine. A cache hit must still execute the module body, restore its docstring and preserve the existing rules for globals. Roll back incomplete loads.
 
-Track code retained by functions, classes, suspended frames and tracebacks. Keep addresses stable while live. Reclaim unreferenced program storage at an idle collection or bound it with an explicit load limit. Test repeated execution of one program and repeated loading of distinct programs separately. Report peak and retained bytes after 10,000 calls. Include discarded classes, interned names, a large temporary stack and a large collection followed by small workloads. No silent reuse of class or code identifiers.
+Use a shared allocation for VerifiedProgram clones. Compare allocation identities and keep at least a weak reference for the lifetime of a cache key. Independently verified copies have distinct identities. Keep published code and constant tables until engine drop. Add `EngineBuilder::program_limit(usize)` with a default of 4,096 distinct program and namespace pairs. Check for a hit first. Reject the next new pair with `RunError::Limit(Limit::Programs)` before executing the body. A count bound does not bound bytes. Charge retained storage to the memory budget in row 4.
+
+Stage a link before publishing it. Reserve and check every index, keep staged constants rooted and commit code, constants, global slots, docstring and cache entry together. A failed link consumes no program slot and leaves previous bindings intact. Interned names and unused capacity may remain and still count toward memory. Once the body starts, keep the link and all assignments already executed even if Python raises.
+
+Class creation has its own lifetime bound of 65,536 type IDs including built-ins. Executing `class C: pass` again consumes another ID even on a cache hit. Keep the existing MemoryError at exhaustion. Never recycle published class or code IDs. Test both bounds with small artificial limits and a failed link followed by a successful retry. Retain an old callable, traceback and suspended generator and use them after each failure.
+
+Report peak and retained bytes after 10,000 calls and 10,000 runs of the same program. Separately load distinct programs to the bound. Include discarded classes, interned names, a large temporary stack and a large collection followed by small workloads.
 
 ### 2. Add Rust calls and conversions
 
 Implement top-level Rust calls with the same reset, stop, error conversion and finalization rules as run. A nested call must preserve the caller's frames, reserved registers, active exception and generator owners. Use the existing rooted call path. Never retain a reference into a register array or table across a call that can grow it. Do not suppress collection for the whole callback.
+
+Root the callee and every converted value as soon as it exists, including partial containers, keys and the keyword dictionary. `call_values` protects the positional registers but expects the caller to keep that dictionary alive. Transfer the result to a temporary root before releasing argument roots. Keep it through conversion and cleanup until an owned result or a public handle takes over. Restore the previous root depth on every exit. Under Miri, pass a fresh keyword-only list through a callback that calls Python and forces collection before reading it again.
+
+Latch an observed stop or host limit on the outer entry. Check the latch after every callback, even when Rust catches the nested error and returns success. Refuse further nested work and bypass Python handlers and cleanup. Consume the request once at the outer boundary. Preserve the existing rule for an exception already raised when a stop arrives. Test ignored nested cancellation, a bare except, a clean next entry and rethrow of an exception whose `__str__` records calls.
 
 Provide checked conversions for signed and unsigned integers, floats, booleans, strings, bytes, lists, tuples, dictionaries, None and handles. Use an explicit bytes type so a byte string differs from a list of integers. Keep bool distinct from int. Test exact boundaries, overflow, Unicode, duplicate keys after conversion, recursive containers and failure halfway through a nested result. Report the failing argument or element. Use handles for identity and cycles.
 
@@ -105,7 +142,9 @@ Test external calls to a Python function, a bound method, a class and a callable
 
 Reuse the private registry and import instructions from step 3. Add a traced host callable with an owned name and a Send closure. Store the callback in a way that permits a nested Python call without borrowing the heap or an engine table across that call. One option is an engine-owned callback slot from which a mutable closure is temporarily taken. Reject recursive use of the same active mutable callback with RuntimeError. Restore the slot on all exits, including unwinding builds. Never hold a mutex while entering Python. Drop captured Rust state exactly once.
 
-Use a separate indexed global namespace for each Python module. Link functions to their defining namespace. Preserve the fast indexed lookup for the main module. Keep attribute reads, writes, deletes and mutations through a module's dictionary consistent. Resolve built-in fallback after deletion. Validate cached method calls after a module attribute is replaced or deleted. Never inject the module as an implicit receiver. Test more than 128 names, two modules with the same global, two engines with the same module name, dotted names and imports across suspension.
+Keep the fast indexed lookup for main. For registered modules, link each function to its defining module and resolve global operands through a table of names. The actual module dictionary is the sole source of bindings. Read, store and delete there directly, including in retained functions and resumed frames. Fall back to built-ins only on a missing global read. Do not copy bindings at entry or exit. Validate cached method calls after a module attribute is replaced or deleted. Never inject the module as an implicit receiver.
+
+Use `run_in` to execute one program in two modules. Retain both functions, mutate one module through attribute assignment, `__dict__.update()` and `pop()`, and check both functions after each change. Include shadowing and deleting a built-in, more than 128 names, two engines with the same module name, dotted names and imports across suspension.
 
 Run the example in both modes. Add a Python to Rust to Python call where the inner function raises while an outer exception is being handled. Check context, identity, stack growth and subsequent reuse. Test alternating recursion across the language boundary on a small Rust stack.
 
@@ -121,7 +160,7 @@ The design also requires Python eval, exec and compile. The compiler currently r
 
 Start from the step 3 runner at 1,266,800 bytes. There are 233,200 bytes left under the 1,500,000-byte limit. Record runner and compiler growth per row. Investigate changes in startup, global access, host calls and collection with alternating trials. Keep the same release build for all required measurements.
 
-Run the full checks in both dispatch modes, with forced collection, Miri, AddressSanitizer and the Linux, macOS and Windows jobs. Exercise the public example with and without the compiler. Inspect the dependency tree for cc, cmake and bindgen. Build from a clean target directory with CC and CXX pointing to failing commands. Keep the system linker available.
+Run the full checks in both dispatch modes, including all step 3 regressions through `1fb1044`. Run with forced collection, Miri, AddressSanitizer and the Linux, macOS and Windows jobs. Exercise the public example with and without the compiler. Inspect the dependency tree for cc, cmake and bindgen. Build from a clean target directory with CC and CXX pointing to failing commands. Keep the system linker available.
 
 Run the two ten-minute file-format tests from the design in bounded processes on Linux after limits work. Record elapsed time, seeds and outcomes. Compare the language cases with CPython and rerun both 5,000-program suites. Include stored programs that exercise host roots, nested exceptions, suspended generators and interrupted cleanup.
 
