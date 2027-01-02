@@ -19,6 +19,8 @@ found.update((name, cls) for name, cls in vars(__builtins__).items()
 found["traceback"] = types.TracebackType
 found["generator"] = types.GeneratorType
 found["module"] = types.ModuleType
+# Rust callbacks expose the same attributes as native functions in CPython.
+found["rust_function"] = type(len)
 found["coroutine"] = types.CoroutineType
 async def task(): pass
 coroutine = task()

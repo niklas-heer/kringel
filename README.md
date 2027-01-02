@@ -35,19 +35,33 @@ Use `with` for context managers and `match` for patterns and guards. Generators 
 
 Calling an `async def` function creates a coroutine. Python code can drive it with `send`, `throw` and `close`. It can suspend during `await` or `async with`. Kringel has no event loop.
 
-Absolute imports look up modules in a private registry for each engine. The command-line programs start with an empty registry. They raise `ModuleNotFoundError` for unknown names, including standard library modules. The public Rust API for registering modules is planned for step 4.
+Absolute imports look up modules in a private registry for each engine. The command-line programs start with an empty registry. They raise `ModuleNotFoundError` for unknown names, including standard library modules.
 
-To run the same Python file many times, keep the value returned by `kringel::load` or `kringel::compile`. Each engine links the verified program once and executes its body on every `run`. Clones share a slot. Loading the same bytes again takes another slot. An engine keeps up to 4,096 programs by default. Change this with `EngineBuilder::program_limit`. At the limit, a new program returns `RunError::Limit(Limit::Programs)`. Previously linked programs still work.
+Kringel reports unsupported syntax for async generators, async comprehensions, `async for`, relative imports, star imports and future imports. It also excludes exception groups, `except*`, generic type parameters, `type` statements and unpacking generic aliases.
+
+The result of a program should be the same as in CPython 3.12, the usual Python. The [known differences](docs/differences.md) are mostly rare cases, but the order of a `set` is one of them.
+
+## Call Python from Rust
+
+The [embedding example](crates/kringel/examples/embed/main.rs) loads [one Python program](crates/kringel/examples/embed/greet.py) into two engines. Each engine has its own counter and its own [Rust function](crates/kringel/examples/embed/tools.rs) for `tools.shout`. Run the example with the compiler enabled or give it a compiled file.
+
+```sh
+cargo run -p kringel --example embed --features compiler
+target/release/kringel compile crates/kringel/examples/embed/greet.py target/greet.kringel
+cargo run -p kringel --example embed --no-default-features -- target/greet.kringel
+```
+
+Use `engine.call("greet", ("Ada",))` to call a Python function by name. The Rust result type tells Kringel how to convert the return value. Use `Module::function` to expose a Rust closure to Python. Use `Module::try_function` if it needs to raise a Python exception or call back into Python through a `Context`.
+
+Register a module with `engine.register(module)`. Pass the returned handle to `engine.run_in(&module, &program)` to define Python functions there. They continue to read and write that module's globals when another module calls them.
+
+To run the same Python file many times, keep the value returned by `kringel::load` or `kringel::compile`. Each engine links the verified program once per module and executes its body on every run. Clones share a slot. Loading the same bytes again takes another slot. An engine keeps up to 4,096 program and module pairs by default. Change this with `EngineBuilder::program_limit`. At the limit, a new pair returns `RunError::Limit(Limit::Programs)`. Previously linked pairs still work.
 
 In Rust, `engine.get("name")` returns a handle to the current object. The object stays alive while the engine and at least one handle exist, even if Python reassigns the name. Use `handle.belongs_to(&engine)` to check which engine owns it.
 
 Call `engine.collect()` to reclaim unreachable objects and run pending generator cleanup. Use `engine.flush()` to flush the output writer. At shutdown, call `engine.close()` to run any remaining generator cleanup. Dropping the engine only frees its storage. Both command-line programs call `close` before flushing output.
 
 Rust callers can inspect an uncaught error through `PythonError`. Its `type_name` names the Python class. Its `kind` is `Some(ErrorKind)` for a built-in exception and `None` for a user-defined class. The traceback and the chain of earlier errors remain available after the engine is dropped.
-
-Kringel reports unsupported syntax for async generators, async comprehensions, `async for`, relative imports, star imports and future imports. It also excludes exception groups, `except*`, generic type parameters, `type` statements and unpacking generic aliases.
-
-The result of a program should be the same as in CPython 3.12, the usual Python. The [known differences](docs/differences.md) are mostly rare cases, but the order of a `set` is one of them.
 
 ## License
 

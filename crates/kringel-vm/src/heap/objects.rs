@@ -73,6 +73,9 @@ plain!(
     DictPart,
     NativeKind,
     &'static BuiltInFunction,
+    // Captures are host storage. The typed adapters can capture handles,
+    // never raw Values. All Python metadata lives in traced fields below.
+    crate::callback::CallbackSlot,
 );
 
 // SAFETY: This visits the value itself.
@@ -644,6 +647,17 @@ heap_type! {
     pub struct NativeFunction: BUILT_IN_FUNCTION {
         pub function: &'static BuiltInFunction,
         pub kind: NativeKind,
+    }
+}
+
+heap_type! {
+    /// A Rust closure installed by the host. Parameter names are a tuple or None.
+    pub struct HostFunction: HOST_FUNCTION {
+        pub name: Value,
+        pub module: Value,
+        pub names: Value,
+        pub arity: usize,
+        pub callback: crate::callback::CallbackSlot,
     }
 }
 

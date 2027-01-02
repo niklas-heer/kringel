@@ -383,6 +383,9 @@ impl Vm {
             };
             return self.call_function(callee, given);
         }
+        if self.type_of(callee) == TypeId::HOST_FUNCTION {
+            return self.with_stack(|vm| vm.call_host_function(callee, start, count, keywords));
+        }
         if self.heap.get::<BoundMethod>(callee).is_some()
             || self.type_of(callee) == TypeId::STATIC_METHOD
         {

@@ -57,9 +57,9 @@ use num_bigint::BigInt;
 pub use objects::{
     Attributes, BoundMethod, Bytes, CellObject, ClassMethod, CoroutineWrapper, Dict, DictPart,
     DictView, ExceptionObject, Float, Function, FunctionDetails, Generator, GeneratorState,
-    GenericAlias, HeapType, Instance, IteratorObject, IteratorState, List, MappingProxy, Member,
-    MemberDescriptor, Module, NativeFunction, NativeKind, Property, Range, Set, Slice,
-    StaticMethod, Super, Trace, Traceback, Type, Union,
+    GenericAlias, HeapType, HostFunction, Instance, IteratorObject, IteratorState, List,
+    MappingProxy, Member, MemberDescriptor, Module, NativeFunction, NativeKind, Property, Range,
+    Set, Slice, StaticMethod, Super, Trace, Traceback, Type, Union,
 };
 pub use text::format_small_int;
 pub use text::{Str, StrWriter};
@@ -180,6 +180,7 @@ crate::error::exceptions!(built_in_types! {
     MODULE = "module",
     COROUTINE = "coroutine",
     COROUTINE_WRAPPER = "coroutine_wrapper",
+    HOST_FUNCTION = "rust_function",
 });
 
 /// Requests to the interpreter, which another thread can make too.
@@ -252,6 +253,7 @@ macro_rules! with_all_kinds {
             Cell: CellObject,
             Function: Function,
             NativeFunction: NativeFunction,
+            HostFunction: HostFunction,
             BoundMethod: BoundMethod,
             Type: Type,
             Instance: Instance,
@@ -369,6 +371,7 @@ const fn type_matches_kind(type_id: TypeId, kind: Kind) -> bool {
         | TypeId::FILTER => Some(Kind::Iterator),
         TypeId::CELL => Some(Kind::Cell),
         TypeId::FUNCTION => Some(Kind::Function),
+        TypeId::HOST_FUNCTION => Some(Kind::HostFunction),
         TypeId::BUILT_IN_FUNCTION | TypeId::METHOD_DESCRIPTOR => Some(Kind::NativeFunction),
         TypeId::BOUND_METHOD | TypeId::BUILT_IN_METHOD | TypeId::METHOD_WRAPPER => {
             Some(Kind::BoundMethod)

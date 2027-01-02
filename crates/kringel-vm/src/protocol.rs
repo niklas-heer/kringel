@@ -703,6 +703,7 @@ impl Vm {
             TypeId::STR => str::repr(self, value),
             TypeId::BYTES => bytes::repr(self, value),
             TypeId::FUNCTION
+            | TypeId::HOST_FUNCTION
             | TypeId::BUILT_IN_FUNCTION
             | TypeId::METHOD_DESCRIPTOR
             | TypeId::BUILT_IN_METHOD

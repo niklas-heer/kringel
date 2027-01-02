@@ -197,6 +197,21 @@ fn change_module(_vm: &mut Vm, _args: Args) -> Result<Value, Raised> {
     ))
 }
 
+pub static HOST_FUNCTION: TypeSpec = TypeSpec {
+    methods: &[&methods::REPR, &CALL],
+    properties: &[
+        NAME,
+        QUALIFIED_NAME,
+        PropertySpec::member("__module__", |vm, args| {
+            Ok(vm
+                .object::<crate::heap::HostFunction>(args.receiver(vm))?
+                .module)
+        }),
+    ],
+    missing: "__self__ __text_signature__",
+    ..TypeSpec::built_in(TypeId::HOST_FUNCTION)
+};
+
 pub static BUILT_IN_FUNCTION: TypeSpec = TypeSpec {
     methods: &[&methods::REPR, &CALL],
     properties: &[
@@ -533,6 +548,10 @@ impl Vm {
 pub fn owner_and_name(vm: &Vm, value: Value) -> Result<(TypeId, &str), Raised> {
     if let Some(&MemberDescriptor { class, member }) = vm.heap.get(value) {
         return Ok((class, vm.member_name(member)));
+    }
+    if let Some(function) = vm.heap.get::<crate::heap::HostFunction>(value) {
+        let name = vm.heap.str(function.name).ok_or_else(Raised::unset)?;
+        return Ok((TypeId::UNSET, name.as_str()));
     }
     let function = vm.object::<NativeFunction>(value)?;
     let class = match function.kind {

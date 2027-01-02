@@ -2019,6 +2019,7 @@ crate::error::exceptions!(built_in_types! {
     &module::TYPE,
     &coroutine::TYPE,
     &coroutine::WRAPPER,
+    &function::HOST_FUNCTION,
 });
 
 const _: () = assert!(BUILT_IN_TYPES.len() == TypeId::BUILT_IN_COUNT);

@@ -49,6 +49,7 @@ The random programs do not compare source lines and marks in tracebacks, suggest
 |---|---|---|---|
 | `x.__dict__` and `vars(x)` of an object | a `dict` that changes the object | a `mappingproxy` that shows it | Objects have no dictionary inside. Use `setattr` to change one. |
 | `type(list.__len__)` | `wrapper_descriptor` | `method_descriptor` | There is only one kind of method in Rust. |
+| A function supplied by a native module | `builtin_function_or_method` | `rust_function` for a Rust callback | A Rust closure owns its state. Calling the same mutable closure while it is active raises `RuntimeError`. |
 | `type(iter("a"))` | `str_ascii_iterator` | `str_iterator` | There is one iterator for all strings. |
 | `x.__dir__()` of a built-in type | another order | | `dir(x)` sorts the names, so it is the same. |
 | A class that nobody uses any more | goes away | stays until the engine ends | A class is small, and instructions remember where its attributes are. |

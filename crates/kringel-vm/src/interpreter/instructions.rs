@@ -957,6 +957,7 @@ impl Vm {
                 id,
                 TypeId::TYPE
                     | TypeId::FUNCTION
+                    | TypeId::HOST_FUNCTION
                     | TypeId::BUILT_IN_FUNCTION
                     | TypeId::METHOD_DESCRIPTOR
                     | TypeId::BOUND_METHOD
