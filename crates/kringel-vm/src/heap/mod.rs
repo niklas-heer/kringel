@@ -187,44 +187,72 @@ crate::error::exceptions!(built_in_types! {
 ///
 /// The bits carry no other data, so they need no ordering between threads.
 #[derive(Debug)]
-pub struct Interrupt(AtomicU32);
+pub struct Interrupt {
+    flags: AtomicU32,
+    pub(crate) budget: crate::budget::Budget,
+}
 
 impl Interrupt {
     const STOP: u32 = 1;
     const COLLECT: u32 = 2;
 
+    const MEMORY: u32 = 4;
+
+    #[cfg(any(test, kringel_tail_calls))]
     pub const fn new() -> Self {
-        Self(AtomicU32::new(0))
+        Self::with_memory_limit(usize::MAX)
+    }
+
+    pub(crate) const fn with_memory_limit(limit: usize) -> Self {
+        Self {
+            flags: AtomicU32::new(0),
+            budget: crate::budget::Budget::new(limit),
+        }
+    }
+
+    #[cold]
+    pub(crate) fn deny_memory(&self) -> Raised {
+        self.flags.fetch_or(Self::MEMORY, Ordering::Relaxed);
+        Raised::Stopped
+    }
+
+    pub(crate) fn memory_denied(&self) -> bool {
+        self.flags.load(Ordering::Relaxed) & Self::MEMORY != 0
+    }
+
+    pub(crate) fn take_memory_denial(&self) -> bool {
+        self.memory_denied()
+            && self.flags.fetch_and(!Self::MEMORY, Ordering::Relaxed) & Self::MEMORY != 0
     }
 
     /// Checks all requests with one read.
     #[inline]
     pub fn is_any_requested(&self) -> bool {
-        self.0.load(Ordering::Relaxed) != 0
+        self.flags.load(Ordering::Relaxed) != 0
     }
 
     pub fn request_stop(&self) {
-        self.0.fetch_or(Self::STOP, Ordering::Relaxed);
+        self.flags.fetch_or(Self::STOP, Ordering::Relaxed);
     }
 
     pub fn is_stop_requested(&self) -> bool {
-        self.0.load(Ordering::Relaxed) & Self::STOP != 0
+        self.flags.load(Ordering::Relaxed) & (Self::STOP | Self::MEMORY) != 0
     }
 
     pub fn clear_stop(&self) {
-        self.0.fetch_and(!Self::STOP, Ordering::Relaxed);
+        self.flags.fetch_and(!Self::STOP, Ordering::Relaxed);
     }
 
     pub fn request_collection(&self) {
-        self.0.fetch_or(Self::COLLECT, Ordering::Relaxed);
+        self.flags.fetch_or(Self::COLLECT, Ordering::Relaxed);
     }
 
     pub fn is_collection_requested(&self) -> bool {
-        self.0.load(Ordering::Relaxed) & Self::COLLECT != 0
+        self.flags.load(Ordering::Relaxed) & Self::COLLECT != 0
     }
 
     pub fn clear_collection(&self) {
-        self.0.fetch_and(!Self::COLLECT, Ordering::Relaxed);
+        self.flags.fetch_and(!Self::COLLECT, Ordering::Relaxed);
     }
 }
 

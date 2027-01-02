@@ -122,7 +122,20 @@ pub struct Vm {
 
 impl Vm {
     pub fn new(options: Options) -> Self {
-        let interrupt = Arc::new(Interrupt::new());
+        Self::try_new(options, usize::MAX)
+            .unwrap_or_else(|_| handle_alloc_error(Layout::new::<Self>()))
+    }
+
+    pub(crate) fn try_new(options: Options, limit: usize) -> Result<Self, RunError> {
+        let interrupt = Arc::new(Interrupt::with_memory_limit(limit));
+        // Include inline engine storage and the shared control block.
+        interrupt
+            .charge_memory(
+                size_of::<Self>()
+                    .saturating_add(size_of::<Interrupt>())
+                    .saturating_add(size_of::<[usize; 2]>()),
+            )
+            .map_err(|_| RunError::Limit(Limit::Memory))?;
         if options.collect_always {
             interrupt.request_collection();
         }
@@ -149,11 +162,12 @@ impl Vm {
             active_reprs: Vec::new(),
             stack_budget: STACK_BUDGET,
         };
-        if vm.set_up().is_err() {
-            // Without the built-in objects, nothing works.
-            handle_alloc_error(Layout::new::<Self>());
-        }
-        vm
+        vm.interpreter
+            .memory
+            .attach(&vm.interrupt)
+            .map_err(|_| RunError::Limit(Limit::Memory))?;
+        vm.set_up().map_err(|_| RunError::Limit(Limit::Memory))?;
+        Ok(vm)
     }
 
     /// Creates an engine without built-in types or functions for the startup tail-call check.
@@ -219,9 +233,18 @@ impl Vm {
         self.remaining_steps = self.step_limit;
         let result = body(self);
         self.in_entry = false;
+        let denied = self.interrupt.take_memory_denial();
+        if denied {
+            // Close only frames already executing. A generator waiting for
+            // room to resume still owns its registers and handlers.
+            self.abandon_to(0);
+        }
         self.interpreter.reset();
         self.remaining_steps = None;
         let stopped = self.take_stop_request();
+        if denied {
+            return Err(RunError::Limit(Limit::Memory).into());
+        }
         if let Some(limit) = self.exhausted.take() {
             self.heap.abandon_generators();
             return Err(RunError::Limit(limit).into());
@@ -258,9 +281,25 @@ impl Vm {
         Raised::Stopped
     }
 
+    pub(crate) fn abandon_after_stop(&mut self) {
+        if !self.interrupt.memory_denied() {
+            self.heap.abandon_generators();
+        }
+    }
+
+    /// Consumes a failed reservation outside a Python entry, for example
+    /// when a host asks for a handle. Leave concurrent stop requests intact.
+    pub(crate) fn idle_memory_denial(&self) -> bool {
+        !self.in_entry && self.interrupt.take_memory_denial()
+    }
+
     /// Prepares for a new run. Something can be left over from the last one if the output
     /// panicked and the host continued.
     pub fn reset(&mut self) {
+        if self.in_entry {
+            // A host panic may have unwound past the normal exit.
+            self.interrupt.take_memory_denial();
+        }
         self.in_entry = false;
         self.remaining_steps = None;
         self.exhausted = None;

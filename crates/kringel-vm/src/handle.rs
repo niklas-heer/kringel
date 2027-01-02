@@ -133,11 +133,19 @@ pub struct Handles {
     free: Option<usize>,
 }
 
+// The weak pointer retains the two counters even when the last handle
+// has gone. Cloning a handle does not allocate another control block.
+const TOKEN_BYTES: usize = size_of::<[usize; 2]>();
+
 impl Handles {
     pub fn insert(&mut self, value: Value, memory: &mut Memory) -> Result<Handle, Raised> {
         if self.free.is_none() && self.slots.len() == self.slots.capacity() {
-            self.reclaim();
+            self.reclaim(memory);
         }
+        if self.free.is_none() {
+            memory.reserve(&mut self.slots, 1)?;
+        }
+        memory.charge(TOKEN_BYTES)?;
         let token = Arc::new(());
         let entry = Slot::Live(Arc::downgrade(&token), value);
         let slot = if let Some(index) = self.free {
@@ -149,7 +157,6 @@ impl Handles {
             *item = entry;
             index
         } else {
-            memory.reserve(&mut self.slots, 1)?;
             let index = self.slots.len();
             self.slots.push(entry);
             index
@@ -168,7 +175,7 @@ impl Handles {
         }
     }
 
-    fn reclaim(&mut self) {
+    fn reclaim(&mut self, memory: &mut Memory) {
         for (index, entry) in self.slots.iter_mut().enumerate() {
             // Only handles own strong references. Once zero, the count cannot
             // rise again. A concurrent drop can at most delay reclamation.
@@ -176,12 +183,13 @@ impl Handles {
                 && token.strong_count() == 0
             {
                 *entry = Slot::Free(self.free.replace(index));
+                memory.release(TOKEN_BYTES);
             }
         }
     }
 
-    pub fn live(&mut self) -> impl Iterator<Item = Value> {
-        self.reclaim();
+    pub fn live(&mut self, memory: &mut Memory) -> impl Iterator<Item = Value> {
+        self.reclaim(memory);
         self.slots.iter().filter_map(|entry| match entry {
             Slot::Live(_, value) => Some(*value),
             Slot::Free(_) => None,
@@ -192,6 +200,22 @@ impl Handles {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tokens_are_charged_once_until_the_last_weak_reference_is_gone() {
+        let mut table = Handles::default();
+        let mut memory = Memory::new(size_of::<Slot>().saturating_add(TOKEN_BYTES));
+        let handle = table.insert(Value::NONE, &mut memory).unwrap();
+        let last = handle.clone();
+        drop(handle);
+        assert_eq!(table.live(&mut memory).count(), 1);
+        assert!(memory.charge(1).is_err());
+        drop(last);
+        assert_eq!(table.live(&mut memory).count(), 0);
+        let replacement = table.insert(Value::NONE, &mut memory).unwrap();
+        assert_eq!(replacement.slot, 0);
+        assert!(memory.charge(1).is_err());
+    }
 
     #[test]
     fn reusing_slots_never_changes_a_live_handle() {
@@ -213,9 +237,9 @@ mod tests {
             ));
             assert_eq!(table.resolve(&first).unwrap(), Value::NONE);
         }
-        assert_eq!(table.live().collect::<Vec<_>>(), [Value::NONE]);
+        assert_eq!(table.live(&mut memory).collect::<Vec<_>>(), [Value::NONE]);
         drop(first);
-        assert_eq!(table.live().count(), 0);
+        assert_eq!(table.live(&mut memory).count(), 0);
         let a = table.insert(Value::NONE, &mut memory).unwrap();
         let b = table.insert(Value::NONE, &mut memory).unwrap();
         assert_ne!(a.slot, b.slot);

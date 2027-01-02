@@ -296,13 +296,13 @@ impl Vm {
             .get(tables.first_code)
             .ok_or_else(too_many_programs)?
             .doc;
-        self.interpreter.memory.commit(&pending)?;
+        let staged = self.interpreter.memory.commit(pending)?;
         // The docstring is the last fallible change. Roll back the staged
         // charge along with the unpublished code if the dictionary cannot grow.
         if let Some(binding) = binding {
             binding
                 .store(self, doc)
-                .inspect_err(|_| self.interpreter.memory.rollback(&pending))?;
+                .inspect_err(|_| self.interpreter.memory.release(staged))?;
         } else {
             self.interpreter.assign_global(doc_slot, doc);
         }

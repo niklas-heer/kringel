@@ -120,7 +120,7 @@ impl Vm {
         // Formatting a user exception must not restart Python after a stop.
         let result = result.map_err(|error| self.run_error(error));
         if self.poll_stop() || matches!(result, Err(RunError::Stopped)) {
-            self.heap.abandon_generators();
+            self.abandon_after_stop();
             return result.and(Err(RunError::Stopped));
         }
         let cleanup = self.drain_finalizers();

@@ -1,17 +1,34 @@
 //! Storage retained by one engine across entries.
 
 use crate::error::Raised;
+use crate::heap::Interrupt;
+use std::sync::Arc;
 
 /// Counts capacity, including spare slots. Only buffers grown through this
 /// account are included so far. Keep the limit private until coverage is complete.
 pub struct Memory {
     used: usize,
     limit: usize,
+    account: Option<Arc<Interrupt>>,
 }
 
 impl Memory {
     pub const fn new(limit: usize) -> Self {
-        Self { used: 0, limit }
+        Self {
+            used: 0,
+            limit,
+            account: None,
+        }
+    }
+
+    /// Include capacity allocated before the account was attached.
+    pub(crate) fn attach(&mut self, account: &Arc<Interrupt>) -> Result<(), Raised> {
+        debug_assert!(self.account.is_none());
+        if account.tracks_memory() {
+            account.charge_memory(self.used)?;
+            self.account = Some(Arc::clone(account));
+        }
+        Ok(())
     }
 
     /// Make room for more entries in a persistent table. Start with an empty
@@ -26,6 +43,9 @@ impl Memory {
         }
         let capacity = needed.max(values.capacity().saturating_mul(2));
         let _ = self.with_capacity::<T>(capacity)?;
+        if let Some(account) = &self.account {
+            account.check_memory(capacity.saturating_mul(size_of::<T>()))?;
+        }
         // Keep the original buffer intact until the replacement fits. The
         // allocator can give us more slots than requested.
         let mut replacement = Vec::new();
@@ -38,30 +58,49 @@ impl Memory {
             .checked_mul(size_of::<T>())
             .ok_or_else(Raised::memory_error)?;
         let retained = peak.checked_sub(old).ok_or_else(Raised::memory_error)?;
+        if let Some(account) = &self.account {
+            account.charge_memory(replacement.capacity().saturating_mul(size_of::<T>()))?;
+        }
         replacement.append(values);
         *values = replacement;
+        if let Some(account) = &self.account {
+            account.release_memory(old);
+        }
         self.used = retained;
         Ok(())
     }
 
     /// Keep charges for a pending link separate until all its buffers are ready.
-    pub const fn staging(&self) -> Self {
-        Self::new(self.limit.saturating_sub(self.used))
+    pub fn staging(&self) -> Self {
+        Self {
+            used: 0,
+            limit: self.limit.saturating_sub(self.used),
+            account: self.account.clone(),
+        }
     }
 
-    pub fn commit(&mut self, pending: &Self) -> Result<(), Raised> {
-        self.charge(pending.used)
+    /// The staged allocations have already been charged. Transfer their
+    /// ownership to the interpreter so dropping the staging area keeps them.
+    pub fn commit(&mut self, mut pending: Self) -> Result<usize, Raised> {
+        self.used = self.with_capacity::<u8>(pending.used)?;
+        Ok(std::mem::take(&mut pending.used))
     }
 
-    /// Discard a committed staging account when publication fails.
-    pub fn rollback(&mut self, pending: &Self) {
-        debug_assert!(self.used >= pending.used);
-        self.used = self.used.saturating_sub(pending.used);
+    pub(crate) fn release(&mut self, bytes: usize) {
+        debug_assert!(self.used >= bytes);
+        self.used = self.used.saturating_sub(bytes);
+        if let Some(account) = &self.account {
+            account.release_memory(bytes);
+        }
     }
 
     /// Count a fixed allocation before creating it.
     pub fn charge(&mut self, bytes: usize) -> Result<(), Raised> {
-        self.used = self.with_capacity::<u8>(bytes)?;
+        let next = self.with_capacity::<u8>(bytes)?;
+        if let Some(account) = &self.account {
+            account.charge_memory(bytes)?;
+        }
+        self.used = next;
         Ok(())
     }
 
@@ -71,6 +110,12 @@ impl Memory {
             .and_then(|bytes| self.used.checked_add(bytes))
             .filter(|&total| total <= self.limit)
             .ok_or_else(Raised::memory_error)
+    }
+}
+
+impl Drop for Memory {
+    fn drop(&mut self) {
+        self.release(self.used);
     }
 }
 

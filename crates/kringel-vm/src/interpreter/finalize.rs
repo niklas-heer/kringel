@@ -59,7 +59,7 @@ impl Vm {
         // Native loops observe a stop without consuming it. This may be
         // the last drain of a run, with no later dispatch to clear it.
         if self.poll_stop() || matches!(result, Err(RunError::Stopped)) {
-            self.heap.abandon_generators();
+            self.abandon_after_stop();
             return Err(RunError::Stopped);
         }
         result

@@ -419,6 +419,6 @@ impl Interpreter {
             .copied()
             .chain(self.built_ins.iter().map(|(_, value)| value))
             .chain(self.error_roots.live())
-            .chain(self.handles.live())
+            .chain(self.handles.live(&mut self.memory))
     }
 }

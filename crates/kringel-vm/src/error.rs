@@ -90,6 +90,8 @@ pub enum Limit {
     Programs,
     /// A host entry used all its execution steps.
     Steps,
+    /// A reservation would exceed the storage budget of this engine.
+    Memory,
 }
 
 /// Why a program did not run to its end.
@@ -108,6 +110,9 @@ impl fmt::Display for RunError {
         match self {
             Self::Python(error) => error.fmt(formatter),
             Self::Stopped => write!(formatter, "the program was stopped"),
+            Self::Limit(Limit::Memory) => {
+                formatter.write_str("the engine reached its memory limit")
+            }
             Self::Limit(Limit::Steps) => formatter.write_str("the engine reached its step limit"),
             Self::Limit(Limit::Programs) => {
                 formatter.write_str("the engine reached its program limit")
@@ -500,6 +505,9 @@ impl Vm {
 
     #[cold]
     pub(crate) fn run_error(&mut self, error: Raised) -> RunError {
+        if self.idle_memory_denial() {
+            return RunError::Limit(Limit::Memory);
+        }
         let mut value = match self.materialize(error) {
             Ok(value) => value,
             Err(Raised::Stopped) => return RunError::Stopped,

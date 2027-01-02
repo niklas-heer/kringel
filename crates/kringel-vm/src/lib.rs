@@ -1,5 +1,6 @@
 //! The engine that runs compiled Kringel programs.
 
+mod budget;
 mod builtins;
 mod callback;
 mod convert;

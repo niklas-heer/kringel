@@ -142,7 +142,13 @@ fn nested_failure_reports_the_element_and_drops_partial_handles() {
     assert!(error.is_overflow());
     assert_eq!(error.path(), "[0].value[1][1]");
     assert!(error.to_string().contains("u8"));
-    assert_eq!(vm.interpreter.handles.live().count(), 0);
+    assert_eq!(
+        vm.interpreter
+            .handles
+            .live(&mut vm.interpreter.memory)
+            .count(),
+        0
+    );
     assert!(vm.is_at_rest());
     assert_eq!(convert::<_, u8>(vm, 42).unwrap(), 42);
 }
