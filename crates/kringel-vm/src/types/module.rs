@@ -15,18 +15,74 @@ pub static TYPE: TypeSpec = TypeSpec {
     ..TypeSpec::built_in(TypeId::MODULE)
 };
 
-impl Vm {
-    /// Register parents before children. Each absolute name has one object per engine.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the host builder follows in step 4")
-    )]
-    pub fn register_module(&mut self, name: &str, namespace: Value) -> Result<Value, Raised> {
-        if self.heap.get::<Dict>(namespace).is_none() {
-            return Err(Raised::type_error(
-                "a module namespace must be a dictionary",
-            ));
+/// Resolve an existing dictionary key before publishing a module or link.
+/// Equality can run Python. No Python may run between lookup and store.
+pub struct Binding {
+    namespace: Value,
+    key: Value,
+    hash: i64,
+    index: Option<usize>,
+}
+
+impl Binding {
+    pub(crate) fn lookup(vm: &mut Vm, namespace: Value, key: Value) -> Result<Self, Raised> {
+        let hash = vm.hash(key)?;
+        let index = dict::find::<Dict>(vm, namespace, hash, key)?;
+        Ok(Self {
+            namespace,
+            key,
+            hash,
+            index,
+        })
+    }
+
+    pub(crate) fn store(self, vm: &mut Vm, value: Value) -> Result<(), Raised> {
+        if let Some(index) = self.index {
+            vm.object_mut::<Dict>(self.namespace)?
+                .table
+                .set(index, value);
+            Ok(())
+        } else {
+            dict::insert_new::<Dict>(vm, self.namespace, self.hash, self.key, value)
         }
+    }
+}
+
+/// A validated name and its parent dictionary and child key, if dotted.
+/// Both the parent and the interned key stay rooted during member conversion.
+pub struct ModuleName {
+    symbol: Symbol,
+    parent: Option<(Value, Value)>,
+}
+
+pub struct Registration {
+    symbol: Symbol,
+    pub(crate) module: Value,
+    parent: Option<Binding>,
+}
+
+impl Registration {
+    pub(crate) fn publish(self, vm: &mut Vm) -> Result<Value, Raised> {
+        vm.modules.set(self.symbol, self.module)?;
+        if let Some(parent) = self.parent
+            && let Err(error) = parent.store(vm, self.module)
+        {
+            vm.modules.remove(self.symbol);
+            return Err(error);
+        }
+        Ok(self.module)
+    }
+}
+
+impl Vm {
+    #[cfg(test)]
+    pub fn register_module(&mut self, name: &str, namespace: Value) -> Result<Value, Raised> {
+        let name = self.module_name(name)?;
+        self.prepare_module(&name, namespace)?.publish(self)
+    }
+
+    /// Register parents before children. Each absolute name has one object per engine.
+    pub(crate) fn module_name(&mut self, name: &str) -> Result<ModuleName, Raised> {
         if name.split('.').any(str::is_empty) {
             return Err(Raised::value_error("expected an absolute module name"));
         }
@@ -38,23 +94,43 @@ impl Vm {
         }
         let parent = if let Some((package, child)) = name.rsplit_once('.') {
             let parent = self.import_module(package)?;
-            Some((parent, self.intern(child)))
+            if reserved(child) {
+                return Err(Raised::value_error(format!(
+                    "reserved module attribute '{child}'"
+                )));
+            }
+            let namespace = self.object::<Module>(parent)?.namespace;
+            let key = self.intern(child);
+            Some((namespace, self.symbol_value(key)))
         } else {
             None
         };
-        let name = self.symbol_value(symbol);
-        let key = self.intern("__name__");
-        let key = self.symbol_value(key);
-        dict::insert(self, namespace, key, name)?;
-        let module = self.heap.alloc(Module { name, namespace });
-        self.modules.set(symbol, module)?;
-        if let Some((parent, child)) = parent
-            && let Err(error) = self.set_attr(parent, child, module)
-        {
-            self.modules.remove(symbol);
-            return Err(error);
+        Ok(ModuleName { symbol, parent })
+    }
+
+    pub(crate) fn prepare_module(
+        &mut self,
+        target: &ModuleName,
+        namespace: Value,
+    ) -> Result<Registration, Raised> {
+        if self.heap.get::<Dict>(namespace).is_none() {
+            return Err(Raised::type_error(
+                "a module namespace must be a dictionary",
+            ));
         }
-        Ok(module)
+        let name = self.symbol_value(target.symbol);
+        let key = self.intern("__name__");
+        dict::insert(self, namespace, self.symbol_value(key), name)?;
+        let parent = target
+            .parent
+            .map(|(dict, key)| Binding::lookup(self, dict, key))
+            .transpose()?;
+        let module = self.heap.alloc(Module { name, namespace });
+        Ok(Registration {
+            symbol: target.symbol,
+            module,
+            parent,
+        })
     }
 
     pub fn import_module(&mut self, name: &str) -> Result<Value, Raised> {
@@ -83,6 +159,15 @@ impl Vm {
                 exc.value = message;
             }),
         )
+    }
+
+    /// Linked code relies on the registry keeping this object alive.
+    pub(crate) fn is_registered_module(&self, value: Value) -> bool {
+        self.heap
+            .get::<Module>(value)
+            .and_then(|module| self.heap.str(module.name))
+            .and_then(|name| self.registered(name.as_str()))
+            == Some(value)
     }
 
     fn registered(&self, name: &str) -> Option<Value> {
@@ -117,4 +202,22 @@ impl Vm {
             }),
         )
     }
+}
+
+pub fn reserved(name: &str) -> bool {
+    matches!(
+        name,
+        "__name__"
+            | "__dict__"
+            | "__doc__"
+            | "__package__"
+            | "__loader__"
+            | "__spec__"
+            | "__builtins__"
+            | "__class__"
+            | "__file__"
+            | "__cached__"
+            | "__path__"
+            | "__annotations__"
+    )
 }

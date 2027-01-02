@@ -82,8 +82,16 @@ use crate::vm::Vm;
 /// Running programs.
 impl Vm {
     pub fn run(&mut self, program: &VerifiedProgram) -> Result<(), RunError> {
+        self.run_in(Value::UNSET, program)
+    }
+
+    pub(crate) fn run_in(
+        &mut self,
+        module: Value,
+        program: &VerifiedProgram,
+    ) -> Result<(), RunError> {
         self.with_entry(|vm| {
-            let result = match vm.start(program) {
+            let result = match vm.start_in(module, program) {
                 Ok(()) => vm.execute(),
                 Err(StartError::Limit(limit)) => return Err(RunError::Limit(limit)),
                 Err(StartError::Raised(error)) => Err(error),
@@ -92,12 +100,17 @@ impl Vm {
         })
     }
 
-    /// Loads a program and adds a frame for its module body.
+    #[cfg(test)]
     pub(super) fn start(&mut self, program: &VerifiedProgram) -> Result<(), StartError> {
+        self.start_in(Value::UNSET, program)
+    }
+
+    /// Loads a program and adds a frame for its module body.
+    fn start_in(&mut self, module: Value, program: &VerifiedProgram) -> Result<(), StartError> {
         if self.interpreter.depth() >= self.recursion_limit() {
             return Err(Raised::recursion_error().into());
         }
-        let index = self.load(program)?;
+        let index = self.load(module, program)?;
         Ok(self.interpreter.push_module(index)?)
     }
 
@@ -2050,6 +2063,11 @@ impl Vm {
     fn missing_global(&self, slot: usize) -> Raised {
         let name = self.interpreter.built_ins.entry(slot);
         let name = name.map_or("", |(name, _)| self.symbol_name(name));
+        self.missing_name(name)
+    }
+
+    #[cold]
+    pub(super) fn missing_name(&self, name: &str) -> Raised {
         // Without its own `__doc__`, a program sees that of the built-in functions.
         if is_missing_built_in(name) || name == "__doc__" {
             // CPython would find it, so a `NameError` would be wrong.
@@ -2249,7 +2267,7 @@ fn check_tail_calls() -> bool {
     let Ok(program) = program.verify() else {
         return false;
     };
-    if vm.load(&program).is_err() {
+    if vm.load(Value::UNSET, &program).is_err() {
         return false;
     }
 

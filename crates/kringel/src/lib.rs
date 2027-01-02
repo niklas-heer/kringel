@@ -12,7 +12,7 @@ pub use kringel_bytecode::{LoadError, VerifiedProgram, load};
 pub use kringel_compiler::{CompileError, CompileErrorKind, compile};
 pub use kringel_vm::{
     Arguments, Bytes, ChainLink, ChainedError, ConversionError, EmptyTuple, ErrorKind, FromPython,
-    Handle, HostError, IntoPython, Limit, PythonError, RunError, StopHandle, TraceEntry,
+    Handle, HostError, IntoPython, Limit, Module, PythonError, RunError, StopHandle, TraceEntry,
 };
 
 /// Selects the compiler for engines built through this crate.

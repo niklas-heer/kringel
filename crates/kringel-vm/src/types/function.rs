@@ -4,7 +4,7 @@ use std::ptr;
 
 use crate::error::Raised;
 use crate::heap::{
-    BoundMethod, CellObject, Dict, Function, FunctionDetails, Member, MemberDescriptor,
+    BoundMethod, CellObject, Dict, Function, FunctionDetails, Member, MemberDescriptor, Module,
     NativeFunction, NativeKind, Str, TypeId,
 };
 use crate::native::{Args, NativeSpec, Parameters};
@@ -117,10 +117,15 @@ pub static TYPE: TypeSpec = TypeSpec {
         ),
         PropertySpec::new(
             "__module__",
-            |vm, _args| vm.heap.alloc_str(MODULE),
+            |vm, args| defining_name(vm, args.receiver(vm)),
             Some(|vm, args| {
+                let current = defining_name(vm, args.receiver(vm))?;
                 let module = vm.heap.str(args.required(vm, 1));
-                if module.is_some_and(|module| module.as_str() == MODULE) {
+                if module.is_some_and(|module| {
+                    vm.heap
+                        .str(current)
+                        .is_some_and(|name| name.as_str() == module.as_str())
+                }) {
                     // `functools.wraps` copies the name from another function.
                     return Ok(Value::NONE);
                 }
@@ -143,8 +148,15 @@ pub static TYPE: TypeSpec = TypeSpec {
     ..TypeSpec::built_in(TypeId::FUNCTION)
 };
 
-/// The name of the module of every function, because there is only one module.
-const MODULE: &str = "__main__";
+fn defining_name(vm: &Vm, function: Value) -> Result<Value, Raised> {
+    let code = vm.object::<Function>(function)?.code;
+    let module = vm.interpreter.defining_module(code);
+    if module == Value::UNSET {
+        vm.heap.alloc_str("__main__")
+    } else {
+        Ok(vm.object::<Module>(module)?.name)
+    }
+}
 
 const NAME: PropertySpec = PropertySpec::new(
     "__name__",

@@ -53,6 +53,12 @@ impl Memory {
         self.charge(pending.used)
     }
 
+    /// Discard a committed staging account when publication fails.
+    pub fn rollback(&mut self, pending: &Self) {
+        debug_assert!(self.used >= pending.used);
+        self.used = self.used.saturating_sub(pending.used);
+    }
+
     /// Count a fixed allocation before creating it.
     pub fn charge(&mut self, bytes: usize) -> Result<(), Raised> {
         self.used = self.with_capacity::<u8>(bytes)?;
@@ -160,6 +166,30 @@ mod tests {
         engine.run(&second).unwrap();
         assert_eq!(engine.0.interpreter.memory.used, complete);
         assert!(matches!(engine.run(&fib(1)), Err(RunError::Limit(_))));
+    }
+
+    #[test]
+    fn failing_to_root_a_module_keeps_the_parent_and_registry_unchanged() {
+        use crate::{ErrorKind, HostError, Module, RunError};
+
+        let mut engine = Engine::builder().collect_always(true).build();
+        let mut pkg = Module::new("pkg");
+        pkg.value("child", 123).unwrap();
+        let parent = engine.register(pkg).unwrap();
+        let value = engine.0.interpreter.handles.resolve(&parent).unwrap();
+        let previous = engine.0.get_attr_str(value, "child").unwrap();
+        engine.0.interpreter.memory.limit = engine.0.interpreter.memory.used;
+        let Err(HostError::Run(RunError::Python(error))) =
+            engine.register(Module::new("pkg.child"))
+        else {
+            panic!("expected the handle table to run out of memory");
+        };
+        assert_eq!(error.kind, Some(ErrorKind::MemoryError));
+        engine.collect().unwrap();
+        assert_eq!(engine.0.get_attr_str(value, "child"), Ok(previous));
+        assert!(engine.0.import_module("pkg.child").is_err());
+        engine.0.interpreter.memory.limit = usize::MAX;
+        engine.register(Module::new("pkg.child")).unwrap();
     }
 
     #[test]

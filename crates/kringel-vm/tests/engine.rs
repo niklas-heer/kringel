@@ -1427,6 +1427,44 @@ fn suspended_generator(last: Instruction) -> VerifiedProgram {
 }
 
 #[test]
+fn a_stored_modules_suspended_cleanup_uses_its_own_globals_on_another_thread() {
+    let output = Output::default();
+    let mut vm = Engine::builder()
+        .collect_always(true)
+        .output(output.clone())
+        .build();
+    let handle = vm.register(kringel_vm::Module::new("tools")).unwrap();
+    let bytes = suspended_generator(abc(Op::Reraise, 0, 0, 0)).to_bytes();
+    let code = kringel_bytecode::load(&bytes).unwrap();
+    vm.run_in(&handle, &code).unwrap();
+    // Main shadows print. Only the module still sees the callable built-in.
+    vm.run(&program(
+        &["print"],
+        vec![],
+        vec![module(
+            1,
+            vec![
+                wide(Op::LoadSpecial, 0, NONE),
+                wide(Op::StoreGlobal, 0, 0),
+                abc(Op::Return, 0, 0, 0),
+            ],
+        )],
+    ))
+    .unwrap();
+    assert!(vm.get("saved").is_err());
+    thread::spawn(move || {
+        vm.collect().unwrap();
+        vm.run_in(&handle, &code).unwrap();
+        drop(handle);
+        vm.collect().unwrap();
+        vm.close().unwrap();
+    })
+    .join()
+    .unwrap();
+    assert_eq!(output.take(), "7\n7\n");
+}
+
+#[test]
 fn generator_survives_another_run_and_closes_before_output_is_dropped() {
     let (mut vm, output) = engine();
     vm.run(&suspended_generator(abc(Op::Reraise, 0, 0, 0)))

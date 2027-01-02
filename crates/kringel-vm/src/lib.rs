@@ -10,6 +10,7 @@ mod host;
 mod int;
 mod interpreter;
 mod memory;
+mod module;
 mod native;
 mod protocol;
 mod table;
@@ -30,6 +31,7 @@ pub use convert::{Arguments, Bytes, ConversionError, EmptyTuple, FromPython, Int
 pub use error::{ChainLink, ChainedError, ErrorKind, Limit, PythonError, RunError, TraceEntry};
 pub use handle::{Handle, HostError};
 use heap::Interrupt;
+pub use module::Module;
 use vm::{Options, Vm};
 
 /// A compiler accepts source text, a filename and a grammar.
@@ -51,7 +53,7 @@ pub type EngineBuilder = ConfiguredBuilder<()>;
 
 /// Runs programs, one after another.
 ///
-/// Programs in one engine see the same global names. There is one limit: Kringel
+/// Programs run in the same module share globals. There is one limit: Kringel
 /// does not have all built-in functions yet, and the compiler rejects a program
 /// that reads a missing one, such as `open`, without assigning it. So a program
 /// cannot read an `open` that only an earlier program defined.
@@ -65,6 +67,7 @@ impl<C: CompilerProvider> ConfiguredEngine<C> {
     pub fn builder() -> ConfiguredBuilder<C> {
         ConfiguredBuilder {
             provider: PhantomData,
+            modules: Vec::new(),
             options: Options {
                 output: Box::new(io::stdout()),
                 // The default of CPython.
@@ -138,14 +141,15 @@ impl<C: CompilerProvider> ConfiguredEngine<C> {
 }
 
 /// Settings for a new [`Engine`].
-pub struct ConfiguredBuilder<C> {
+pub struct ConfiguredBuilder<C, const HAS_MODULES: bool = false> {
+    modules: Vec<Module>,
     provider: PhantomData<C>,
     options: Options,
     program_limit: usize,
     stack_budget: usize,
 }
 
-impl<C: CompilerProvider> ConfiguredBuilder<C> {
+impl<C: CompilerProvider, const HAS_MODULES: bool> ConfiguredBuilder<C, HAS_MODULES> {
     /// Sets where `print` writes to. The default is standard output.
     #[must_use]
     pub fn output(mut self, output: impl Write + Send + 'static) -> Self {
@@ -173,7 +177,7 @@ impl<C: CompilerProvider> ConfiguredBuilder<C> {
         self
     }
 
-    /// Sets how many distinct programs the engine can retain. The default is 4096.
+    /// Sets how many program and module pairs the engine can retain. The default is 4096.
     /// Clones share a slot. Loading the same bytes again takes a new slot.
     /// At the limit the engine can still run previously linked programs.
     /// This bounds the number of programs. Their sizes can vary.
@@ -192,6 +196,31 @@ impl<C: CompilerProvider> ConfiguredBuilder<C> {
         self
     }
 
+    /// Registers a module when building the engine. Add parents before children.
+    /// After this call, `build` returns a result.
+    #[must_use]
+    pub fn module(mut self, module: Module) -> ConfiguredBuilder<C, true> {
+        self.modules.push(module);
+        ConfiguredBuilder {
+            modules: self.modules,
+            provider: self.provider,
+            options: self.options,
+            program_limit: self.program_limit,
+            stack_budget: self.stack_budget,
+        }
+    }
+
+    fn create(self) -> ConfiguredEngine<C> {
+        interpreter::verify_tail_calls();
+        let mut vm = Vm::new(self.options);
+        vm.interpreter.program_limit = self.program_limit;
+        vm.stack_budget = self.stack_budget;
+        vm.compiler = C::COMPILER;
+        ConfiguredEngine(vm, PhantomData)
+    }
+}
+
+impl<C: CompilerProvider> ConfiguredBuilder<C> {
     /// Creates an [`Engine`] with the chosen settings.
     ///
     /// # Panics
@@ -203,12 +232,23 @@ impl<C: CompilerProvider> ConfiguredBuilder<C> {
     /// calls with `RUSTFLAGS="--cfg kringel_no_tail_calls"`.
     #[must_use]
     pub fn build(self) -> ConfiguredEngine<C> {
-        interpreter::verify_tail_calls();
-        let mut vm = Vm::new(self.options);
-        vm.interpreter.program_limit = self.program_limit;
-        vm.stack_budget = self.stack_budget;
-        vm.compiler = C::COMPILER;
-        ConfiguredEngine(vm, PhantomData)
+        self.create()
+    }
+}
+
+impl<C: CompilerProvider> ConfiguredBuilder<C, true> {
+    /// Builds the engine and registers the modules in order.
+    ///
+    /// # Errors
+    ///
+    /// Drops the engine if any [registration](ConfiguredEngine::register) fails.
+    pub fn build(mut self) -> Result<ConfiguredEngine<C>, HostError> {
+        let modules = std::mem::take(&mut self.modules);
+        let mut engine = self.create();
+        for module in modules {
+            engine.register(module)?;
+        }
+        Ok(engine)
     }
 }
 

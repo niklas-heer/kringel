@@ -13,10 +13,11 @@ use kringel_bytecode::{
 
 use super::{Code, Interpreter, Site, SuperMethod};
 use crate::error::{ErrorKind, Limit, Raised};
-use crate::heap::Bytes;
+use crate::heap::{Bytes, Module};
 use crate::int::parse_int;
 use crate::memory::Memory;
 use crate::types::shape::Symbol;
+use crate::types::{dict, module::Binding};
 use crate::value::Value;
 use crate::vm::Vm;
 
@@ -57,6 +58,11 @@ impl Interpreter {
 
     pub fn name(&self, id: CodeId) -> &str {
         self.code(id).map_or("", |code| &code.name)
+    }
+
+    /// The registry keeps the defining module alive, including for suspended frames.
+    pub(crate) fn defining_module(&self, id: CodeId) -> Value {
+        self.code(id).map_or(Value::UNSET, |code| code.module)
     }
 
     /// The docstring, or `None`.
@@ -138,59 +144,85 @@ impl From<Raised> for StartError {
 
 pub(super) struct LinkedProgram {
     identity: ProgramIdentity,
+    module: Value,
     body: usize,
     doc_slot: usize,
 }
 
 impl Vm {
-    /// All runs currently target main. A registered module will need its own key.
-    pub(super) fn load(&mut self, program: &VerifiedProgram) -> Result<usize, StartError> {
+    pub(super) fn load(
+        &mut self,
+        module: Value,
+        program: &VerifiedProgram,
+    ) -> Result<usize, StartError> {
         let identity = program.identity();
         let interpreter = &self.interpreter;
         if let Some(link) = interpreter
             .programs
             .iter()
             .rev()
-            .find(|link| link.identity == identity)
+            .find(|link| link.identity == identity && link.module == module)
         {
             let body = link.body;
             let doc = interpreter
                 .codes
                 .get(body)
                 .map_or(Value::NONE, |code| code.doc);
-            self.interpreter.assign_global(link.doc_slot, doc);
+            if module == Value::UNSET {
+                self.interpreter.assign_global(link.doc_slot, doc);
+            } else {
+                let namespace = self.object::<Module>(module)?.namespace;
+                let name = self.intern("__doc__");
+                dict::insert(self, namespace, self.symbol_value(name), doc)?;
+            }
             return Ok(body);
         }
         if interpreter.programs.len() >= interpreter.program_limit {
             return Err(StartError::Limit(Limit::Programs));
         }
 
+        let binding = if module == Value::UNSET {
+            None
+        } else {
+            let namespace = self.object::<Module>(module)?.namespace;
+            let name = self.intern("__doc__");
+            Some(Binding::lookup(self, namespace, self.symbol_value(name))?)
+        };
+        let interpreter = &self.interpreter;
         // No Python can observe these tails before publication. Staged constants
         // are already roots, including the strings used by function docstrings.
         let first_global = interpreter.globals.len();
         let first_constant = interpreter.constants.len();
         let first_code = interpreter.codes.len();
-        let doc_slot = self.link_program(program.program()).inspect_err(|_| {
-            let interpreter = &mut self.interpreter;
-            interpreter.codes.truncate(first_code);
-            interpreter.constants.truncate(first_constant);
-            for slot in (first_global..interpreter.globals.len()).rev() {
-                if let Some((name, _)) = interpreter.built_ins.entry(slot) {
-                    interpreter.built_ins.remove(name);
+        let doc_slot = self
+            .link_program(program.program(), module, binding)
+            .inspect_err(|_| {
+                let interpreter = &mut self.interpreter;
+                interpreter.codes.truncate(first_code);
+                interpreter.constants.truncate(first_constant);
+                for slot in (first_global..interpreter.globals.len()).rev() {
+                    if let Some((name, _)) = interpreter.built_ins.entry(slot) {
+                        interpreter.built_ins.remove(name);
+                    }
                 }
-            }
-            interpreter.globals.truncate(first_global);
-            interpreter.is_own.truncate(first_global);
-        })?;
+                interpreter.globals.truncate(first_global);
+                interpreter.is_own.truncate(first_global);
+            })?;
         self.interpreter.programs.push(LinkedProgram {
             identity,
+            module,
             body: first_code,
             doc_slot,
         });
         Ok(first_code)
     }
 
-    fn link_program(&mut self, program: &Program) -> Result<usize, Raised> {
+    fn link_program(
+        &mut self,
+        program: &Program,
+        module: Value,
+        binding: Option<Binding>,
+    ) -> Result<usize, Raised> {
         let interpreter = &mut self.interpreter;
         let functions = program.functions.len();
         let constants = program
@@ -223,7 +255,11 @@ impl Vm {
                 self.interpreter
                     .set_built_in(name, self.type_value(kind.type_id()))?;
             }
-            globals.push(self.interpreter.global_slot(name)?);
+            globals.push(if module == Value::UNSET {
+                self.interpreter.global_slot(name)?
+            } else {
+                usize::try_from(name.0).map_err(|_| too_many_programs())?
+            });
         }
         let doc_name = self.intern("__doc__");
         let doc_slot = self.interpreter.global_slot(doc_name)?;
@@ -233,6 +269,7 @@ impl Vm {
             .map_err(|_| Raised::memory_error())?;
         names.extend(program.names.iter().map(|name| self.intern(name)));
         let tables = Tables {
+            module,
             first_constant: self.interpreter.constants.len(),
             first_code: self.interpreter.codes.len(),
             globals,
@@ -260,8 +297,15 @@ impl Vm {
             .ok_or_else(too_many_programs)?
             .doc;
         self.interpreter.memory.commit(&pending)?;
-        // This is the first change to any previous binding. Nothing can fail now.
-        self.interpreter.assign_global(doc_slot, doc);
+        // The docstring is the last fallible change. Roll back the staged
+        // charge along with the unpublished code if the dictionary cannot grow.
+        if let Some(binding) = binding {
+            binding
+                .store(self, doc)
+                .inspect_err(|_| self.interpreter.memory.rollback(&pending))?;
+        } else {
+            self.interpreter.assign_global(doc_slot, doc);
+        }
         Ok(doc_slot)
     }
 
@@ -345,6 +389,7 @@ impl Vm {
             sites.push(Site::new(tables.name(name).ok_or_else(too_many_programs)?));
         }
         Ok(Code {
+            module: tables.module,
             id: CodeId(
                 u32::try_from(self.interpreter.codes.len()).map_err(|_| Raised::memory_error())?,
             ),
@@ -410,6 +455,7 @@ fn copy_names(memory: &mut Memory, source: &[String]) -> Result<Vec<String>, Rai
 
 /// Where the contents of one program are in the tables of the engine.
 struct Tables {
+    module: Value,
     first_constant: usize,
     first_code: usize,
     globals: Vec<usize>,
@@ -438,7 +484,22 @@ impl Tables {
             }
             Op::MakeFunction => index().and_then(|index| self.first_code.checked_add(index)),
             Op::LoadGlobal | Op::StoreGlobal | Op::DeleteGlobal => {
-                index().and_then(|index| self.globals.get(index)).copied()
+                let operand = index().and_then(|index| self.globals.get(index)).copied();
+                if self.module != Value::UNSET {
+                    // Main keeps its branch-free global handlers. Namespace
+                    // operations use nonnegative symbols for class locals and
+                    // complemented symbols for globals in the defining module.
+                    let op = match op {
+                        Op::LoadGlobal => Op::LoadNamespace,
+                        Op::StoreGlobal => Op::StoreNamespace,
+                        _ => Op::DeleteNamespace,
+                    };
+                    let symbol = operand
+                        .and_then(|n| i32::try_from(n).ok())
+                        .ok_or_else(too_many_programs)?;
+                    return Ok(LinkedInstruction(Instruction::wide(op, a, !symbol)));
+                }
+                operand
             }
             Op::LoadInt
             | Op::LoadSpecial
@@ -571,6 +632,7 @@ pub(super) fn too_many_programs() -> Raised {
 #[test]
 fn only_import_links_its_name_to_a_wide_symbol() {
     let tables = Tables {
+        module: Value::UNSET,
         first_constant: 0,
         first_code: 0,
         globals: vec![],
@@ -593,6 +655,7 @@ fn linked_indexes_reject_overflow_before_dispatch() {
     assert!(check_range(last, 2).is_err());
     assert!(check_range(usize::MAX, 2).is_err());
     let tables = Tables {
+        module: Value::UNSET,
         first_constant: usize::MAX,
         first_code: usize::MAX,
         globals: vec![usize::MAX],
@@ -608,5 +671,12 @@ fn linked_indexes_reject_overflow_before_dispatch() {
         Op::DeleteNamespace,
     ] {
         assert!(tables.link(Instruction::wide(op, 0, 0)).is_err());
+    }
+    let module = Tables {
+        module: Value::NONE,
+        ..tables
+    };
+    for op in [Op::LoadGlobal, Op::StoreGlobal, Op::DeleteGlobal] {
+        assert!(module.link(Instruction::wide(op, 0, 0)).is_err());
     }
 }

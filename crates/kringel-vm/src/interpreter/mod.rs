@@ -16,6 +16,8 @@
 //!    function in a `Box`, so pointers into `instructions` and `sites` stay valid even when
 //!    another program is loaded. `globals` is read through the engine where used rather than
 //!    cached across calls, so loading another program while one runs cannot dangle it.
+//!    For other modules, the registry roots every defining module for as long as
+//!    its code can run, including through suspended frames.
 //! 3. The registers of every frame are inside `stack`, and all of `stack` is
 //!    initialized. With active frames, only [`Interpreter::grow_stack`] moves the stack.
 //!    The main loop reloads its pointer after calling built-in code that can grow it.
@@ -83,6 +85,8 @@ struct SuperMethod {
 /// A loaded function. Its instructions refer to the tables of the engine.
 struct Code {
     id: CodeId,
+    /// Registry entries live until engine drop. Main uses indexed globals.
+    module: Value,
     kind: FunctionKind,
     handlers: Vec<ExceptionHandler>,
     name: String,
@@ -285,7 +289,7 @@ pub struct Interpreter {
         reason = "frames point to a function, so it must not move when another program is loaded"
     )]
     codes: Vec<Box<Code>>,
-    /// Main is the only target namespace.
+    /// One link per program identity and target namespace.
     programs: Vec<load::LinkedProgram>,
     pub(crate) program_limit: usize,
     /// The constants of all loaded programs.

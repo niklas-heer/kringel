@@ -34,6 +34,8 @@ pub enum HostError {
     UnknownGlobal(String),
     /// A keyword name appeared twice in the host argument list.
     DuplicateKeyword(String),
+    /// An invalid module, member or registration target.
+    Registration(String),
     /// The handle belongs to another engine.
     InvalidHandle,
     /// An argument or result could not be converted.
@@ -47,6 +49,7 @@ impl fmt::Display for HostError {
         match self {
             Self::UnknownGlobal(name) => write!(f, "unknown global {name:?}"),
             Self::DuplicateKeyword(name) => write!(f, "repeated keyword argument {name:?}"),
+            Self::Registration(message) => f.write_str(message),
             Self::InvalidHandle => f.write_str("the handle belongs to another engine"),
             Self::Conversion(error) => error.fmt(f),
             Self::Run(error) => error.fmt(f),

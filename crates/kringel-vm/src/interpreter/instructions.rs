@@ -14,7 +14,7 @@ use super::items::check_set;
 use super::{CodeId, Frame, Interpreter};
 use crate::error::{ErrorKind, Raised};
 use crate::heap::{
-    BoundMethod, CellObject, Dict, Function, List, NativeFunction, Set, Slice, Type, TypeId,
+    BoundMethod, CellObject, Dict, Function, List, Module, NativeFunction, Set, Slice, Type, TypeId,
 };
 use crate::table::Table;
 use crate::types::shape::Symbol;
@@ -139,6 +139,11 @@ impl Vm {
             Op::Import => self.import_symbol(name)?,
             Op::ImportFrom => {
                 self.import_from(self.set_value(b)?, self.set_value(instruction.c)?)?
+            }
+            Op::LoadNamespace | Op::StoreNamespace | Op::DeleteNamespace
+                if instruction.value() < 0 =>
+            {
+                return self.module_global(instruction);
             }
             Op::LoadNamespace => self.load_namespace(name)?,
             Op::StoreNamespace => return self.store_namespace(name, a),
@@ -563,6 +568,39 @@ impl Vm {
     fn name_error(&self, name: Symbol) -> Raised {
         let name = self.symbol_name(name);
         self.lookup_error(name, None, &format!("name '{name}' is not defined"))
+    }
+
+    /// The linker complements the symbol for a module global. Keep the
+    /// defining module on the code so a resumed frame needs no special setup.
+    fn module_global(&mut self, instruction: Instruction) -> Result<(), Raised> {
+        let frame = self.interpreter.frames.last().ok_or_else(Raised::unset)?;
+        let namespace = self.object::<Module>(frame.code().module)?.namespace;
+        let name = Symbol(u32::try_from(!instruction.value()).map_err(|_| Raised::unset())?);
+        let key = self.symbol_value(name);
+        match instruction.op {
+            Op::LoadNamespace => {
+                let value = match dict::get(self, namespace, key)? {
+                    Some(value) => value,
+                    None => match self.interpreter.built_ins.get(name) {
+                        Some(value) if value != Value::UNSET => value,
+                        _ if self.symbol_name(name) == "__name__" => {
+                            self.heap.alloc_str_ascii("builtins")?
+                        }
+                        _ => return Err(self.missing_name(self.symbol_name(name))),
+                    },
+                };
+                self.interpreter.set_local(instruction.a, value);
+                Ok(())
+            }
+            Op::StoreNamespace => {
+                let value = self.set_value(instruction.a)?;
+                dict::insert(self, namespace, key, value).map(drop)
+            }
+            Op::DeleteNamespace => dict::remove(self, namespace, key)?
+                .map(drop)
+                .ok_or_else(|| self.name_error(name)),
+            _ => Err(unknown_instruction()),
+        }
     }
 
     /// `DeleteGlobal`. A built-in value of the same name comes back.
