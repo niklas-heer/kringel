@@ -58,6 +58,8 @@ The random programs do not compare source lines and marks in tracebacks, suggest
 
 CPython often closes a suspended generator as soon as the last reference disappears. Kringel can wait until garbage collection or `Engine::close`. Call `g.close()` if the timing matters, for example to leave a `with` block before the next statement.
 
+A Rust handle keeps the generator reachable until the last clone drops. A host can then call `Engine::collect` to run pending cleanup. This returns the first cleanup failure to Rust. Automatic collection reports cleanup errors on standard error.
+
 At shutdown, Kringel closes suspended generators even if a global still holds them. It closes the outer generator first so that a `yield from` can catch errors from the child. If the running program has reached its recursion limit, Kringel defers queued cleanup until a frame is available. If cleanup keeps creating more suspended generators, Kringel stops after 16 rounds and reports an error.
 
 A host stop request skips cleanup so that a Python `finally` block cannot prevent a stop. If a Python exception is already pending, the host receives its type, traceback and exception chain. Kringel reads stored text directly and uses `<exception formatting stopped>` when it cannot produce a message without calling Python.
@@ -80,4 +82,5 @@ The class of an error and its message are the same in both, except for the cases
 | `repr`, `==` or `hash` of a list with thousands of others inside each other | works up to 10,000 levels or more | `RecursionError`, in a release build after about 3,600 levels | Kringel must not run out of stack inside another program. |
 | Nested calls through built-in functions, such as `__repr__` inside `repr` | counts them in its own way | can reach the limit earlier or later | The limit for plain calls of functions is 1,000 in both. |
 | One object of more than 4 GiB | possible | `MemoryError` | Lengths fit into 32 bits, and a typing mistake cannot freeze the computer. |
+| Creating classes repeatedly | unused classes can be collected | `MemoryError` after 65,536 types, including built-ins | Each class gets a 16-bit identifier for the life of the engine. Running the same class statement again creates another class. |
 | `repr` or `hash` of a long collection whose items create garbage | frees it at once | frees it at the end | The garbage collector cannot run in the middle. |
