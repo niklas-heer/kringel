@@ -17,6 +17,20 @@ A program that needs more than 10 seconds counts as failed. The slowest one need
 
 The limit at the end is higher because the benchmark itself adds load. It runs one program at a time, so it adds at most 1. The load average covers about the last minute, and a run is shorter than that. So a short burst of other work can still go unnoticed.
 
+## Memory between runs
+
+On Linux, build the compiler and the [host example](../crates/kringel-runner/examples/retention.rs) separately. This keeps the parser out of the measured process.
+
+```sh
+cargo build --locked --release -p kringel-cli
+cargo build --locked --release -p kringel-runner --example retention
+python3.12 evidence/retention.py
+```
+
+[The script](retention.py) starts a fresh process for each workload. It runs one verified program 10,000 times, loads 4,096 independent copies, holds 10,000 handles and tests four short bursts of allocations. Each process collects garbage, then runs a small program 1,000 times unless it has used all its program slots.
+
+The columns show resident memory, peak resident memory and anonymous resident memory in KiB from Linux `/proc/self/status`. These counters are approximate. They include pages the allocator keeps for reuse. Closing the engine can free objects without reducing the reported total.
+
 ## Comparing Kringel with PocketPy
 
 [measure.py](measure.py) decides whether a build of Kringel meets its limits:
