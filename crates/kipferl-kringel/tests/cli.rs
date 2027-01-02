@@ -105,3 +105,49 @@ print(args.scale * args.value, args.labels)
         assert!(String::from_utf8_lossy(&out.stderr).contains("error:"));
     }
 }
+
+#[test]
+fn text_files_require_explicit_access() {
+    let disabled = host()
+        .args([
+            "-c",
+            "import sys; assert not hasattr(sys, '_file'); open('tests/script.py')",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(disabled.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&disabled.stderr).contains("the built-in name 'open'"));
+    let folder = std::env::temp_dir().join(format!("kipferl-test-{}", std::process::id()));
+    std::fs::create_dir(&folder).unwrap();
+    let script = r#"
+import json
+with open("counts.json", "w", encoding="utf-8") as f:
+    json.dump({"café": 2}, f, ensure_ascii=False)
+assert f.closed
+f.close()
+try:
+    f.write("x")
+except ValueError:
+    pass
+else:
+    raise AssertionError("closed stream is still writable")
+with open("counts.json") as f:
+    assert json.load(f) == {"café": 2}
+    assert f.read() == ""
+try:
+    open("missing")
+except OSError:
+    pass
+else:
+    raise AssertionError("missing file opened")
+"#;
+    let out = host()
+        .current_dir(&folder)
+        .args(["--allow-files", "-c", script])
+        .output()
+        .unwrap();
+    let text = std::fs::read_to_string(folder.join("counts.json"));
+    std::fs::remove_dir_all(&folder).unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(text.unwrap(), r#"{"café": 2}"#);
+}

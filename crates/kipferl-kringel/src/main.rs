@@ -1,13 +1,14 @@
 //! An opt-in host for Kipferl's script and compatibility runner interfaces.
 
+mod files;
+
 use std::{env, error::Error, fs, io, process::ExitCode};
 
 use kringel::{CallbackError, Context, Engine, Module, load};
 use kringel_compiler::{CompileMode, compile_with_mode};
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
-const USAGE: &str =
-    "usage: kipferl-kringel [-c CODE | FILE] [ARGS...] | --check-syntax [--] FILE... | --version";
+const USAGE: &str = "usage: kipferl-kringel [--allow-files] [-c CODE | FILE] [ARGS...] | --check-syntax [--] FILE... | --version";
 macro_rules! bundled {
     ($name:literal) => {
         include_bytes!(concat!(env!("OUT_DIR"), "/", $name, ".py.kr"))
@@ -34,10 +35,14 @@ fn main() -> ExitCode {
 }
 
 fn run() -> Result<u8> {
-    let arguments = env::args_os()
+    let mut arguments = env::args_os()
         .skip(1)
         .map(|arg| arg.into_string().map_err(|_| "arguments must be UTF-8"))
         .collect::<std::result::Result<Vec<_>, _>>()?;
+    let files = arguments.first().is_some_and(|s| s == "--allow-files");
+    if files {
+        arguments.remove(0);
+    }
     let Some((first, rest)) = arguments.split_first() else {
         return Err(USAGE.into());
     };
@@ -67,9 +72,9 @@ fn run() -> Result<u8> {
             let (source, tail) = rest.split_first().ok_or(USAGE)?;
             let mut argv = vec![first.clone()];
             argv.extend_from_slice(tail);
-            execute(source, "<string>", argv, false)
+            execute(source, "<string>", argv, false, files)
         }
-        path => execute(&read_source(path)?, path, arguments.clone(), true),
+        path => execute(&read_source(path)?, path, arguments.clone(), true, files),
     }
 }
 
@@ -88,9 +93,15 @@ fn read_source(path: &str) -> Result<String> {
     Ok(source)
 }
 
-fn execute(source: &str, filename: &str, argv: Vec<String>, script: bool) -> Result<u8> {
+fn execute(
+    source: &str,
+    filename: &str,
+    argv: Vec<String>,
+    script: bool,
+    files: bool,
+) -> Result<u8> {
     let mut engine = Engine::builder().build();
-    let result = run_main(&mut engine, source, filename, argv, script);
+    let result = run_main(&mut engine, source, filename, argv, script, files);
     let cleanup = engine.close();
     let status = result?;
     cleanup?;
@@ -103,8 +114,13 @@ fn run_main(
     filename: &str,
     argv: Vec<String>,
     script: bool,
+    files: bool,
 ) -> Result<u8> {
-    let sys = engine.register(system(argv)?)?;
+    let mut system = system(argv)?;
+    if files {
+        files::register(&mut system)?;
+    }
+    let sys = engine.register(system)?;
     engine.run_in(&sys, &load(bundled!("sys"))?)?;
     let main = engine.register(Module::new("__main__"))?;
     engine.run(&load(bundled!("host"))?)?;
