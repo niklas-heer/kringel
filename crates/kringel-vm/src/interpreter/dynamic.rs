@@ -1,5 +1,7 @@
 //! Nested Python execution uses the current host entry, stack and budgets.
 
+use kringel_bytecode::comprehension_target;
+
 use super::{Scope, load::StartError};
 use crate::error::{ErrorKind, Raised};
 use crate::heap::{CellObject, CodeObject, Dict, Function, Generator};
@@ -89,45 +91,83 @@ impl Vm {
     }
 
     fn caller_locals(&mut self, module: Value) -> Result<Value, Raised> {
-        if let Some(namespace) = self.interpreter.running_namespace() {
-            return Ok(namespace);
-        }
         let existing = self.interpreter.local_mapping();
         let Some(frame) = self.interpreter.frames.last() else {
             return Ok(self.globals_mapping(module));
         };
-        if frame.code().scope == Scope::Module {
-            return Ok(existing.unwrap_or_else(|| self.globals_mapping(module)));
+        let code = frame.code();
+        let pc = code.index_before(frame.next);
+        let locals = code.locals.len();
+        let count = locals.saturating_add(code.free.len());
+        if code.scope != Scope::Function {
+            let outer = if code.scope == Scope::Class {
+                self.interpreter.register(frame.base)
+            } else {
+                existing.unwrap_or_else(|| self.globals_mapping(module))
+            };
+            // CPython 3.12 copies module and class locals inside an inlined
+            // comprehension. Never write the targets back into that namespace.
+            let active = code
+                .locals
+                .iter()
+                .any(|name| comprehension_target(name).is_some_and(|target| target.contains(pc)));
+            self.charge_items(locals)?;
+            if !active {
+                return Ok(outer);
+            }
+            let table = dict::try_new(self)?;
+            return self.with_roots(&[table], |vm| {
+                // Indexed main-module globals are already the fallback for eval.
+                if outer != Value::UNSET {
+                    dict::merge(vm, table, outer)?;
+                }
+                vm.refresh_locals(table, pc, locals)
+            });
         }
+        self.charge_items(count)?;
         let namespace = if let Some(existing) = existing {
+            // Clear previous targets first. The ordinary locals and then the
+            // active targets below restore shadowed names from outside in.
+            for index in 0..locals {
+                let frame = self.interpreter.frames.last().ok_or_else(Raised::unset)?;
+                if let Some(local) = frame.code().locals.get(index)
+                    && let Some(target) = comprehension_target(local)
+                {
+                    let key = self.heap.alloc_str(target.name)?;
+                    dict::remove(self, existing, key)?;
+                }
+            }
             existing
         } else {
             let table = dict::try_new(self)?;
             self.interpreter.set_local_mapping(table)?;
             table
         };
+        self.refresh_locals(namespace, pc, count)
+    }
+
+    fn refresh_locals(&mut self, namespace: Value, pc: u32, count: usize) -> Result<Value, Raised> {
         // CPython 3.12 refreshes fast locals before each implicit lookup.
         // Names created solely by exec stay in the mapping between calls.
-        let frame = self.interpreter.frames.last().ok_or_else(Raised::unset)?;
-        let count = frame
-            .code()
-            .locals
-            .len()
-            .saturating_add(frame.code().free.len());
-        self.charge_items(count)?;
         for index in 0..count {
             let frame = self.interpreter.frames.last().ok_or_else(Raised::unset)?;
             let code = frame.code();
-            let (name, slot) = if let Some(name) = code.locals.get(index) {
-                (name, index)
+            let (name, slot) = if let Some(local) = code.locals.get(index) {
+                match comprehension_target(local) {
+                    Some(target) if target.contains(pc) => (target.name, index),
+                    None if code.scope == Scope::Function && !local.starts_with('.') => {
+                        (local.as_str(), index)
+                    }
+                    _ => continue,
+                }
             } else {
                 let free = index.saturating_sub(code.locals.len());
                 let name = code.free.get(free).ok_or_else(Raised::unset)?;
-                (name, usize::from(code.first_free).saturating_add(free))
+                (
+                    name.as_str(),
+                    usize::from(code.first_free).saturating_add(free),
+                )
             };
-            if name.starts_with('.') {
-                continue;
-            }
             let key = self.heap.alloc_str(name)?;
             let raw = self.interpreter.register(frame.base.saturating_add(slot));
             let value = self

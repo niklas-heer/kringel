@@ -104,6 +104,7 @@ pub struct Function {
     pub registers: u16,
     /// Local `i` lives in register `i`. The order is positional parameters,
     /// keyword-only parameters, `*args`, `**kwargs`, then all other locals.
+    /// Use [`local_name`] to strip the range of an inlined comprehension.
     pub locals: Vec<String>,
     /// A call copies the cells of the closure to the registers from here on.
     pub first_free: u16,
@@ -116,6 +117,51 @@ pub struct Function {
     pub instructions: Vec<Instruction>,
     /// Sorted by `start`.
     pub lines: Vec<LineEntry>,
+}
+
+const COMPREHENSION_PREFIX: &str = ".comp:";
+
+/// Keep inlined scopes in the existing local name table. The leading dot
+/// cannot collide with a Python identifier. A `while` test is emitted twice,
+/// so a single target can have more than one instruction range.
+#[must_use]
+pub fn comprehension_local(local: &str, start: usize, end: usize) -> String {
+    let rest = local.strip_prefix(COMPREHENSION_PREFIX).unwrap_or(local);
+    format!("{COMPREHENSION_PREFIX}{start}-{end}:{rest}")
+}
+
+/// The Python name, without any visibility information.
+#[must_use]
+pub fn local_name(local: &str) -> &str {
+    comprehension_target(local).map_or(local, |target| target.name)
+}
+
+/// A loop target in an inlined comprehension.
+pub struct ComprehensionTarget<'a> {
+    pub name: &'a str,
+    ranges: &'a str,
+}
+
+impl ComprehensionTarget<'_> {
+    #[must_use]
+    pub fn contains(&self, pc: u32) -> bool {
+        self.ranges.split(':').any(|range| {
+            let Some((start, end)) = range.split_once('-') else {
+                return false;
+            };
+            let (Ok(start), Ok(end)) = (start.parse::<u32>(), end.parse::<u32>()) else {
+                return false;
+            };
+            (start..end).contains(&pc)
+        })
+    }
+}
+
+/// Older programs have only plain names.
+#[must_use]
+pub fn comprehension_target(local: &str) -> Option<ComprehensionTarget<'_>> {
+    let (ranges, name) = local.strip_prefix(COMPREHENSION_PREFIX)?.rsplit_once(':')?;
+    Some(ComprehensionTarget { name, ranges })
 }
 
 impl Function {

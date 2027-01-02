@@ -2100,7 +2100,7 @@ impl Vm {
         let code = self.interpreter.frames.last().map(Frame::code);
         let name = code
             .and_then(|code| code.locals.get(usize::from(local)))
-            .map_or("", String::as_str);
+            .map_or("", |local| kringel_bytecode::local_name(local));
         Raised::new(
             ErrorKind::UnboundLocalError,
             format!(

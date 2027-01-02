@@ -58,6 +58,16 @@ impl Lowering<'_> {
             self.jump(position, Op::Jump, 0, &mut round.start)?;
             self.bind(position, &mut round.end)?;
         }
+        // The first iterable runs outside. Nested scopes have their own registers
+        // and shorter ranges, so even a caught exception needs no cleanup here.
+        if let Some(start) = rounds.first().and_then(|round| round.start.position) {
+            let end = self.body.instructions.len();
+            for slot in self.module.scopes.get(self.body.scope).local_registers() {
+                if let Some(name) = self.body.locals.get_mut(usize::from(slot)) {
+                    *name = kringel_bytecode::comprehension_local(name, start, end);
+                }
+            }
+        }
         self.leave_comprehension(position)?;
         if marker.is_some() {
             self.restore_marker(position)?;

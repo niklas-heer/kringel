@@ -172,6 +172,8 @@ pub struct Scope<'ast> {
     pub preparations: Vec<Preparation>,
     /// In a class body with comprehensions, the register of [`COMPREHENSION`].
     pub marker: Option<u16>,
+    /// A call before a later loop target can inspect it through an alias of eval.
+    has_call: bool,
     /// What `del` and the end of `except E as x` unset, and where. Sorted by position.
     pub deletions: Vec<(TextSize, Cow<'ast, str>)>,
 
@@ -206,6 +208,7 @@ impl<'ast> Scope<'ast> {
             closure: Vec::new(),
             preparations: Vec::new(),
             marker: None,
+            has_call: false,
             deletions: Vec::new(),
             position,
             class: None,
@@ -223,6 +226,10 @@ impl<'ast> Scope<'ast> {
     pub fn places(&self) -> impl Iterator<Item = (&str, Place)> {
         let symbols = self.symbols.iter();
         symbols.map(|symbol| (&*symbol.name, symbol.place))
+    }
+
+    pub fn local_registers(&self) -> impl Iterator<Item = u16> {
+        self.registers.values().copied()
     }
 
     fn symbol(&self, name: &str) -> Option<&Symbol<'ast>> {

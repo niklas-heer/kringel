@@ -319,7 +319,7 @@ impl<'ast> Collector<'ast> {
         for name in scope.bound.iter().skip(earlier) {
             if let Some(&index) = scope.indexes.get(name)
                 && let Some(symbol) = scope.symbols.get_mut(index)
-                && (has_inner_scope || symbol.flags & READ != 0)
+                && (has_inner_scope || scope.has_call || symbol.flags & READ != 0)
             {
                 symbol.flags |= LATE;
             }
@@ -445,6 +445,10 @@ impl<'ast> Visitor<'ast> for Collector<'ast> {
 
     fn visit_expr(&mut self, expression: &'ast Expr) {
         match expression {
+            Expr::Call(_) => {
+                self.scopes.get_mut(self.current).has_call = true;
+                walk_expr(self, expression);
+            }
             Expr::Name(name) => match name.ctx {
                 ExprContext::Load => {
                     self.add(&name.id, name.start(), READ);

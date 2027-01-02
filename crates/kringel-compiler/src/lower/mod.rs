@@ -292,6 +292,8 @@ fn join(state: &mut State, other: State) {
 struct Body {
     /// The scope for names. In a comprehension, this is not the one of the function.
     scope: ScopeId,
+    /// Comprehension targets acquire their instruction ranges as we emit the loops.
+    locals: Vec<String>,
     qualified_name: String,
     /// The one who compiles a function or class sets this.
     doc: Option<String>,
@@ -366,6 +368,7 @@ impl Body {
         let registers = names.locals.len().saturating_add(names.free.len());
         Self {
             scope,
+            locals: to_strings(&names.locals),
             qualified_name,
             next_register: registers,
             registers,
@@ -461,7 +464,7 @@ impl<'source> Lowering<'source> {
             has_rest: signature.has_rest,
             has_keywords: signature.has_keywords,
             registers: self.register(body.registers, position)?,
-            locals: to_strings(&scope.locals),
+            locals: body.locals,
             first_free: self.register(scope.locals.len(), position)?,
             free: to_strings(&scope.free),
             sites: body.sites,

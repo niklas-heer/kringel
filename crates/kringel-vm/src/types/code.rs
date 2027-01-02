@@ -33,7 +33,9 @@ pub static TYPE: TypeSpec = TypeSpec {
             "co_varnames",
             |vm, args| {
                 let names = &body(vm, args.receiver(vm))?.locals;
-                let values = names.iter().map(|name| vm.heap.alloc_str(name));
+                let values = names
+                    .iter()
+                    .map(|name| vm.heap.alloc_str(kringel_bytecode::local_name(name)));
                 vm.heap.alloc_tuple(&values.collect::<Result<Vec<_>, _>>()?)
             },
             None,
